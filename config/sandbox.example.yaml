@@ -1,0 +1,36 @@
+# Copy to config/sandbox.yaml and configure local or remote x86_64 Docker host.
+
+backend: local # local | remote_ssh | remote_tcp
+
+local:
+  dockerSocketPath: /var/run/docker.sock
+
+remoteSsh:
+  host: ""
+  port: 22
+  username: ""
+  privateKeyPath: "~/.ssh/id_ed25519"
+
+remoteTcp:
+  host: ""
+  port: 2376
+  caPath: ""
+  certPath: ""
+  keyPath: ""
+
+platform: linux/amd64
+networkMode: benchmark_bridge # benchmark_bridge | online_ctf | airgapped
+
+images:
+  ctf-base: claptheflag/ctf-base:latest
+  ctf-web: claptheflag/ctf-web:latest
+  ctf-rev-pwn: claptheflag/ctf-rev-pwn:latest
+  ctf-crypto: claptheflag/ctf-crypto:latest
+
+limits:
+  memoryMb: 2048
+  heavyMemoryMb: 4096
+  nanoCpus: 2000000000
+  pidsLimit: 256
+  defaultExecTimeoutMs: 60000
+  maxOutputBytes: 16384

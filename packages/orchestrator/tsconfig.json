@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist"
+  },
+  "references": [
+    { "path": "../core" },
+    { "path": "../sandbox" },
+    { "path": "../cve-kb" },
+    { "path": "../memory" },
+    { "path": "../pi-extensions" },
+    { "path": "../adapters" }
+  ],
+  "include": ["src"]
+}

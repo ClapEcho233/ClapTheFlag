@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Environment & secrets (NEVER commit API keys or local overrides)
+.env
+.env.*
+!.env.example
+config/models.yaml
+config/sandbox.yaml
+config/*.local.yaml
+
+# Runtime data, SQLite databases & Pi sessions
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.pi/
+sessions/
+logs/
+*.log
+
+# Eval staging & temporary challenge files
+.staging/
+.tmp/
+tmp/
+benchmarks/
+
+# Test & coverage
+coverage/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo

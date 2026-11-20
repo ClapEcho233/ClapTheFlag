@@ -1,0 +1,14 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/sandbox" },
+    { "path": "packages/cve-kb" },
+    { "path": "packages/memory" },
+    { "path": "packages/pi-extensions" },
+    { "path": "packages/adapters" },
+    { "path": "packages/orchestrator" },
+    { "path": "packages/server" },
+    { "path": "apps/cli" }
+  ]
+}

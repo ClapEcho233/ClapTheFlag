@@ -1,0 +1,21 @@
+{
+  "name": "@claptheflag/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "ctf": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "rm -rf dist tsconfig.tsbuildinfo"
+  },
+  "dependencies": {
+    "@claptheflag/core": "workspace:*",
+    "@claptheflag/cve-kb": "workspace:*",
+    "@claptheflag/orchestrator": "workspace:*",
+    "@claptheflag/server": "workspace:*",
+    "commander": "^13.1.0",
+    "dotenv": "^16.5.0"
+  }
+}

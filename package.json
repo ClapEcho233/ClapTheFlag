@@ -1,0 +1,28 @@
+{
+  "name": "claptheflag",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Autonomous Jeopardy CTF Agent framework & evaluation platform built on pi-agent",
+  "type": "module",
+  "packageManager": "pnpm@11.23.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "build": "tsc -b && pnpm --filter @claptheflag/dashboard build",
+    "typecheck": "tsc -b && pnpm --filter @claptheflag/dashboard typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "clean": "tsc -b --clean && pnpm -r clean",
+    "ctf": "pnpm --filter @claptheflag/cli exec tsx src/index.ts",
+    "dev:server": "pnpm --filter @claptheflag/server dev",
+    "dev:dashboard": "pnpm --filter @claptheflag/dashboard dev"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vitest": "^3.1.4"
+  }
+}

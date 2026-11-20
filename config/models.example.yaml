@@ -1,0 +1,46 @@
+# Copy to config/models.yaml and customize for your providers & API keys.
+# Providers are resolved through @earendil-works/pi-ai.
+
+tiers:
+  # Phase 0 lightweight triage, injection secondary classifier, cheap sub-tasks
+  fast:
+    provider: anthropic
+    model: claude-haiku-4-5
+
+  # Dedicated Memory Agent curator (can intentionally use a different model family
+  # from the primary solver to reduce correlated hallucination risk)
+  memory:
+    provider: google
+    model: gemini-2.5-flash
+
+  # Default primary solver in progressive mode
+  standard:
+    provider: anthropic
+    model: claude-sonnet-4-6
+
+  # Escalation & Racing pool (heterogeneous frontier models)
+  frontier:
+    - provider: anthropic
+      model: claude-opus-4-6
+    - provider: openai
+      model: o3
+    - provider: google
+      model: gemini-2.5-pro
+
+# Optional custom OpenAI-compatible gateway overrides
+customProviders: []
+#  - name: local-gateway
+#    baseUrl: "${OPENAI_COMPAT_BASE_URL}"
+#    apiKeyEnv: OPENAI_COMPAT_API_KEY
+#    api: openai-completions
+
+defaults:
+  strategyMode: progressive # progressive | racing
+  racingWorkers: 2
+  budget:
+    maxDurationSec: 900
+    maxCostUsd: 3.5
+    memoryBudgetRatio: 0.15
+    maxTurnsPerWorker: 60
+    maxSubagentCalls: 8
+    subagentMaxCostUsd: 0.4
