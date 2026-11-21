@@ -316,12 +316,27 @@ imageCmd
   .option("--base-image <image>", "Override BASE_IMAGE build arg")
   .option("--apt-mirror <url>", "Optional Ubuntu APT mirror URL")
   .option("--pip-index <url>", "Optional PyPI index URL")
+  .option("--playwright-host <url>", "Optional Playwright browser download mirror (web only)")
+  .option("--rubygems-mirror <url>", "Optional RubyGems mirror URL (rev-pwn only)")
   .option("--ghidra-url <url>", "Optional custom Ghidra archive download URL (rev-pwn only)")
+  .option("--miniforge-url <url>", "Optional Miniforge installer mirror URL (crypto only)")
+  .option("--conda-channel <url>", "Optional conda-forge channel mirror URL (crypto only)")
+  .option("--local-push", "Build linux/amd64 locally via Docker/OrbStack and stream image to remote_ssh host")
   .description("Build one or all ClapTheFlag sandbox Docker images for linux/amd64")
   .action(
     async (
       profileArg: string,
-      opts: { baseImage?: string; aptMirror?: string; pipIndex?: string; ghidraUrl?: string },
+      opts: {
+        baseImage?: string;
+        aptMirror?: string;
+        pipIndex?: string;
+        playwrightHost?: string;
+        rubygemsMirror?: string;
+        ghidraUrl?: string;
+        miniforgeUrl?: string;
+        condaChannel?: string;
+        localPush?: boolean;
+      },
     ) => {
       const cfg = loadAppConfig(repoRoot);
       const map: Record<string, { profile: SandboxImageProfile; dir: string }> = {
@@ -362,9 +377,13 @@ imageCmd
         if (effectiveBaseImage) kvBuildArgs.push(["BASE_IMAGE", effectiveBaseImage]);
         if (opts.aptMirror) kvBuildArgs.push(["APT_MIRROR", opts.aptMirror]);
         if (opts.pipIndex) kvBuildArgs.push(["PIP_INDEX_URL", opts.pipIndex]);
+        if (opts.playwrightHost && key === "web") kvBuildArgs.push(["PLAYWRIGHT_DOWNLOAD_HOST", opts.playwrightHost]);
+        if (opts.rubygemsMirror && key === "rev-pwn") kvBuildArgs.push(["RUBYGEMS_MIRROR", opts.rubygemsMirror]);
         if (opts.ghidraUrl && key === "rev-pwn") kvBuildArgs.push(["GHIDRA_URL", opts.ghidraUrl]);
+        if (opts.miniforgeUrl && key === "crypto") kvBuildArgs.push(["MINIFORGE_URL", opts.miniforgeUrl]);
+        if (opts.condaChannel && key === "crypto") kvBuildArgs.push(["CONDA_CHANNEL_URL", opts.condaChannel]);
 
-        if (cfg.sandbox.backend === "remote_ssh") {
+        if (cfg.sandbox.backend === "remote_ssh" && !opts.localPush) {
           const { host, port, username, privateKeyPath } = cfg.sandbox.remoteSsh;
           if (!host || !username) {
             console.error("remote_ssh backend requires remoteSsh.host and remoteSsh.username in config/sandbox.yaml");
@@ -375,7 +394,7 @@ imageCmd
             ? resolve(process.env.HOME || "", privateKeyPath.slice(2))
             : privateKeyPath;
           const argStr = kvBuildArgs.map(([k, v]) => `--build-arg ${k}=${v}`).join(" ");
-          const remoteCmd = `docker build --platform ${cfg.sandbox.platform}${argStr ? ` ${argStr}` : ""} -t ${tag} -`;
+          const remoteCmd = `docker build --network=host --platform ${cfg.sandbox.platform}${argStr ? ` ${argStr}` : ""} -t ${tag} -`;
           await new Promise<void>((resolveDone, rejectDone) => {
             const tar = spawn("tar", ["-C", dockerDir, "-cf", "-", "."], {
               stdio: ["ignore", "pipe", "inherit"],
@@ -416,6 +435,46 @@ imageCmd
             });
             child.on("error", rejectDone);
           });
+
+          if (opts.localPush && cfg.sandbox.backend === "remote_ssh") {
+            const { host, port, username, privateKeyPath } = cfg.sandbox.remoteSsh;
+            if (!host || !username) {
+              console.error("remote_ssh backend requires remoteSsh.host and remoteSsh.username in config/sandbox.yaml");
+              process.exitCode = 1;
+              return;
+            }
+            const expandedKey = privateKeyPath.startsWith("~/")
+              ? resolve(process.env.HOME || "", privateKeyPath.slice(2))
+              : privateKeyPath;
+            console.log(`Streaming ${tag} -> ${username}@${host}:${port}...`);
+            await new Promise<void>((resolveDone, rejectDone) => {
+              const save = spawn("docker", ["save", tag], { stdio: ["ignore", "pipe", "inherit"] });
+              const gzip = spawn("gzip", ["-1"], { stdio: ["pipe", "pipe", "inherit"] });
+              const ssh = spawn(
+                "ssh",
+                [
+                  "-i",
+                  expandedKey,
+                  "-p",
+                  String(port),
+                  "-o",
+                  "BatchMode=yes",
+                  `${username}@${host}`,
+                  "gunzip | docker load",
+                ],
+                { stdio: ["pipe", "inherit", "inherit"] },
+              );
+              save.stdout.pipe(gzip.stdin);
+              gzip.stdout.pipe(ssh.stdin);
+              save.on("error", rejectDone);
+              gzip.on("error", rejectDone);
+              ssh.on("error", rejectDone);
+              ssh.on("close", (code) => {
+                if (code === 0) resolveDone();
+                else rejectDone(new Error(`remote ssh docker load exited with code ${code}`));
+              });
+            });
+          }
         }
       }
     },

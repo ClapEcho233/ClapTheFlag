@@ -3,6 +3,7 @@ FROM --platform=linux/amd64 ${BASE_IMAGE}
 
 ARG APT_MIRROR=""
 ARG PIP_INDEX_URL=""
+ARG PLAYWRIGHT_DOWNLOAD_HOST=""
 
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright-browsers
 
@@ -40,7 +41,10 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS
        mitmproxy \
        pyjwt \
        cryptography \
-       termcolor \
+       termcolor
+
+RUN export PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=120000 \
+    && if [ -n "$PLAYWRIGHT_DOWNLOAD_HOST" ]; then export PLAYWRIGHT_DOWNLOAD_HOST="$PLAYWRIGHT_DOWNLOAD_HOST"; fi \
     && /opt/ctf-venv/bin/playwright install chromium
 
 # Lightweight jwt_tool helper & compact web discovery wordlist

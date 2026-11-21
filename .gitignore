@@ -32,6 +32,7 @@ logs/
 .tmp/
 tmp/
 benchmarks/
+docker/rev-pwn/ghidra*.zip
 
 # Test & coverage
 coverage/

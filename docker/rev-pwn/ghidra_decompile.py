@@ -74,7 +74,8 @@ def main() -> None:
             print(out_file.read_text(encoding="utf-8", errors="replace"))
             return
 
-        print(f"ERROR: Ghidra headless exited {res.returncode}\n{res.stderr[-1500:]}", file=sys.stderr)
+        diag = "\n".join(part for part in [res.stderr[-1500:].strip(), res.stdout[-1500:].strip()] if part)
+        print(f"ERROR: Ghidra headless exited {res.returncode}\n{diag}", file=sys.stderr)
         sys.exit(res.returncode or 1)
     finally:
         try:

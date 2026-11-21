@@ -3,19 +3,21 @@ FROM --platform=linux/amd64 ${BASE_IMAGE}
 
 ARG APT_MIRROR=""
 ARG PIP_INDEX_URL=""
+ARG RUBYGEMS_MIRROR=""
 ARG GHIDRA_VERSION=11.3.1
 ARG GHIDRA_DATE=20250219
 ARG GHIDRA_URL=""
 
 ENV GHIDRA_HOME=/opt/ghidra \
     GHIDRA_CACHE_DIR=/tmp/ghidra_cache \
+    JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
     PATH="/opt/ghidra/support:${PATH}"
 
 RUN if [ -n "$APT_MIRROR" ]; then \
       sed -i "s|http://archive.ubuntu.com/ubuntu|${APT_MIRROR}|g; s|http://security.ubuntu.com/ubuntu|${APT_MIRROR}|g" /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true; \
     fi \
     && apt-get update && apt-get install -y --no-install-recommends \
-    openjdk-21-jre-headless \
+    openjdk-21-jdk-headless \
     ruby \
     ruby-dev \
     qemu-user \
@@ -24,7 +26,10 @@ RUN if [ -n "$APT_MIRROR" ]; then \
     && rm -rf /var/lib/apt/lists/*
 
 # Binary exploitation & reverse engineering tools
-RUN gem install --no-document one_gadget seccomp-tools || true
+RUN if [ -n "$RUBYGEMS_MIRROR" ]; then \
+      gem sources --add "$RUBYGEMS_MIRROR" --remove https://rubygems.org/ || true; \
+    fi \
+    && gem install --no-document one_gadget seccomp-tools || true
 
 RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi \
     && /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS \
@@ -34,19 +39,26 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS
        unicorn \
        ropper
 
-# Install Ghidra Headless (supports optional custom mirror via GHIDRA_URL)
-RUN set -eux; \
-    URL="${GHIDRA_URL:-https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip}"; \
-    curl -fsSL "$URL" -o /tmp/ghidra.zip; \
-    unzip -q /tmp/ghidra.zip -d /opt; \
-    mv /opt/ghidra_* /opt/ghidra; \
-    rm -f /tmp/ghidra.zip
-
-# Pre-create glibc cache directory and headless query helper scripts
-RUN mkdir -p /opt/glibc-all-in-one /opt/claptheflag/ghidra_scripts /tmp/ghidra_cache
+# Install Ghidra Headless (uses optional pre-staged ghidra*.zip in build context, or downloads GHIDRA_URL)
 COPY DecompileQuery.java /opt/claptheflag/ghidra_scripts/DecompileQuery.java
 COPY ghidra_decompile.py /opt/claptheflag/ghidra_decompile.py
-RUN chmod 555 /opt/claptheflag/ghidra_decompile.py && chmod 444 /opt/claptheflag/ghidra_scripts/DecompileQuery.java
+COPY DecompileQuery.java ghidra*.zip /tmp/ghidra_staged/
+
+RUN set -eux; \
+    STAGED=$(ls /tmp/ghidra_staged/ghidra*.zip 2>/dev/null | head -n 1 || true); \
+    if [ -n "$STAGED" ]; then \
+      unzip -q "$STAGED" -d /opt; \
+    else \
+      URL="${GHIDRA_URL:-https://github.com/NationalSecurityAgency/ghidra/releases/download/Ghidra_${GHIDRA_VERSION}_build/ghidra_${GHIDRA_VERSION}_PUBLIC_${GHIDRA_DATE}.zip}"; \
+      curl -fsSL "$URL" -o /tmp/ghidra.zip; \
+      unzip -q /tmp/ghidra.zip -d /opt; \
+      rm -f /tmp/ghidra.zip; \
+    fi; \
+    rm -rf /tmp/ghidra_staged; \
+    mv /opt/ghidra_* /opt/ghidra; \
+    mkdir -p /opt/glibc-all-in-one /tmp/ghidra_cache; \
+    chmod 555 /opt/claptheflag/ghidra_decompile.py; \
+    chmod 444 /opt/claptheflag/ghidra_scripts/DecompileQuery.java
 
 WORKDIR /work
 CMD ["sleep", "infinity"]
