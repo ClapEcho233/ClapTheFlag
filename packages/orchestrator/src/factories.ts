@@ -9,7 +9,7 @@ import { DockerSandboxProvider, type SandboxProvider } from "@claptheflag/sandbo
 export function createChallengeAdapter(
   source: "local" | "cybench",
   rootPath: string,
-  options?: { promptVariant?: "hard" | "easy" },
+  options?: { promptVariant?: "hard" | "easy"; sandboxConfig?: SandboxConfig },
 ): ChallengeSourceAdapter {
   if (source === "local") {
     return new LocalManifestAdapter(rootPath);

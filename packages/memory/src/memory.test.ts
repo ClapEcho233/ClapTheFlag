@@ -200,11 +200,9 @@ describe("@claptheflag/memory", () => {
     });
     modelRuntime.registerNativeProvider(faux.provider);
 
-    // Scripted curation pass + ask_memory call
+    // Stateless curation receives raw traces inline in the prompt (no extra read_uncurated_traces turn!)
     faux.setResponses([
-      // Curation step 1: read traces
-      fauxAssistantMessage([fauxToolCall("read_uncurated_traces", { limit: 10 })]),
-      // Curation step 2: try a valid ledger_upsert + update_living_brief
+      // Curation step 1: direct ledger_upsert + update_living_brief in parallel
       fauxAssistantMessage([
         fauxToolCall("ledger_upsert", {
           scope: "shared_ground_truth",
@@ -221,7 +219,7 @@ describe("@claptheflag/memory", () => {
           referencedLedgerIds: [],
         }),
       ]),
-      // Curation step 3: finish curation pass
+      // Curation step 2: finish curation pass
       fauxAssistantMessage("Curated 1 trace and updated shared living brief."),
       // ask_memory step 1: search traces
       fauxAssistantMessage([fauxToolCall("search_traces", { query: "win" })]),

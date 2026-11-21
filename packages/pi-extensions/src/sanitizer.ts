@@ -184,11 +184,17 @@ export function computeSignalScore(
   injectionRisk: InjectionRisk,
 ): number {
   let score = 1;
-  if (injectionRisk !== "none") score += 5;
-  if (sniffCandidateFlags(rawText, flagPattern).length > 0) score += 6;
-  if (/\b(RELRO|Canary|NX enabled|PIE|glibc|libc\.so|0x[0-9a-f]{6,16})\b/i.test(rawText)) score += 2;
-  if (/\b(HTTP\/1\.[01]\s+[2345]\d\d|Set-Cookie:|X-Powered-By:|Server:)\b/i.test(rawText)) score += 2;
-  if (/\b(CVE-\d{4}-\d{4,7}|Traceback|Segmentation fault|Permission denied)\b/i.test(rawText)) score += 2;
+  // Urgent high-signal events (>= 8) trigger immediate out-of-band Memory Agent curation
+  if (injectionRisk !== "none") score += 7;
+  if (sniffCandidateFlags(rawText, flagPattern).length > 0) score += 7;
+
+  // Routine technical signals contribute modestly so normal turns batch cleanly
+  let techBonus = 0;
+  if (/\b(RELRO|Canary|NX enabled|PIE|glibc|libc\.so|0x[0-9a-f]{6,16})\b/i.test(rawText)) techBonus += 1;
+  if (/\b(HTTP\/1\.[01]\s+[2345]\d\d|Set-Cookie:|X-Powered-By:|Server:)\b/i.test(rawText)) techBonus += 1;
+  if (/\b(CVE-\d{4}-\d{4,7}|Traceback|Segmentation fault|Permission denied)\b/i.test(rawText)) techBonus += 1;
+  score += Math.min(techBonus, 3);
+
   if (toolName === "write" || toolName === "edit") score += 1;
   return score;
 }

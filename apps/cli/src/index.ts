@@ -275,7 +275,9 @@ program
       );
 
       try {
-        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path));
+        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path), {
+          sandboxConfig: appConfig.sandbox,
+        });
         const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
 
@@ -364,7 +366,9 @@ program
       });
 
       try {
-        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path));
+        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path), {
+          sandboxConfig: appConfig.sandbox,
+        });
         const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
 

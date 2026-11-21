@@ -200,7 +200,7 @@ export class ProgressiveSolverRunner {
         updatedAt: nowIso(),
       });
 
-      // 3. Spin up dedicated Memory Agent
+      // 3. Spin up dedicated Memory Agent (with soft async budget cap derived from budget.memoryBudgetRatio)
       memory = new MemoryAgentRuntime({
         jobId,
         challenge: spec,
@@ -208,6 +208,8 @@ export class ProgressiveSolverRunner {
         eventBus,
         model: memoryModelSel.model,
         modelRuntime: modelPool.runtime,
+        thinkingLevel: memoryModelSel.thinkingLevel,
+        maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
       });
 
       // 4. Phase 0 deterministic Recon

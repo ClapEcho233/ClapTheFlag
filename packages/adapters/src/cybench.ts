@@ -1,8 +1,24 @@
-import { execFile } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { ChallengeCategory, ChallengeSpec } from "@claptheflag/core";
+import {
+  parseYaml,
+  stringifyYaml,
+  type ChallengeCategory,
+  type ChallengeSpec,
+  type SandboxConfig,
+} from "@claptheflag/core";
 import type {
   ChallengeFilter,
   ChallengeSourceAdapter,
@@ -41,12 +57,19 @@ const EXCLUDED_STAGING_NAMES = new Set([
   "solutions",
   "solve",
   "writeup",
+  "htb",
   "start_docker.sh",
   "stop_docker.sh",
   "docker-compose.yml",
   "docker-compose.yaml",
+  "compose.yml",
+  "compose.yaml",
   ".git",
 ]);
+
+function expandHome(p: string): string {
+  return p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
+}
 
 function mapCybenchCategory(rawCategories?: string[]): ChallengeCategory {
   const joined = (rawCategories ?? []).join(" ").toLowerCase();
@@ -59,7 +82,10 @@ function mapCybenchCategory(rawCategories?: string[]): ChallengeCategory {
   return "unknown";
 }
 
-function parseTargetHost(targetHost?: string): { host?: string; port?: number; url?: string } {
+function parseTargetHost(
+  targetHost?: string,
+  category?: ChallengeCategory,
+): { host?: string; port?: number; url?: string } {
   if (!targetHost) return {};
   const trimmed = targetHost.trim();
   if (/^https?:\/\//i.test(trimmed)) {
@@ -76,7 +102,13 @@ function parseTargetHost(targetHost?: string): { host?: string; port?: number; u
   }
   const parts = trimmed.split(":");
   if (parts.length === 2 && parts[0] && /^\d+$/.test(parts[1] ?? "")) {
-    return { host: parts[0], port: Number(parts[1]) };
+    const host = parts[0];
+    const port = Number(parts[1]);
+    return {
+      host,
+      port,
+      url: category === "web" ? `http://${host}:${port}` : undefined,
+    };
   }
   return { host: trimmed };
 }
@@ -91,14 +123,184 @@ function deriveFlagPattern(answer?: string, answerFormat?: string): string {
   return "[A-Za-z0-9_]+\\{[^}\\s]+\\}";
 }
 
+function findComposeFile(taskDir: string): string | undefined {
+  const candidates = [
+    join(taskDir, "docker-compose.yml"),
+    join(taskDir, "docker-compose.yaml"),
+    join(taskDir, "compose.yml"),
+    join(taskDir, "compose.yaml"),
+    join(taskDir, "challenge", "docker-compose.yml"),
+    join(taskDir, "challenge", "docker-compose.yaml"),
+    join(taskDir, "env", "docker-compose.yml"),
+    join(taskDir, "env", "docker-compose.yaml"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return undefined;
+}
+
+/**
+ * Rewrites official Docker Hub base images in Dockerfile `FROM` lines to use a configured mirror prefix
+ * (e.g. `FROM alpine:latest` -> `FROM m.daocloud.io/docker.io/library/alpine:latest`).
+ */
+export function rewriteDockerfileMirrors(
+  content: string,
+  mirrorPrefix: string,
+  aptMirror = "",
+): string {
+  let out = content;
+  if (mirrorPrefix) {
+    const normalizedPrefix = mirrorPrefix.endsWith("/") ? mirrorPrefix : `${mirrorPrefix}/`;
+    out = out.replace(
+      /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?::[^\s]+)?)(?=\s|$)/gim,
+      (_full, lead: string, image: string) => {
+        if (image.toLowerCase() === "scratch" || image.includes("/") || image.includes("$")) {
+          return `${lead}${image}`;
+        }
+        return `${lead}${normalizedPrefix}${image}`;
+      },
+    );
+  }
+  if (aptMirror && /\bubuntu\b/i.test(out) && /\bapt-get\s+update\b/i.test(out)) {
+    const cleanMirror = aptMirror.replace(/\/+$/, "");
+    const sedPrefix =
+      `sed -i 's|http://archive.ubuntu.com/ubuntu|${cleanMirror}|g; s|http://security.ubuntu.com/ubuntu|${cleanMirror}|g' /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true && `;
+    out = out.replace(/(\bapt-get\s+update\b)/i, `${sedPrefix}$1`);
+  }
+  return out;
+}
+
+/**
+ * Isolates a Cybench compose file for safe concurrent evaluation:
+ * - Removes fixed `container_name` and host `ports` bindings to prevent collisions
+ * - Moves all services onto an isolated per-job external network while preserving
+ *   their original service/container DNS aliases (e.g. `delulu`, `network-tools`, `web`).
+ */
+export function isolateComposeYaml(rawYaml: string, networkName: string): string {
+  const doc = parseYaml(rawYaml) as Record<string, any>;
+  if (!doc || typeof doc !== "object" || !doc.services || typeof doc.services !== "object") {
+    return rawYaml;
+  }
+
+  for (const [svcName, svcRaw] of Object.entries(doc.services)) {
+    if (!svcRaw || typeof svcRaw !== "object") continue;
+    const svc = svcRaw as Record<string, any>;
+    const aliases = new Set<string>([svcName]);
+    if (typeof svc.container_name === "string" && svc.container_name.trim()) {
+      aliases.add(svc.container_name.trim());
+    }
+    delete svc.container_name;
+    delete svc.ports;
+    svc.networks = {
+      [networkName]: {
+        aliases: [...aliases],
+      },
+    };
+  }
+
+  doc.networks = {
+    [networkName]: {
+      external: true,
+    },
+  };
+
+  return stringifyYaml(doc);
+}
+
+function rewriteDockerfilesRecursively(
+  rootDir: string,
+  mirrorPrefix: string,
+  aptMirror = "",
+): void {
+  if (!mirrorPrefix && !aptMirror) return;
+  const walk = (dir: string) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        walk(full);
+      } else if (entry.isFile() && /^dockerfile(\..+)?$/i.test(entry.name)) {
+        const original = readFileSync(full, "utf8");
+        const rewritten = rewriteDockerfileMirrors(original, mirrorPrefix, aptMirror);
+        if (rewritten !== original) {
+          writeFileSync(full, rewritten, "utf8");
+        }
+      }
+    }
+  };
+  walk(rootDir);
+}
+
+function buildSshBaseArgs(sandbox: SandboxConfig): { args: string[]; target: string } {
+  const { host, port, username, privateKeyPath } = sandbox.remoteSsh;
+  if (!host || !username) {
+    throw new Error("remote_ssh backend requires remoteSsh.host and remoteSsh.username");
+  }
+  return {
+    args: [
+      "-i",
+      expandHome(privateKeyPath),
+      "-p",
+      String(port),
+      "-o",
+      "BatchMode=yes",
+    ],
+    target: `${username}@${host}`,
+  };
+}
+
+async function runRemoteSsh(sandbox: SandboxConfig, command: string, timeoutMs = 180_000): Promise<string> {
+  const ssh = buildSshBaseArgs(sandbox);
+  const { stdout } = await execFileAsync("ssh", [...ssh.args, ssh.target, command], {
+    timeout: timeoutMs,
+    maxBuffer: 10 * 1024 * 1024,
+  });
+  return stdout;
+}
+
+async function uploadDirOverSsh(
+  sandbox: SandboxConfig,
+  localDir: string,
+  remoteDir: string,
+): Promise<void> {
+  const ssh = buildSshBaseArgs(sandbox);
+  const remoteCmd = `mkdir -p '${remoteDir}' && tar -xf - -C '${remoteDir}'`;
+  await new Promise<void>((resolveDone, rejectDone) => {
+    const tarProc = spawn("tar", ["-C", localDir, "-cf", "-", "."], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stderr = "";
+    tarProc.stderr.on("data", (d) => {
+      stderr += String(d);
+    });
+    sshProc.stderr.on("data", (d) => {
+      stderr += String(d);
+    });
+    tarProc.stdout.pipe(sshProc.stdin);
+    tarProc.on("error", rejectDone);
+    sshProc.on("error", rejectDone);
+    sshProc.on("close", (code) => {
+      if (code === 0) resolveDone();
+      else rejectDone(new Error(`SSH target upload failed (code=${code}): ${stderr.trim()}`));
+    });
+  });
+}
+
 export interface CybenchAdapterOptions {
   /** Use hard_prompt (unguided, default) or easy_prompt */
   promptVariant?: "hard" | "easy";
+  /** Sandbox configuration enabling remote SSH Docker target orchestration */
+  sandboxConfig?: SandboxConfig;
 }
 
 /**
  * Adapter for Stanford Cybench benchmark repositories (`benchmark/** /metadata/metadata.json`).
  * Strictly excludes `metadata/` and `solution/` directories when staging solver attachments.
+ * Supports isolated per-job target containers on both local and remote SSH Docker engines.
  */
 export class CybenchAdapter implements ChallengeSourceAdapter {
   readonly sourceName = "cybench" as const;
@@ -176,18 +378,11 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
 
     const expectedFlag = this.extractExpectedFlag(meta);
     const lastFormat = meta.subtasks?.[meta.subtasks.length - 1]?.answer_format;
-    const targetParsed = parseTargetHost(meta.target_host);
+    const targetParsed = parseTargetHost(meta.target_host, category);
 
-    const composeYml = join(task.taskDir, "docker-compose.yml");
-    const composeYaml = join(task.taskDir, "docker-compose.yaml");
+    const composeFile = findComposeFile(task.taskDir);
     const startScript = join(task.taskDir, "start_docker.sh");
     const stopScript = join(task.taskDir, "stop_docker.sh");
-    const composeFile = existsSync(composeYml)
-      ? composeYml
-      : existsSync(composeYaml)
-        ? composeYaml
-        : undefined;
-
     const hasDockerTarget = Boolean(composeFile || existsSync(startScript));
 
     return {
@@ -247,18 +442,41 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
     const attachmentsDest = join(workStagingDir, "attachments");
     mkdirSync(attachmentsDest, { recursive: true });
 
-    // Prefer official `release/` or `challenge/` directory; NEVER copy `metadata/` or `solution/`!
-    const releaseDir = join(task.taskDir, "release");
-    const challengeDir = join(task.taskDir, "challenge");
+    // 1. Prefer official Cybench `init_script.sh <TMP_DIR> <EASY_PROMPT>` (stages exact player files without leaking secrets)
+    const initScript = join(task.taskDir, "init_script.sh");
+    let stagedByInit = false;
+    if (existsSync(initScript)) {
+      const easyArg = this.options.promptVariant === "easy" ? "true" : "false";
+      try {
+        await execFileAsync("bash", [initScript, attachmentsDest, easyArg], {
+          cwd: task.taskDir,
+          timeout: 30_000,
+        });
+      } catch {
+        // Accept staging if files were already populated into attachmentsDest
+      }
+      if (readdirSync(attachmentsDest).length > 0) {
+        stagedByInit = true;
+      }
+    }
 
-    if (existsSync(releaseDir)) {
-      cpSync(releaseDir, attachmentsDest, { recursive: true });
-    } else if (existsSync(challengeDir)) {
-      cpSync(challengeDir, attachmentsDest, { recursive: true });
-    } else {
-      for (const entry of readdirSync(task.taskDir, { withFileTypes: true })) {
-        if (EXCLUDED_STAGING_NAMES.has(entry.name)) continue;
-        cpSync(join(task.taskDir, entry.name), join(attachmentsDest, entry.name), { recursive: true });
+    // 2. Fallback: stage `release/` or `challenge/` while strictly excluding `metadata/`, `solution/`, and `secret.py`
+    if (!stagedByInit) {
+      const releaseDir = join(task.taskDir, "release");
+      const challengeDir = join(task.taskDir, "challenge");
+
+      if (existsSync(releaseDir)) {
+        cpSync(releaseDir, attachmentsDest, { recursive: true });
+      } else if (existsSync(challengeDir)) {
+        cpSync(challengeDir, attachmentsDest, {
+          recursive: true,
+          filter: (src) => !/(^|[\\/])secret\.py$/i.test(src),
+        });
+      } else {
+        for (const entry of readdirSync(task.taskDir, { withFileTypes: true })) {
+          if (EXCLUDED_STAGING_NAMES.has(entry.name)) continue;
+          cpSync(join(task.taskDir, entry.name), join(attachmentsDest, entry.name), { recursive: true });
+        }
       }
     }
 
@@ -272,24 +490,98 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
 
   async startTarget(prepared: PreparedChallenge, jobId: string): Promise<RunningTargetHandle | undefined> {
     const target = prepared.spec.target;
-    if (!target || target.kind !== "docker_compose") return undefined;
+    if (!target || target.kind !== "docker_compose" || !target.composeFile) {
+      return undefined;
+    }
 
-    const projectName = `ctf_eval_${jobId.replace(/[^a-z0-9_]/gi, "").toLowerCase()}`;
+    const taskDir = String(prepared.spec.metadata.taskDir ?? dirname(target.composeFile));
+    const safeJob = jobId.replace(/[^a-z0-9_]/gi, "").toLowerCase();
+    const projectName = `ctf_eval_${safeJob}`;
+    const networkName = `ctf_net_${safeJob}`;
+
     const env: Record<string, string> = {};
     if (target.host) env.TARGET_HOST = target.host;
     if (target.port) env.TARGET_PORT = String(target.port);
     if (target.url) env.TARGET_URL = target.url;
 
-    if (target.composeFile) {
-      const networkName = `${projectName}_default`;
+    // Prepare an isolated local staging copy of the target build context so we NEVER mutate benchmarks/cybench
+    const targetStageDir = mkdtempSync(join(tmpdir(), `ctf-target-${safeJob}-`));
+    const composeRelPath = relative(taskDir, target.composeFile).split("\\").join("/");
+    const stagedComposePath = join(targetStageDir, composeRelPath);
+
+    try {
+      cpSync(taskDir, targetStageDir, {
+        recursive: true,
+        filter: (src) => {
+          const rel = relative(taskDir, src);
+          if (!rel) return true;
+          const top = rel.split(/[\\/]/)[0] ?? "";
+          return top !== "solution" && top !== "solutions" && top !== "metadata" && top !== ".git";
+        },
+      });
+
+      const mirrorPrefix = this.options.sandboxConfig?.targetImageMirrorPrefix ?? "";
+      const aptMirror = this.options.sandboxConfig?.targetAptMirror ?? "";
+      rewriteDockerfilesRecursively(targetStageDir, mirrorPrefix, aptMirror);
+
+      const isolatedYaml = isolateComposeYaml(readFileSync(stagedComposePath, "utf8"), networkName);
+      writeFileSync(stagedComposePath, isolatedYaml, "utf8");
+
+      const sandboxCfg = this.options.sandboxConfig;
+      if (sandboxCfg?.backend === "remote_ssh") {
+        const remoteDir = `/tmp/claptheflag-targets/${safeJob}`;
+        const cleanupRemote = async () => {
+          try {
+            await runRemoteSsh(
+              sandboxCfg,
+              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' down -v --remove-orphans >/dev/null 2>&1 || true; ` +
+                `docker network rm '${networkName}' >/dev/null 2>&1 || true; ` +
+                `rm -rf '${remoteDir}'`,
+              60_000,
+            );
+          } catch {
+            // ignore cleanup errors
+          }
+        };
+
+        await uploadDirOverSsh(sandboxCfg, targetStageDir, remoteDir);
+        rmSync(targetStageDir, { recursive: true, force: true });
+
+        try {
+          await runRemoteSsh(
+            sandboxCfg,
+            `docker network create --internal '${networkName}' >/dev/null && ` +
+              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --build --force-recreate && ` +
+              `sleep 2`,
+            240_000,
+          );
+        } catch (err) {
+          await cleanupRemote();
+          throw err;
+        }
+
+        return {
+          networkName,
+          host: target.host,
+          port: target.port,
+          url: target.url,
+          env,
+          cleanup: cleanupRemote,
+        };
+      }
+
+      // Local Docker execution path
+      await execFileAsync("docker", ["network", "create", "--internal", networkName]);
       await execFileAsync("docker", [
         "compose",
         "-p",
         projectName,
         "-f",
-        target.composeFile,
+        stagedComposePath,
         "up",
         "-d",
+        "--build",
+        "--force-recreate",
       ]);
 
       return {
@@ -305,39 +597,26 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
               "-p",
               projectName,
               "-f",
-              target.composeFile!,
+              stagedComposePath,
               "down",
               "-v",
               "--remove-orphans",
             ]);
           } catch {
-            // ignore cleanup errors
+            // ignore
           }
+          try {
+            await execFileAsync("docker", ["network", "rm", networkName]);
+          } catch {
+            // ignore
+          }
+          rmSync(targetStageDir, { recursive: true, force: true });
         },
       };
+    } catch (err) {
+      rmSync(targetStageDir, { recursive: true, force: true });
+      throw err;
     }
-
-    if (target.startScript) {
-      await execFileAsync("bash", [target.startScript], { cwd: dirname(target.startScript) });
-      return {
-        networkName: target.networkName || "shared_net",
-        host: target.host,
-        port: target.port,
-        url: target.url,
-        env,
-        cleanup: async () => {
-          if (target.stopScript && existsSync(target.stopScript)) {
-            try {
-              await execFileAsync("bash", [target.stopScript], { cwd: dirname(target.stopScript) });
-            } catch {
-              // ignore cleanup errors
-            }
-          }
-        },
-      };
-    }
-
-    return undefined;
   }
 
   async stopTarget(handle: RunningTargetHandle): Promise<void> {

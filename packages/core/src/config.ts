@@ -116,6 +116,10 @@ export const SandboxConfigSchema = z.object({
   networkMode: z
     .enum(["benchmark_bridge", "online_ctf", "airgapped"])
     .default("benchmark_bridge"),
+  /** Optional Docker Hub official-library mirror prefix for building third-party benchmark targets (e.g. "m.daocloud.io/docker.io/library/") */
+  targetImageMirrorPrefix: z.string().default(""),
+  /** Optional Ubuntu APT mirror URL injected into Ubuntu-based benchmark target Dockerfiles (e.g. "http://mirrors.tuna.tsinghua.edu.cn/ubuntu") */
+  targetAptMirror: z.string().default(""),
   images: z
     .object({
       "ctf-base": z.string().default("claptheflag/ctf-base:latest"),

@@ -20,6 +20,8 @@ remoteTcp:
 
 platform: linux/amd64
 networkMode: benchmark_bridge # benchmark_bridge | online_ctf | airgapped
+targetImageMirrorPrefix: "" # e.g. "m.daocloud.io/docker.io/library/" for China mirror builds
+targetAptMirror: "" # e.g. "http://mirrors.tuna.tsinghua.edu.cn/ubuntu" for Ubuntu APT mirror builds
 
 images:
   ctf-base: claptheflag/ctf-base:latest

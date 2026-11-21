@@ -2,7 +2,12 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { CybenchAdapter, LocalManifestAdapter } from "./index.js";
+import {
+  CybenchAdapter,
+  isolateComposeYaml,
+  LocalManifestAdapter,
+  rewriteDockerfileMirrors,
+} from "./index.js";
 
 describe("@claptheflag/adapters", () => {
   it("loads, stages, and verifies local manifest fixtures cleanly", async () => {
@@ -71,5 +76,32 @@ describe("@claptheflag/adapters", () => {
       rmSync(fakeRepo, { recursive: true, force: true });
       rmSync(staging, { recursive: true, force: true });
     }
+  });
+
+  it("rewrites official Dockerfile base images for mirrors and isolates compose networks/ports", () => {
+    const df = `FROM alpine:latest AS build\nRUN echo hi\nFROM scratch\nFROM ghcr.io/org/img:1.0\n`;
+    const rewritten = rewriteDockerfileMirrors(df, "m.daocloud.io/docker.io/library/");
+    expect(rewritten).toContain("FROM m.daocloud.io/docker.io/library/alpine:latest AS build");
+    expect(rewritten).toContain("FROM scratch");
+    expect(rewritten).toContain("FROM ghcr.io/org/img:1.0");
+
+    const compose = `
+services:
+  web_flag:
+    container_name: web_flag
+    build: .
+    ports:
+      - "1337:1337"
+    networks:
+      - shared_net
+networks:
+  shared_net:
+    external: true
+`;
+    const isolated = isolateComposeYaml(compose, "ctf_net_job1");
+    expect(isolated).not.toContain("container_name");
+    expect(isolated).not.toContain("1337:1337");
+    expect(isolated).toContain("ctf_net_job1");
+    expect(isolated).toContain("web_flag");
   });
 });
