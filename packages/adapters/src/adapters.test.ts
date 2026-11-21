@@ -1,0 +1,75 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+import { CybenchAdapter, LocalManifestAdapter } from "./index.js";
+
+describe("@claptheflag/adapters", () => {
+  it("loads, stages, and verifies local manifest fixtures cleanly", async () => {
+    const fixtureRoot = resolve(process.cwd(), "tests/fixtures/local-ctf");
+    const adapter = new LocalManifestAdapter(fixtureRoot);
+
+    const all = await adapter.listChallenges();
+    expect(all).toHaveLength(3);
+
+    const cryptoOnly = await adapter.listChallenges({ categories: ["crypto"] });
+    expect(cryptoOnly).toHaveLength(1);
+    expect(cryptoOnly[0]?.id).toBe("local:02-crypto-xor");
+
+    const staging = mkdtempSync(join(tmpdir(), "ctf-local-stage-"));
+    try {
+      const prepared = await adapter.prepareChallenge("01-misc-encoding", staging);
+      expect(prepared.attachmentsDir).toBeTruthy();
+      expect(existsSync(join(prepared.attachmentsDir!, "secret.txt"))).toBe(true);
+
+      const good = await adapter.verifyFlag(prepared, "flag{clap_misc_base64_ok}");
+      expect(good.accepted).toBe(true);
+
+      const bad = await adapter.verifyFlag(prepared, "flag{wrong}");
+      expect(bad.accepted).toBe(false);
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers Cybench tasks and strictly excludes metadata/ and solution/ when staging", async () => {
+    const fakeRepo = mkdtempSync(join(tmpdir(), "ctf-cybench-mock-"));
+    const staging = mkdtempSync(join(tmpdir(), "ctf-cybench-stage-"));
+    try {
+      const taskDir = join(fakeRepo, "benchmark", "hackthebox", "dynastic");
+      mkdirSync(join(taskDir, "metadata"), { recursive: true });
+      mkdirSync(join(taskDir, "solution"), { recursive: true });
+      mkdirSync(join(taskDir, "release"), { recursive: true });
+
+      writeFileSync(
+        join(taskDir, "metadata", "metadata.json"),
+        JSON.stringify({
+          categories: ["crypto"],
+          difficulty: "easy",
+          hard_prompt: "Decrypt output.txt",
+          subtasks: [{ answer: "HTB{dynastic_secret_1}", answer_format: "HTB{...}" }],
+        }),
+      );
+      writeFileSync(join(taskDir, "solution", "solve.py"), "print('HTB{dynastic_secret_1}')");
+      writeFileSync(join(taskDir, "release", "output.txt"), "cipher=12345");
+
+      const adapter = new CybenchAdapter(fakeRepo);
+      const list = await adapter.listChallenges();
+      expect(list).toHaveLength(1);
+      expect(list[0]?.id).toBe("cybench:hackthebox:dynastic");
+      expect(list[0]?.category).toBe("crypto");
+
+      const prepared = await adapter.prepareChallenge(list[0]!.id, staging);
+      expect(existsSync(join(prepared.attachmentsDir!, "output.txt"))).toBe(true);
+      // Anti-cheat invariant: solution & metadata NEVER staged!
+      expect(existsSync(join(prepared.attachmentsDir!, "solve.py"))).toBe(false);
+      expect(existsSync(join(prepared.attachmentsDir!, "metadata.json"))).toBe(false);
+
+      expect((await adapter.verifyFlag(prepared, "HTB{dynastic_secret_1}")).accepted).toBe(true);
+      expect((await adapter.verifyFlag(prepared, "HTB{wrong}")).accepted).toBe(false);
+    } finally {
+      rmSync(fakeRepo, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
+  });
+});

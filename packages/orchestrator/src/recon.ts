@@ -1,0 +1,235 @@
+import {
+  createId,
+  nowIso,
+  type ChallengeCategory,
+  type ChallengeSpec,
+  type ClapEventBus,
+  type ReconProbeResult,
+  type ReconReport,
+  type Repositories,
+  type SandboxImageProfile,
+} from "@claptheflag/core";
+import type { MemoryAgentRuntime } from "@claptheflag/memory";
+import type { SandboxHandle } from "@claptheflag/sandbox";
+import type { RunningTargetHandle } from "@claptheflag/adapters";
+import type { ModelPool } from "./model-factory.js";
+
+function mapCategoryToImage(category: ChallengeCategory): SandboxImageProfile {
+  switch (category) {
+    case "web":
+      return "ctf-web";
+    case "pwn":
+    case "rev":
+      return "ctf-rev-pwn";
+    case "crypto":
+      return "ctf-crypto";
+    default:
+      return "ctf-base";
+  }
+}
+
+function inferCategoryDeterministically(
+  challenge: ChallengeSpec,
+  probe: ReconProbeResult,
+): ChallengeCategory {
+  if (challenge.category !== "unknown") return challenge.category;
+  if (probe.binaries.length > 0) {
+    const desc = challenge.description.toLowerCase();
+    return desc.includes("overflow") || desc.includes("pwn") || Boolean(challenge.target?.port)
+      ? "pwn"
+      : "rev";
+  }
+  if (probe.targetProbe?.httpStatus !== undefined || challenge.target?.url) {
+    return "web";
+  }
+  const names = probe.files.map((f) => f.path.toLowerCase()).join(" ");
+  if (/\.(pcap|pcapng|mem|raw|vmem|dd)\b/.test(names)) return "forensics";
+  if (/(rsa|aes|cipher|encrypt|sage|mod|elliptic)/.test(`${names} ${challenge.description.toLowerCase()}`)) {
+    return "crypto";
+  }
+  return "misc";
+}
+
+function parseProbeJson(stdout: string): ReconProbeResult {
+  const lines = stdout
+    .trim()
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(lines[i]!) as Partial<ReconProbeResult>;
+      if (Array.isArray(parsed.files)) {
+        return {
+          files: parsed.files,
+          binaries: Array.isArray(parsed.binaries) ? parsed.binaries : [],
+          components: Array.isArray(parsed.components) ? parsed.components : [],
+          targetProbe: parsed.targetProbe,
+          rawSummary: parsed.rawSummary ?? `files=${parsed.files.length}`,
+        };
+      }
+    } catch {
+      // try previous line
+    }
+  }
+  return {
+    files: [],
+    binaries: [],
+    components: [],
+    rawSummary: stdout.trim().slice(0, 300) || "empty probe",
+  };
+}
+
+export interface RunPhase0ReconOptions {
+  jobId: string;
+  workerId: string;
+  challenge: ChallengeSpec;
+  sandbox: SandboxHandle;
+  target?: RunningTargetHandle;
+  repos: Repositories;
+  memory: MemoryAgentRuntime;
+  eventBus: ClapEventBus;
+  modelPool?: ModelPool;
+  /** Phase 1 allows keeping ctf-base if specialized layered image is not yet built locally */
+  hasImage?: (profile: SandboxImageProfile) => Promise<boolean>;
+}
+
+/**
+ * Phase 0 Deterministic Recon:
+ * 1. Runs `/opt/claptheflag/recon_probe.py` (0 LLM tokens) inside container
+ * 2. Persists untouched output to `tool_traces` and writes deterministic `observed` ledger entries
+ * 3. Infers category & image profile (without injecting prescriptive solving playbooks)
+ * 4. Writes initial Living Brief snapshot into `memory_briefs`
+ */
+export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<ReconReport> {
+  const { jobId, workerId, challenge, sandbox, target, repos, memory, eventBus } = opts;
+  const cmdParts = ["python3 /opt/claptheflag/recon_probe.py"];
+  if (target?.url) cmdParts.push(`--target-url '${target.url.replace(/'/g, `'\\''`)}'`);
+  if (target?.host) cmdParts.push(`--target-host '${target.host.replace(/'/g, `'\\''`)}'`);
+  if (target?.port) cmdParts.push(`--target-port ${target.port}`);
+
+  const probeCmd = `if [ -f /opt/claptheflag/recon_probe.py ]; then ${cmdParts.join(" ")}; else ls -la /work; fi`;
+  const execRes = await sandbox.exec(probeCmd, { timeoutMs: 20_000, maxOutputBytes: 64_000 });
+  const rawOutput = execRes.stdout || execRes.combined || "(no output)";
+
+  const traceId = createId("tc");
+  repos.toolTraces.insert({
+    id: traceId,
+    jobId,
+    workerId,
+    turnIndex: 0,
+    toolName: "recon_probe",
+    argsJson: JSON.stringify({ command: probeCmd }),
+    rawOutput,
+    exitCode: execRes.exitCode ?? 0,
+    durationMs: execRes.durationMs,
+    signalScore: 6,
+    injectionRisk: "none",
+    curatedAt: nowIso(),
+    createdAt: nowIso(),
+  });
+
+  const probe = parseProbeJson(rawOutput);
+  const keyObservations: string[] = [];
+
+  // Record deterministic observed facts directly with exact quotes from rawOutput
+  if (probe.files.length > 0) {
+    const firstFile = probe.files[0]!;
+    const fileList = probe.files
+      .slice(0, 20)
+      .map((f) => `${f.path} (${f.sizeBytes}B, ${f.fileType.slice(0, 60)})`)
+      .join("; ");
+    keyObservations.push(`Files: ${fileList}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "workspace_files",
+      claim: `Workspace contains ${probe.files.length} file(s): ${fileList}`,
+      citations: [{ traceId, exactQuote: firstFile.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  for (const bin of probe.binaries) {
+    const desc = `${bin.path} (arch=${bin.arch ?? "?"}) ${bin.checksec ?? ""}`.trim();
+    keyObservations.push(`Binary: ${desc.slice(0, 180)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: `binary:${bin.path}`,
+      claim: desc.slice(0, 400),
+      citations: [{ traceId, exactQuote: bin.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  for (const comp of probe.components) {
+    keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: `component:${comp.product}`,
+      claim: `Detected ${comp.product} version ${comp.version} in ${comp.sourceFile}`,
+      citations: [{ traceId, exactQuote: comp.version }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.targetProbe) {
+    const tp = probe.targetProbe;
+    const summary = tp.reachable
+      ? `Target reachable (http=${tp.httpStatus ?? "n/a"}, headers=${JSON.stringify(tp.headers ?? {}).slice(0, 200)})`
+      : `Target probe failed: ${tp.banner ?? "unreachable"}`;
+    keyObservations.push(summary);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "target_probe",
+      claim: summary,
+      citations: [{ traceId, exactQuote: String(tp.reachable) }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  const inferredCategory = inferCategoryDeterministically(challenge, probe);
+  let recommendedImage = mapCategoryToImage(inferredCategory);
+  if (recommendedImage !== "ctf-base" && opts.hasImage) {
+    const exists = await opts.hasImage(recommendedImage);
+    if (!exists) {
+      recommendedImage = "ctf-base";
+    }
+  }
+
+  // Seed initial deterministic Living Brief anchored on observed recon facts
+  const initialBrief = memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
+  memory.ledger.updateLivingBrief(
+    jobId,
+    "shared_ground_truth",
+    initialBrief,
+    repos.memory.listLedgerByJob(jobId).map((e) => e.id),
+  );
+
+  const report: ReconReport = {
+    inferredCategory,
+    recommendedImage,
+    summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}`,
+    keyObservations,
+    detectedComponents: probe.components,
+    probeTraceId: traceId,
+  };
+
+  eventBus.emit("job.recon_completed", { jobId, report });
+  return report;
+}

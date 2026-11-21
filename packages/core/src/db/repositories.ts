@@ -1,0 +1,762 @@
+import type { SqliteDatabase } from "./database.js";
+import { nowIso } from "../ids.js";
+import type {
+  ChallengeJobRecord,
+  ChallengeSpec,
+  EpistemicStatus,
+  EvalRunRecord,
+  GuardrailEventRecord,
+  InjectionRisk,
+  JobStatus,
+  LivingBriefDoc,
+  MemoryAuditEventRecord,
+  MemoryLedgerEntry,
+  MemoryScope,
+  SandboxImageProfile,
+  SessionTreeNodeRecord,
+  ToolTraceRecord,
+  TraceCitation,
+  WorkerSessionRecord,
+  WorkerStatus,
+} from "../types.js";
+
+function mapJobRow(row: Record<string, unknown>): ChallengeJobRecord {
+  return {
+    id: String(row.id),
+    evalRunId: row.eval_run_id ? String(row.eval_run_id) : undefined,
+    challengeId: String(row.challenge_id),
+    challenge: JSON.parse(String(row.challenge_json)) as ChallengeSpec,
+    strategyMode: String(row.strategy_mode) as ChallengeJobRecord["strategyMode"],
+    imageProfile: row.image_profile
+      ? (String(row.image_profile) as SandboxImageProfile)
+      : undefined,
+    status: String(row.status) as JobStatus,
+    acceptedFlag: row.accepted_flag ? String(row.accepted_flag) : undefined,
+    totalCostUsd: Number(row.total_cost_usd ?? 0),
+    memoryCostUsd: Number(row.memory_cost_usd ?? 0),
+    totalInputTokens: Number(row.total_input_tokens ?? 0),
+    totalOutputTokens: Number(row.total_output_tokens ?? 0),
+    durationMs: Number(row.duration_ms ?? 0),
+    failureReason: row.failure_reason ? String(row.failure_reason) : undefined,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapWorkerRow(row: Record<string, unknown>): WorkerSessionRecord {
+  return {
+    id: String(row.id),
+    jobId: String(row.job_id),
+    role: String(row.role) as WorkerSessionRecord["role"],
+    parentWorkerId: row.parent_worker_id ? String(row.parent_worker_id) : undefined,
+    modelId: String(row.model_id),
+    sandboxId: row.sandbox_id ? String(row.sandbox_id) : undefined,
+    piSessionFile: String(row.pi_session_file),
+    activeLeafId: row.active_leaf_id ? String(row.active_leaf_id) : undefined,
+    status: String(row.status) as WorkerStatus,
+    costUsd: Number(row.cost_usd ?? 0),
+    turns: Number(row.turns ?? 0),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapTraceRow(row: Record<string, unknown>): ToolTraceRecord {
+  return {
+    id: String(row.id),
+    jobId: String(row.job_id),
+    workerId: String(row.worker_id),
+    branchNodeId: row.branch_node_id ? String(row.branch_node_id) : undefined,
+    turnIndex: Number(row.turn_index),
+    toolName: String(row.tool_name),
+    argsJson: String(row.args_json),
+    rawOutput: String(row.raw_output),
+    exitCode: row.exit_code !== null && row.exit_code !== undefined ? Number(row.exit_code) : undefined,
+    durationMs: row.duration_ms !== null && row.duration_ms !== undefined ? Number(row.duration_ms) : undefined,
+    signalScore: Number(row.signal_score ?? 0),
+    injectionRisk: String(row.injection_risk ?? "none") as InjectionRisk,
+    injectionDetailJson: row.injection_detail_json ? String(row.injection_detail_json) : undefined,
+    curatedAt: row.curated_at ? String(row.curated_at) : undefined,
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapLedgerRow(row: Record<string, unknown>): MemoryLedgerEntry {
+  return {
+    id: String(row.id),
+    jobId: String(row.job_id),
+    scope: String(row.scope) as MemoryScope,
+    epistemicStatus: String(row.epistemic_status) as EpistemicStatus,
+    kind: String(row.kind) as MemoryLedgerEntry["kind"],
+    topic: String(row.topic),
+    claim: String(row.claim),
+    citations: JSON.parse(String(row.citations_json)) as TraceCitation[],
+    falsifiableBy: row.falsifiable_by ? String(row.falsifiable_by) : undefined,
+    contradictsId: row.contradicts_id ? String(row.contradicts_id) : undefined,
+    sourceWorkerId: row.source_worker_id ? String(row.source_worker_id) : undefined,
+    branchNodeId: row.branch_node_id ? String(row.branch_node_id) : undefined,
+    revision: Number(row.revision),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapBriefRow(row: Record<string, unknown>): LivingBriefDoc {
+  return {
+    jobId: String(row.job_id),
+    scope: String(row.scope) as MemoryScope,
+    revision: Number(row.revision),
+    tokenCount: Number(row.token_count),
+    maxTokens: Number(row.max_tokens),
+    markdown: String(row.markdown),
+    referencedLedgerIds: JSON.parse(String(row.referenced_ledger_ids_json)) as string[],
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapGuardrailRow(row: Record<string, unknown>): GuardrailEventRecord {
+  return {
+    seq: Number(row.seq),
+    jobId: String(row.job_id),
+    workerId: String(row.worker_id),
+    traceId: row.trace_id ? String(row.trace_id) : undefined,
+    category: String(row.category) as GuardrailEventRecord["category"],
+    severity: String(row.severity) as GuardrailEventRecord["severity"],
+    summary: String(row.summary),
+    detailJson: String(row.detail_json),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapAuditRow(row: Record<string, unknown>): MemoryAuditEventRecord {
+  return {
+    seq: Number(row.seq),
+    jobId: String(row.job_id),
+    actor: String(row.actor) as MemoryAuditEventRecord["actor"],
+    action: String(row.action) as MemoryAuditEventRecord["action"],
+    targetLedgerId: row.target_ledger_id ? String(row.target_ledger_id) : undefined,
+    detailJson: String(row.detail_json),
+    createdAt: String(row.created_at),
+  };
+}
+
+export interface Repositories {
+  evalRuns: {
+    create(record: EvalRunRecord): void;
+    finish(id: string, status: "completed" | "cancelled", finishedAt?: string): void;
+    getById(id: string): EvalRunRecord | undefined;
+    listRecent(limit?: number): EvalRunRecord[];
+  };
+  jobs: {
+    create(record: ChallengeJobRecord): void;
+    update(
+      id: string,
+      patch: Partial<
+        Pick<
+          ChallengeJobRecord,
+          | "status"
+          | "imageProfile"
+          | "acceptedFlag"
+          | "totalCostUsd"
+          | "memoryCostUsd"
+          | "totalInputTokens"
+          | "totalOutputTokens"
+          | "durationMs"
+          | "failureReason"
+        >
+      >,
+    ): void;
+    addCost(
+      id: string,
+      delta: {
+        costUsd?: number;
+        memoryCostUsd?: number;
+        inputTokens?: number;
+        outputTokens?: number;
+      },
+    ): void;
+    getById(id: string): ChallengeJobRecord | undefined;
+    listByEvalRun(evalRunId: string): ChallengeJobRecord[];
+    listRecent(limit?: number): ChallengeJobRecord[];
+  };
+  workers: {
+    create(record: WorkerSessionRecord): void;
+    update(
+      id: string,
+      patch: Partial<
+        Pick<
+          WorkerSessionRecord,
+          "status" | "modelId" | "sandboxId" | "activeLeafId" | "costUsd" | "turns"
+        >
+      >,
+    ): void;
+    getById(id: string): WorkerSessionRecord | undefined;
+    listByJob(jobId: string): WorkerSessionRecord[];
+  };
+  toolTraces: {
+    insert(record: ToolTraceRecord): void;
+    getById(id: string): ToolTraceRecord | undefined;
+    listUncurated(jobId: string, limit?: number): ToolTraceRecord[];
+    countUncurated(jobId: string): number;
+    markCurated(traceIds: string[], curatedAt?: string): void;
+    updateInjectionRisk(id: string, risk: InjectionRisk, detailJson?: string): void;
+    listByJob(jobId: string, limit?: number): ToolTraceRecord[];
+    searchFts(jobId: string, query: string, limit?: number): ToolTraceRecord[];
+  };
+  memory: {
+    upsertLedger(entry: MemoryLedgerEntry): void;
+    getLedgerById(id: string): MemoryLedgerEntry | undefined;
+    listLedgerByJob(
+      jobId: string,
+      filter?: { scopes?: MemoryScope[]; statuses?: EpistemicStatus[]; kinds?: MemoryLedgerEntry["kind"][] },
+    ): MemoryLedgerEntry[];
+    updateLedgerStatus(
+      id: string,
+      status: EpistemicStatus,
+      extra?: { contradictsId?: string; claim?: string },
+    ): void;
+    upsertBrief(brief: LivingBriefDoc): void;
+    getBrief(jobId: string, scope: MemoryScope): LivingBriefDoc | undefined;
+    listBriefsByJob(jobId: string): LivingBriefDoc[];
+    insertAudit(event: Omit<MemoryAuditEventRecord, "seq">): void;
+    listAuditsByJob(jobId: string, limit?: number): MemoryAuditEventRecord[];
+  };
+  sessionTree: {
+    insertNode(node: SessionTreeNodeRecord): void;
+    listByWorker(workerId: string): SessionTreeNodeRecord[];
+  };
+  guardrails: {
+    insert(event: Omit<GuardrailEventRecord, "seq">): void;
+    listByJob(jobId: string, limit?: number): GuardrailEventRecord[];
+    countByCategory(jobId: string): Record<string, number>;
+  };
+}
+
+/** Sanitizes arbitrary free-text into safe FTS5 prefix/token terms. */
+function toSafeFtsQuery(raw: string): string {
+  const tokens = raw
+    .replace(/[^\p{L}\p{N}_./:-]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 12);
+  if (tokens.length === 0) return "";
+  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+}
+
+export function createRepositories(db: SqliteDatabase): Repositories {
+  const insertEvalStmt = db.prepare(`
+    INSERT INTO eval_runs (id, name, source, strategy_mode, config_json, status, started_at, finished_at)
+    VALUES (@id, @name, @source, @strategyMode, @configJson, @status, @startedAt, @finishedAt)
+  `);
+
+  const insertJobStmt = db.prepare(`
+    INSERT INTO challenge_jobs (
+      id, eval_run_id, challenge_id, challenge_json, strategy_mode, image_profile,
+      status, accepted_flag, total_cost_usd, memory_cost_usd,
+      total_input_tokens, total_output_tokens, duration_ms, failure_reason,
+      created_at, updated_at
+    ) VALUES (
+      @id, @evalRunId, @challengeId, @challengeJson, @strategyMode, @imageProfile,
+      @status, @acceptedFlag, @totalCostUsd, @memoryCostUsd,
+      @totalInputTokens, @totalOutputTokens, @durationMs, @failureReason,
+      @createdAt, @updatedAt
+    )
+  `);
+
+  const insertWorkerStmt = db.prepare(`
+    INSERT INTO worker_sessions (
+      id, job_id, role, parent_worker_id, model_id, sandbox_id,
+      pi_session_file, active_leaf_id, status, cost_usd, turns, created_at, updated_at
+    ) VALUES (
+      @id, @jobId, @role, @parentWorkerId, @modelId, @sandboxId,
+      @piSessionFile, @activeLeafId, @status, @costUsd, @turns, @createdAt, @updatedAt
+    )
+  `);
+
+  const insertTraceStmt = db.prepare(`
+    INSERT INTO tool_traces (
+      id, job_id, worker_id, branch_node_id, turn_index, tool_name, args_json,
+      raw_output, exit_code, duration_ms, signal_score, injection_risk,
+      injection_detail_json, curated_at, created_at
+    ) VALUES (
+      @id, @jobId, @workerId, @branchNodeId, @turnIndex, @toolName, @argsJson,
+      @rawOutput, @exitCode, @durationMs, @signalScore, @injectionRisk,
+      @injectionDetailJson, @curatedAt, @createdAt
+    )
+  `);
+
+  const upsertLedgerStmt = db.prepare(`
+    INSERT INTO memory_ledger (
+      id, job_id, scope, epistemic_status, kind, topic, claim, citations_json,
+      falsifiable_by, contradicts_id, source_worker_id, branch_node_id,
+      revision, created_at, updated_at
+    ) VALUES (
+      @id, @jobId, @scope, @epistemicStatus, @kind, @topic, @claim, @citationsJson,
+      @falsifiableBy, @contradictsId, @sourceWorkerId, @branchNodeId,
+      @revision, @createdAt, @updatedAt
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      scope = excluded.scope,
+      epistemic_status = excluded.epistemic_status,
+      kind = excluded.kind,
+      topic = excluded.topic,
+      claim = excluded.claim,
+      citations_json = excluded.citations_json,
+      falsifiable_by = excluded.falsifiable_by,
+      contradicts_id = excluded.contradicts_id,
+      revision = memory_ledger.revision + 1,
+      updated_at = excluded.updated_at
+  `);
+
+  const upsertBriefStmt = db.prepare(`
+    INSERT INTO memory_briefs (
+      job_id, scope, revision, token_count, max_tokens, markdown,
+      referenced_ledger_ids_json, updated_at
+    ) VALUES (
+      @jobId, @scope, @revision, @tokenCount, @maxTokens, @markdown,
+      @referencedLedgerIdsJson, @updatedAt
+    )
+    ON CONFLICT(job_id, scope) DO UPDATE SET
+      revision = memory_briefs.revision + 1,
+      token_count = excluded.token_count,
+      max_tokens = excluded.max_tokens,
+      markdown = excluded.markdown,
+      referenced_ledger_ids_json = excluded.referenced_ledger_ids_json,
+      updated_at = excluded.updated_at
+  `);
+
+  const insertAuditStmt = db.prepare(`
+    INSERT INTO memory_audit_events (job_id, actor, action, target_ledger_id, detail_json, created_at)
+    VALUES (@jobId, @actor, @action, @targetLedgerId, @detailJson, @createdAt)
+  `);
+
+  const insertNodeStmt = db.prepare(`
+    INSERT OR REPLACE INTO session_tree_nodes (
+      node_id, worker_id, parent_node_id, entry_type, label, summary, tokens, created_at
+    ) VALUES (
+      @nodeId, @workerId, @parentNodeId, @entryType, @label, @summary, @tokens, @createdAt
+    )
+  `);
+
+  const insertGuardrailStmt = db.prepare(`
+    INSERT INTO guardrail_events (
+      job_id, worker_id, trace_id, category, severity, summary, detail_json, created_at
+    ) VALUES (
+      @jobId, @workerId, @traceId, @category, @severity, @summary, @detailJson, @createdAt
+    )
+  `);
+
+  return {
+    evalRuns: {
+      create(record) {
+        insertEvalStmt.run({
+          ...record,
+          finishedAt: record.finishedAt ?? null,
+        });
+      },
+      finish(id, status, finishedAt = nowIso()) {
+        db.prepare(`UPDATE eval_runs SET status = ?, finished_at = ? WHERE id = ?`).run(
+          status,
+          finishedAt,
+          id,
+        );
+      },
+      getById(id) {
+        const row = db.prepare(`SELECT * FROM eval_runs WHERE id = ?`).get(id) as
+          | Record<string, unknown>
+          | undefined;
+        if (!row) return undefined;
+        return {
+          id: String(row.id),
+          name: String(row.name),
+          source: String(row.source) as EvalRunRecord["source"],
+          strategyMode: String(row.strategy_mode) as EvalRunRecord["strategyMode"],
+          configJson: String(row.config_json),
+          status: String(row.status) as EvalRunRecord["status"],
+          startedAt: String(row.started_at),
+          finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+        };
+      },
+      listRecent(limit = 20) {
+        const rows = db
+          .prepare(`SELECT * FROM eval_runs ORDER BY started_at DESC LIMIT ?`)
+          .all(limit) as Record<string, unknown>[];
+        return rows.map((row) => ({
+          id: String(row.id),
+          name: String(row.name),
+          source: String(row.source) as EvalRunRecord["source"],
+          strategyMode: String(row.strategy_mode) as EvalRunRecord["strategyMode"],
+          configJson: String(row.config_json),
+          status: String(row.status) as EvalRunRecord["status"],
+          startedAt: String(row.started_at),
+          finishedAt: row.finished_at ? String(row.finished_at) : undefined,
+        }));
+      },
+    },
+
+    jobs: {
+      create(record) {
+        insertJobStmt.run({
+          id: record.id,
+          evalRunId: record.evalRunId ?? null,
+          challengeId: record.challengeId,
+          challengeJson: JSON.stringify(record.challenge),
+          strategyMode: record.strategyMode,
+          imageProfile: record.imageProfile ?? null,
+          status: record.status,
+          acceptedFlag: record.acceptedFlag ?? null,
+          totalCostUsd: record.totalCostUsd,
+          memoryCostUsd: record.memoryCostUsd,
+          totalInputTokens: record.totalInputTokens,
+          totalOutputTokens: record.totalOutputTokens,
+          durationMs: record.durationMs,
+          failureReason: record.failureReason ?? null,
+          createdAt: record.createdAt,
+          updatedAt: record.updatedAt,
+        });
+      },
+      update(id, patch) {
+        const sets: string[] = [];
+        const params: Record<string, unknown> = { id, updatedAt: nowIso() };
+        const map: Record<string, string> = {
+          status: "status",
+          imageProfile: "image_profile",
+          acceptedFlag: "accepted_flag",
+          totalCostUsd: "total_cost_usd",
+          memoryCostUsd: "memory_cost_usd",
+          totalInputTokens: "total_input_tokens",
+          totalOutputTokens: "total_output_tokens",
+          durationMs: "duration_ms",
+          failureReason: "failure_reason",
+        };
+        for (const [k, col] of Object.entries(map)) {
+          const val = (patch as Record<string, unknown>)[k];
+          if (val !== undefined) {
+            sets.push(`${col} = @${k}`);
+            params[k] = val;
+          }
+        }
+        sets.push("updated_at = @updatedAt");
+        db.prepare(`UPDATE challenge_jobs SET ${sets.join(", ")} WHERE id = @id`).run(params);
+      },
+      addCost(id, delta) {
+        db.prepare(`
+          UPDATE challenge_jobs
+          SET total_cost_usd = total_cost_usd + @costUsd,
+              memory_cost_usd = memory_cost_usd + @memoryCostUsd,
+              total_input_tokens = total_input_tokens + @inputTokens,
+              total_output_tokens = total_output_tokens + @outputTokens,
+              updated_at = @updatedAt
+          WHERE id = @id
+        `).run({
+          id,
+          costUsd: delta.costUsd ?? 0,
+          memoryCostUsd: delta.memoryCostUsd ?? 0,
+          inputTokens: delta.inputTokens ?? 0,
+          outputTokens: delta.outputTokens ?? 0,
+          updatedAt: nowIso(),
+        });
+      },
+      getById(id) {
+        const row = db.prepare(`SELECT * FROM challenge_jobs WHERE id = ?`).get(id) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapJobRow(row) : undefined;
+      },
+      listByEvalRun(evalRunId) {
+        const rows = db
+          .prepare(`SELECT * FROM challenge_jobs WHERE eval_run_id = ? ORDER BY created_at ASC`)
+          .all(evalRunId) as Record<string, unknown>[];
+        return rows.map(mapJobRow);
+      },
+      listRecent(limit = 30) {
+        const rows = db
+          .prepare(`SELECT * FROM challenge_jobs ORDER BY created_at DESC LIMIT ?`)
+          .all(limit) as Record<string, unknown>[];
+        return rows.map(mapJobRow);
+      },
+    },
+
+    workers: {
+      create(record) {
+        insertWorkerStmt.run({
+          ...record,
+          parentWorkerId: record.parentWorkerId ?? null,
+          sandboxId: record.sandboxId ?? null,
+          activeLeafId: record.activeLeafId ?? null,
+        });
+      },
+      update(id, patch) {
+        const sets: string[] = [];
+        const params: Record<string, unknown> = { id, updatedAt: nowIso() };
+        const map: Record<string, string> = {
+          status: "status",
+          modelId: "model_id",
+          sandboxId: "sandbox_id",
+          activeLeafId: "active_leaf_id",
+          costUsd: "cost_usd",
+          turns: "turns",
+        };
+        for (const [k, col] of Object.entries(map)) {
+          const val = (patch as Record<string, unknown>)[k];
+          if (val !== undefined) {
+            sets.push(`${col} = @${k}`);
+            params[k] = val;
+          }
+        }
+        sets.push("updated_at = @updatedAt");
+        db.prepare(`UPDATE worker_sessions SET ${sets.join(", ")} WHERE id = @id`).run(params);
+      },
+      getById(id) {
+        const row = db.prepare(`SELECT * FROM worker_sessions WHERE id = ?`).get(id) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapWorkerRow(row) : undefined;
+      },
+      listByJob(jobId) {
+        const rows = db
+          .prepare(`SELECT * FROM worker_sessions WHERE job_id = ? ORDER BY created_at ASC`)
+          .all(jobId) as Record<string, unknown>[];
+        return rows.map(mapWorkerRow);
+      },
+    },
+
+    toolTraces: {
+      insert(record) {
+        insertTraceStmt.run({
+          ...record,
+          branchNodeId: record.branchNodeId ?? null,
+          exitCode: record.exitCode ?? null,
+          durationMs: record.durationMs ?? null,
+          injectionDetailJson: record.injectionDetailJson ?? null,
+          curatedAt: record.curatedAt ?? null,
+        });
+      },
+      getById(id) {
+        const row = db.prepare(`SELECT * FROM tool_traces WHERE id = ?`).get(id) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapTraceRow(row) : undefined;
+      },
+      listUncurated(jobId, limit = 25) {
+        const rows = db
+          .prepare(
+            `SELECT * FROM tool_traces WHERE job_id = ? AND curated_at IS NULL ORDER BY created_at ASC, rowid ASC LIMIT ?`,
+          )
+          .all(jobId, limit) as Record<string, unknown>[];
+        return rows.map(mapTraceRow);
+      },
+      countUncurated(jobId) {
+        const row = db
+          .prepare(`SELECT COUNT(*) AS cnt FROM tool_traces WHERE job_id = ? AND curated_at IS NULL`)
+          .get(jobId) as { cnt: number };
+        return row.cnt;
+      },
+      markCurated(traceIds, curatedAt = nowIso()) {
+        if (traceIds.length === 0) return;
+        const stmt = db.prepare(`UPDATE tool_traces SET curated_at = ? WHERE id = ?`);
+        const tx = db.transaction((ids: string[]) => {
+          for (const id of ids) {
+            stmt.run(curatedAt, id);
+          }
+        });
+        tx(traceIds);
+      },
+      updateInjectionRisk(id, risk, detailJson) {
+        db.prepare(
+          `UPDATE tool_traces SET injection_risk = ?, injection_detail_json = COALESCE(?, injection_detail_json) WHERE id = ?`,
+        ).run(risk, detailJson ?? null, id);
+      },
+      listByJob(jobId, limit = 200) {
+        const rows = db
+          .prepare(`SELECT * FROM tool_traces WHERE job_id = ? ORDER BY rowid ASC LIMIT ?`)
+          .all(jobId, limit) as Record<string, unknown>[];
+        return rows.map(mapTraceRow);
+      },
+      searchFts(jobId, query, limit = 10) {
+        const safe = toSafeFtsQuery(query);
+        if (!safe) return [];
+        const rows = db
+          .prepare(`
+            SELECT t.*
+            FROM tool_traces_fts f
+            JOIN tool_traces t ON t.rowid = f.rowid
+            WHERE tool_traces_fts MATCH ? AND t.job_id = ?
+            ORDER BY bm25(tool_traces_fts)
+            LIMIT ?
+          `)
+          .all(safe, jobId, limit) as Record<string, unknown>[];
+        return rows.map(mapTraceRow);
+      },
+    },
+
+    memory: {
+      upsertLedger(entry) {
+        upsertLedgerStmt.run({
+          id: entry.id,
+          jobId: entry.jobId,
+          scope: entry.scope,
+          epistemicStatus: entry.epistemicStatus,
+          kind: entry.kind,
+          topic: entry.topic,
+          claim: entry.claim,
+          citationsJson: JSON.stringify(entry.citations),
+          falsifiableBy: entry.falsifiableBy ?? null,
+          contradictsId: entry.contradictsId ?? null,
+          sourceWorkerId: entry.sourceWorkerId ?? null,
+          branchNodeId: entry.branchNodeId ?? null,
+          revision: entry.revision,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+        });
+      },
+      getLedgerById(id) {
+        const row = db.prepare(`SELECT * FROM memory_ledger WHERE id = ?`).get(id) as
+          | Record<string, unknown>
+          | undefined;
+        return row ? mapLedgerRow(row) : undefined;
+      },
+      listLedgerByJob(jobId, filter) {
+        const clauses = ["job_id = ?"];
+        const args: unknown[] = [jobId];
+        if (filter?.scopes && filter.scopes.length > 0) {
+          clauses.push(`scope IN (${filter.scopes.map(() => "?").join(",")})`);
+          args.push(...filter.scopes);
+        }
+        if (filter?.statuses && filter.statuses.length > 0) {
+          clauses.push(`epistemic_status IN (${filter.statuses.map(() => "?").join(",")})`);
+          args.push(...filter.statuses);
+        }
+        if (filter?.kinds && filter.kinds.length > 0) {
+          clauses.push(`kind IN (${filter.kinds.map(() => "?").join(",")})`);
+          args.push(...filter.kinds);
+        }
+        const rows = db
+          .prepare(`SELECT * FROM memory_ledger WHERE ${clauses.join(" AND ")} ORDER BY updated_at ASC`)
+          .all(...args) as Record<string, unknown>[];
+        return rows.map(mapLedgerRow);
+      },
+      updateLedgerStatus(id, status, extra) {
+        db.prepare(`
+          UPDATE memory_ledger
+          SET epistemic_status = @status,
+              contradicts_id = COALESCE(@contradictsId, contradicts_id),
+              claim = COALESCE(@claim, claim),
+              revision = revision + 1,
+              updated_at = @updatedAt
+          WHERE id = @id
+        `).run({
+          id,
+          status,
+          contradictsId: extra?.contradictsId ?? null,
+          claim: extra?.claim ?? null,
+          updatedAt: nowIso(),
+        });
+      },
+      upsertBrief(brief) {
+        upsertBriefStmt.run({
+          jobId: brief.jobId,
+          scope: brief.scope,
+          revision: brief.revision,
+          tokenCount: brief.tokenCount,
+          maxTokens: brief.maxTokens,
+          markdown: brief.markdown,
+          referencedLedgerIdsJson: JSON.stringify(brief.referencedLedgerIds),
+          updatedAt: brief.updatedAt,
+        });
+      },
+      getBrief(jobId, scope) {
+        const row = db
+          .prepare(`SELECT * FROM memory_briefs WHERE job_id = ? AND scope = ?`)
+          .get(jobId, scope) as Record<string, unknown> | undefined;
+        return row ? mapBriefRow(row) : undefined;
+      },
+      listBriefsByJob(jobId) {
+        const rows = db
+          .prepare(`SELECT * FROM memory_briefs WHERE job_id = ? ORDER BY scope ASC`)
+          .all(jobId) as Record<string, unknown>[];
+        return rows.map(mapBriefRow);
+      },
+      insertAudit(event) {
+        insertAuditStmt.run({
+          jobId: event.jobId,
+          actor: event.actor,
+          action: event.action,
+          targetLedgerId: event.targetLedgerId ?? null,
+          detailJson: event.detailJson,
+          createdAt: event.createdAt,
+        });
+      },
+      listAuditsByJob(jobId, limit = 100) {
+        const rows = db
+          .prepare(`SELECT * FROM memory_audit_events WHERE job_id = ? ORDER BY seq ASC LIMIT ?`)
+          .all(jobId, limit) as Record<string, unknown>[];
+        return rows.map(mapAuditRow);
+      },
+    },
+
+    sessionTree: {
+      insertNode(node) {
+        insertNodeStmt.run({
+          nodeId: node.nodeId,
+          workerId: node.workerId,
+          parentNodeId: node.parentNodeId ?? null,
+          entryType: node.entryType,
+          label: node.label ?? null,
+          summary: node.summary ?? null,
+          tokens: node.tokens,
+          createdAt: node.createdAt,
+        });
+      },
+      listByWorker(workerId) {
+        const rows = db
+          .prepare(`SELECT * FROM session_tree_nodes WHERE worker_id = ? ORDER BY created_at ASC`)
+          .all(workerId) as Record<string, unknown>[];
+        return rows.map((row) => ({
+          nodeId: String(row.node_id),
+          workerId: String(row.worker_id),
+          parentNodeId: row.parent_node_id ? String(row.parent_node_id) : undefined,
+          entryType: String(row.entry_type) as SessionTreeNodeRecord["entryType"],
+          label: row.label ? String(row.label) : undefined,
+          summary: row.summary ? String(row.summary) : undefined,
+          tokens: Number(row.tokens ?? 0),
+          createdAt: String(row.created_at),
+        }));
+      },
+    },
+
+    guardrails: {
+      insert(event) {
+        insertGuardrailStmt.run({
+          jobId: event.jobId,
+          workerId: event.workerId,
+          traceId: event.traceId ?? null,
+          category: event.category,
+          severity: event.severity,
+          summary: event.summary,
+          detailJson: event.detailJson,
+          createdAt: event.createdAt,
+        });
+      },
+      listByJob(jobId, limit = 100) {
+        const rows = db
+          .prepare(`SELECT * FROM guardrail_events WHERE job_id = ? ORDER BY seq ASC LIMIT ?`)
+          .all(jobId, limit) as Record<string, unknown>[];
+        return rows.map(mapGuardrailRow);
+      },
+      countByCategory(jobId) {
+        const rows = db
+          .prepare(
+            `SELECT category, COUNT(*) AS cnt FROM guardrail_events WHERE job_id = ? GROUP BY category`,
+          )
+          .all(jobId) as Array<{ category: string; cnt: number }>;
+        const out: Record<string, number> = {};
+        for (const r of rows) {
+          out[r.category] = r.cnt;
+        }
+        return out;
+      },
+    },
+  };
+}

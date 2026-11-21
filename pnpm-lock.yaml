@@ -125,6 +125,9 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: ^1.5.2
         version: 1.5.2(@aws-sdk/credential-provider-node@3.972.97)(@smithy/signature-v4@5.7.5)(ws@8.23.0)(zod@3.25.76)
+      typebox:
+        specifier: ^1.3.27
+        version: 1.3.27
 
   packages/orchestrator:
     dependencies:
@@ -173,6 +176,9 @@ importers:
       '@earendil-works/pi-coding-agent':
         specifier: ^1.5.2
         version: 1.5.2(@aws-sdk/credential-provider-node@3.972.97)(@smithy/signature-v4@5.7.5)(ws@8.23.0)(zod@3.25.76)
+      typebox:
+        specifier: ^1.3.27
+        version: 1.3.27
 
   packages/sandbox:
     dependencies:
