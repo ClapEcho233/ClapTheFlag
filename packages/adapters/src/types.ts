@@ -4,6 +4,9 @@ export interface ChallengeFilter {
   ids?: string[];
   categories?: ChallengeCategory[];
   difficulty?: string;
+  years?: string[];
+  events?: string[];
+  split?: "test" | "development" | "all";
   limit?: number;
 }
 

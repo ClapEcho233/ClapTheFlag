@@ -300,5 +300,48 @@ export interface EvalRunSummary {
   avgDurationMs: number;
   guardrailCounts: Record<string, number>;
   citationRejectCount: number;
+  contestedCount?: number;
   failureBreakdown: Record<string, number>;
+}
+
+export interface EvalChallengeDiffRow {
+  challengeId: string;
+  name: string;
+  category: ChallengeCategory;
+  statusA?: JobStatus;
+  statusB?: JobStatus;
+  costA?: number;
+  costB?: number;
+  durationMsA?: number;
+  durationMsB?: number;
+  outcome: "newly_solved" | "regressed" | "both_solved" | "both_failed" | "only_a" | "only_b";
+}
+
+export interface EvalRunDiff {
+  runA: EvalRunSummary;
+  runB: EvalRunSummary;
+  passRateDelta: number;
+  solvedDelta: number;
+  avgCostDeltaUsd: number;
+  totalCostDeltaUsd: number;
+  medianDurationDeltaMs: number;
+  memoryCostShareA: number;
+  memoryCostShareB: number;
+  byCategory: Record<
+    string,
+    {
+      solvedA: number;
+      totalA: number;
+      passRateA: number;
+      solvedB: number;
+      totalB: number;
+      passRateB: number;
+      passRateDelta: number;
+    }
+  >;
+  challenges: EvalChallengeDiffRow[];
+  newlySolved: EvalChallengeDiffRow[];
+  regressed: EvalChallengeDiffRow[];
+  bothSolved: EvalChallengeDiffRow[];
+  bothFailed: EvalChallengeDiffRow[];
 }

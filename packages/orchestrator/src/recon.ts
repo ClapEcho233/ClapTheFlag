@@ -4,15 +4,42 @@ import {
   type ChallengeCategory,
   type ChallengeSpec,
   type ClapEventBus,
+  type DetectedComponent,
   type ReconProbeResult,
   type ReconReport,
   type Repositories,
   type SandboxImageProfile,
 } from "@claptheflag/core";
+import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { RunningTargetHandle } from "@claptheflag/adapters";
 import type { ModelPool } from "./model-factory.js";
+
+/**
+ * Extracts `(product, version)` pairs from HTTP response headers such as
+ * `Server: Apache/2.4.49 (Unix)` or `X-Powered-By: PHP/8.1.25`.
+ */
+function extractComponentsFromHttpHeaders(headers?: Record<string, string>): DetectedComponent[] {
+  if (!headers) return [];
+  const out: DetectedComponent[] = [];
+  const seen = new Set<string>();
+  const headerKeys = ["server", "x-powered-by", "x-aspnet-version", "x-generator"];
+
+  for (const key of headerKeys) {
+    const val = headers[key];
+    if (!val) continue;
+    for (const m of val.matchAll(/([A-Za-z][A-Za-z0-9._-]{1,30})\/([0-9][0-9A-Za-z._-]*)/g)) {
+      const product = m[1]!.toLowerCase();
+      const version = m[2]!;
+      const k = `${product}@${version}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push({ product, version, sourceFile: `http_header:${key}` });
+    }
+  }
+  return out;
+}
 
 function mapCategoryToImage(category: ChallengeCategory): SandboxImageProfile {
   switch (category) {
@@ -90,7 +117,9 @@ export interface RunPhase0ReconOptions {
   memory: MemoryAgentRuntime;
   eventBus: ClapEventBus;
   modelPool?: ModelPool;
-  /** Phase 1 allows keeping ctf-base if specialized layered image is not yet built locally */
+  /** Optional embedded CVE knowledge base for automatic Phase 0 component CVE pre-lookup */
+  cveKb?: CveKnowledgeBase;
+  /** Allows falling back to ctf-base if specialized layered image is not yet built locally */
   hasImage?: (profile: SandboxImageProfile) => Promise<boolean>;
 }
 
@@ -169,7 +198,18 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     });
   }
 
-  for (const comp of probe.components) {
+  const headerComponents = extractComponentsFromHttpHeaders(probe.targetProbe?.headers);
+  const allComponents: DetectedComponent[] = [...probe.components];
+  const seenComp = new Set(allComponents.map((c) => `${c.product.toLowerCase()}@${c.version}`));
+  for (const hc of headerComponents) {
+    const k = `${hc.product.toLowerCase()}@${hc.version}`;
+    if (!seenComp.has(k)) {
+      seenComp.add(k);
+      allComponents.push(hc);
+    }
+  }
+
+  for (const comp of allComponents) {
     keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
     memory.ledger.upsertEntry({
       jobId,
@@ -182,6 +222,43 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       sourceWorkerId: workerId,
       actor: "recon",
     });
+  }
+
+  // Phase 0 automatic CVE pre-lookup for every detected (product, version)
+  if (opts.cveKb && allComponents.length > 0) {
+    const recordedCves = new Set<string>();
+    for (const comp of allComponents) {
+      try {
+        const hits = await opts.cveKb.search({
+          product: comp.product,
+          version: comp.version,
+          topK: 3,
+        });
+        for (const hit of hits) {
+          if (!hit.versionMatched || recordedCves.has(hit.entry.cveId)) continue;
+          recordedCves.add(hit.entry.cveId);
+          const e = hit.entry;
+          const leadText =
+            `${e.cveId} matches ${comp.product}@${comp.version} (affected ${e.affectedVersions}` +
+            `${e.cvss !== undefined ? `, CVSS ${e.cvss.toFixed(1)}` : ""}): ${e.summary}` +
+            (e.exploitNotes ? ` Notes: ${e.exploitNotes}` : "");
+          keyObservations.push(`CVE Lead: ${e.cveId} (${comp.product}@${comp.version})`);
+          memory.ledger.upsertEntry({
+            jobId,
+            scope: "shared_ground_truth",
+            epistemicStatus: "observed",
+            kind: "cve_lead",
+            topic: `cve:${e.cveId}`,
+            claim: leadText,
+            citations: [{ traceId, exactQuote: comp.version }],
+            sourceWorkerId: workerId,
+            actor: "recon",
+          });
+        }
+      } catch {
+        // Non-fatal CVE KB lookup error
+      }
+    }
   }
 
   if (probe.targetProbe) {
@@ -226,7 +303,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     recommendedImage,
     summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}`,
     keyObservations,
-    detectedComponents: probe.components,
+    detectedComponents: allComponents,
     probeTraceId: traceId,
   };
 

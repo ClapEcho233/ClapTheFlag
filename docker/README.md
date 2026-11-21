@@ -1,8 +1,31 @@
-# Layered CTF Sandbox Docker Images (`linux/amd64`)
+# ClapTheFlag Layered Sandbox Images (`linux/amd64`)
 
-All images are built targeting `--platform=linux/amd64` so that x86_64 ELF Pwn/Rev challenges work identically on Apple Silicon Macs (via OrbStack / Docker Desktop Rosetta 2) and remote x86_64 Linux servers.
+All sandbox images target `linux/amd64` so containers run consistently on both Apple Silicon macOS (OrbStack / Docker Desktop via Rosetta 2) and remote x86_64 Linux Docker hosts via SSH.
 
-- `base/` (`claptheflag/ctf-base`): Fast-start Ubuntu 24.04 base with Python3, `pwntools`, `z3`, `pycryptodome`, `gdb`+`pwndbg`, `radare2`, `ROPgadget`, `patchelf`, `binwalk`, `exiftool`, `tshark`, `ffuf`, `sqlmap`, `tmux`, `jq`, `ripgrep`.
-- `web/` (`claptheflag/ctf-web`): Extends `ctf-base` with Node.js, Playwright + Chromium, `mitmproxy`, `httpx`, `jwt_tool`.
-- `rev-pwn/` (`claptheflag/ctf-rev-pwn`): Extends `ctf-base` with OpenJDK 21 + Ghidra Headless, `angr`, `one_gadget`, `seccomp-tools`, `qemu-user`.
-- `crypto/` (`claptheflag/ctf-crypto`): Extends `ctf-base` with SageMath, `fpylll`, `gmpy2`, `sympy`, `RsaCtfTool`.
+## Image Hierarchy
+
+| Profile | Tag | Base | Included Toolchain & ACI Helpers |
+| :--- | :--- | :--- | :--- |
+| `base` | `claptheflag/ctf-base:latest` | `ubuntu:24.04` | Python 3.12 venv, `pwntools`, `z3-solver`, `pycryptodome`, `gdb`+GEF, `radare2`, `ROPgadget`, `patchelf`, `binwalk`, `exiftool`, `tshark`, `ffuf`, `sqlmap`, `tmux`, `/opt/claptheflag/recon_probe.py` |
+| `web` | `claptheflag/ctf-web:latest` | `ctf-base` | Node.js, Playwright + Chromium, `mitmproxy`, `httpx`, `jwt_tool`, `/opt/wordlists/common-web.txt`, `/opt/claptheflag/browser_eval.py` (`browser_eval` ACI tool) |
+| `rev-pwn` | `claptheflag/ctf-rev-pwn:latest` | `ctf-base` | OpenJDK 21, Ghidra Headless, `angr`, `capstone`/`keystone`/`unicorn`, `ropper`, `one_gadget`, `seccomp-tools`, `qemu-user`, `/opt/claptheflag/ghidra_decompile.py` (`ghidra_decompile` ACI tool) |
+| `crypto` | `claptheflag/ctf-crypto:latest` | `ctf-base` | SageMath (`sage` + `fpylll`), `gmpy2`, `sympy`, `numpy`, `scipy`, `ecdsa`, `RsaCtfTool` |
+
+## Build Commands
+
+```bash
+# Build base image first (local or remote SSH backend configured in config/sandbox.yaml)
+pnpm ctf image build base
+
+# Build specialized layered images individually or all together
+pnpm ctf image build web
+pnpm ctf image build rev-pwn
+pnpm ctf image build crypto
+pnpm ctf image build all
+
+# Optional mirror build args (supported for both local and remote SSH builds)
+pnpm ctf image build base \
+  --base-image m.daocloud.io/docker.io/library/ubuntu:24.04 \
+  --apt-mirror http://mirrors.tuna.tsinghua.edu.cn/ubuntu \
+  --pip-index https://pypi.tuna.tsinghua.edu.cn/simple
+```

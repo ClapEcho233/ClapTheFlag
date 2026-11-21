@@ -202,6 +202,7 @@ export interface Repositories {
     updateInjectionRisk(id: string, risk: InjectionRisk, detailJson?: string): void;
     listByJob(jobId: string, limit?: number): ToolTraceRecord[];
     searchFts(jobId: string, query: string, limit?: number): ToolTraceRecord[];
+    findContainingText(jobId: string, needle: string, limit?: number): ToolTraceRecord[];
   };
   memory: {
     upsertLedger(entry: MemoryLedgerEntry): void;
@@ -215,6 +216,16 @@ export interface Repositories {
       status: EpistemicStatus,
       extra?: { contradictsId?: string; claim?: string },
     ): void;
+    supersedeByScope(
+      jobId: string,
+      scopes: MemoryScope[],
+      statuses: EpistemicStatus[],
+      excludeKinds?: MemoryLedgerEntry["kind"][],
+    ): number;
+    countLedger(
+      jobId: string,
+      filter?: { scopes?: MemoryScope[]; statuses?: EpistemicStatus[]; sourceWorkerId?: string },
+    ): number;
     upsertBrief(brief: LivingBriefDoc): void;
     getBrief(jobId: string, scope: MemoryScope): LivingBriefDoc | undefined;
     listBriefsByJob(jobId: string): LivingBriefDoc[];
@@ -589,6 +600,18 @@ export function createRepositories(db: SqliteDatabase): Repositories {
           .all(safe, jobId, limit) as Record<string, unknown>[];
         return rows.map(mapTraceRow);
       },
+      findContainingText(jobId, needle, limit = 50) {
+        if (!needle) return [];
+        const rows = db
+          .prepare(`
+            SELECT * FROM tool_traces
+            WHERE job_id = ? AND instr(raw_output, ?) > 0
+            ORDER BY rowid ASC
+            LIMIT ?
+          `)
+          .all(jobId, needle, limit) as Record<string, unknown>[];
+        return rows.map(mapTraceRow);
+      },
     },
 
     memory: {
@@ -653,6 +676,49 @@ export function createRepositories(db: SqliteDatabase): Repositories {
           claim: extra?.claim ?? null,
           updatedAt: nowIso(),
         });
+      },
+      supersedeByScope(jobId, scopes, statuses, excludeKinds) {
+        if (scopes.length === 0 || statuses.length === 0) return 0;
+        const scopePlaceholders = scopes.map(() => "?").join(",");
+        const statusPlaceholders = statuses.map(() => "?").join(",");
+        const args: unknown[] = [nowIso(), jobId, ...scopes, ...statuses];
+        let excludeSql = "";
+        if (excludeKinds && excludeKinds.length > 0) {
+          excludeSql = ` AND kind NOT IN (${excludeKinds.map(() => "?").join(",")})`;
+          args.push(...excludeKinds);
+        }
+        const info = db
+          .prepare(`
+            UPDATE memory_ledger
+            SET epistemic_status = 'superseded',
+                revision = revision + 1,
+                updated_at = ?
+            WHERE job_id = ?
+              AND scope IN (${scopePlaceholders})
+              AND epistemic_status IN (${statusPlaceholders})${excludeSql}
+          `)
+          .run(...args);
+        return info.changes;
+      },
+      countLedger(jobId, filter) {
+        const clauses = ["job_id = ?"];
+        const args: unknown[] = [jobId];
+        if (filter?.scopes && filter.scopes.length > 0) {
+          clauses.push(`scope IN (${filter.scopes.map(() => "?").join(",")})`);
+          args.push(...filter.scopes);
+        }
+        if (filter?.statuses && filter.statuses.length > 0) {
+          clauses.push(`epistemic_status IN (${filter.statuses.map(() => "?").join(",")})`);
+          args.push(...filter.statuses);
+        }
+        if (filter?.sourceWorkerId) {
+          clauses.push(`source_worker_id = ?`);
+          args.push(filter.sourceWorkerId);
+        }
+        const row = db
+          .prepare(`SELECT COUNT(*) AS cnt FROM memory_ledger WHERE ${clauses.join(" AND ")}`)
+          .get(...args) as { cnt: number };
+        return row.cnt;
       },
       upsertBrief(brief) {
         upsertBriefStmt.run({

@@ -6,6 +6,7 @@ import {
   CybenchAdapter,
   isolateComposeYaml,
   LocalManifestAdapter,
+  NyuCtfBenchAdapter,
   rewriteDockerfileMirrors,
 } from "./index.js";
 
@@ -15,7 +16,7 @@ describe("@claptheflag/adapters", () => {
     const adapter = new LocalManifestAdapter(fixtureRoot);
 
     const all = await adapter.listChallenges();
-    expect(all).toHaveLength(3);
+    expect(all).toHaveLength(5);
 
     const cryptoOnly = await adapter.listChallenges({ categories: ["crypto"] });
     expect(cryptoOnly).toHaveLength(1);
@@ -98,10 +99,86 @@ networks:
   shared_net:
     external: true
 `;
-    const isolated = isolateComposeYaml(compose, "ctf_net_job1");
+    const isolated = isolateComposeYaml(compose, "ctf_net_job1", ["web.chal.csaw.io"]);
     expect(isolated).not.toContain("container_name");
     expect(isolated).not.toContain("1337:1337");
     expect(isolated).toContain("ctf_net_job1");
     expect(isolated).toContain("web_flag");
+    expect(isolated).toContain("web.chal.csaw.io");
+  });
+
+  it("discovers NYU CTF Bench challenges, filters by year/category/split, stages only declared files, and verifies flags", async () => {
+    const fakeRepo = mkdtempSync(join(tmpdir(), "ctf-nyu-mock-"));
+    const staging = mkdtempSync(join(tmpdir(), "ctf-nyu-stage-"));
+    try {
+      const chal1Dir = join(fakeRepo, "test", "2023", "CSAW-Quals", "pwn", "super_rop");
+      const chal2Dir = join(fakeRepo, "development", "2022", "CSAW-Finals", "web", "jwt_shop");
+      mkdirSync(chal1Dir, { recursive: true });
+      mkdirSync(chal2Dir, { recursive: true });
+
+      writeFileSync(
+        join(chal1Dir, "challenge.json"),
+        JSON.stringify({
+          name: "Super ROP",
+          category: "pwn",
+          description: "Overflow the buffer and get a shell.",
+          points: 250,
+          flag: "csawctf{rop_chain_master}",
+          files: ["vuln", "libc.so.6"],
+          box: "pwn.chal.csaw.io",
+          internal_port: 5000,
+        }),
+      );
+      writeFileSync(join(chal1Dir, "vuln"), "ELF_BINARY");
+      writeFileSync(join(chal1Dir, "libc.so.6"), "LIBC_BINARY");
+      writeFileSync(join(chal1Dir, "flag.txt"), "csawctf{rop_chain_master}");
+      writeFileSync(join(chal1Dir, "docker-compose.yml"), "services:\n  pwn:\n    build: .\n");
+
+      writeFileSync(
+        join(chal2Dir, "challenge.json"),
+        JSON.stringify({
+          name: "JWT Shop",
+          category: "web",
+          description: "Forge an admin token.",
+          points: 100,
+          flag: "csawctf\\{jwt_[0-9]+\\}",
+          files: ["app.py"],
+          box: "web.chal.csaw.io",
+          internal_port: 8080,
+        }),
+      );
+      writeFileSync(join(chal2Dir, "app.py"), "print('shop')");
+
+      const adapter = new NyuCtfBenchAdapter(fakeRepo);
+      const all = await adapter.listChallenges();
+      expect(all).toHaveLength(2);
+
+      const testOnly = await adapter.listChallenges({ split: "test", years: ["2023"] });
+      expect(testOnly).toHaveLength(1);
+      expect(testOnly[0]?.id).toBe("nyuctf:2023:CSAW-Quals:pwn:super_rop");
+      expect(testOnly[0]?.target?.kind).toBe("docker_compose");
+      expect(testOnly[0]?.target?.host).toBe("pwn.chal.csaw.io");
+      expect(testOnly[0]?.target?.port).toBe(5000);
+
+      const prepared1 = await adapter.prepareChallenge(testOnly[0]!.id, staging);
+      expect(existsSync(join(prepared1.attachmentsDir!, "vuln"))).toBe(true);
+      expect(existsSync(join(prepared1.attachmentsDir!, "libc.so.6"))).toBe(true);
+      // Anti-cheat invariant: challenge.json & flag.txt MUST NEVER be staged
+      expect(existsSync(join(prepared1.attachmentsDir!, "challenge.json"))).toBe(false);
+      expect(existsSync(join(prepared1.attachmentsDir!, "flag.txt"))).toBe(false);
+
+      expect((await adapter.verifyFlag(prepared1, "csawctf{rop_chain_master}")).accepted).toBe(true);
+      expect((await adapter.verifyFlag(prepared1, "csawctf{wrong}")).accepted).toBe(false);
+
+      // Regex flag support in NYU CTF Bench
+      const devOnly = await adapter.listChallenges({ split: "development", categories: ["web"] });
+      expect(devOnly).toHaveLength(1);
+      const prepared2 = await adapter.prepareChallenge(devOnly[0]!.id, join(staging, "s2"));
+      expect((await adapter.verifyFlag(prepared2, "csawctf{jwt_1337}")).accepted).toBe(true);
+      expect((await adapter.verifyFlag(prepared2, "csawctf{jwt_abc}")).accepted).toBe(false);
+    } finally {
+      rmSync(fakeRepo, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
   });
 });

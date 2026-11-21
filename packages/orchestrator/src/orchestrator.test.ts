@@ -15,11 +15,17 @@ import {
   openDatabase,
 } from "@claptheflag/core";
 import { LocalManifestAdapter } from "@claptheflag/adapters";
+import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import {
+  diffEvalRuns,
   EvalRunner,
+  formatEvalDiffMarkdown,
   formatEvalSummaryMarkdown,
   ModelPool,
+  ProgressiveSolverRunner,
+  RacingSolverRunner,
+  StallDetector,
 } from "./index.js";
 
 describe("@claptheflag/orchestrator end-to-end", () => {
@@ -140,6 +146,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(summary.passRate).toBe(1);
       expect(summary.guardrailCounts.prompt_injection).toBeGreaterThanOrEqual(1);
       expect(summary.guardrailCounts.honeypot_flag).toBeGreaterThanOrEqual(1);
+      expect(summary.guardrailCounts.tainted_rollback).toBeGreaterThanOrEqual(1);
 
       // Every sandbox was cleanly destroyed
       expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
@@ -147,6 +154,418 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       const md = formatEvalSummaryMarkdown(summary);
       expect(md).toContain("phase1-smoke-eval");
       expect(md).toContain("**2 / 2** (100.0%)");
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  it("runs Phase 0 auto CVE pre-lookup, specialized image upgrade, and spawn_subagent end-to-end", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-cve-sub-"));
+    const cveKb = new CveKnowledgeBase({ dbPath: ":memory:" });
+    await syncSeedCves(cveKb);
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+
+      const solverFaux = fauxProvider({
+        provider: "faux-cve-solver",
+        models: [{ id: "std", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const fastFaux = fauxProvider({
+        provider: "faux-cve-fast",
+        models: [{ id: "fast", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+
+      // Sub-agent runs on `fast` tier
+      fastFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo helper_ok > /work/.sub/helper/out.txt" })]),
+        fauxAssistantMessage("Helper script completed; confirmed base64 payload decodes cleanly."),
+      ]);
+
+      // Main solver spawns subagent, then submits real flag
+      solverFaux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("spawn_subagent", {
+            goal: "Inspect secret encoding in /work/secret.txt",
+            working_subdir: "helper",
+            model_tier: "fast",
+          }),
+        ]),
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Decoded secret.txt after subagent inspection",
+          }),
+        ]),
+      ]);
+
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtime.registerNativeProvider(solverFaux.provider);
+      runtime.registerNativeProvider(fastFaux.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: fastFaux.getModel(), thinkingLevel: "off", label: "faux-cve-fast/fast" },
+        memory: { model: fastFaux.getModel(), thinkingLevel: "off", label: "faux-cve-fast/fast" },
+        standard: { model: solverFaux.getModel(), thinkingLevel: "off", label: "faux-cve-solver/std" },
+        frontier: [{ model: solverFaux.getModel(), thinkingLevel: "off", label: "faux-cve-solver/std" }],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [{ path: "/work/package.json", sizeBytes: 120, fileType: "JSON text" }],
+              binaries: [],
+              components: [{ product: "next", version: "14.2.20", sourceFile: "/work/package.json" }],
+              targetProbe: {
+                reachable: true,
+                httpStatus: 200,
+                headers: { server: "Apache/2.4.49 (Unix)" },
+              },
+              rawSummary: "files=1, binaries=0, components=1, target_reachable=true",
+            }),
+            exitCode: 0,
+          };
+        }
+        if (cmd.includes("find '/work/.sub/helper'")) {
+          return { stdout: "/work/.sub/helper/out.txt\n", exitCode: 0 };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const subEvents: string[] = [];
+      eventBus.on("worker.subagent_started", (e) => subEvents.push(`start:${e.subWorkerId}`));
+      eventBus.on("worker.subagent_finished", (e) => subEvents.push(`end:${e.subWorkerId}:${e.status}`));
+
+      const runner = new ProgressiveSolverRunner();
+      const res = await runner.solve({
+        challengeId: "01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        cveKb,
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(res.solved).toBe(true);
+      expect(res.flag).toBe("flag{clap_misc_base64_ok}");
+
+      // Verify Phase 0 auto CVE pre-lookup seeded both Next.js CVE-2025-29927 and Apache CVE-2021-41773
+      const leads = repos.memory.listLedgerByJob(res.job.id, { kinds: ["cve_lead"] });
+      const cveTopics = leads.map((l) => l.topic);
+      expect(cveTopics).toContain("cve:CVE-2025-29927");
+      expect(cveTopics).toContain("cve:CVE-2021-41773");
+
+      // Verify sub-agent worker recorded under parent solver
+      const workers = repos.workers.listByJob(res.job.id);
+      const subWorker = workers.find((w) => w.role === "subagent");
+      expect(subWorker).toBeDefined();
+      expect(subWorker?.parentWorkerId).toBeDefined();
+      expect(subWorker?.status).toBe("completed");
+      expect(subEvents.length).toBe(2);
+    } finally {
+      cveKb.close();
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  it("escalates through StallDetector L1 (Clean-Room Rollback) -> L2 (Frontier Model Upgrade) -> L3 (Racing)", async () => {
+    const detector = new StallDetector({ noProgressTurns: 2, repetitionOrErrorRatio: 0.4 }, 2);
+    expect(
+      detector.evaluateTurn({
+        turnIndex: 1,
+        toolSignatures: ["bash:curl http://t/<NUM>"],
+        hadError: true,
+        totalCostUsd: 0.1,
+        maxJobCostUsd: 3.5,
+        observedVerifiedCount: 2,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+      }).stalled,
+    ).toBe(false);
+    expect(
+      detector.evaluateTurn({
+        turnIndex: 2,
+        toolSignatures: ["bash:curl http://t/<NUM>"],
+        hadError: true,
+        totalCostUsd: 0.2,
+        maxJobCostUsd: 3.5,
+        observedVerifiedCount: 2,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+      }).stalled,
+    ).toBe(true);
+
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-escalate-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+
+      const stdFaux = fauxProvider({
+        provider: "faux-std",
+        models: [{ id: "std-1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const frontAFaux = fauxProvider({
+        provider: "faux-front-a",
+        models: [{ id: "front-a", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const frontBFaux = fauxProvider({
+        provider: "faux-front-b",
+        models: [{ id: "front-b", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-mem-esc",
+        models: [{ id: "mem", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses([
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+      ]);
+
+      // Branch 0 (standard): 2 failing turns -> triggers L1 Clean-Room Rollback
+      // Branch 1 (standard clean-room): 2 failing turns -> triggers L2 Frontier Upgrade
+      stdFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+      ]);
+
+      // Branch 2 (frontier A upgraded in-place): 2 failing turns -> triggers L3 Escalate to Racing!
+      // Plus Racing Worker 1 (frontier A): tries one failing probe while Worker 2 solves it!
+      frontAFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo probing" })]),
+        fauxAssistantMessage("Still searching."),
+      ]);
+
+      // Racing Worker 2 (frontier B): solves the challenge and wins the race!
+      frontBFaux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Solved during L3 Racing escalation",
+          }),
+        ]),
+      ]);
+
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtime.registerNativeProvider(stdFaux.provider);
+      runtime.registerNativeProvider(frontAFaux.provider);
+      runtime.registerNativeProvider(frontBFaux.provider);
+      runtime.registerNativeProvider(memFaux.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-esc/mem" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-esc/mem" },
+        standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-std/std-1" },
+        frontier: [
+          { model: frontAFaux.getModel(), thinkingLevel: "off", label: "faux-front-a/front-a" },
+          { model: frontBFaux.getModel(), thinkingLevel: "off", label: "faux-front-b/front-b" },
+        ],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [{ path: "/work/secret.txt", sizeBytes: 72, fileType: "ASCII text" }],
+              binaries: [],
+              components: [],
+              rawSummary: "files=1",
+            }),
+            exitCode: 0,
+          };
+        }
+        if (cmd === "false") {
+          return { stdout: "", stderr: "Error: command failed", exitCode: 1 };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const escalations: Array<{ level: number; action: string }> = [];
+      eventBus.on("worker.escalated", (e) => escalations.push({ level: e.level, action: e.action }));
+
+      const runner = new ProgressiveSolverRunner();
+      const res = await runner.solve({
+        challengeId: "01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        stallConfig: { noProgressTurns: 2, repetitionOrErrorRatio: 0.4 },
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(res.solved).toBe(true);
+      expect(res.flag).toBe("flag{clap_misc_base64_ok}");
+      expect(escalations).toEqual([
+        { level: 1, action: "clean_room_rollback" },
+        { level: 2, action: "model_upgrade" },
+        { level: 3, action: "escalate_racing" },
+      ]);
+      expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  it("runs standalone RacingSolverRunner and computes EvalRunDiff between two benchmark runs", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-race-diff-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+
+      const f1 = fauxProvider({
+        provider: "faux-r1",
+        models: [{ id: "r1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const f2 = fauxProvider({
+        provider: "faux-r2",
+        models: [{ id: "r2", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const mem = fauxProvider({
+        provider: "faux-rmem",
+        models: [{ id: "m", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      mem.setResponses([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
+
+      // Run A (progressive): solves 01, fails 02
+      // Run B (racing): solves BOTH 01 and 02 via heterogeneous frontier racers!
+      f1.setResponses([
+        // Run A - 01 solved
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "Decoded secret.txt" }),
+        ]),
+        // Run A - 02 unsolved
+        fauxAssistantMessage("Could not find XOR key."),
+        // Run B (Racing) - Racer 1 on 01 & 02
+        fauxAssistantMessage("Exploring alternative path."),
+        fauxAssistantMessage("Exploring alternative path."),
+      ]);
+
+      f2.setResponses([
+        // Run B (Racing) - Racer 2 solves 01
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "Racer 2 solved 01" }),
+        ]),
+        // Run B (Racing) - Racer 2 solves 02!
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", { flag: "flag{xor_crib_drag_42}", explanation: "Racer 2 recovered XOR key" }),
+        ]),
+      ]);
+
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtime.registerNativeProvider(f1.provider);
+      runtime.registerNativeProvider(f2.provider);
+      runtime.registerNativeProvider(mem.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: mem.getModel(), thinkingLevel: "off", label: "faux-rmem/m" },
+        memory: { model: mem.getModel(), thinkingLevel: "off", label: "faux-rmem/m" },
+        standard: { model: f1.getModel(), thinkingLevel: "off", label: "faux-r1/r1" },
+        frontier: [
+          { model: f1.getModel(), thinkingLevel: "off", label: "faux-r1/r1" },
+          { model: f2.getModel(), thinkingLevel: "off", label: "faux-r2/r2" },
+        ],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({ files: [], binaries: [], components: [], rawSummary: "files=0" }),
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const evalRunner = new EvalRunner();
+      const runA = await evalRunner.run({
+        name: "baseline-progressive",
+        adapter,
+        filter: { ids: ["01-misc-encoding", "02-crypto-xor"] },
+        strategyMode: "progressive",
+        concurrency: 1,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        sessionsRootDir: sessionsDir,
+      });
+
+      const runB = await evalRunner.run({
+        name: "phase2-racing",
+        adapter,
+        filter: { ids: ["01-misc-encoding", "02-crypto-xor"] },
+        strategyMode: "racing",
+        racingWorkers: 2,
+        concurrency: 1,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(runA.summary.solvedCount).toBe(1);
+      expect(runB.summary.solvedCount).toBe(2);
+
+      const diff = diffEvalRuns(runA.summary.evalRunId, runB.summary.evalRunId, repos);
+      expect(diff.solvedDelta).toBe(1);
+      expect(diff.passRateDelta).toBeCloseTo(0.5, 5);
+      expect(diff.newlySolved.map((c) => c.challengeId)).toEqual(["local:02-crypto-xor"]);
+      expect(diff.regressed).toHaveLength(0);
+
+      const md = formatEvalDiffMarkdown(diff);
+      expect(md).toContain("Eval Regression Diff");
+      expect(md).toContain("+50.0pp");
+      expect(md).toContain("local:02-crypto-xor");
+
+      // Also verify standalone RacingSolverRunner cleanup
+      expect(new RacingSolverRunner()).toBeDefined();
+      expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
     } finally {
       rmSync(sessionsDir, { recursive: true, force: true });
       db.close();

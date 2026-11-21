@@ -2,12 +2,21 @@ import {
   defineTool,
   type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import { formatCveCardsMarkdown } from "@claptheflag/cve-kb";
 import { Type } from "typebox";
 import type { CtfExtensionContext } from "./context.js";
 
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
+}
+
 /**
- * `ext-ctf-aci` — Interactive stateful terminal tools (tmux-backed) for gdb, nc, ssh, REPLs.
- * Pure tool mechanics; intentionally contains zero prescriptive CTF solving playbooks.
+ * `ext-ctf-aci` — Objective CTF tool mechanics (zero prescriptive solving playbooks):
+ * - Always mounted: tmux interactive TTY (`tty_open`, `tty_send`, `tty_read`, `tty_close`)
+ * - Mounted when CVE KB is attached: `search_cve`
+ * - Conditionally mounted per image profile:
+ *   - `ctf-web`: `browser_eval` (Playwright with standard desktop UA & throttling)
+ *   - `ctf-rev-pwn`: `ghidra_decompile` (cached Ghidra Headless decompiler & xrefs)
  */
 export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactory {
   return (pi) => {
@@ -112,5 +121,142 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         },
       }),
     );
+
+    // Host-side embedded CVE knowledge base lookup
+    if (ctx.cveKb) {
+      const cveKb = ctx.cveKb;
+      pi.registerTool(
+        defineTool({
+          name: "search_cve",
+          label: "Search local CVE knowledge base",
+          description:
+            "Search the host-side embedded CVE hybrid vector+FTS5 knowledge base by software product, exact version, CWE, or vulnerability keywords. Returns compact advisory cards (<=2000 tokens).",
+          promptSnippet: "Query local CVE knowledge base once you identify a component and version",
+          parameters: Type.Object({
+            product: Type.Optional(Type.String({ description: "Software/package name, e.g. 'next.js', 'apache', 'lodash'" })),
+            version: Type.Optional(Type.String({ description: "Detected version string for SemVer range filtering, e.g. '14.2.20'" })),
+            query: Type.Optional(Type.String({ description: "Free-text keywords or CVE ID" })),
+            cwe: Type.Optional(Type.String({ description: "Optional CWE filter, e.g. 'CWE-22'" })),
+            topK: Type.Optional(Type.Number({ minimum: 1, maximum: 10, description: "Max cards to return (default 5)" })),
+          }),
+          execute: async (_id, params) => {
+            const hits = await cveKb.search({
+              product: params.product,
+              version: params.version,
+              query: params.query,
+              cwe: params.cwe,
+              topK: params.topK ?? 5,
+            });
+            const markdown = formatCveCardsMarkdown(hits, 2000);
+            return {
+              content: [{ type: "text", text: markdown }],
+              details: { count: hits.length, cveIds: hits.map((h) => h.entry.cveId) },
+            };
+          },
+        }),
+      );
+    }
+
+    // Conditionally mounted for ctf-web: Playwright browser automation with standard desktop UA & throttling
+    if (ctx.sandbox.imageProfile === "ctf-web") {
+      pi.registerTool(
+        defineTool({
+          name: "browser_eval",
+          label: "Run headless Playwright browser evaluation",
+          description:
+            "Navigate a web page in Chromium (Playwright) with realistic desktop UA/headers, execute DOM actions/JS, and capture console logs, network requests, cookies, and visible DOM summary.",
+          promptSnippet: "Inspect JS-rendered web targets, cookies, network traffic, and DOM via Playwright",
+          parameters: Type.Object({
+            url: Type.String({ minLength: 4, description: "Target URL to load" }),
+            js: Type.Optional(Type.String({ description: "Optional JavaScript expression/function body to evaluate in page context" })),
+            actions: Type.Optional(
+              Type.Array(
+                Type.Object({
+                  type: Type.Union([
+                    Type.Literal("click"),
+                    Type.Literal("fill"),
+                    Type.Literal("wait"),
+                    Type.Literal("goto"),
+                    Type.Literal("screenshot"),
+                  ]),
+                  selector: Type.Optional(Type.String()),
+                  value: Type.Optional(Type.String()),
+                  ms: Type.Optional(Type.Number({ minimum: 50, maximum: 15_000 })),
+                }),
+              ),
+            ),
+            headers: Type.Optional(Type.Record(Type.String(), Type.String())),
+            cookies: Type.Optional(
+              Type.Array(
+                Type.Object({
+                  name: Type.String(),
+                  value: Type.String(),
+                  url: Type.Optional(Type.String()),
+                }),
+              ),
+            ),
+            timeout_sec: Type.Optional(Type.Number({ minimum: 5, maximum: 45 })),
+          }),
+          execute: async (_id, params) => {
+            const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
+            const timeoutMs = ((params.timeout_sec ?? 25) + 5) * 1000;
+            const res = await ctx.sandbox.exec(
+              `if [ ! -f /opt/claptheflag/browser_eval.py ]; then echo "ERROR: /opt/claptheflag/browser_eval.py missing in container"; exit 1; fi; ` +
+                `python3 /opt/claptheflag/browser_eval.py --payload-b64 ${shellQuote(payloadB64)}`,
+              { timeoutMs, maxOutputBytes: 32_768 },
+            );
+            const text = res.stdout.trim() || res.combined.trim() || "(empty browser_eval output)";
+            return {
+              content: [{ type: "text", text }],
+              details: { exitCode: res.exitCode, timedOut: res.timedOut },
+            };
+          },
+        }),
+      );
+    }
+
+    // Conditionally mounted for ctf-rev-pwn: Cached Ghidra Headless decompiler
+    if (ctx.sandbox.imageProfile === "ctf-rev-pwn") {
+      pi.registerTool(
+        defineTool({
+          name: "ghidra_decompile",
+          label: "Decompile binary via cached Ghidra Headless",
+          description:
+            "Analyze and decompile an ELF/PE binary using cached Ghidra Headless. Supports listing functions, decompiling a function by name or hex address into pseudo-C, and querying cross-references.",
+          promptSnippet: "List functions, decompile to pseudo-C, or inspect xrefs using cached Ghidra Headless",
+          parameters: Type.Object({
+            binary_path: Type.String({ minLength: 1, description: "Path to binary inside container, e.g. /work/chall" }),
+            action: Type.Union([
+              Type.Literal("list_functions"),
+              Type.Literal("decompile"),
+              Type.Literal("xrefs"),
+            ]),
+            target: Type.Optional(
+              Type.String({ description: "Function name or hex address (required for 'decompile' and 'xrefs')" }),
+            ),
+            limit: Type.Optional(Type.Number({ minimum: 1, maximum: 200 })),
+          }),
+          execute: async (_id, params) => {
+            const args = [
+              "python3 /opt/claptheflag/ghidra_decompile.py",
+              `--binary ${shellQuote(params.binary_path)}`,
+              `--action ${shellQuote(params.action)}`,
+            ];
+            if (params.target) args.push(`--target ${shellQuote(params.target)}`);
+            if (params.limit) args.push(`--limit ${params.limit}`);
+
+            const res = await ctx.sandbox.exec(
+              `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ${args.join(" ")}`,
+              { timeoutMs: 120_000, maxOutputBytes: 48_000 },
+            );
+            const text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
+            return {
+              content: [{ type: "text", text }],
+              details: { exitCode: res.exitCode, timedOut: res.timedOut },
+            };
+          },
+        }),
+      );
+    }
   };
 }

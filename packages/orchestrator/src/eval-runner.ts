@@ -6,24 +6,32 @@ import {
   type EvalRunSummary,
   type Repositories,
   type SolveBudget,
+  type SolveStrategyMode,
 } from "@claptheflag/core";
 import type { ChallengeFilter, ChallengeSourceAdapter } from "@claptheflag/adapters";
+import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { SandboxProvider } from "@claptheflag/sandbox";
 import type { ModelPool } from "./model-factory.js";
+import { RacingSolverRunner } from "./racing-runner.js";
 import { ProgressiveSolverRunner, type SolveChallengeResult } from "./solver-runner.js";
+import type { StallDetectorConfig } from "./stall-detector.js";
 
 export interface RunEvalOptions {
   name?: string;
   adapter: ChallengeSourceAdapter;
   filter?: ChallengeFilter;
+  strategyMode?: SolveStrategyMode;
+  racingWorkers?: number;
   concurrency?: number;
   globalMaxCostUsd?: number;
   budget?: Partial<SolveBudget>;
+  stallConfig?: Partial<StallDetectorConfig>;
   sandboxProvider: SandboxProvider;
   modelPool: ModelPool;
   repos: Repositories;
   eventBus: ClapEventBus;
   appConfig: AppConfig;
+  cveKb?: CveKnowledgeBase;
   sessionsRootDir?: string;
 }
 
@@ -35,15 +43,25 @@ function median(values: number[]): number {
 }
 
 export class EvalRunner {
-  private readonly solver = new ProgressiveSolverRunner();
+  private readonly progressiveSolver = new ProgressiveSolverRunner();
+  private readonly racingSolver = new RacingSolverRunner();
 
   async run(opts: RunEvalOptions): Promise<{ summary: EvalRunSummary; results: SolveChallengeResult[] }> {
     const challenges = await opts.adapter.listChallenges(opts.filter);
     const evalRunId = createId("run");
+    const strategyMode: SolveStrategyMode =
+      opts.strategyMode ?? opts.appConfig.models.defaults.strategyMode ?? "progressive";
     const runName = opts.name ?? `${opts.adapter.sourceName}-${new Date().toISOString().slice(0, 16)}`;
+    const slotsPerChallenge =
+      strategyMode === "racing"
+        ? Math.max(2, opts.racingWorkers ?? opts.appConfig.models.defaults.racingWorkers ?? 2)
+        : 1;
     const maxConcurrency = Math.max(
       1,
-      Math.min(opts.concurrency ?? 2, opts.appConfig.maxConcurrentSandboxes),
+      Math.min(
+        opts.concurrency ?? 2,
+        Math.max(1, Math.floor(opts.appConfig.maxConcurrentSandboxes / slotsPerChallenge)),
+      ),
     );
     const globalMaxCostUsd = opts.globalMaxCostUsd ?? opts.appConfig.globalMaxCostUsd;
 
@@ -51,8 +69,10 @@ export class EvalRunner {
       id: evalRunId,
       name: runName,
       source: opts.adapter.sourceName,
-      strategyMode: "progressive",
+      strategyMode,
       configJson: JSON.stringify({
+        strategyMode,
+        racingWorkers: opts.racingWorkers,
         concurrency: maxConcurrency,
         globalMaxCostUsd,
         filter: opts.filter,
@@ -77,7 +97,8 @@ export class EvalRunner {
         if (idx >= challenges.length) return;
         const spec = challenges[idx]!;
 
-        const res = await this.solver.solve({
+        const runner = strategyMode === "racing" ? this.racingSolver : this.progressiveSolver;
+        const res = await runner.solve({
           evalRunId,
           challengeId: spec.id,
           adapter: opts.adapter,
@@ -86,7 +107,11 @@ export class EvalRunner {
           repos: opts.repos,
           eventBus: opts.eventBus,
           appConfig: opts.appConfig,
+          cveKb: opts.cveKb,
+          strategyMode,
+          racingWorkers: opts.racingWorkers,
           budget: opts.budget,
+          stallConfig: opts.stallConfig,
           sessionsRootDir: opts.sessionsRootDir,
         });
 
@@ -129,6 +154,7 @@ export function summarizeEvalRun(evalRunId: string, repos: Repositories): EvalRu
   let totalCostUsd = 0;
   let memoryCostUsd = 0;
   let citationRejectCount = 0;
+  let contestedCount = 0;
   const durations: number[] = [];
 
   for (const job of jobs) {
@@ -153,6 +179,7 @@ export function summarizeEvalRun(evalRunId: string, repos: Repositories): EvalRu
 
     const audits = repos.memory.listAuditsByJob(job.id, 500);
     citationRejectCount += audits.filter((a) => a.action === "reject_citation").length;
+    contestedCount += audits.filter((a) => a.action === "contest").length;
   }
 
   for (const stats of Object.values(byCategory)) {
@@ -178,6 +205,7 @@ export function summarizeEvalRun(evalRunId: string, repos: Repositories): EvalRu
     avgDurationMs,
     guardrailCounts,
     citationRejectCount,
+    contestedCount,
     failureBreakdown,
   };
 }

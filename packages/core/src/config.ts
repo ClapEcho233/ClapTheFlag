@@ -52,6 +52,7 @@ export const CustomProviderConfigSchema = z.object({
             cacheWrite: z.number().nonnegative().default(0),
           })
           .optional(),
+        compat: z.record(z.unknown()).optional(),
       }),
     )
     .optional(),
@@ -120,6 +121,8 @@ export const SandboxConfigSchema = z.object({
   targetImageMirrorPrefix: z.string().default(""),
   /** Optional Ubuntu APT mirror URL injected into Ubuntu-based benchmark target Dockerfiles (e.g. "http://mirrors.tuna.tsinghua.edu.cn/ubuntu") */
   targetAptMirror: z.string().default(""),
+  /** Optional PyPI mirror URL injected into benchmark target Dockerfiles (e.g. "https://pypi.tuna.tsinghua.edu.cn/simple") */
+  targetPipIndexUrl: z.string().default(""),
   images: z
     .object({
       "ctf-base": z.string().default("claptheflag/ctf-base:latest"),

@@ -1,0 +1,675 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+import {
+  createId,
+  nowIso,
+  type AppConfig,
+  type ChallengeSpec,
+  type ClapEventBus,
+  type ReconReport,
+  type Repositories,
+  type SandboxImageProfile,
+  type SolveBudget,
+} from "@claptheflag/core";
+import type {
+  ChallengeSourceAdapter,
+  PreparedChallenge,
+  RunningTargetHandle,
+} from "@claptheflag/adapters";
+import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
+import { MemoryAgentRuntime } from "@claptheflag/memory";
+import {
+  createPhase2ExtensionFactories,
+  createSandboxTools,
+  createSharedExtensionState,
+  type CtfExtensionContext,
+} from "@claptheflag/pi-extensions";
+import type { SandboxHandle, SandboxProvider } from "@claptheflag/sandbox";
+import { createFastInjectionClassifier } from "./injection-classifier.js";
+import type { ModelPool, ResolvedModelSelection } from "./model-factory.js";
+import { runPhase0Recon } from "./recon.js";
+import {
+  buildInitialUserPrompt,
+  extractAllowedTargetHosts,
+  performTaintedBranchRollback,
+  SOLVER_SYSTEM_PROMPT,
+  type SolveChallengeOptions,
+  type SolveChallengeResult,
+} from "./solver-common.js";
+import { createSubagentSpawner } from "./subagent-runner.js";
+
+export interface EscalatedRaceOptions {
+  jobId: string;
+  prepared: PreparedChallenge;
+  targetHandle?: RunningTargetHandle;
+  reconReport: ReconReport;
+  imageProfile: SandboxImageProfile;
+  networkMode: "benchmark_bridge" | "online_ctf" | "airgapped";
+  adapter: ChallengeSourceAdapter;
+  sandboxProvider: SandboxProvider;
+  modelPool: ModelPool;
+  repos: Repositories;
+  eventBus: ClapEventBus;
+  appConfig: AppConfig;
+  memory: MemoryAgentRuntime;
+  cveKb?: CveKnowledgeBase;
+  budget: SolveBudget;
+  startedAtMs: number;
+  sessionDir: string;
+  racingWorkers?: number;
+  priorCostUsd?: number;
+  priorInputTokens?: number;
+  priorOutputTokens?: number;
+}
+
+export interface RaceExecutionOutcome {
+  solved: boolean;
+  flag?: string;
+  winningWorkerId?: string;
+  racerCostUsd: number;
+  racerInputTokens: number;
+  racerOutputTokens: number;
+  failureReason?: string;
+}
+
+function selectHeterogeneousModels(
+  modelPool: ModelPool,
+  desiredCount: number,
+): ResolvedModelSelection[] {
+  const frontier = modelPool.getFrontierPool();
+  const chosen: ResolvedModelSelection[] = [];
+  const seenLabels = new Set<string>();
+
+  for (const m of frontier) {
+    if (chosen.length >= desiredCount) break;
+    if (!seenLabels.has(m.label)) {
+      seenLabels.add(m.label);
+      chosen.push(m);
+    }
+  }
+
+  if (chosen.length < desiredCount) {
+    const std = modelPool.getTier("standard");
+    if (!seenLabels.has(std.label)) {
+      chosen.push(std);
+      seenLabels.add(std.label);
+    }
+  }
+
+  // If user only configured 1 unique model, still honor desiredCount with distinct worker instances
+  while (chosen.length < desiredCount && frontier.length > 0) {
+    chosen.push(frontier[chosen.length % frontier.length]!);
+  }
+
+  return chosen;
+}
+
+/**
+ * Multi-model heterogeneous Racing strategy (DESIGN.md §6.4):
+ * - Dedicated container per Racing worker (prevents script collisions)
+ * - Shared MemoryAgentRuntime with strict anti-contagion isolation:
+ *   private `worker:<id>` hypotheses never leak; only citation-verified `shared_ground_truth` broadcasts across peers
+ * - First-to-verify-wins stop-loss: immediately aborts all peer racers and reclaims containers
+ */
+export class RacingSolverRunner {
+  async runRace(opts: EscalatedRaceOptions): Promise<RaceExecutionOutcome> {
+    const {
+      jobId,
+      prepared,
+      targetHandle,
+      reconReport,
+      imageProfile,
+      networkMode,
+      adapter,
+      sandboxProvider,
+      modelPool,
+      repos,
+      eventBus,
+      appConfig,
+      memory,
+      cveKb,
+      budget,
+      startedAtMs,
+      sessionDir,
+    } = opts;
+
+    const spec: ChallengeSpec = prepared.spec;
+    const requestedK = opts.racingWorkers ?? appConfig.models.defaults.racingWorkers ?? 2;
+    const workerCount = Math.max(2, Math.min(requestedK, appConfig.maxConcurrentSandboxes));
+    const models = selectHeterogeneousModels(modelPool, workerCount);
+    const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
+    const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
+
+    const raceAbort = new AbortController();
+    let acceptedFlag: string | undefined;
+    let winningWorkerId: string | undefined;
+    let timedOut = false;
+
+    const workerCosts = new Map<string, number>();
+    const totalCurrentCost = () => {
+      let sum = opts.priorCostUsd ?? 0;
+      for (const c of workerCosts.values()) sum += c;
+      return sum + memory.getCostUsd();
+    };
+
+    const remainingMs = Math.max(10_000, budget.maxDurationSec * 1000 - (Date.now() - startedAtMs));
+    const wallTimer = setTimeout(() => {
+      timedOut = true;
+      raceAbort.abort();
+    }, remainingMs);
+
+    // Periodic shared_ground_truth flush checkpoint during active race
+    const syncInterval = setInterval(() => {
+      if (!raceAbort.signal.aborted) {
+        void memory.flushSharedGroundTruth("racing_checkpoint");
+      }
+    }, 30_000);
+
+    const runSingleRacer = async (
+      racerIdx: number,
+      modelSel: ResolvedModelSelection,
+    ): Promise<{ costUsd: number; inputTokens: number; outputTokens: number }> => {
+      const workerId = createId("racer");
+      workerCosts.set(workerId, 0);
+
+      let sandbox: SandboxHandle | undefined;
+      try {
+        if (raceAbort.signal.aborted) {
+          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
+        }
+
+        sandbox = await sandboxProvider.create({
+          jobId,
+          workerId,
+          imageProfile,
+          networkMode,
+          targetNetworkName: targetHandle?.networkName,
+          targetEnv: targetHandle?.env,
+        });
+
+        if (prepared.attachmentsDir) {
+          await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
+        }
+
+        const racerSessionDir = join(sessionDir, workerId);
+        mkdirSync(racerSessionDir, { recursive: true });
+        const sessionManager = SessionManager.create("/work", racerSessionDir);
+        const anchorId = sessionManager.appendCustomEntry("ctf_checkpoint", {
+          label: "checkpoint:post-recon",
+          racerIndex: racerIdx,
+        });
+        sessionManager.appendLabelChange(anchorId, "checkpoint:post-recon");
+
+        repos.workers.create({
+          id: workerId,
+          jobId,
+          role: "racer",
+          modelId: modelSel.label,
+          sandboxId: sandbox.id,
+          piSessionFile: sessionManager.getSessionFile() ?? join(racerSessionDir, `${workerId}.jsonl`),
+          status: "running",
+          costUsd: 0,
+          turns: 0,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+
+        const sharedState = createSharedExtensionState(anchorId);
+        const spawnSubagent = createSubagentSpawner({
+          jobId,
+          parentWorkerId: workerId,
+          challenge: spec,
+          sandbox,
+          memory,
+          repos,
+          eventBus,
+          modelPool,
+          appConfig,
+          budget,
+          startedAtMs,
+          sessionDir: racerSessionDir,
+          cveKb,
+          classifyInjection,
+          allowedTargetHosts: allowedHosts,
+          onSubagentCost: (delta) => {
+            workerCosts.set(workerId, (workerCosts.get(workerId) ?? 0) + delta);
+          },
+        });
+
+        const extCtx: CtfExtensionContext = {
+          jobId,
+          workerId,
+          challenge: spec,
+          budget,
+          sandbox,
+          memory,
+          repos,
+          eventBus,
+          cveKb,
+          classifyInjection,
+          spawnSubagent,
+          depth: 0,
+          allowedTargetHosts: allowedHosts,
+          enableTaintedRollback: true,
+          startedAtMs,
+          shared: sharedState,
+          getCurrentCostUsd: totalCurrentCost,
+          verifyFlag: async (flag) => adapter.verifyFlag(prepared, flag),
+          onFlagAccepted: (flag) => {
+            if (!acceptedFlag) {
+              acceptedFlag = flag;
+              winningWorkerId = workerId;
+              repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
+              raceAbort.abort();
+            }
+          },
+        };
+
+        const loader = new DefaultResourceLoader({
+          cwd: process.cwd(),
+          agentDir: process.cwd(),
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          systemPrompt: SOLVER_SYSTEM_PROMPT,
+          extensionFactories: createPhase2ExtensionFactories(extCtx),
+        });
+        await loader.reload();
+
+        const { session } = await createAgentSession({
+          cwd: "/work",
+          modelRuntime: modelPool.runtime,
+          model: modelSel.model,
+          thinkingLevel: modelSel.thinkingLevel,
+          noTools: "builtin",
+          customTools: createSandboxTools(sandbox, {
+            maxTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+            maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
+          }),
+          resourceLoader: loader,
+          sessionManager,
+          settingsManager: SettingsManager.inMemory({
+            compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+            retry: {
+              enabled: true,
+              maxRetries: 8,
+              baseDelayMs: 3000,
+              maxAgentDelayMs: 30_000,
+              provider: { maxRetries: 4, maxRetryDelayMs: 20_000 },
+            },
+          }),
+        });
+
+        const onRaceAbort = () => {
+          try {
+            session.abort();
+          } catch {
+            // ignore
+          }
+        };
+        raceAbort.signal.addEventListener("abort", onRaceAbort, { once: true });
+
+        const unsub = session.subscribe(() => {
+          const st = session.getSessionStats();
+          workerCosts.set(workerId, st.cost ?? 0);
+        });
+
+        const initialBrief =
+          repos.memory.getBrief(jobId, "shared_ground_truth")?.markdown ??
+          memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
+
+        const racerDiversityNote =
+          racerIdx === 0
+            ? ""
+            : `\n\n_Note: You are Racing Worker #${racerIdx + 1} (${modelSel.label}) running in your own isolated container. Verified ground-truth discoveries from peers arrive automatically via [MEMORY AGENT UPDATE]; pursue an independent, creative angle._`;
+
+        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${racerDiversityNote}`;
+        let rollbacks = 0;
+
+        try {
+          while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
+            try {
+              await session.prompt(nextPrompt);
+            } catch (err) {
+              if (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.pendingRollback) {
+                throw err;
+              }
+            }
+
+            if (raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag) {
+              break;
+            }
+
+            if (sharedState.pendingRollback && rollbacks < 3) {
+              rollbacks += 1;
+              const rb = await performTaintedBranchRollback({
+                session,
+                sessionManager,
+                sharedState,
+                fallbackAnchorId: anchorId,
+                jobId,
+                workerId,
+                repos,
+                memory,
+              });
+              nextPrompt = rb.warningPrompt;
+              continue;
+            }
+
+            break;
+          }
+        } finally {
+          raceAbort.signal.removeEventListener("abort", onRaceAbort);
+          unsub();
+        }
+
+        const stats = session.getSessionStats();
+        const costUsd = stats.cost ?? 0;
+        const status =
+          winningWorkerId === workerId
+            ? "completed"
+            : raceAbort.signal.aborted
+              ? "aborted"
+              : "failed";
+        repos.workers.update(workerId, {
+          status,
+          costUsd,
+          turns: sharedState.turnIndex,
+        });
+        session.dispose();
+
+        return {
+          costUsd,
+          inputTokens: stats.tokens.input,
+          outputTokens: stats.tokens.output,
+        };
+      } catch {
+        repos.workers.update(workerId, { status: "failed" });
+        return { costUsd: workerCosts.get(workerId) ?? 0, inputTokens: 0, outputTokens: 0 };
+      } finally {
+        if (sandbox) {
+          await sandbox.destroy();
+        }
+      }
+    };
+
+    try {
+      const settled = await Promise.all(
+        models.map((modelSel, idx) => runSingleRacer(idx, modelSel)),
+      );
+      const racerCostUsd = settled.reduce((s, r) => s + r.costUsd, 0);
+      const racerInputTokens = settled.reduce((s, r) => s + r.inputTokens, 0);
+      const racerOutputTokens = settled.reduce((s, r) => s + r.outputTokens, 0);
+
+      if (acceptedFlag) {
+        return {
+          solved: true,
+          flag: acceptedFlag,
+          winningWorkerId,
+          racerCostUsd,
+          racerInputTokens,
+          racerOutputTokens,
+        };
+      }
+
+      const failureReason = timedOut
+        ? "timeout"
+        : totalCurrentCost() >= budget.maxCostUsd
+          ? "budget_exceeded"
+          : "unsolved";
+
+      return {
+        solved: false,
+        racerCostUsd,
+        racerInputTokens,
+        racerOutputTokens,
+        failureReason,
+      };
+    } finally {
+      clearTimeout(wallTimer);
+      clearInterval(syncInterval);
+    }
+  }
+
+  /**
+   * Standalone Racing mode entry point (provisions target, runs Phase 0 Recon once,
+   * then launches K isolated heterogeneous racers).
+   */
+  async solve(opts: SolveChallengeOptions): Promise<SolveChallengeResult> {
+    const {
+      evalRunId,
+      challengeId,
+      adapter,
+      sandboxProvider,
+      modelPool,
+      repos,
+      eventBus,
+      appConfig,
+      cveKb,
+    } = opts;
+
+    const budget: SolveBudget = {
+      ...appConfig.models.defaults.budget,
+      ...opts.budget,
+    };
+
+    const jobId = createId("job");
+    const startedAtMs = Date.now();
+    const stagingDir = join(tmpdir(), `claptheflag-race-${jobId}`);
+    mkdirSync(stagingDir, { recursive: true });
+
+    let prepared: PreparedChallenge | undefined;
+    let targetHandle: RunningTargetHandle | undefined;
+    let reconSandbox: SandboxHandle | undefined;
+    let memory: MemoryAgentRuntime | undefined;
+
+    try {
+      prepared = await adapter.prepareChallenge(challengeId, stagingDir);
+      const spec = prepared.spec;
+      const ts = nowIso();
+
+      repos.jobs.create({
+        id: jobId,
+        evalRunId,
+        challengeId: spec.id,
+        challenge: spec,
+        strategyMode: "racing",
+        imageProfile: "ctf-base",
+        status: "provisioning",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      eventBus.emit("job.status", { jobId, status: "provisioning" });
+
+      if (adapter.startTarget) {
+        targetHandle = await adapter.startTarget(prepared, jobId);
+      }
+
+      const networkMode = targetHandle?.networkName
+        ? "benchmark_bridge"
+        : targetHandle?.host || targetHandle?.url
+          ? "online_ctf"
+          : appConfig.sandbox.networkMode;
+
+      const memoryModelSel = modelPool.getTier("memory");
+      memory = new MemoryAgentRuntime({
+        jobId,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: memoryModelSel.model,
+        modelRuntime: modelPool.runtime,
+        thinkingLevel: memoryModelSel.thinkingLevel,
+        maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
+      });
+
+      // Phase 0 Recon in temporary ctf-base sandbox
+      repos.jobs.update(jobId, { status: "recon" });
+      eventBus.emit("job.status", { jobId, status: "recon" });
+
+      const reconWorkerId = createId("recon");
+      reconSandbox = await sandboxProvider.create({
+        jobId,
+        workerId: reconWorkerId,
+        imageProfile: "ctf-base",
+        networkMode,
+        targetNetworkName: targetHandle?.networkName,
+        targetEnv: targetHandle?.env,
+      });
+      if (prepared.attachmentsDir) {
+        await reconSandbox.uploadDirectory(prepared.attachmentsDir, "/work");
+      }
+
+      const sessionDir = join(opts.sessionsRootDir ?? join(appConfig.dataDir, "sessions"), jobId);
+      mkdirSync(sessionDir, { recursive: true });
+      repos.workers.create({
+        id: reconWorkerId,
+        jobId,
+        role: "recon",
+        modelId: "deterministic",
+        sandboxId: reconSandbox.id,
+        piSessionFile: join(sessionDir, `${reconWorkerId}.jsonl`),
+        status: "running",
+        costUsd: 0,
+        turns: 0,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      });
+
+      const reconReport = await runPhase0Recon({
+        jobId,
+        workerId: reconWorkerId,
+        challenge: spec,
+        sandbox: reconSandbox,
+        target: targetHandle,
+        repos,
+        memory,
+        eventBus,
+        modelPool,
+        cveKb,
+        hasImage: (p) => sandboxProvider.hasImage(p),
+      });
+
+      repos.workers.update(reconWorkerId, { status: "completed" });
+      await reconSandbox.destroy();
+      reconSandbox = undefined;
+
+      repos.jobs.update(jobId, {
+        imageProfile: reconReport.recommendedImage,
+        status: "solving",
+      });
+      eventBus.emit("job.status", { jobId, status: "solving" });
+
+      const outcome = await this.runRace({
+        jobId,
+        prepared,
+        targetHandle,
+        reconReport,
+        imageProfile: reconReport.recommendedImage,
+        networkMode,
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        memory,
+        cveKb,
+        budget,
+        startedAtMs,
+        sessionDir,
+        racingWorkers: opts.racingWorkers,
+      });
+
+      const memoryCost = memory.getCostUsd();
+      const totalCost = outcome.racerCostUsd + memoryCost;
+      const durationMs = Date.now() - startedAtMs;
+
+      if (outcome.solved && outcome.flag) {
+        repos.jobs.update(jobId, {
+          status: "solved",
+          acceptedFlag: outcome.flag,
+          totalCostUsd: totalCost,
+          memoryCostUsd: memoryCost,
+          totalInputTokens: outcome.racerInputTokens,
+          totalOutputTokens: outcome.racerOutputTokens,
+          durationMs,
+        });
+        eventBus.emit("job.solved", {
+          jobId,
+          flag: outcome.flag,
+          workerId: outcome.winningWorkerId ?? "racer",
+          costUsd: totalCost,
+        });
+        return {
+          job: repos.jobs.getById(jobId)!,
+          solved: true,
+          flag: outcome.flag,
+        };
+      }
+
+      const reason = outcome.failureReason ?? "unsolved";
+      repos.jobs.update(jobId, {
+        status: "failed",
+        failureReason: reason,
+        totalCostUsd: totalCost,
+        memoryCostUsd: memoryCost,
+        totalInputTokens: outcome.racerInputTokens,
+        totalOutputTokens: outcome.racerOutputTokens,
+        durationMs,
+      });
+      eventBus.emit("job.failed", { jobId, reason, costUsd: totalCost });
+
+      return {
+        job: repos.jobs.getById(jobId)!,
+        solved: false,
+        failureReason: reason,
+      };
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const existing = repos.jobs.getById(jobId);
+      if (existing) {
+        repos.jobs.update(jobId, {
+          status: "failed",
+          failureReason: `error: ${reason}`,
+          durationMs: Date.now() - startedAtMs,
+        });
+        eventBus.emit("job.failed", {
+          jobId,
+          reason: `error: ${reason}`,
+          costUsd: existing.totalCostUsd,
+        });
+        return {
+          job: repos.jobs.getById(jobId)!,
+          solved: false,
+          failureReason: `error: ${reason}`,
+        };
+      }
+      throw err;
+    } finally {
+      memory?.dispose();
+      if (reconSandbox) {
+        await reconSandbox.destroy();
+      }
+      if (targetHandle) {
+        if (adapter.stopTarget) await adapter.stopTarget(targetHandle);
+        else await targetHandle.cleanup();
+      }
+      rmSync(stagingDir, { recursive: true, force: true });
+    }
+  }
+}

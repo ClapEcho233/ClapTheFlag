@@ -5,6 +5,7 @@ import type {
   Repositories,
   SolveBudget,
 } from "@claptheflag/core";
+import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 
@@ -19,11 +20,69 @@ export type FlagVerifierFn = (
   explanation?: string,
 ) => Promise<FlagVerificationOutcome>;
 
+export interface InjectionClassificationResult {
+  risk: InjectionRisk;
+  rationale: string;
+  decoyFlags?: string[];
+  costUsd?: number;
+}
+
+export type InjectionClassifierFn = (params: {
+  rawText: string;
+  toolName: string;
+  traceId: string;
+  staticReasons: string[];
+}) => Promise<InjectionClassificationResult>;
+
+export interface SubagentSpawnRequest {
+  goal: string;
+  workingSubdir?: string;
+  files?: string[];
+  modelTier?: "fast" | "standard";
+  maxCostUsd: number;
+}
+
+export interface SubagentSpawnResult {
+  subWorkerId: string;
+  status: "completed" | "failed" | "aborted";
+  summary: string;
+  artifacts: string[];
+  costUsd: number;
+  turns: number;
+}
+
+export type SubagentSpawnerFn = (req: SubagentSpawnRequest) => Promise<SubagentSpawnResult>;
+
+export interface TurnEndCallbackInfo {
+  turnIndex: number;
+  toolCount: number;
+  hadError: boolean;
+  toolSignatures: string[];
+  messageEntryId: string;
+}
+
 export interface TraceSnapshotMeta {
   traceId: string;
   rawText: string;
   injectionRisk: InjectionRisk;
   injectionReasons: string[];
+}
+
+export interface TaintWindowState {
+  traceId: string;
+  sourceSummary: string;
+  risk: InjectionRisk;
+  reasons: string[];
+  remainingTurns: number;
+  safeLeafId?: string;
+}
+
+export interface PendingRollbackRequest {
+  targetLeafId?: string;
+  taintedTraceId: string;
+  sourceSummary: string;
+  reasons: string[];
+  triggerAction: string;
 }
 
 export interface CtfExtensionContext {
@@ -39,19 +98,51 @@ export interface CtfExtensionContext {
   readonly onFlagAccepted?: (flag: string) => void;
   readonly getCurrentCostUsd?: () => number;
   readonly startedAtMs: number;
-  /** Mutable shared coordination state between memory-bridge and guardrails-verify within one worker */
+  /** Optional embedded CVE knowledge base powering `search_cve` tool */
+  readonly cveKb?: CveKnowledgeBase;
+  /** Optional Stage 2 fast LLM injection classifier invoked only when Stage 1 flags `suspected` */
+  readonly classifyInjection?: InjectionClassifierFn;
+  /** Optional sub-agent spawner delegate (implemented by orchestrator; disabled when depth >= 1) */
+  readonly spawnSubagent?: SubagentSpawnerFn;
+  /** Nesting depth: 0 for primary Solver/Racer, 1 for Sub-Agent (enforces maxDepth=1) */
+  readonly depth?: number;
+  /** Allowed target hostnames/IPs for distinguishing legitimate target access from exfiltration */
+  readonly allowedTargetHosts?: string[];
+  /** Enable active Session Tree tainted branch rollback termination (enabled in Orchestrator loops) */
+  readonly enableTaintedRollback?: boolean;
+  /** Optional hook notified on every turn_end (e.g. StallDetector) */
+  readonly onTurnEnd?: (info: TurnEndCallbackInfo) => { abortReason?: string } | void;
+  /** Mutable shared coordination state between extensions within one worker */
   readonly shared: {
     turnIndex: number;
     traceByCallId: Map<string, TraceSnapshotMeta>;
     rejectedFlags: Set<string>;
+    honeypotFlags: Set<string>;
     acceptedFlag?: string;
+    lastCleanLeafId?: string;
+    hadTaintThisTurn: boolean;
+    taintWindow?: TaintWindowState;
+    pendingRollback?: PendingRollbackRequest;
+    nextBranchSummary?: string;
+    subagentCallsUsed: number;
+    semanticLoopBlocks: number;
+    turnToolSignatures: string[];
+    turnHadError: boolean;
+    stallInterruptReason?: string;
   };
 }
 
-export function createSharedExtensionState(): CtfExtensionContext["shared"] {
+export function createSharedExtensionState(initialCleanLeafId?: string): CtfExtensionContext["shared"] {
   return {
     turnIndex: 0,
     traceByCallId: new Map(),
     rejectedFlags: new Set(),
+    honeypotFlags: new Set(),
+    lastCleanLeafId: initialCleanLeafId,
+    hadTaintThisTurn: false,
+    subagentCallsUsed: 0,
+    semanticLoopBlocks: 0,
+    turnToolSignatures: [],
+    turnHadError: false,
   };
 }
