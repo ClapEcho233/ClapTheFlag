@@ -571,4 +571,119 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       db.close();
     }
   });
+
+  it("triggers time-aware StallDetector escalations (no_progress_time and branch_time_share with post-escalation tightening)", () => {
+    const det = new StallDetector(
+      {
+        noProgressTimeRatio: 0.22,
+        minTurnsForTimeStall: 3,
+        branchTimeRatio: 0.42,
+        minTurnsForBranchTimeStall: 10,
+        postEscalationTimeScale: 0.6,
+      },
+      2,
+    );
+
+    // 1. Slow turns with zero progress should fire `no_progress_time` once elapsed >= 22% (79.2s of 360s) & turns >= 3
+    expect(
+      det.evaluateTurn({
+        turnIndex: 2,
+        toolSignatures: ["bash:a"],
+        hadError: false,
+        totalCostUsd: 0.005,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 2,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+        elapsedSec: 90,
+        maxDurationSec: 360,
+      }).stalled,
+    ).toBe(false); // only 2 turns (< minTurnsForTimeStall=3)
+
+    const timeStall = det.evaluateTurn({
+      turnIndex: 3,
+      toolSignatures: ["bash:b"],
+      hadError: false,
+      totalCostUsd: 0.006,
+      maxJobCostUsd: 1.0,
+      observedVerifiedCount: 2,
+      contestedCount: 0,
+      semanticLoopBlocks: 0,
+      elapsedSec: 95,
+      maxDurationSec: 360,
+    });
+    expect(timeStall.stalled).toBe(true);
+    expect(timeStall.trigger).toBe("no_progress_time");
+
+    // 2. Branch 0 with continuously trickling observed facts still fires `branch_time_share` at >= 42% (151.2s) & >= 10 turns
+    const det2 = new StallDetector(undefined, 0);
+    expect(
+      det2.evaluateTurn({
+        turnIndex: 9,
+        toolSignatures: ["bash:x"],
+        hadError: false,
+        totalCostUsd: 0.01,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 5,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+        elapsedSec: 160,
+        maxDurationSec: 360,
+      }).stalled,
+    ).toBe(false); // 9 turns < 10
+
+    const branchStall0 = det2.evaluateTurn({
+      turnIndex: 10,
+      toolSignatures: ["bash:y"],
+      hadError: false,
+      totalCostUsd: 0.01,
+      maxJobCostUsd: 1.0,
+      observedVerifiedCount: 6, // even with a new observed fact!
+      contestedCount: 0,
+      semanticLoopBlocks: 0,
+      elapsedSec: 160,
+      maxDurationSec: 360,
+    });
+    expect(branchStall0.stalled).toBe(true);
+    expect(branchStall0.trigger).toBe("branch_time_share");
+
+    // 3. After L1 resetBranchBaseline, post-escalation branch tightens to 0.42 * 0.6 = 25.2% (90.7s) & 6 turns
+    det2.resetBranchBaseline({
+      turnIndex: 10,
+      observedVerifiedCount: 6,
+      contestedCount: 0,
+      semanticLoopBlocks: 0,
+      totalCostUsd: 0.01,
+      elapsedSec: 160,
+    });
+    expect(
+      det2.evaluateTurn({
+        turnIndex: 15,
+        toolSignatures: ["bash:z"],
+        hadError: false,
+        totalCostUsd: 0.02,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 7,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+        elapsedSec: 255,
+        maxDurationSec: 360,
+      }).stalled,
+    ).toBe(false); // 5 turns < 6
+
+    const branchStall1 = det2.evaluateTurn({
+      turnIndex: 16,
+      toolSignatures: ["bash:w"],
+      hadError: false,
+      totalCostUsd: 0.02,
+      maxJobCostUsd: 1.0,
+      observedVerifiedCount: 8,
+      contestedCount: 0,
+      semanticLoopBlocks: 0,
+      elapsedSec: 255, // 95s on branch 1 >= 90.72s
+      maxDurationSec: 360,
+    });
+    expect(branchStall1.stalled).toBe(true);
+    expect(branchStall1.trigger).toBe("branch_time_share");
+  });
 });

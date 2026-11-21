@@ -8,7 +8,7 @@ All sandbox images target `linux/amd64` so containers run consistently on both A
 | :--- | :--- | :--- | :--- |
 | `base` | `claptheflag/ctf-base:latest` | `ubuntu:24.04` | Python 3.12 venv, `pwntools`, `z3-solver`, `pycryptodome`, `gdb`+GEF, `radare2`, `ROPgadget`, `patchelf`, `binwalk`, `exiftool`, `tshark`, `ffuf`, `sqlmap`, `tmux`, `/opt/claptheflag/recon_probe.py` |
 | `web` | `claptheflag/ctf-web:latest` | `ctf-base` | Node.js, Playwright + Chromium, `mitmproxy`, `httpx`, `jwt_tool`, `/opt/wordlists/common-web.txt`, `/opt/claptheflag/browser_eval.py` (`browser_eval` ACI tool) |
-| `rev-pwn` | `claptheflag/ctf-rev-pwn:latest` | `ctf-base` | OpenJDK 21, Ghidra Headless, `angr`, `capstone`/`keystone`/`unicorn`, `ropper`, `one_gadget`, `seccomp-tools`, `qemu-user`, `/opt/claptheflag/ghidra_decompile.py` (`ghidra_decompile` ACI tool) |
+| `rev-pwn` | `claptheflag/ctf-rev-pwn:latest` | `ctf-base` | OpenJDK 21 JDK, Ghidra Headless, `angr`, `capstone`/`keystone`/`unicorn`, `ropper`, `one_gadget`, `seccomp-tools`, `qemu-user`, `upx`, `pyinstxtractor`/`pyinstxtractor-ng`, `pycdc`/`pycdas`, `xdis` (`pydisasm`), `/opt/claptheflag/ghidra_decompile.py` (`ghidra_decompile` ACI tool) |
 | `crypto` | `claptheflag/ctf-crypto:latest` | `ctf-base` | SageMath (`sage` + `fpylll`), `gmpy2`, `sympy`, `numpy`, `scipy`, `ecdsa`, `RsaCtfTool` |
 
 ## Build Commands

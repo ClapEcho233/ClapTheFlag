@@ -60,5 +60,28 @@ RUN set -eux; \
     chmod 555 /opt/claptheflag/ghidra_decompile.py; \
     chmod 444 /opt/claptheflag/ghidra_scripts/DecompileQuery.java
 
+# Unpacking & Python binary/bytecode reversing toolchain (UPX, PyInstaller, cross-version .pyc decompilation)
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      upx-ucl \
+      cmake \
+    && rm -rf /var/lib/apt/lists/*; \
+    if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi; \
+    /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS \
+      xdis \
+      pyinstxtractor-ng; \
+    git clone --depth 1 https://github.com/zrax/pycdc.git /tmp/pycdc; \
+    cmake -S /tmp/pycdc -B /tmp/pycdc/build -DCMAKE_BUILD_TYPE=Release; \
+    cmake --build /tmp/pycdc/build -j"$(nproc)"; \
+    install -m 755 /tmp/pycdc/build/pycdc /usr/local/bin/pycdc; \
+    install -m 755 /tmp/pycdc/build/pycdas /usr/local/bin/pycdas; \
+    rm -rf /tmp/pycdc; \
+    mkdir -p /opt/pyinstxtractor; \
+    curl -fsSL https://raw.githubusercontent.com/extremecoders-re/pyinstxtractor/master/pyinstxtractor.py -o /opt/pyinstxtractor/pyinstxtractor.py; \
+    chmod 755 /opt/pyinstxtractor/pyinstxtractor.py; \
+    ln -sf /opt/pyinstxtractor/pyinstxtractor.py /usr/local/bin/pyinstxtractor.py; \
+    printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/pyinstxtractor/pyinstxtractor.py "$@"\n' > /usr/local/bin/pyinstxtractor; \
+    chmod 755 /usr/local/bin/pyinstxtractor
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

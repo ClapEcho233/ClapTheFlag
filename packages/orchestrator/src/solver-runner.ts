@@ -288,6 +288,8 @@ export class ProgressiveSolverRunner {
             observedVerifiedCount,
             contestedCount: memory?.getContestedCount() ?? 0,
             semanticLoopBlocks: sharedState.semanticLoopBlocks,
+            elapsedSec: (Date.now() - startedAtMs) / 1000,
+            maxDurationSec: budget.maxDurationSec,
           });
           if (evalRes.stalled && evalRes.reason) {
             return { abortReason: evalRes.reason };
@@ -462,6 +464,7 @@ export class ProgressiveSolverRunner {
                 contestedCount: memory.getContestedCount(),
                 semanticLoopBlocks: sharedState.semanticLoopBlocks,
                 totalCostUsd: currentCost,
+                elapsedSec: (Date.now() - startedAtMs) / 1000,
               });
 
               eventBus.emit("worker.escalated", {
@@ -498,6 +501,7 @@ export class ProgressiveSolverRunner {
                 contestedCount: memory.getContestedCount(),
                 semanticLoopBlocks: sharedState.semanticLoopBlocks,
                 totalCostUsd: currentCost,
+                elapsedSec: (Date.now() - startedAtMs) / 1000,
               });
 
               eventBus.emit("worker.escalated", {
@@ -505,7 +509,7 @@ export class ProgressiveSolverRunner {
                 workerId,
                 level: 2,
                 action: "model_upgrade",
-                detail: `Upgraded solver model to frontier (${frontierSel?.label ?? "unchanged"})`,
+                detail: `Upgraded solver model to frontier (${frontierSel?.label ?? "unchanged"}, thinking=${frontierSel?.thinkingLevel ?? "unchanged"})`,
               });
 
               nextPrompt =

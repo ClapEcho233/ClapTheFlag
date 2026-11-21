@@ -1,5 +1,5 @@
 export interface StallDetectorConfig {
-  /** Consecutive turns without new observed/verified ledger progress before checking repetition (default: 8) */
+  /** Consecutive turns without new observed/verified ledger progress before checking repetition (default: 6) */
   noProgressTurns: number;
   /** Minimum fraction of repeated signatures or error turns in the no-progress window (default: 0.45) */
   repetitionOrErrorRatio: number;
@@ -11,15 +11,30 @@ export interface StallDetectorConfig {
   branchBudgetRatio: number;
   /** Minimum turns on branch before budget-ratio stall fires (default: 3) */
   minTurnsForBudgetStall: number;
+  /** Max share of total wall-clock budget spent with zero new observed/verified progress (default: 0.22) */
+  noProgressTimeRatio: number;
+  /** Minimum turns without progress before noProgressTimeRatio fires (default: 3) */
+  minTurnsForTimeStall: number;
+  /** Max share of total wall-clock budget a single branch may consume without solving (default: 0.42) */
+  branchTimeRatio: number;
+  /** Minimum turns on branch 0 before branchTimeRatio fires (default: 10) */
+  minTurnsForBranchTimeStall: number;
+  /** Scale applied to branchTimeRatio & minTurnsForBranchTimeStall after L1 escalation (default: 0.6) */
+  postEscalationTimeScale: number;
 }
 
 export const DEFAULT_STALL_CONFIG: StallDetectorConfig = {
-  noProgressTurns: 8,
+  noProgressTurns: 6,
   repetitionOrErrorRatio: 0.45,
   contestedThreshold: 2,
   semanticLoopThreshold: 2,
   branchBudgetRatio: 0.35,
   minTurnsForBudgetStall: 3,
+  noProgressTimeRatio: 0.22,
+  minTurnsForTimeStall: 3,
+  branchTimeRatio: 0.42,
+  minTurnsForBranchTimeStall: 10,
+  postEscalationTimeScale: 0.6,
 };
 
 export interface StallEvaluationInput {
@@ -31,22 +46,34 @@ export interface StallEvaluationInput {
   observedVerifiedCount: number;
   contestedCount: number;
   semanticLoopBlocks: number;
+  /** Total elapsed wall-clock seconds since job start (optional for time-aware escalation) */
+  elapsedSec?: number;
+  /** Total job wall-clock budget in seconds (optional for time-aware escalation) */
+  maxDurationSec?: number;
 }
 
 export interface StallEvaluationResult {
   stalled: boolean;
-  trigger?: "no_progress_repetition" | "contested_hallucination_loop" | "branch_budget_share";
+  trigger?:
+    | "no_progress_repetition"
+    | "contested_hallucination_loop"
+    | "branch_budget_share"
+    | "no_progress_time"
+    | "branch_time_share";
   reason?: string;
 }
 
 /**
- * Evaluates whether a solver worker is stuck on a unproductive branch (DESIGN.md §6.3).
+ * Evaluates whether a solver worker is stuck on an unproductive branch (DESIGN.md §6.3).
  */
 export class StallDetector {
   private readonly cfg: StallDetectorConfig;
+  private branchIndex = 0;
   private lastProgressTurn = 0;
+  private lastProgressElapsedSec = 0;
   private lastObservedCount = 0;
   private branchStartTurn = 0;
+  private branchStartElapsedSec = 0;
   private branchBaseCostUsd = 0;
   private branchBaseContested = 0;
   private branchBaseSemanticLoops = 0;
@@ -63,23 +90,71 @@ export class StallDetector {
     contestedCount: number;
     semanticLoopBlocks: number;
     totalCostUsd: number;
+    elapsedSec?: number;
   }): void {
+    this.branchIndex += 1;
     this.branchStartTurn = params.turnIndex;
     this.lastProgressTurn = params.turnIndex;
     this.lastObservedCount = params.observedVerifiedCount;
     this.branchBaseCostUsd = params.totalCostUsd;
     this.branchBaseContested = params.contestedCount;
     this.branchBaseSemanticLoops = params.semanticLoopBlocks;
+    if (params.elapsedSec !== undefined) {
+      this.branchStartElapsedSec = params.elapsedSec;
+      this.lastProgressElapsedSec = params.elapsedSec;
+    }
     this.windowEntries.length = 0;
   }
 
+  private checkBranchTimeShare(
+    branchTurns: number,
+    elapsedSec?: number,
+    maxDurationSec?: number,
+  ): StallEvaluationResult | undefined {
+    if (
+      maxDurationSec === undefined ||
+      maxDurationSec <= 0 ||
+      elapsedSec === undefined ||
+      this.cfg.branchTimeRatio <= 0
+    ) {
+      return undefined;
+    }
+    const scale = this.branchIndex === 0 ? 1 : this.cfg.postEscalationTimeScale;
+    const effectiveRatio = this.cfg.branchTimeRatio * scale;
+    const effectiveMinTurns =
+      this.branchIndex === 0
+        ? this.cfg.minTurnsForBranchTimeStall
+        : Math.max(4, Math.floor(this.cfg.minTurnsForBranchTimeStall * scale));
+    const branchElapsed = Math.max(0, elapsedSec - this.branchStartElapsedSec);
+
+    if (branchTurns >= effectiveMinTurns && branchElapsed >= maxDurationSec * effectiveRatio) {
+      return {
+        stalled: true,
+        trigger: "branch_time_share",
+        reason: `Branch #${this.branchIndex} spent ${branchElapsed.toFixed(0)}s (>= ${(effectiveRatio * 100).toFixed(0)}% of ${maxDurationSec}s budget) across ${branchTurns} turns without solving`,
+      };
+    }
+    return undefined;
+  }
+
   evaluateTurn(input: StallEvaluationInput): StallEvaluationResult {
-    // Any new observed/verified fact resets the progress clock
+    const branchTurns = input.turnIndex - this.branchStartTurn;
+
+    // Any new observed/verified fact resets the short-term no-progress clock,
+    // while still enforcing the per-branch wall-clock share ceiling.
     if (input.observedVerifiedCount > this.lastObservedCount) {
       this.lastObservedCount = input.observedVerifiedCount;
       this.lastProgressTurn = input.turnIndex;
+      if (input.elapsedSec !== undefined) {
+        this.lastProgressElapsedSec = input.elapsedSec;
+      }
       this.windowEntries.length = 0;
-      return { stalled: false };
+      const branchTimeHit = this.checkBranchTimeShare(
+        branchTurns,
+        input.elapsedSec,
+        input.maxDurationSec,
+      );
+      return branchTimeHit ?? { stalled: false };
     }
 
     this.windowEntries.push({
@@ -92,7 +167,6 @@ export class StallDetector {
     }
 
     const turnsSinceProgress = input.turnIndex - this.lastProgressTurn;
-    const branchTurns = input.turnIndex - this.branchStartTurn;
 
     // 1. Contested hallucination loop or repeated semantic loop blocks without progress
     const newContested = input.contestedCount - this.branchBaseContested;
@@ -128,7 +202,37 @@ export class StallDetector {
       };
     }
 
-    // 3. N consecutive turns with zero observed/verified progress + high command repetition or errors
+    // 3. Wall-clock time spent without any new observed/verified progress
+    if (
+      input.maxDurationSec !== undefined &&
+      input.maxDurationSec > 0 &&
+      input.elapsedSec !== undefined &&
+      this.cfg.noProgressTimeRatio > 0
+    ) {
+      const elapsedSinceProgress = Math.max(0, input.elapsedSec - this.lastProgressElapsedSec);
+      if (
+        turnsSinceProgress >= this.cfg.minTurnsForTimeStall &&
+        elapsedSinceProgress >= input.maxDurationSec * this.cfg.noProgressTimeRatio
+      ) {
+        return {
+          stalled: true,
+          trigger: "no_progress_time",
+          reason: `${elapsedSinceProgress.toFixed(0)}s (>= ${(this.cfg.noProgressTimeRatio * 100).toFixed(0)}% of ${input.maxDurationSec}s budget) across ${turnsSinceProgress} turns without new observed/verified progress`,
+        };
+      }
+    }
+
+    // 4. Single branch consumed too large a share of wall-clock budget without solving
+    const branchTimeHit = this.checkBranchTimeShare(
+      branchTurns,
+      input.elapsedSec,
+      input.maxDurationSec,
+    );
+    if (branchTimeHit) {
+      return branchTimeHit;
+    }
+
+    // 5. N consecutive turns with zero observed/verified progress + high command repetition or errors
     if (turnsSinceProgress >= this.cfg.noProgressTurns && this.windowEntries.length > 0) {
       const allSigs = this.windowEntries.flatMap((w) => w.sigs);
       const uniqueSigs = new Set(allSigs);
