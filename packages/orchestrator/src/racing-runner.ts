@@ -37,6 +37,7 @@ import {
   type SandboxProvider,
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
+import { attachSessionStreamEvents, type LiveJobControl } from "./job-control.js";
 import type { ModelPool, ResolvedModelSelection } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
@@ -52,6 +53,7 @@ import { createSubagentSpawner } from "./subagent-runner.js";
 
 export interface EscalatedRaceOptions {
   jobId: string;
+  control?: LiveJobControl;
   prepared: PreparedChallenge;
   targetHandle?: RunningTargetHandle;
   reconReport: ReconReport;
@@ -152,10 +154,18 @@ export class RacingSolverRunner {
     const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
     const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
+    const control = opts.control;
     const raceAbort = new AbortController();
     let acceptedFlag: string | undefined;
     let winningWorkerId: string | undefined;
     let timedOut = false;
+
+    const onExternalCancel = () => raceAbort.abort("cancelled");
+    if (control?.cancelled) {
+      raceAbort.abort("cancelled");
+    } else {
+      control?.signal.addEventListener("abort", onExternalCancel, { once: true });
+    }
 
     const workerCosts = new Map<string, number>();
     const totalCurrentCost = () => {
@@ -163,12 +173,19 @@ export class RacingSolverRunner {
       for (const c of workerCosts.values()) sum += c;
       return sum + memory.getCostUsd();
     };
+    control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: totalCurrentCost });
 
-    const remainingMs = Math.max(10_000, budget.maxDurationSec * 1000 - (Date.now() - startedAtMs));
-    const wallTimer = setTimeout(() => {
-      timedOut = true;
-      raceAbort.abort();
-    }, remainingMs);
+    let wallTimer: NodeJS.Timeout | undefined;
+    const armWallTimer = () => {
+      if (wallTimer) clearTimeout(wallTimer);
+      const remainingMs = Math.max(100, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
+      wallTimer = setTimeout(() => {
+        timedOut = true;
+        raceAbort.abort();
+      }, remainingMs);
+    };
+    armWallTimer();
+    const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
     // Periodic shared_ground_truth flush checkpoint during active race
     const syncInterval = setInterval(() => {
@@ -331,16 +348,34 @@ export class RacingSolverRunner {
 
         const onRaceAbort = () => {
           try {
-            session.abort();
+            void session.abort();
           } catch {
             // ignore
           }
         };
         raceAbort.signal.addEventListener("abort", onRaceAbort, { once: true });
 
-        const unsub = session.subscribe(() => {
-          const st = session.getSessionStats();
-          workerCosts.set(workerId, st.cost ?? 0);
+        let currentModelLabel = modelSel.label;
+        control?.registerWorker({
+          workerId,
+          role: "racer",
+          session,
+          sessionManager,
+          sandbox: swappableSandbox,
+          getModelLabel: () => currentModelLabel,
+          setModelLabel: (l) => {
+            currentModelLabel = l;
+          },
+        });
+
+        const unsub = attachSessionStreamEvents({
+          session,
+          eventBus,
+          jobId,
+          workerId,
+          onStats: (cost) => {
+            workerCosts.set(workerId, cost);
+          },
         });
 
         const initialBrief =
@@ -357,16 +392,86 @@ export class RacingSolverRunner {
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
+            if (control?.paused) {
+              repos.workers.update(workerId, { status: "paused" });
+              await control.waitIfPaused();
+              if (raceAbort.signal.aborted) break;
+              repos.workers.update(workerId, { status: "running" });
+            }
             try {
               await session.prompt(nextPrompt);
             } catch (err) {
-              if (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.pendingRollback) {
+              if (
+                !raceAbort.signal.aborted &&
+                !acceptedFlag &&
+                !sharedState.pendingRollback &&
+                !control?.paused &&
+                !control?.hasPendingAction(workerId)
+              ) {
                 throw err;
               }
             }
 
             if (raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag) {
               break;
+            }
+
+            const pendingAction = control?.shiftPendingAction(workerId);
+            if (pendingAction) {
+              await session.waitForIdle().catch(() => {});
+              if (pendingAction.type === "switch_model") {
+                const fromModel = currentModelLabel;
+                await session.setModel(pendingAction.selection.model);
+                session.setThinkingLevel(pendingAction.selection.thinkingLevel);
+                currentModelLabel = pendingAction.selection.label;
+                repos.workers.update(workerId, { modelId: pendingAction.selection.label });
+                eventBus.emit("worker.model_switched", {
+                  jobId,
+                  workerId,
+                  fromModel,
+                  toModel: pendingAction.selection.label,
+                  thinkingLevel: pendingAction.selection.thinkingLevel,
+                  actor: pendingAction.actor,
+                });
+                nextPrompt = `[OPERATOR MODEL SWITCH] Model switched to ${pendingAction.selection.label}. Continue solving empirically.`;
+                continue;
+              }
+              if (pendingAction.type === "branch_and_retry") {
+                const abandonedLeafId = sessionManager.getLeafId() ?? undefined;
+                const { brief } = await memory.flushAndRenderCleanRoomBrief(
+                  workerId,
+                  pendingAction.guidance || "operator_branch_retry",
+                  abandonedLeafId,
+                );
+                const resolvedTarget =
+                  pendingAction.targetNodeId && sessionManager.getEntry(pendingAction.targetNodeId)
+                    ? pendingAction.targetNodeId
+                    : anchorId;
+                sharedState.nextBranchSummary = brief;
+                if (sessionManager.getLeafId() !== resolvedTarget) {
+                  await session.navigateTree(resolvedTarget, { summarize: true, label: "branch_retry" });
+                }
+                eventBus.emit("worker.branched", {
+                  jobId,
+                  workerId,
+                  targetNodeId: resolvedTarget,
+                  newLeafId: sessionManager.getLeafId() ?? resolvedTarget,
+                  reason: pendingAction.guidance || "operator_branch_retry",
+                  actor: pendingAction.actor,
+                });
+                nextPrompt = `${brief}\n\n${pendingAction.guidance ? `Guidance: ${pendingAction.guidance}` : "Try a fresh angle."}`;
+                continue;
+              }
+            }
+
+            if (control?.paused) {
+              await session.waitForIdle().catch(() => {});
+              repos.workers.update(workerId, { status: "paused" });
+              await control.waitIfPaused();
+              if (raceAbort.signal.aborted) break;
+              repos.workers.update(workerId, { status: "running" });
+              nextPrompt = `[RESUMED] Continue solving empirically.`;
+              continue;
             }
 
             if (sharedState.pendingRollback && rollbacks < 3) {
@@ -388,6 +493,7 @@ export class RacingSolverRunner {
             break;
           }
         } finally {
+          control?.unregisterWorker(workerId);
           raceAbort.signal.removeEventListener("abort", onRaceAbort);
           unsub();
         }
@@ -455,7 +561,9 @@ export class RacingSolverRunner {
         failureReason,
       };
     } finally {
-      clearTimeout(wallTimer);
+      if (wallTimer) clearTimeout(wallTimer);
+      unsubBudget?.();
+      control?.signal.removeEventListener("abort", onExternalCancel);
       clearInterval(syncInterval);
     }
   }
@@ -482,7 +590,8 @@ export class RacingSolverRunner {
       ...opts.budget,
     };
 
-    const jobId = createId("job");
+    const jobId = opts.jobId ?? createId("job");
+    const control = opts.control;
     const startedAtMs = Date.now();
     const stagingDir = join(tmpdir(), `claptheflag-race-${jobId}`);
     mkdirSync(stagingDir, { recursive: true });
@@ -596,6 +705,7 @@ export class RacingSolverRunner {
 
       const outcome = await this.runRace({
         jobId,
+        control,
         prepared,
         targetHandle,
         reconReport,
@@ -639,6 +749,24 @@ export class RacingSolverRunner {
           job: repos.jobs.getById(jobId)!,
           solved: true,
           flag: outcome.flag,
+        };
+      }
+
+      if (control?.cancelled) {
+        const cancelReason = control.cancelReason ?? "cancelled";
+        repos.jobs.update(jobId, {
+          status: "cancelled",
+          failureReason: cancelReason,
+          totalCostUsd: totalCost,
+          memoryCostUsd: memoryCost,
+          totalInputTokens: outcome.racerInputTokens,
+          totalOutputTokens: outcome.racerOutputTokens,
+          durationMs,
+        });
+        return {
+          job: repos.jobs.getById(jobId)!,
+          solved: false,
+          failureReason: cancelReason,
         };
       }
 

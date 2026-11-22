@@ -1,12 +1,17 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import type { ModelRef, ModelsConfig } from "@claptheflag/core";
+import type { AvailableModelOption, ModelRef, ModelsConfig } from "@claptheflag/core";
 
-export type ModelTier = "fast" | "memory" | "standard" | "frontier";
+export { ModelRuntime } from "@earendil-works/pi-coding-agent";
+export { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+
+export type ModelTier = "fast" | "memory" | "standard" | "commander" | "frontier";
+
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 
 export interface ResolvedModelSelection {
   model: Model<Api>;
-  thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+  thinkingLevel: ThinkingLevel;
   label: string;
 }
 
@@ -15,6 +20,7 @@ export interface ModelPoolOverrides {
   fast?: ResolvedModelSelection;
   memory?: ResolvedModelSelection;
   standard?: ResolvedModelSelection;
+  commander?: ResolvedModelSelection;
   frontier?: ResolvedModelSelection[];
 }
 
@@ -88,5 +94,85 @@ export class ModelPool {
       return this.overrides.frontier;
     }
     return this.config.tiers.frontier.map((ref) => this.resolveRef(ref, "high"));
+  }
+
+  getCommanderSelection(): ResolvedModelSelection {
+    if (this.overrides.commander) return this.overrides.commander;
+    if (this.config.tiers.commander) {
+      return this.resolveRef(this.config.tiers.commander, "medium");
+    }
+    return this.getTier("standard");
+  }
+
+  listAvailableModels(): AvailableModelOption[] {
+    const out: AvailableModelOption[] = [];
+    const seen = new Set<string>();
+    const push = (tier: string, ref: ModelRef, defaultThinking: ThinkingLevel) => {
+      const id = `${ref.provider}/${ref.model}`;
+      const key = `${tier}:${id}:${ref.thinkingLevel ?? defaultThinking}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({
+        id,
+        provider: ref.provider,
+        model: ref.model,
+        tier,
+        thinkingLevel: ref.thinkingLevel ?? defaultThinking,
+      });
+    };
+
+    push("fast", this.config.tiers.fast, "off");
+    push("memory", this.config.tiers.memory, "off");
+    push("standard", this.config.tiers.standard, "medium");
+    if (this.config.tiers.commander) {
+      push("commander", this.config.tiers.commander, "medium");
+    }
+    this.config.tiers.frontier.forEach((ref, idx) =>
+      push(idx === 0 ? "frontier" : `frontier:${idx}`, ref, "high"),
+    );
+    return out;
+  }
+
+  /**
+   * Resolves a tier name (`fast`, `memory`, `standard`, `commander`, `frontier`, `frontier:1`)
+   * or explicit `provider/model` string into a `ResolvedModelSelection`.
+   */
+  resolveSelection(target: string, thinkingOverride?: ThinkingLevel): ResolvedModelSelection {
+    const clean = target.trim();
+    let sel: ResolvedModelSelection;
+    if (clean === "fast" || clean === "memory" || clean === "standard") {
+      sel = this.getTier(clean);
+    } else if (clean === "commander") {
+      sel = this.getCommanderSelection();
+    } else if (clean === "frontier" || clean.startsWith("frontier:")) {
+      const pool = this.getFrontierPool();
+      const idx = clean.includes(":") ? Number(clean.split(":")[1]) : 0;
+      const chosen = pool[Number.isFinite(idx) && idx >= 0 ? idx : 0] ?? pool[0];
+      if (!chosen) throw new Error("No frontier models configured");
+      sel = chosen;
+    } else if (clean.includes("/")) {
+      const slashIdx = clean.indexOf("/");
+      const provider = clean.slice(0, slashIdx);
+      const modelId = clean.slice(slashIdx + 1);
+      // Match existing overrides first (useful for fauxProvider tests)
+      const allOverrides = [
+        this.overrides.fast,
+        this.overrides.memory,
+        this.overrides.standard,
+        this.overrides.commander,
+        ...(this.overrides.frontier ?? []),
+      ].filter((x): x is ResolvedModelSelection => Boolean(x));
+      const matchedOverride = allOverrides.find((o) => o.label === clean);
+      if (matchedOverride) {
+        sel = matchedOverride;
+      } else {
+        sel = this.resolveRef({ provider, model: modelId }, thinkingOverride ?? "medium");
+      }
+    } else {
+      throw new Error(
+        `Unknown model target '${target}'. Use a tier (fast/standard/frontier) or 'provider/model'.`,
+      );
+    }
+    return thinkingOverride ? { ...sel, thinkingLevel: thinkingOverride } : sel;
   }
 }

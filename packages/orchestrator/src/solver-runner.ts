@@ -28,6 +28,7 @@ import {
   type SandboxHandle,
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
+import { attachSessionStreamEvents } from "./job-control.js";
 import { RacingSolverRunner } from "./racing-runner.js";
 import { runPhase0Recon } from "./recon.js";
 import {
@@ -65,7 +66,8 @@ export class ProgressiveSolverRunner {
       ...opts.budget,
     };
 
-    const jobId = createId("job");
+    const jobId = opts.jobId ?? createId("job");
+    const control = opts.control;
     const startedAtMs = Date.now();
     const stagingDir = join(tmpdir(), `claptheflag-stage-${jobId}`);
     mkdirSync(stagingDir, { recursive: true });
@@ -229,6 +231,7 @@ export class ProgressiveSolverRunner {
       let latestSessionCost = 0;
       let subagentCostUsd = 0;
       const getCurrentCostUsd = () => latestSessionCost + subagentCostUsd + (memory?.getCostUsd() ?? 0);
+      control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: getCurrentCostUsd });
 
       const initialObservedCount = repos.memory.countLedger(jobId, {
         statuses: ["observed", "verified"],
@@ -356,10 +359,30 @@ export class ProgressiveSolverRunner {
       });
 
       let timedOut = false;
-      const wallTimer = setTimeout(() => {
-        timedOut = true;
-        session.abort();
-      }, budget.maxDurationSec * 1000);
+      let wallTimer: NodeJS.Timeout | undefined;
+      const armWallTimer = () => {
+        if (wallTimer) clearTimeout(wallTimer);
+        const remainingMs = Math.max(100, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
+        wallTimer = setTimeout(() => {
+          timedOut = true;
+          void session.abort();
+        }, remainingMs);
+      };
+      armWallTimer();
+      const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
+
+      let currentModelLabel = solverModelSel.label;
+      control?.registerWorker({
+        workerId,
+        role: "solver",
+        session,
+        sessionManager,
+        sandbox: swappableSandbox,
+        getModelLabel: () => currentModelLabel,
+        setModelLabel: (label) => {
+          currentModelLabel = label;
+        },
+      });
 
       let lastToolActivityMs = Date.now();
       const unsubToolCall = eventBus.on("worker.tool_call", (ev) => {
@@ -375,9 +398,14 @@ export class ProgressiveSolverRunner {
         if (ev.jobId === jobId) lastToolActivityMs = Date.now();
       });
 
-      const unsub = session.subscribe(() => {
-        const st = session.getSessionStats();
-        latestSessionCost = st.cost ?? 0;
+      const unsub = attachSessionStreamEvents({
+        session,
+        eventBus,
+        jobId,
+        workerId,
+        onStats: (cost) => {
+          latestSessionCost = cost;
+        },
       });
 
       const initialBrief =
@@ -387,13 +415,21 @@ export class ProgressiveSolverRunner {
       let nextPrompt = buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle);
       let taintedRollbacksUsed = 0;
       let escalatedToRacing = false;
+      let racingWorkersOverride: number | undefined = opts.racingWorkers;
       let watchdogRecoveriesUsed = 0;
       let earlyGiveupNudgesUsed = 0;
       const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 110_000;
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       try {
-        while (!timedOut && !sharedState.acceptedFlag) {
+        while (!timedOut && !sharedState.acceptedFlag && !control?.cancelled) {
+          if (control?.paused) {
+            repos.workers.update(workerId, { status: "paused" });
+            await control.waitIfPaused();
+            if (control.cancelled || timedOut) break;
+            repos.workers.update(workerId, { status: "running" });
+          }
+
           let turnWatchdogFired = false;
           lastToolActivityMs = Date.now();
           const pollMs = Math.min(2_000, Math.max(20, Math.floor(maxSingleTurnNoToolMs / 4)));
@@ -402,12 +438,14 @@ export class ProgressiveSolverRunner {
               ? setInterval(() => {
                   if (
                     !timedOut &&
+                    !control?.cancelled &&
+                    !control?.paused &&
                     !sharedState.acceptedFlag &&
                     Date.now() - lastToolActivityMs >= maxSingleTurnNoToolMs
                   ) {
                     turnWatchdogFired = true;
                     lastToolActivityMs = Date.now();
-                    session.abort();
+                    void session.abort();
                   }
                 }, pollMs)
               : undefined;
@@ -418,6 +456,9 @@ export class ProgressiveSolverRunner {
             if (
               !sharedState.acceptedFlag &&
               !timedOut &&
+              !control?.cancelled &&
+              !control?.paused &&
+              !control?.hasPendingAction(workerId) &&
               !turnWatchdogFired &&
               !sharedState.pendingRollback &&
               !sharedState.stallInterruptReason
@@ -426,6 +467,7 @@ export class ProgressiveSolverRunner {
               if (escalationLevel === 2) {
                 await session.setModel(solverModelSel.model);
                 session.setThinkingLevel("high");
+                currentModelLabel = solverModelSel.label;
                 repos.workers.update(workerId, { modelId: solverModelSel.label });
                 nextPrompt =
                   `Frontier model encountered an API error (${err instanceof Error ? err.message.slice(0, 120) : "error"}); ` +
@@ -438,8 +480,130 @@ export class ProgressiveSolverRunner {
             if (turnWatchdog) clearInterval(turnWatchdog);
           }
 
-          if (sharedState.acceptedFlag || timedOut) {
+          if (sharedState.acceptedFlag || timedOut || control?.cancelled) {
             break;
+          }
+
+          // Operator / Commander live control actions (highest priority after flag/cancel)
+          const pendingAction = control?.shiftPendingAction(workerId);
+          if (pendingAction) {
+            await session.waitForIdle().catch(() => {});
+            if (pendingAction.type === "switch_model") {
+              const fromModel = currentModelLabel;
+              await session.setModel(pendingAction.selection.model);
+              session.setThinkingLevel(pendingAction.selection.thinkingLevel);
+              currentModelLabel = pendingAction.selection.label;
+              repos.workers.update(workerId, { modelId: pendingAction.selection.label });
+              eventBus.emit("worker.model_switched", {
+                jobId,
+                workerId,
+                fromModel,
+                toModel: pendingAction.selection.label,
+                thinkingLevel: pendingAction.selection.thinkingLevel,
+                actor: pendingAction.actor,
+              });
+              nextPrompt =
+                `[OPERATOR MODEL SWITCH by ${pendingAction.actor}] Model switched from ${fromModel} to ${pendingAction.selection.label} ` +
+                `(thinking=${pendingAction.selection.thinkingLevel}). Continue solving empirically from your current verified state.`;
+              continue;
+            }
+
+            if (pendingAction.type === "branch_and_retry") {
+              const abandonedLeafId = sessionManager.getLeafId() ?? undefined;
+              const reason = pendingAction.guidance || `branch_retry_by_${pendingAction.actor}`;
+              const { brief, supersededCount } = await memory.flushAndRenderCleanRoomBrief(
+                workerId,
+                reason,
+                abandonedLeafId,
+              );
+              const resolvedTarget =
+                pendingAction.targetNodeId && sessionManager.getEntry(pendingAction.targetNodeId)
+                  ? pendingAction.targetNodeId
+                  : postReconAnchorId;
+
+              if (abandonedLeafId) {
+                try {
+                  sessionManager.appendLabelChange(abandonedLeafId, "dead-end:operator-branch");
+                } catch {
+                  // ignore
+                }
+                repos.sessionTree.insertNode({
+                  nodeId: `branch_retry_${workerId}_${Date.now()}`,
+                  workerId,
+                  parentNodeId: abandonedLeafId,
+                  entryType: "branch_mark",
+                  label: "dead-end:operator-branch",
+                  summary: `Branched by ${pendingAction.actor} (${supersededCount} unverified claims purged)`,
+                  tokens: 0,
+                  createdAt: nowIso(),
+                });
+              }
+
+              sharedState.nextBranchSummary = brief;
+              const currentLeaf = sessionManager.getLeafId();
+              if (currentLeaf !== resolvedTarget) {
+                await session.navigateTree(resolvedTarget, {
+                  summarize: true,
+                  label: `branch_retry:${pendingAction.actor}`,
+                });
+              }
+              const newLeafId = sessionManager.getLeafId() ?? resolvedTarget;
+              sharedState.lastCleanLeafId = newLeafId;
+
+              stallDetector.resetBranchBaseline({
+                turnIndex: sharedState.turnIndex,
+                observedVerifiedCount: repos.memory.countLedger(jobId, {
+                  statuses: ["observed", "verified"],
+                }),
+                contestedCount: memory.getContestedCount(),
+                semanticLoopBlocks: sharedState.semanticLoopBlocks,
+                totalCostUsd: getCurrentCostUsd(),
+                elapsedSec: (Date.now() - startedAtMs) / 1000,
+              });
+
+              eventBus.emit("worker.branched", {
+                jobId,
+                workerId,
+                targetNodeId: resolvedTarget,
+                newLeafId,
+                reason,
+                actor: pendingAction.actor,
+              });
+
+              nextPrompt =
+                `${brief}\n\n` +
+                `[CLEAN-ROOM BRANCH RETRY by ${pendingAction.actor}] Branched cleanly from node ${resolvedTarget}. ` +
+                (pendingAction.guidance
+                  ? `Operator/Commander guidance: ${pendingAction.guidance}`
+                  : `Pursue a fresh, empirically verified exploit path.`);
+              continue;
+            }
+
+            if (pendingAction.type === "escalate_racing") {
+              await memory.flushSharedGroundTruth("operator_escalate_racing");
+              if (pendingAction.racingWorkers) {
+                racingWorkersOverride = pendingAction.racingWorkers;
+              }
+              eventBus.emit("worker.escalated", {
+                jobId,
+                workerId,
+                level: 3,
+                action: "escalate_racing",
+                detail: `Escalated to heterogeneous Racing by ${pendingAction.actor}`,
+              });
+              escalatedToRacing = true;
+              break;
+            }
+          }
+
+          if (control?.paused) {
+            await session.waitForIdle().catch(() => {});
+            repos.workers.update(workerId, { status: "paused" });
+            await control.waitIfPaused();
+            if (control.cancelled || timedOut) break;
+            repos.workers.update(workerId, { status: "running" });
+            nextPrompt = `[RESUMED] Operator resumed solving. Continue empirically from your current progress.`;
+            continue;
           }
 
           // Case 0: Single-turn LLM no-tool watchdog fired (hung SSE stream or runaway pure-CoT turn)
@@ -649,7 +813,9 @@ export class ProgressiveSolverRunner {
           break;
         }
       } finally {
-        clearTimeout(wallTimer);
+        if (wallTimer) clearTimeout(wallTimer);
+        unsubBudget?.();
+        control?.unregisterWorker(workerId);
         unsubToolCall();
         unsubTurn();
         unsubSubStart();
@@ -667,7 +833,7 @@ export class ProgressiveSolverRunner {
           ? "completed"
           : escalatedToRacing
             ? "paused"
-            : timedOut
+            : timedOut || control?.cancelled
               ? "aborted"
               : "failed",
         costUsd: solverCost,
@@ -677,13 +843,14 @@ export class ProgressiveSolverRunner {
       session.dispose();
 
       // Level 3 handoff to RacingSolverRunner
-      if (escalatedToRacing && !sharedState.acceptedFlag) {
+      if (escalatedToRacing && !sharedState.acceptedFlag && !control?.cancelled) {
         const currentProfile = sandbox.imageProfile;
         await sandbox.destroy();
         sandbox = undefined;
 
         const raceOutcome = await this.racer.runRace({
           jobId,
+          control,
           prepared,
           targetHandle,
           reconReport,
@@ -700,7 +867,7 @@ export class ProgressiveSolverRunner {
           budget,
           startedAtMs,
           sessionDir,
-          racingWorkers: opts.racingWorkers,
+          racingWorkers: racingWorkersOverride,
           priorCostUsd: solverCost,
           priorInputTokens: solverInTokens,
           priorOutputTokens: solverOutTokens,
@@ -775,6 +942,24 @@ export class ProgressiveSolverRunner {
           job: repos.jobs.getById(jobId)!,
           solved: true,
           flag: sharedState.acceptedFlag,
+        };
+      }
+
+      if (control?.cancelled) {
+        const cancelReason = control.cancelReason ?? "cancelled";
+        repos.jobs.update(jobId, {
+          status: "cancelled",
+          failureReason: cancelReason,
+          totalCostUsd: totalCost,
+          memoryCostUsd: memoryCost,
+          totalInputTokens: solverInTokens,
+          totalOutputTokens: solverOutTokens,
+          durationMs,
+        });
+        return {
+          job: repos.jobs.getById(jobId)!,
+          solved: false,
+          failureReason: cancelReason,
         };
       }
 

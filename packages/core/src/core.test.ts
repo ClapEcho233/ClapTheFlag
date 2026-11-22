@@ -162,4 +162,54 @@ describe("@claptheflag/core", () => {
 
     expect(seen).toEqual(["job_1:recon", "job.status", "job.status"]);
   });
+
+  it("persists commander approvals and conversation messages", () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const ts = nowIso();
+    const cmdSessionId = createId("cmd");
+    const apvId = createId("apv");
+
+    repos.approvals.create({
+      id: apvId,
+      commanderSessionId: cmdSessionId,
+      toolName: "escalate_to_racing",
+      argsJson: JSON.stringify({ jobId: "job_1", racingWorkers: 2 }),
+      rationale: "Worker stalled after L1 rollback",
+      estimatedCostUsd: 0.8,
+      status: "pending",
+      createdAt: ts,
+    });
+
+    expect(repos.approvals.listPending(cmdSessionId)).toHaveLength(1);
+    const decided = repos.approvals.decide(apvId, "approved", {
+      decisionNote: "Approved with 3 workers",
+      argsJson: JSON.stringify({ jobId: "job_1", racingWorkers: 3 }),
+    });
+    expect(decided?.status).toBe("approved");
+    expect(decided?.decisionNote).toBe("Approved with 3 workers");
+    expect(repos.approvals.listPending(cmdSessionId)).toHaveLength(0);
+
+    repos.commanderMessages.append({
+      id: createId("msg"),
+      sessionId: cmdSessionId,
+      role: "user",
+      content: "Run batch eval on local fixtures",
+      createdAt: ts,
+    });
+    repos.commanderMessages.append({
+      id: createId("msg"),
+      sessionId: cmdSessionId,
+      role: "assistant",
+      content: "Launching 3 challenges now.",
+      createdAt: ts,
+    });
+
+    const msgs = repos.commanderMessages.listBySession(cmdSessionId);
+    expect(msgs).toHaveLength(2);
+    expect(msgs[0]?.role).toBe("user");
+    expect(repos.commanderMessages.listRecentSessions()).toContain(cmdSessionId);
+
+    db.close();
+  });
 });

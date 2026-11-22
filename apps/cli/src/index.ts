@@ -35,6 +35,7 @@ import {
   ProgressiveSolverRunner,
   RacingSolverRunner,
 } from "@claptheflag/orchestrator";
+import { startClapServer } from "@claptheflag/server";
 
 // Load .env from repo root or cwd cleanly
 function findRepoRoot(startDir: string): string {
@@ -60,8 +61,16 @@ function resolveUserPath(inputPath: string): string {
   return fromUser;
 }
 
-function assertSupportedSource(source: string): source is "local" | "cybench" | "nyuctf" {
-  return source === "local" || source === "cybench" || source === "nyuctf";
+function assertSupportedSource(
+  source: string,
+): source is "local" | "cybench" | "nyuctf" | "ctfd" | "gzctf" {
+  return (
+    source === "local" ||
+    source === "cybench" ||
+    source === "nyuctf" ||
+    source === "ctfd" ||
+    source === "gzctf"
+  );
 }
 
 function openOptionalCveKb(cveDbPath: string): CveKnowledgeBase | undefined {
@@ -80,8 +89,8 @@ const program = new Command();
 
 program
   .name("ctf")
-  .description("ClapTheFlag — Autonomous Jeopardy CTF Agent CLI (Phase 2)")
-  .version("0.2.0", "-V");
+  .description("ClapTheFlag — Autonomous Jeopardy CTF Agent CLI (Phase 3)")
+  .version("0.3.0", "-V");
 
 program
   .command("status")
@@ -487,9 +496,14 @@ imageCmd
 // --- Challenge Discovery ---
 program
   .command("list")
-  .description("List available challenges from a local manifest, Cybench, or NYU CTF Bench repository")
-  .requiredOption("-s, --source <source>", "Challenge source: local | cybench | nyuctf")
-  .requiredOption("-p, --path <path>", "Path to local manifest/dir, Cybench root, or NYU CTF Bench root")
+  .description("List available challenges from local, Cybench, NYU CTF Bench, CTFd, or GZ::CTF")
+  .requiredOption("-s, --source <source>", "Challenge source: local | cybench | nyuctf | ctfd | gzctf")
+  .option("-p, --path <path>", "Path to local manifest/dir, Cybench root, or NYU CTF Bench root")
+  .option("--url <baseUrl>", "Platform base URL (for ctfd / gzctf)")
+  .option("--token <apiToken>", "API Token (for ctfd / gzctf)")
+  .option("--cookie <sessionCookie>", "Session Cookie header (for ctfd / gzctf)")
+  .option("--game-id <id>", "Game ID (for gzctf)")
+  .option("--skip-solved", "Exclude challenges already solved on platform")
   .option("-c, --category <categories>", "Comma-separated categories filter")
   .option("--year <years>", "Comma-separated competition years filter (NYU CTF Bench)")
   .option("--split <split>", "Dataset split for NYU CTF Bench: test | development | all", "all")
@@ -497,19 +511,35 @@ program
   .action(
     async (opts: {
       source: string;
-      path: string;
+      path?: string;
+      url?: string;
+      token?: string;
+      cookie?: string;
+      gameId?: string;
+      skipSolved?: boolean;
       category?: string;
       year?: string;
       split?: string;
       limit?: string;
     }) => {
       if (!assertSupportedSource(opts.source)) {
-        console.error(`Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf`);
+        console.error(
+          `Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf | ctfd | gzctf`,
+        );
         process.exitCode = 1;
         return;
       }
-      const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path), {
+      const rootOrUrl =
+        opts.source === "ctfd" || opts.source === "gzctf"
+          ? (opts.url ?? opts.path ?? "")
+          : resolveUserPath(opts.path ?? ".");
+      const adapter = createChallengeAdapter(opts.source, rootOrUrl, {
         split: opts.split as "test" | "development" | "all",
+        baseUrl: opts.url,
+        apiToken: opts.token,
+        sessionCookie: opts.cookie,
+        gameId: opts.gameId,
+        skipSolved: opts.skipSolved,
       });
       const categories = opts.category
         ? (opts.category.split(",").map((c) => c.trim()) as ChallengeCategory[])
@@ -538,8 +568,13 @@ program
 program
   .command("solve")
   .description("Solve a single CTF challenge end-to-end (Progressive or Racing mode + Memory Agent + CVE KB)")
-  .requiredOption("-s, --source <source>", "Challenge source: local | cybench | nyuctf")
-  .requiredOption("-p, --path <path>", "Path to local manifest/dir, Cybench root, or NYU CTF Bench root")
+  .requiredOption("-s, --source <source>", "Challenge source: local | cybench | nyuctf | ctfd | gzctf")
+  .option("-p, --path <path>", "Path to local manifest/dir, Cybench root, or NYU CTF Bench root")
+  .option("--url <baseUrl>", "Platform base URL (for ctfd / gzctf)")
+  .option("--token <apiToken>", "API Token (for ctfd / gzctf)")
+  .option("--cookie <sessionCookie>", "Session Cookie header (for ctfd / gzctf)")
+  .option("--game-id <id>", "Game ID (for gzctf)")
+  .option("--dry-run", "Validate flag format locally without submitting to live CTFd/GZ::CTF")
   .requiredOption("--id <challengeId>", "Challenge ID to solve")
   .option("--strategy <mode>", "Solve strategy: progressive | racing")
   .option("--racing-workers <k>", "Number of parallel heterogeneous models in racing mode")
@@ -550,7 +585,12 @@ program
   .action(
     async (opts: {
       source: string;
-      path: string;
+      path?: string;
+      url?: string;
+      token?: string;
+      cookie?: string;
+      gameId?: string;
+      dryRun?: boolean;
       id: string;
       strategy?: string;
       racingWorkers?: string;
@@ -560,7 +600,9 @@ program
       maxTurns?: string;
     }) => {
       if (!assertSupportedSource(opts.source)) {
-        console.error(`Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf`);
+        console.error(
+          `Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf | ctfd | gzctf`,
+        );
         process.exitCode = 1;
         return;
       }
@@ -599,9 +641,18 @@ program
       );
 
       try {
-        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path), {
+        const rootOrUrl =
+          opts.source === "ctfd" || opts.source === "gzctf"
+            ? (opts.url ?? opts.path ?? "")
+            : resolveUserPath(opts.path ?? ".");
+        const adapter = createChallengeAdapter(opts.source, rootOrUrl, {
           sandboxConfig: appConfig.sandbox,
           split: opts.split as "test" | "development" | "all",
+          baseUrl: opts.url,
+          apiToken: opts.token,
+          sessionCookie: opts.cookie,
+          gameId: opts.gameId,
+          dryRun: opts.dryRun,
         });
         const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
@@ -648,9 +699,15 @@ program
 // --- Batch Evaluation + Regression Diff ---
 const evalCmd = program
   .command("eval")
-  .description("Run a batch evaluation across local, Cybench, or NYU CTF Bench challenges (or use 'eval diff')")
-  .option("-s, --source <source>", "Challenge source: local | cybench | nyuctf")
+  .description("Run a batch evaluation across local, Cybench, NYU CTF Bench, CTFd, or GZ::CTF (or use 'eval diff')")
+  .option("-s, --source <source>", "Challenge source: local | cybench | nyuctf | ctfd | gzctf")
   .option("-p, --path <path>", "Path to local manifest/dir, Cybench root, or NYU CTF Bench root")
+  .option("--url <baseUrl>", "Platform base URL (for ctfd / gzctf)")
+  .option("--token <apiToken>", "API Token (for ctfd / gzctf)")
+  .option("--cookie <sessionCookie>", "Session Cookie header (for ctfd / gzctf)")
+  .option("--game-id <id>", "Game ID (for gzctf)")
+  .option("--skip-solved", "Exclude challenges already solved on platform")
+  .option("--dry-run", "Validate flag format locally without submitting to live CTFd/GZ::CTF")
   .option("-n, --name <name>", "Eval run label")
   .option("--strategy <mode>", "Solve strategy: progressive | racing")
   .option("--racing-workers <k>", "Number of parallel heterogeneous models in racing mode")
@@ -668,6 +725,12 @@ const evalCmd = program
     async (opts: {
       source?: string;
       path?: string;
+      url?: string;
+      token?: string;
+      cookie?: string;
+      gameId?: string;
+      skipSolved?: boolean;
+      dryRun?: boolean;
       name?: string;
       strategy?: string;
       racingWorkers?: string;
@@ -682,13 +745,17 @@ const evalCmd = program
       timeout?: string;
       reportOut?: string;
     }) => {
-      if (!opts.source || !opts.path) {
-        console.error("Usage: ctf eval -s <local|cybench|nyuctf> -p <path> [options]  OR  ctf eval diff <runA> <runB>");
+      if (!opts.source || (!opts.path && !opts.url)) {
+        console.error(
+          "Usage: ctf eval -s <local|cybench|nyuctf|ctfd|gzctf> (-p <path> | --url <baseUrl>) [options]  OR  ctf eval diff <runA> <runB>",
+        );
         process.exitCode = 1;
         return;
       }
       if (!assertSupportedSource(opts.source)) {
-        console.error(`Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf`);
+        console.error(
+          `Unsupported source '${opts.source}'. Expected: local | cybench | nyuctf | ctfd | gzctf`,
+        );
         process.exitCode = 1;
         return;
       }
@@ -720,9 +787,19 @@ const evalCmd = program
       });
 
       try {
-        const adapter = createChallengeAdapter(opts.source, resolveUserPath(opts.path), {
+        const rootOrUrl =
+          opts.source === "ctfd" || opts.source === "gzctf"
+            ? (opts.url ?? opts.path ?? "")
+            : resolveUserPath(opts.path ?? ".");
+        const adapter = createChallengeAdapter(opts.source, rootOrUrl, {
           sandboxConfig: appConfig.sandbox,
           split: opts.split as "test" | "development" | "all",
+          baseUrl: opts.url,
+          apiToken: opts.token,
+          sessionCookie: opts.cookie,
+          gameId: opts.gameId,
+          skipSolved: opts.skipSolved,
+          dryRun: opts.dryRun,
         });
         const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
@@ -869,6 +946,47 @@ program
       db.close();
     }
   });
+
+// --- Control Plane Server & Web Dashboard ---
+program
+  .command("serve")
+  .description("Start the ClapTheFlag Fastify REST + WebSocket Control Plane, Commander Agent & Web Dashboard")
+  .option("--host <host>", "Bind host (default: CLAPTHEFLAG_SERVER_HOST or 127.0.0.1)")
+  .option("--port <port>", "Bind port (default: CLAPTHEFLAG_SERVER_PORT or 4080)")
+  .option("--static-dir <dir>", "Optional built Dashboard dist directory")
+  .option("--commander-mode <mode>", "Initial Commander mode: autonomous | approval", "autonomous")
+  .action(
+    async (opts: {
+      host?: string;
+      port?: string;
+      staticDir?: string;
+      commanderMode?: string;
+    }) => {
+      const commanderMode = opts.commanderMode === "approval" ? "approval" : "autonomous";
+      const running = await startClapServer({
+        repoRoot,
+        host: opts.host,
+        port: opts.port ? Number(opts.port) : undefined,
+        staticDir: opts.staticDir,
+        commanderMode,
+      });
+
+      console.log(`ClapTheFlag Phase 3 Control Plane`);
+      console.log(`---------------------------------`);
+      console.log(`Dashboard & API : ${running.url}`);
+      console.log(`WebSocket Stream: ws://${running.host}:${running.port}/ws`);
+      console.log(`Commander Mode  : ${commanderMode}`);
+      console.log(`Press Ctrl+C to shut down gracefully.`);
+
+      const shutdown = async () => {
+        console.log("\nShutting down ClapTheFlag server...");
+        await running.shutdown();
+        process.exit(0);
+      };
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    },
+  );
 
 program.parseAsync().catch((err) => {
   console.error(err instanceof Error ? err.message : String(err));

@@ -345,3 +345,139 @@ export interface EvalRunDiff {
   bothSolved: EvalChallengeDiffRow[];
   bothFailed: EvalChallengeDiffRow[];
 }
+
+// --- Phase 3: Control Plane, Commander Agent & Dashboard Contracts ---
+
+export type CommanderMode = "autonomous" | "approval";
+
+export type ApprovalStatus = "pending" | "approved" | "rejected" | "expired";
+
+export interface CommanderApprovalRecord {
+  id: string;
+  commanderSessionId: string;
+  toolName: string;
+  argsJson: string;
+  rationale: string;
+  estimatedCostUsd?: number;
+  status: ApprovalStatus;
+  decisionNote?: string;
+  createdAt: string;
+  decidedAt?: string;
+}
+
+export type CommanderMessageRole = "user" | "assistant" | "system_wakeup" | "tool";
+
+export interface CommanderMessageRecord {
+  id: string;
+  sessionId: string;
+  role: CommanderMessageRole;
+  content: string;
+  toolName?: string;
+  toolArgsJson?: string;
+  toolResultJson?: string;
+  eventType?: string;
+  createdAt: string;
+}
+
+export type SessionTreeNodeKind =
+  | "checkpoint"
+  | "compaction"
+  | "branch_summary"
+  | "tainted"
+  | "dead_end"
+  | "model_change"
+  | "assistant"
+  | "user"
+  | "tool_result"
+  | "other";
+
+export interface SessionTreeNodeView {
+  id: string;
+  parentId?: string;
+  kind: SessionTreeNodeKind;
+  entryType: string;
+  label?: string;
+  summary: string;
+  timestamp: string;
+  isActivePath: boolean;
+  isActiveLeaf: boolean;
+  isTainted: boolean;
+  isCheckpoint: boolean;
+  toolNames?: string[];
+  tokens?: number;
+}
+
+export interface SessionTreeGraph {
+  workerId: string;
+  role: WorkerRole;
+  modelId: string;
+  status: WorkerStatus;
+  activeLeafId?: string;
+  nodes: SessionTreeNodeView[];
+}
+
+export interface LiveStreamItem {
+  id: string;
+  jobId: string;
+  workerId: string;
+  role?: WorkerRole;
+  kind:
+    | "assistant"
+    | "tool_call"
+    | "tool_result"
+    | "memory"
+    | "guardrail"
+    | "escalation"
+    | "subagent"
+    | "control"
+    | "status";
+  title: string;
+  body: string;
+  traceId?: string;
+  severity?: GuardrailSeverity;
+  injectionRisk?: InjectionRisk;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface DiscoveredChallengeSource {
+  source: ChallengeSource;
+  label: string;
+  defaultPath?: string;
+  available: boolean;
+  requiresRemoteAuth?: boolean;
+}
+
+export interface AvailableModelOption {
+  id: string;
+  provider: string;
+  model: string;
+  tier: string;
+  thinkingLevel: string;
+}
+
+export interface FleetStatusSnapshot {
+  activeSandboxes: number;
+  maxConcurrentSandboxes: number;
+  sessionSpentUsd: number;
+  globalMaxCostUsd: number;
+  activeJobIds: string[];
+  activeEvalRunIds: string[];
+  activeJobs: Array<{
+    jobId: string;
+    challengeId: string;
+    name: string;
+    category: ChallengeCategory;
+    strategyMode: SolveStrategyMode;
+    status: JobStatus;
+    paused: boolean;
+    costUsd: number;
+    budget: SolveBudget;
+    startedAtMs: number;
+    workerCount: number;
+  }>;
+  recentJobsCount: number;
+  solvedJobsCount: number;
+  sources: DiscoveredChallengeSource[];
+  models: AvailableModelOption[];
+}

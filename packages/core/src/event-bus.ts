@@ -1,9 +1,15 @@
 import type {
+  ChallengeSource,
+  CommanderApprovalRecord,
+  CommanderMessageRecord,
+  CommanderMode,
   GuardrailEventRecord,
   JobStatus,
   MemoryAuditEventRecord,
   MemoryLedgerEntry,
   ReconReport,
+  SolveBudget,
+  SolveStrategyMode,
 } from "./types.js";
 
 export interface ClapEventMap {
@@ -11,9 +17,37 @@ export interface ClapEventMap {
   "job.recon_completed": { jobId: string; report: ReconReport };
   "job.solved": { jobId: string; flag: string; workerId: string; costUsd: number };
   "job.failed": { jobId: string; reason: string; costUsd: number };
+  "job.cancelled": { jobId: string; reason: string; actor: string };
   "job.stalled": { jobId: string; workerId: string; reason: string };
+  "job.budget_updated": { jobId: string; budget: SolveBudget; actor: string };
   "worker.turn": { jobId: string; workerId: string; turnIndex: number; toolCount: number };
   "worker.tool_call": { jobId: string; workerId: string; toolName: string; summary: string };
+  "worker.message": {
+    jobId: string;
+    workerId: string;
+    role: "assistant" | "user" | "system";
+    text: string;
+    toolNames?: string[];
+  };
+  "worker.text_delta": { jobId: string; workerId: string; delta: string };
+  "worker.paused": { jobId: string; workerId: string; actor: string };
+  "worker.resumed": { jobId: string; workerId: string; actor: string };
+  "worker.model_switched": {
+    jobId: string;
+    workerId: string;
+    fromModel: string;
+    toModel: string;
+    thinkingLevel?: string;
+    actor: string;
+  };
+  "worker.branched": {
+    jobId: string;
+    workerId: string;
+    targetNodeId: string;
+    newLeafId?: string;
+    reason: string;
+    actor: string;
+  };
   "worker.escalated": {
     jobId: string;
     workerId: string;
@@ -49,7 +83,20 @@ export interface ClapEventMap {
     taintedTraceId?: string;
     reason: string;
   };
+  "eval_run.started": {
+    evalRunId: string;
+    name: string;
+    source: ChallengeSource;
+    strategyMode: SolveStrategyMode;
+    totalChallenges: number;
+  };
   "eval_run.completed": { evalRunId: string; solved: number; total: number; totalCostUsd: number };
+  "commander.mode_changed": { mode: CommanderMode; patrolEnabled: boolean };
+  "commander.message": { message: CommanderMessageRecord };
+  "commander.delta": { sessionId: string; delta: string };
+  "commander.status": { sessionId: string; busy: boolean; reason?: string };
+  "commander.approval_requested": { approval: CommanderApprovalRecord };
+  "commander.approval_decided": { approval: CommanderApprovalRecord };
 }
 
 export type ClapEventType = keyof ClapEventMap;

@@ -11,6 +11,8 @@ export type IdPrefix =
   | "mem"
   | "grd"
   | "apv"
+  | "cmd"
+  | "msg"
   | "sbx";
 
 /**

@@ -74,6 +74,7 @@ export const ModelsConfigSchema = z.object({
     fast: ModelRefSchema,
     memory: ModelRefSchema,
     standard: ModelRefSchema,
+    commander: ModelRefSchema.optional(),
     frontier: z.array(ModelRefSchema).min(1),
   }),
   customProviders: z.array(CustomProviderConfigSchema).default([]),
@@ -151,6 +152,8 @@ export interface AppConfig {
   cveDbPath: string;
   globalMaxCostUsd: number;
   maxConcurrentSandboxes: number;
+  serverHost: string;
+  serverPort: number;
   modelsConfigPath: string;
   sandboxConfigPath: string;
   models: ModelsConfig;
@@ -260,6 +263,12 @@ export function loadAppConfig(
 
   const globalMaxCostUsd = Number(env.CLAPTHEFLAG_GLOBAL_MAX_COST_USD || "25");
   const maxConcurrentSandboxes = Number(env.CLAPTHEFLAG_MAX_CONCURRENT_SANDBOXES || "4");
+  const serverHost = env.CLAPTHEFLAG_SERVER_HOST?.trim() || "127.0.0.1";
+  const serverPortRaw = Number(env.CLAPTHEFLAG_SERVER_PORT || "4080");
+  const serverPort =
+    Number.isFinite(serverPortRaw) && serverPortRaw > 0 && serverPortRaw <= 65535
+      ? Math.floor(serverPortRaw)
+      : 4080;
 
   return {
     dataDir,
@@ -270,6 +279,8 @@ export function loadAppConfig(
       Number.isFinite(maxConcurrentSandboxes) && maxConcurrentSandboxes >= 1
         ? Math.floor(maxConcurrentSandboxes)
         : 4,
+    serverHost,
+    serverPort,
     modelsConfigPath,
     sandboxConfigPath,
     models,

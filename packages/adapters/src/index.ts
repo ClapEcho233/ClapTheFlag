@@ -5,3 +5,5 @@ export * from "./docker-target.js";
 export * from "./local-manifest.js";
 export * from "./cybench.js";
 export * from "./nyuctf.js";
+export * from "./ctfd.js";
+export * from "./gzctf.js";

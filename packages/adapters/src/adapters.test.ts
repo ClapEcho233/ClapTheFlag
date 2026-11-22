@@ -1,9 +1,13 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  CTFdAdapter,
   CybenchAdapter,
+  GZCTFAdapter,
   isolateComposeYaml,
   LocalManifestAdapter,
   NyuCtfBenchAdapter,
@@ -178,6 +182,196 @@ networks:
       expect((await adapter.verifyFlag(prepared2, "csawctf{jwt_abc}")).accepted).toBe(false);
     } finally {
       rmSync(fakeRepo, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
+  it("interacts cleanly with CTFd REST API v1 (list, attachments, target, attempt)", async () => {
+    const server = createServer((req, res) => {
+      expect(req.headers.authorization).toBe("Token ctfd_secret_tok");
+      const url = req.url ?? "";
+      if (url === "/api/v1/challenges") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            success: true,
+            data: [
+              { id: 10, name: "Auth Bypass", category: "Web Exploitation", value: 200, solved_by_me: false },
+              { id: 11, name: "Warmup Done", category: "Misc", value: 50, solved_by_me: true },
+            ],
+          }),
+        );
+        return;
+      }
+      if (url === "/api/v1/challenges/10") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            success: true,
+            data: {
+              id: 10,
+              name: "Auth Bypass",
+              category: "Web Exploitation",
+              value: 200,
+              description: "Bypass the admin portal.",
+              connection_info: "http://web.ctf.local:8080/login",
+              files: ["/files/abc123/app.py?token=xyz"],
+            },
+          }),
+        );
+        return;
+      }
+      if (url.startsWith("/files/abc123/app.py")) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("print('ctfd_attachment_ok')\n");
+        return;
+      }
+      if (url === "/api/v1/challenges/attempt" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body) as { challenge_id: number; submission: string };
+          const ok = parsed.challenge_id === 10 && parsed.submission === "CTF{live_ctfd_ok}";
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              success: true,
+              data: { status: ok ? "correct" : "incorrect", message: ok ? "Correct" : "Wrong" },
+            }),
+          );
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const staging = mkdtempSync(join(tmpdir(), "ctf-ctfd-stage-"));
+
+    try {
+      const adapter = new CTFdAdapter({
+        baseUrl: `http://127.0.0.1:${port}`,
+        apiToken: "ctfd_secret_tok",
+        skipSolved: true,
+      });
+
+      const list = await adapter.listChallenges();
+      expect(list).toHaveLength(1);
+      expect(list[0]?.id).toBe("ctfd:10");
+      expect(list[0]?.category).toBe("web");
+
+      const prepared = await adapter.prepareChallenge("ctfd:10", staging);
+      expect(prepared.attachmentsDir).toBeTruthy();
+      expect(readFileSync(join(prepared.attachmentsDir!, "app.py"), "utf8")).toContain("ctfd_attachment_ok");
+
+      const target = await adapter.startTarget(prepared);
+      expect(target?.url).toBe("http://web.ctf.local:8080/login");
+      expect(target?.port).toBe(8080);
+
+      expect((await adapter.verifyFlag(prepared, "CTF{live_ctfd_ok}")).accepted).toBe(true);
+      expect((await adapter.verifyFlag(prepared, "CTF{nope}")).accepted).toBe(false);
+    } finally {
+      server.close();
+      rmSync(staging, { recursive: true, force: true });
+    }
+  });
+
+  it("interacts cleanly with GZ::CTF API (grouped list, attachment, dynamic container, submit)", async () => {
+    let containerSpawned = false;
+    let containerStopped = false;
+
+    const server = createServer((req, res) => {
+      expect(req.headers.cookie).toContain("GZCTF_Token=abc");
+      const url = req.url ?? "";
+      if (url === "/api/game/7/details") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            challenges: {
+              Pwn: [{ id: 42, title: "Heap Note", score: 400, isSolved: false, type: "DynamicContainer" }],
+            },
+          }),
+        );
+        return;
+      }
+      if (url === "/api/game/7/challenges/42" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: 42,
+            title: "Heap Note",
+            category: "Pwn",
+            score: 400,
+            type: "DynamicContainer",
+            content: "Exploit the glibc heap.",
+            context: { url: "/assets/deadbeef/note_bin", fileName: "note_bin" },
+          }),
+        );
+        return;
+      }
+      if (url === "/assets/deadbeef/note_bin") {
+        res.writeHead(200, { "Content-Type": "application/octet-stream" });
+        res.end("ELF_NOTE_BIN");
+        return;
+      }
+      if (url === "/api/game/7/container/42" && req.method === "POST") {
+        containerSpawned = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ entry: "nc pwn.gzctf.local 31337" }));
+        return;
+      }
+      if (url === "/api/game/7/container/42" && req.method === "DELETE") {
+        containerStopped = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      if (url === "/api/game/7/challenges/42" && req.method === "POST") {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", () => {
+          const parsed = JSON.parse(body) as { flag: string };
+          const ok = parsed.flag === "flag{gz_dynamic_pwn}";
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ status: ok ? "Accepted" : "WrongAnswer" }));
+        });
+        return;
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    const port = (server.address() as AddressInfo).port;
+    const staging = mkdtempSync(join(tmpdir(), "ctf-gz-stage-"));
+
+    try {
+      const adapter = new GZCTFAdapter({
+        baseUrl: `http://127.0.0.1:${port}`,
+        gameId: 7,
+        sessionCookie: "GZCTF_Token=abc",
+      });
+
+      const list = await adapter.listChallenges();
+      expect(list).toHaveLength(1);
+      expect(list[0]?.id).toBe("gzctf:7:42");
+      expect(list[0]?.category).toBe("pwn");
+
+      const prepared = await adapter.prepareChallenge("gzctf:7:42", staging);
+      expect(readFileSync(join(prepared.attachmentsDir!, "note_bin"), "utf8")).toBe("ELF_NOTE_BIN");
+
+      const target = await adapter.startTarget(prepared);
+      expect(containerSpawned).toBe(true);
+      expect(target?.host).toBe("pwn.gzctf.local");
+      expect(target?.port).toBe(31337);
+
+      expect((await adapter.verifyFlag(prepared, "flag{gz_dynamic_pwn}")).accepted).toBe(true);
+      expect((await adapter.verifyFlag(prepared, "flag{wrong}")).accepted).toBe(false);
+
+      await adapter.stopTarget(target!);
+      expect(containerStopped).toBe(true);
+    } finally {
+      server.close();
       rmSync(staging, { recursive: true, force: true });
     }
   });

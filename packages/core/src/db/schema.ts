@@ -191,4 +191,20 @@ CREATE TABLE IF NOT EXISTS guardrail_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_guardrail_events_job ON guardrail_events(job_id, seq);
+
+-- 11. Commander conversation & event-wakeup log
+CREATE TABLE IF NOT EXISTS commander_messages (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tool_name TEXT,
+  tool_args_json TEXT,
+  tool_result_json TEXT,
+  event_type TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_commander_messages_session ON commander_messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_commander_approvals_status ON commander_approvals(status, created_at);
 `;
