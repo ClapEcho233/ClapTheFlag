@@ -157,8 +157,38 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       );
     }
 
-    // Conditionally mounted for ctf-web: Playwright browser automation with standard desktop UA & throttling
-    if (ctx.sandbox.imageProfile === "ctf-web") {
+    // Controlled dynamic container image upgrade (preserves /work artifacts across profile switch)
+    if (ctx.upgradeSandbox && (ctx.depth ?? 0) === 0) {
+      const upgradeFn = ctx.upgradeSandbox;
+      pi.registerTool(
+        defineTool({
+          name: "upgrade_sandbox",
+          label: "Upgrade sandbox container to specialized toolchain",
+          description:
+            "Hot-swap the current container to a specialized layered image while preserving all files in /work: 'ctf-rev-pwn' (Ghidra Headless, angr, UPX, pycdc, pyinstxtractor, .NET monodis), 'ctf-crypto' (SageMath, fpylll, gmpy2, sympy), or 'ctf-web' (Playwright Chromium browser_eval, jwt_tool, mitmproxy). Useful when a Forensics/Misc challenge contains embedded binaries, .NET malware, or lattice crypto.",
+          promptSnippet:
+            "Switch container to ctf-rev-pwn / ctf-crypto / ctf-web while keeping /work files when specialized tools are needed",
+          parameters: Type.Object({
+            target_profile: Type.Union([
+              Type.Literal("ctf-rev-pwn"),
+              Type.Literal("ctf-crypto"),
+              Type.Literal("ctf-web"),
+            ]),
+            reason: Type.String({ minLength: 3, description: "Brief technical reason why the specialized toolchain is needed" }),
+          }),
+          execute: async (_id, params) => {
+            const outcome = await upgradeFn(params.target_profile, params.reason);
+            return {
+              content: [{ type: "text", text: outcome.message }],
+              details: outcome,
+            };
+          },
+        }),
+      );
+    }
+
+    // Conditionally mounted for ctf-web (or dynamically enabled after upgrade_sandbox): Playwright browser automation
+    if (ctx.sandbox.imageProfile === "ctf-web" || Boolean(ctx.upgradeSandbox)) {
       pi.registerTool(
         defineTool({
           name: "browser_eval",
@@ -198,6 +228,17 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             timeout_sec: Type.Optional(Type.Number({ minimum: 5, maximum: 45 })),
           }),
           execute: async (_id, params) => {
+            if (ctx.sandbox.imageProfile !== "ctf-web") {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `ERROR: Current container profile is '${ctx.sandbox.imageProfile}'. Call upgrade_sandbox({ target_profile: 'ctf-web', reason: '...' }) first to enable Playwright browser_eval.`,
+                  },
+                ],
+                details: { exitCode: 1, timedOut: false },
+              };
+            }
             const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
             const timeoutMs = ((params.timeout_sec ?? 25) + 5) * 1000;
             const res = await ctx.sandbox.exec(
@@ -215,8 +256,8 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       );
     }
 
-    // Conditionally mounted for ctf-rev-pwn: Cached Ghidra Headless decompiler
-    if (ctx.sandbox.imageProfile === "ctf-rev-pwn") {
+    // Conditionally mounted for ctf-rev-pwn (or dynamically enabled after upgrade_sandbox): Cached Ghidra Headless decompiler
+    if (ctx.sandbox.imageProfile === "ctf-rev-pwn" || Boolean(ctx.upgradeSandbox)) {
       pi.registerTool(
         defineTool({
           name: "ghidra_decompile",
@@ -237,6 +278,17 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             limit: Type.Optional(Type.Number({ minimum: 1, maximum: 200 })),
           }),
           execute: async (_id, params) => {
+            if (ctx.sandbox.imageProfile !== "ctf-rev-pwn") {
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: `ERROR: Current container profile is '${ctx.sandbox.imageProfile}'. Call upgrade_sandbox({ target_profile: 'ctf-rev-pwn', reason: '...' }) first to enable Ghidra Headless.`,
+                  },
+                ],
+                details: { exitCode: 1, timedOut: false },
+              };
+            }
             const args = [
               "python3 /opt/claptheflag/ghidra_decompile.py",
               `--binary ${shellQuote(params.binary_path)}`,

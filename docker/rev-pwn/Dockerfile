@@ -83,5 +83,15 @@ RUN set -eux; \
     printf '#!/bin/sh\nexec /opt/ctf-venv/bin/python /opt/pyinstxtractor/pyinstxtractor.py "$@"\n' > /usr/local/bin/pyinstxtractor; \
     chmod 755 /usr/local/bin/pyinstxtractor
 
+# .NET CIL disassembly & PE analysis tools (monodis, pefile, dnfile)
+RUN set -eux; \
+    apt-get update && apt-get install -y --no-install-recommends \
+      mono-utils \
+    && rm -rf /var/lib/apt/lists/*; \
+    if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi; \
+    /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS \
+      pefile \
+      dnfile
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

@@ -414,4 +414,65 @@ describe("@claptheflag/memory", () => {
     memory.dispose();
     db.close();
   });
+
+  it("accepts ANSI-colored tool output citations and ordered ellipsis quotes while rejecting out-of-order fabrications", () => {
+    const { db, repos, jobId, workerId } = setupJobFixture();
+    const ansiTrace = createId("tc");
+    const ts = nowIso();
+    repos.toolTraces.insert({
+      id: ansiTrace,
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "ropper --file nettools" }),
+      rawOutput:
+        "\x1b[0;31m0x0000000000025ade\x1b[0m: \x1b[1;33mpop\x1b[0m \x1b[0;37mrsi\x1b[0m; \x1b[1;33msyscall\x1b[0m;\nTotal gadgets: 15978\nEXIT 0",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+
+    const ledger = new MemoryLedgerService(repos);
+
+    // 1. Clean text quote against ANSI-colored rawOutput succeeds
+    const resAnsi = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "rop_gadget",
+      claim: "pop rsi; syscall gadget at 0x25ade",
+      citations: [{ traceId: ansiTrace, exactQuote: "0x0000000000025ade: pop rsi; syscall;" }],
+    });
+    expect(resAnsi.ok).toBe(true);
+
+    // 2. Ordered multi-segment quote with `...` succeeds
+    const resEllipsis = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "gadget_summary",
+      claim: "15978 gadgets found and exited 0",
+      citations: [{ traceId: ansiTrace, exactQuote: "0x0000000000025ade: pop rsi ... EXIT 0" }],
+    });
+    expect(resEllipsis.ok).toBe(true);
+
+    // 3. Reversed/fabricated ellipsis quote still rejected
+    const resBad = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "bad_order",
+      claim: "Out-of-order quote",
+      citations: [{ traceId: ansiTrace, exactQuote: "EXIT 0 ... 0x0000000000025ade" }],
+    });
+    expect(resBad.ok).toBe(false);
+
+    db.close();
+  });
 });

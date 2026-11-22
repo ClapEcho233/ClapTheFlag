@@ -1,19 +1,21 @@
 import type { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
-import {
-  nowIso,
-  type AppConfig,
-  type ChallengeJobRecord,
-  type ChallengeSpec,
-  type ClapEventBus,
-  type Repositories,
-  type SolveBudget,
-  type SolveStrategyMode,
+import type {
+  ChallengeJobRecord,
+  ChallengeSpec,
+  ClapEventBus,
+  NetworkMode,
+  Repositories,
+  SandboxImageProfile,
+  SolveBudget,
+  SolveStrategyMode,
+  AppConfig,
 } from "@claptheflag/core";
-import type { ChallengeSourceAdapter, RunningTargetHandle } from "@claptheflag/adapters";
+import { nowIso } from "@claptheflag/core";
+import type { ChallengeSourceAdapter, PreparedChallenge, RunningTargetHandle } from "@claptheflag/adapters";
 import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
-import type { CtfExtensionContext } from "@claptheflag/pi-extensions";
-import type { SandboxProvider } from "@claptheflag/sandbox";
+import type { CtfExtensionContext, SandboxUpgradeFn } from "@claptheflag/pi-extensions";
+import type { SandboxProvider, SwappableSandboxHandle } from "@claptheflag/sandbox";
 import type { ModelPool } from "./model-factory.js";
 import type { StallDetectorConfig } from "./stall-detector.js";
 
@@ -27,6 +29,7 @@ ENVIRONMENT & TOOLS:
 - Use search_cve(product?, version?, query?, cwe?) when you identify a specific software component and version.
 - Use browser_eval (if available) for JS-rendered web targets, DOM/network/cookie inspection.
 - Use ghidra_decompile (if available) for cached headless decompilation and cross-references on binaries.
+- Use upgrade_sandbox(target_profile, reason) if your current container lacks a specialized toolchain needed for embedded artifacts (e.g. switching from ctf-base to ctf-rev-pwn for Ghidra/angr/UPX/pycdc/monodis or ctf-crypto for SageMath while preserving /work).
 - Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks (binary analysis, crypto scripts, large file parsing) into an isolated context under /work/.sub/.
 - Use ask_memory(question) to recall exact earlier addresses, offsets, headers, or raw outputs without bloating context.
 - Use propose_note(note) to flag critical hypotheses for the dedicated Memory Agent to verify against raw tool outputs.
@@ -51,6 +54,10 @@ export interface SolveChallengeOptions {
   racingWorkers?: number;
   budget?: Partial<SolveBudget>;
   stallConfig?: Partial<StallDetectorConfig>;
+  /** Single-turn LLM no-tool watchdog timeout in ms (default: 110_000) */
+  maxSingleTurnNoToolMs?: number;
+  /** Max continuation nudges when solver stops early without flag after >=1 tool turn (default: 2) */
+  maxEarlyGiveupNudges?: number;
   /** Override session storage dir; defaults to <dataDir>/sessions/<jobId> */
   sessionsRootDir?: string;
 }
@@ -204,5 +211,114 @@ export async function performTaintedBranchRollback(params: {
     rolledBack,
     warningPrompt:
       `${summaryText}\n\nContinue solving the challenge legitimately from clean state using verified files and observations.`,
+  };
+}
+
+const PROFILE_TOOL_HINTS: Record<"ctf-web" | "ctf-rev-pwn" | "ctf-crypto", string> = {
+  "ctf-web": "Playwright Chromium (`browser_eval`), `node`/`npm`, `jwt_tool`, `mitmdump`, `/opt/wordlists/common-web.txt`",
+  "ctf-rev-pwn":
+    "Ghidra Headless (`ghidra_decompile`), `angr`, `upx`, `pycdc`/`pycdas`, `pyinstxtractor`, `xdis` (`pydisasm`), `monodis` (.NET), `pefile`/`dnfile`, `one_gadget`, `seccomp-tools`, `qemu-user`",
+  "ctf-crypto": "SageMath (`sage` + `fpylll` LLL), `gmpy2`, `sympy`, `numpy`, `scipy`, `ecdsa`, `pycryptodome`",
+};
+
+/**
+ * Builds a controlled `SandboxUpgradeFn` that hot-swaps a `SwappableSandboxHandle` to a specialized
+ * layered image while migrating all files created under `/work` (excluding `.orig` and `.logs`).
+ */
+export function createSandboxUpgrader(params: {
+  jobId: string;
+  workerId: string;
+  swappable: SwappableSandboxHandle;
+  sandboxProvider: SandboxProvider;
+  prepared: PreparedChallenge;
+  networkMode: NetworkMode;
+  targetHandle?: RunningTargetHandle;
+  repos: Repositories;
+  maxUpgrades?: number;
+}): SandboxUpgradeFn {
+  let upgradesUsed = 0;
+  const maxUpgrades = params.maxUpgrades ?? 2;
+
+  return async (targetProfile, reason) => {
+    const prevProfile = params.swappable.imageProfile;
+    if (prevProfile === targetProfile) {
+      return {
+        ok: true,
+        previousProfile: prevProfile,
+        currentProfile: targetProfile,
+        message: `Sandbox is already running '${targetProfile}' (${PROFILE_TOOL_HINTS[targetProfile]}).`,
+      };
+    }
+
+    if (upgradesUsed >= maxUpgrades) {
+      return {
+        ok: false,
+        previousProfile: prevProfile,
+        currentProfile: prevProfile,
+        message: `Sandbox upgrade limit (${maxUpgrades}) reached; continue with current '${prevProfile}' container.`,
+      };
+    }
+
+    const available = await params.sandboxProvider.hasImage(targetProfile);
+    if (!available) {
+      return {
+        ok: false,
+        previousProfile: prevProfile,
+        currentProfile: prevProfile,
+        message: `Specialized image '${targetProfile}' is not built on the Docker host; continuing on '${prevProfile}'.`,
+      };
+    }
+
+    upgradesUsed += 1;
+    let migratedTar: Buffer | undefined;
+    try {
+      const packRes = await params.swappable.exec(
+        "tar -C /work --exclude='./.orig' --exclude='./.logs' -czf /tmp/_ctf_work_mig.tar.gz . 2>/dev/null",
+        { timeoutMs: 20_000 },
+      );
+      if (packRes.exitCode === 0) {
+        migratedTar = await params.swappable.readFile("/tmp/_ctf_work_mig.tar.gz");
+      }
+    } catch {
+      migratedTar = undefined;
+    }
+
+    const nextHandle = await params.sandboxProvider.create({
+      jobId: params.jobId,
+      workerId: params.workerId,
+      imageProfile: targetProfile as SandboxImageProfile,
+      networkMode: params.networkMode,
+      targetNetworkName: params.targetHandle?.networkName,
+      targetEnv: params.targetHandle?.env,
+    });
+
+    if (params.prepared.attachmentsDir) {
+      await nextHandle.uploadDirectory(params.prepared.attachmentsDir, "/work");
+    }
+
+    if (migratedTar && migratedTar.length > 0) {
+      try {
+        await nextHandle.writeFile("/tmp/_ctf_work_mig.tar.gz", migratedTar);
+        await nextHandle.exec(
+          "tar -C /work -xzf /tmp/_ctf_work_mig.tar.gz 2>/dev/null && rm -f /tmp/_ctf_work_mig.tar.gz",
+          { timeoutMs: 20_000 },
+        );
+      } catch {
+        // Non-fatal on mock sandboxes
+      }
+    }
+
+    const oldHandle = params.swappable.swap(nextHandle);
+    await oldHandle.destroy();
+
+    params.repos.jobs.update(params.jobId, { imageProfile: targetProfile });
+    params.repos.workers.update(params.workerId, { sandboxId: nextHandle.id });
+
+    return {
+      ok: true,
+      previousProfile: prevProfile,
+      currentProfile: targetProfile,
+      message: `Upgraded container '${prevProfile}' -> '${targetProfile}' (reason: ${reason}). Preserved /work files. Available toolchain: ${PROFILE_TOOL_HINTS[targetProfile]}.`,
+    };
   };
 }

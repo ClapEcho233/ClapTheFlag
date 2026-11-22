@@ -23,12 +23,16 @@ import {
   createSharedExtensionState,
   type CtfExtensionContext,
 } from "@claptheflag/pi-extensions";
-import type { SandboxHandle } from "@claptheflag/sandbox";
+import {
+  SwappableSandboxHandle,
+  type SandboxHandle,
+} from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import { RacingSolverRunner } from "./racing-runner.js";
 import { runPhase0Recon } from "./recon.js";
 import {
   buildInitialUserPrompt,
+  createSandboxUpgrader,
   extractAllowedTargetHosts,
   performTaintedBranchRollback,
   SOLVER_SYSTEM_PROMPT,
@@ -191,6 +195,9 @@ export class ProgressiveSolverRunner {
         }
       }
 
+      const swappableSandbox = new SwappableSandboxHandle(sandbox);
+      sandbox = swappableSandbox;
+
       repos.jobs.update(jobId, {
         imageProfile: sandbox.imageProfile,
         status: "solving",
@@ -250,18 +257,30 @@ export class ProgressiveSolverRunner {
         },
       });
 
+      const upgradeSandbox = createSandboxUpgrader({
+        jobId,
+        workerId,
+        swappable: swappableSandbox,
+        sandboxProvider,
+        prepared,
+        networkMode,
+        targetHandle,
+        repos,
+      });
+
       const extCtx: CtfExtensionContext = {
         jobId,
         workerId,
         challenge: spec,
         budget,
-        sandbox,
+        sandbox: swappableSandbox,
         memory,
         repos,
         eventBus,
         cveKb,
         classifyInjection,
         spawnSubagent,
+        upgradeSandbox,
         depth: 0,
         allowedTargetHosts: allowedHosts,
         enableTaintedRollback: true,
@@ -271,6 +290,7 @@ export class ProgressiveSolverRunner {
         verifyFlag: async (flag) => adapter.verifyFlag(prepared!, flag),
         onFlagAccepted: (flag) => {
           repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
+          memory?.dispose();
         },
         onTurnEnd: (turnInfo) => {
           if (sharedState.acceptedFlag || sharedState.pendingRollback) return;
@@ -341,6 +361,20 @@ export class ProgressiveSolverRunner {
         session.abort();
       }, budget.maxDurationSec * 1000);
 
+      let lastToolActivityMs = Date.now();
+      const unsubToolCall = eventBus.on("worker.tool_call", (ev) => {
+        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
+      });
+      const unsubTurn = eventBus.on("worker.turn", (ev) => {
+        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
+      });
+      const unsubSubStart = eventBus.on("worker.subagent_started", (ev) => {
+        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
+      });
+      const unsubSubEnd = eventBus.on("worker.subagent_finished", (ev) => {
+        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
+      });
+
       const unsub = session.subscribe(() => {
         const st = session.getSessionStats();
         latestSessionCost = st.cost ?? 0;
@@ -353,24 +387,73 @@ export class ProgressiveSolverRunner {
       let nextPrompt = buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle);
       let taintedRollbacksUsed = 0;
       let escalatedToRacing = false;
+      let watchdogRecoveriesUsed = 0;
+      let earlyGiveupNudgesUsed = 0;
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 110_000;
+      const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       try {
         while (!timedOut && !sharedState.acceptedFlag) {
+          let turnWatchdogFired = false;
+          lastToolActivityMs = Date.now();
+          const pollMs = Math.min(2_000, Math.max(20, Math.floor(maxSingleTurnNoToolMs / 4)));
+          const turnWatchdog =
+            maxSingleTurnNoToolMs > 0
+              ? setInterval(() => {
+                  if (
+                    !timedOut &&
+                    !sharedState.acceptedFlag &&
+                    Date.now() - lastToolActivityMs >= maxSingleTurnNoToolMs
+                  ) {
+                    turnWatchdogFired = true;
+                    lastToolActivityMs = Date.now();
+                    session.abort();
+                  }
+                }, pollMs)
+              : undefined;
+
           try {
             await session.prompt(nextPrompt);
           } catch (err) {
             if (
               !sharedState.acceptedFlag &&
               !timedOut &&
+              !turnWatchdogFired &&
               !sharedState.pendingRollback &&
               !sharedState.stallInterruptReason
             ) {
+              // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard high
+              if (escalationLevel === 2) {
+                await session.setModel(solverModelSel.model);
+                session.setThinkingLevel("high");
+                repos.workers.update(workerId, { modelId: solverModelSel.label });
+                nextPrompt =
+                  `Frontier model encountered an API error (${err instanceof Error ? err.message.slice(0, 120) : "error"}); ` +
+                  `fell back to ${solverModelSel.label} (thinking=high). Continue solving empirically.`;
+                continue;
+              }
               throw err;
             }
+          } finally {
+            if (turnWatchdog) clearInterval(turnWatchdog);
           }
 
           if (sharedState.acceptedFlag || timedOut) {
             break;
+          }
+
+          // Case 0: Single-turn LLM no-tool watchdog fired (hung SSE stream or runaway pure-CoT turn)
+          if (turnWatchdogFired) {
+            await session.waitForIdle().catch(() => {});
+            if (watchdogRecoveriesUsed >= 2) {
+              break;
+            }
+            watchdogRecoveriesUsed += 1;
+            const sec = Math.round(maxSingleTurnNoToolMs / 1000);
+            nextPrompt =
+              `[TURN WATCHDOG] Your previous LLM turn exceeded ${sec}s without executing any tool. ` +
+              `Avoid lengthy in-head calculation or manual enumeration — immediately write and execute a concise Python/shell verification script via \`bash\`.`;
+            continue;
           }
 
           // Case A: Anti-AI Tainted Branch Rollback
@@ -541,11 +624,36 @@ export class ProgressiveSolverRunner {
             }
           }
 
+          // Case C: Premature stop after >= 1 tool turn while > 20% time & cost remain -> nudge continuation
+          const curCost = getCurrentCostUsd();
+          const remCostRatio = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curCost) / budget.maxCostUsd : 0;
+          const remTimeRatio =
+            budget.maxDurationSec > 0
+              ? (budget.maxDurationSec - (Date.now() - startedAtMs) / 1000) / budget.maxDurationSec
+              : 0;
+          if (
+            sharedState.turnIndex >= 1 &&
+            earlyGiveupNudgesUsed < maxEarlyGiveupNudges &&
+            remCostRatio > 0.2 &&
+            remTimeRatio > 0.2 &&
+            sharedState.turnIndex < budget.maxTurnsPerWorker
+          ) {
+            earlyGiveupNudgesUsed += 1;
+            nextPrompt =
+              `You stopped without calling \`submit_flag\`, and ${(remTimeRatio * 100).toFixed(0)}% of wall-clock budget remains. ` +
+              `Continue testing your strongest hypothesis empirically via tools and submit the verified flag once recovered.`;
+            continue;
+          }
+
           // Normal turn completion without flag or interrupt
           break;
         }
       } finally {
         clearTimeout(wallTimer);
+        unsubToolCall();
+        unsubTurn();
+        unsubSubStart();
+        unsubSubEnd();
         unsub();
       }
 

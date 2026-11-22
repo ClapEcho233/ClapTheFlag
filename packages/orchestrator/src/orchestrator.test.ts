@@ -686,4 +686,106 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(branchStall1.stalled).toBe(true);
     expect(branchStall1.trigger).toBe("branch_time_share");
   });
+
+  it("supports dynamic upgrade_sandbox hot-swap (ctf-base -> ctf-rev-pwn) and early-giveup continuation nudge", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-hotswap-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+      const solverFaux = fauxProvider({
+        provider: "faux-hotswap",
+        models: [{ id: "std", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-hotswap-mem",
+        models: [{ id: "mem", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses([fauxAssistantMessage("ok")]);
+
+      solverFaux.setResponses([
+        // Turn 1: Starts on ctf-base, extracts binary, calls upgrade_sandbox -> ctf-rev-pwn
+        fauxAssistantMessage([
+          fauxToolCall("upgrade_sandbox", {
+            target_profile: "ctf-rev-pwn",
+            reason: "Need Ghidra Headless to decompile extracted PE32 binary",
+          }),
+        ]),
+        // Turn 2: Calls ghidra_decompile (now dynamically enabled!)
+        fauxAssistantMessage([
+          fauxToolCall("ghidra_decompile", {
+            binary_path: "/work/extracted.exe",
+            action: "list_functions",
+          }),
+        ]),
+        // Stops early without submitting flag -> triggers Early-Giveup Nudge!
+        fauxAssistantMessage("Found main at 0x401000, let me pause here."),
+        // After nudge: submits the real flag!
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Recovered flag after early-giveup nudge and Ghidra inspection",
+          }),
+        ]),
+      ]);
+
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtime.registerNativeProvider(solverFaux.provider);
+      runtime.registerNativeProvider(memFaux.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-hotswap-mem/mem" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-hotswap-mem/mem" },
+        standard: { model: solverFaux.getModel(), thinkingLevel: "off", label: "faux-hotswap/std" },
+        frontier: [{ model: solverFaux.getModel(), thinkingLevel: "off", label: "faux-hotswap/std" }],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [{ path: "/work/secret.txt", sizeBytes: 72, fileType: "ASCII text" }],
+              binaries: [],
+              components: [],
+              rawSummary: "files=1",
+            }),
+            exitCode: 0,
+          };
+        }
+        if (cmd.includes("ghidra_decompile.py")) {
+          return { stdout: "0x00401000 main size=64\n", exitCode: 0 };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const runner = new ProgressiveSolverRunner();
+      const res = await runner.solve({
+        challengeId: "01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(res.solved).toBe(true);
+      expect(res.job.imageProfile).toBe("ctf-rev-pwn");
+      // Both original ctf-base and upgraded ctf-rev-pwn containers must be cleanly destroyed
+      expect(sandboxProvider.handles.length).toBe(2);
+      expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
 });

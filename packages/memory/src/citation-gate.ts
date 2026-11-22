@@ -5,8 +5,40 @@ import {
   type TraceCitation,
 } from "@claptheflag/core";
 
+const ANSI_ESCAPE_RE =
+  // eslint-disable-next-line no-control-regex
+  /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+
+export function stripAnsiAndControl(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+}
+
 export function normalizeForCitation(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+  return stripAnsiAndControl(text).replace(/\s+/g, " ").trim();
+}
+
+function matchesCitationQuote(normOutput: string, normQuote: string): boolean {
+  if (normOutput.includes(normQuote)) {
+    return true;
+  }
+  // Support ordered multi-segment ellipsis quotes (e.g. "0x401000 ... EXIT 124")
+  // when every segment is a genuine >= 4-char verbatim substring in monotonic order.
+  if (normQuote.includes("...") || normQuote.includes("…")) {
+    const segments = normQuote
+      .split(/\s*(?:\.\.\.+|…)\s*/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (segments.length >= 2 && segments.length <= 5 && segments.every((s) => s.length >= 4)) {
+      let cursor = 0;
+      for (const seg of segments) {
+        const idx = normOutput.indexOf(seg, cursor);
+        if (idx === -1) return false;
+        cursor = idx + seg.length;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 export interface CitationValidationOptions {
@@ -68,7 +100,7 @@ export function validateCitations(
     }
 
     const normOutput = normalizeForCitation(trace.rawOutput);
-    if (!normOutput.includes(normQuote)) {
+    if (!matchesCitationQuote(normOutput, normQuote)) {
       return reject(
         "CITATION_MISMATCH",
         `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'`,

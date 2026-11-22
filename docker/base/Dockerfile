@@ -81,5 +81,11 @@ RUN mkdir -p /opt/claptheflag /work /work/.logs /work/.orig
 COPY recon_probe.py /opt/claptheflag/recon_probe.py
 RUN chmod 555 /opt/claptheflag/recon_probe.py
 
+# Lightweight PE / .NET metadata & malware forensics parsers (for PCAP/Misc/Forensics challenges)
+RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi \
+    && /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS \
+       pefile \
+       dnfile
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

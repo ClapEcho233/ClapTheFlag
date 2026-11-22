@@ -18,6 +18,7 @@ import {
   CveKnowledgeBase,
   formatCveCardsMarkdown,
   resolveEmbeddingProviderFromEnv,
+  syncCtfOsvPack,
   syncFromJsonlFile,
   syncFromNvdApi,
   syncFromOsvApi,
@@ -164,14 +165,14 @@ const cveCmd = program.command("cve").description("Manage embedded SQLite + sqli
 
 cveCmd
   .command("sync")
-  .description("Sync CVE advisories into local cve-kb.db (seed | osv | nvd | jsonl)")
-  .option("-s, --source <source>", "Source: seed | osv | nvd | jsonl", "seed")
+  .description("Sync CVE advisories into local cve-kb.db (seed | osv-pack | osv | nvd | jsonl)")
+  .option("-s, --source <source>", "Source: seed | osv-pack | osv | nvd | jsonl", "seed")
   .option("-f, --file <path>", "Path to JSON/JSONL file (when --source jsonl)")
   .option("--ecosystem <eco>", "OSV ecosystem (e.g. npm, PyPI, Go, Maven)", "npm")
   .option("--packages <csv>", "Comma-separated packages for OSV sync (e.g. next,lodash,ejs)")
   .option("--keyword <kw>", "Keyword query for NVD CVE 2.0 sync")
-  .option("--limit <n>", "Max NVD results per page", "50")
-  .option("--embed", "Compute vector embeddings via configured OpenAI-compatible or Ollama provider")
+  .option("--limit <n>", "Max results per page / package", "50")
+  .option("--embed", "Compute neural vector embeddings (uses built-in local ONNX model by default)")
   .action(
     async (opts: {
       source: string;
@@ -183,12 +184,9 @@ cveCmd
       embed?: boolean;
     }) => {
       const cfg = loadAppConfig(repoRoot);
-      const embedder = opts.embed ? resolveEmbeddingProviderFromEnv(process.env) : undefined;
-      if (opts.embed && !embedder) {
-        console.warn(
-          "Warning: --embed requested but no embedding provider configured (set CLAPTHEFLAG_EMBEDDING_PROVIDER / OLLAMA_EMBEDDING_MODEL / CLAPTHEFLAG_EMBEDDING_MODEL). Indexing FTS5/SemVer only.",
-        );
-      }
+      const embedder = opts.embed
+        ? resolveEmbeddingProviderFromEnv(process.env, { defaultToLocal: true })
+        : undefined;
       const kb = new CveKnowledgeBase({
         dbPath: cfg.cveDbPath,
         embeddingProvider: embedder,
@@ -197,6 +195,12 @@ cveCmd
         let res;
         if (opts.source === "seed") {
           res = await syncSeedCves(kb, { embed: Boolean(embedder), embeddingProvider: embedder });
+        } else if (opts.source === "osv-pack") {
+          res = await syncCtfOsvPack(kb, {
+            maxPerPackage: Number(opts.limit) || 25,
+            embed: Boolean(embedder),
+            embeddingProvider: embedder,
+          });
         } else if (opts.source === "jsonl") {
           if (!opts.file) {
             console.error("--file <path> is required for --source jsonl");
@@ -227,7 +231,7 @@ cveCmd
             embeddingProvider: embedder,
           });
         } else {
-          console.error(`Unsupported CVE sync source '${opts.source}'. Expected: seed | osv | nvd | jsonl`);
+          console.error(`Unsupported CVE sync source '${opts.source}'. Expected: seed | osv-pack | osv | nvd | jsonl`);
           process.exitCode = 1;
           return;
         }

@@ -53,6 +53,18 @@ export interface SubagentSpawnResult {
 
 export type SubagentSpawnerFn = (req: SubagentSpawnRequest) => Promise<SubagentSpawnResult>;
 
+export interface SandboxUpgradeOutcome {
+  ok: boolean;
+  previousProfile: string;
+  currentProfile: string;
+  message: string;
+}
+
+export type SandboxUpgradeFn = (
+  targetProfile: "ctf-web" | "ctf-rev-pwn" | "ctf-crypto",
+  reason: string,
+) => Promise<SandboxUpgradeOutcome>;
+
 export interface TurnEndCallbackInfo {
   turnIndex: number;
   toolCount: number;
@@ -104,6 +116,8 @@ export interface CtfExtensionContext {
   readonly classifyInjection?: InjectionClassifierFn;
   /** Optional sub-agent spawner delegate (implemented by orchestrator; disabled when depth >= 1) */
   readonly spawnSubagent?: SubagentSpawnerFn;
+  /** Optional controlled sandbox image hot-swap delegate preserving /work artifacts */
+  readonly upgradeSandbox?: SandboxUpgradeFn;
   /** Nesting depth: 0 for primary Solver/Racer, 1 for Sub-Agent (enforces maxDepth=1) */
   readonly depth?: number;
   /** Allowed target hostnames/IPs for distinguishing legitimate target access from exfiltration */

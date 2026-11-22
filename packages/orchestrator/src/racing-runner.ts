@@ -31,12 +31,17 @@ import {
   createSharedExtensionState,
   type CtfExtensionContext,
 } from "@claptheflag/pi-extensions";
-import type { SandboxHandle, SandboxProvider } from "@claptheflag/sandbox";
+import {
+  SwappableSandboxHandle,
+  type SandboxHandle,
+  type SandboxProvider,
+} from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import type { ModelPool, ResolvedModelSelection } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
   buildInitialUserPrompt,
+  createSandboxUpgrader,
   extractAllowedTargetHosts,
   performTaintedBranchRollback,
   SOLVER_SYSTEM_PROMPT,
@@ -221,12 +226,25 @@ export class RacingSolverRunner {
           updatedAt: nowIso(),
         });
 
+        const swappableSandbox = new SwappableSandboxHandle(sandbox);
+        sandbox = swappableSandbox;
+
         const sharedState = createSharedExtensionState(anchorId);
+        const upgradeSandbox = createSandboxUpgrader({
+          jobId,
+          workerId,
+          swappable: swappableSandbox,
+          sandboxProvider,
+          prepared,
+          networkMode,
+          targetHandle,
+          repos,
+        });
         const spawnSubagent = createSubagentSpawner({
           jobId,
           parentWorkerId: workerId,
           challenge: spec,
-          sandbox,
+          sandbox: swappableSandbox,
           memory,
           repos,
           eventBus,
@@ -248,13 +266,14 @@ export class RacingSolverRunner {
           workerId,
           challenge: spec,
           budget,
-          sandbox,
+          sandbox: swappableSandbox,
           memory,
           repos,
           eventBus,
           cveKb,
           classifyInjection,
           spawnSubagent,
+          upgradeSandbox,
           depth: 0,
           allowedTargetHosts: allowedHosts,
           enableTaintedRollback: true,
@@ -267,6 +286,7 @@ export class RacingSolverRunner {
               acceptedFlag = flag;
               winningWorkerId = workerId;
               repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
+              memory.dispose();
               raceAbort.abort();
             }
           },
