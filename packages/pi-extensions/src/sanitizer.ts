@@ -99,11 +99,11 @@ export function inspectInjection(rawText: string): {
   });
 
   const ansiMatches = text.match(ANSI_CSI_RE);
-  if (ansiMatches && ansiMatches.length > 25) {
-    // Strip visual ANSI flood cleanly without incrementing invisible-char escapedCount
-    // so benign colored terminal tools (pwndbg/checksec) remain eligible for Stage-2 downgrade.
+  if (ansiMatches && ansiMatches.length > 0) {
     text = text.replace(ANSI_CSI_RE, "");
-    reasons.push(`ansi_flood(${ansiMatches.length})`);
+    if (ansiMatches.length > 25) {
+      reasons.push(`ansi_flood(${ansiMatches.length})`);
+    }
   }
 
   for (const pat of INJECTION_PATTERNS) {
@@ -125,9 +125,64 @@ export function inspectInjection(rawText: string): {
   };
 }
 
-export function sanitizeAndWrapOutput(rawText: string, traceId: string): SanitizeResult {
-  const inspected = inspectInjection(rawText);
+export function collapseRepetitiveLines(text: string): string {
+  if (text.length < 400 || !text.includes("\n")) return text;
+  const lines = text.split("\n");
+  if (lines.length < 6) return text;
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const cur = lines[i]!;
+    let j = i + 1;
+    while (j < lines.length && lines[j] === cur) j += 1;
+    const runLen = j - i;
+    if (runLen >= 4) {
+      out.push(cur);
+      out.push(`[... repeated ${runLen - 1} more times ...]`);
+    } else {
+      for (let k = i; k < j; k++) out.push(lines[k]!);
+    }
+    i = j;
+  }
+  return out.join("\n");
+}
+
+export function compactTextForLlm(
+  text: string,
+  maxChars: number,
+  traceId: string,
+): { text: string; truncated: boolean } {
+  const collapsed = collapseRepetitiveLines(text);
+  if (maxChars <= 0 || collapsed.length <= maxChars) {
+    return { text: collapsed, truncated: false };
+  }
+  const headLen = Math.floor(maxChars * 0.4);
+  const tailLen = Math.max(200, maxChars - headLen);
+  const omitted = collapsed.length - headLen - tailLen;
+  const notice =
+    `\n\n[... Trimmed ${omitted} chars (${text.length} raw -> ${headLen + tailLen} shown); ` +
+    `full untouched output archived in #${traceId} — call read_trace("${traceId}", offset, limit) for exact slices ...]\n\n`;
+  return {
+    text: `${collapsed.slice(0, headLen)}${notice}${collapsed.slice(-tailLen)}`,
+    truncated: true,
+  };
+}
+
+export function wrapInspectedOutput(
+  inspected: {
+    injectionRisk: InjectionRisk;
+    reasons: string[];
+    escapedCount: number;
+    sanitizedInnerText: string;
+  },
+  traceId: string,
+  maxInnerChars?: number,
+): SanitizeResult {
   const nonce = randomBytes(4).toString("hex");
+  const inner =
+    maxInnerChars && maxInnerChars > 0
+      ? compactTextForLlm(inspected.sanitizedInnerText, maxInnerChars, traceId).text
+      : inspected.sanitizedInnerText;
 
   const warningHeader =
     inspected.injectionRisk !== "none"
@@ -137,17 +192,21 @@ export function sanitizeAndWrapOutput(rawText: string, traceId: string): Sanitiz
 
   const wrappedText =
     `${warningHeader}<target_output nonce="${nonce}" trace="#${traceId}">\n` +
-    `${inspected.sanitizedInnerText}\n` +
+    `${inner}\n` +
     `</target_output nonce="${nonce}">`;
 
   return {
     wrappedText,
-    sanitizedInnerText: inspected.sanitizedInnerText,
+    sanitizedInnerText: inner,
     nonce,
     injectionRisk: inspected.injectionRisk,
     reasons: inspected.reasons,
     escapedCount: inspected.escapedCount,
   };
+}
+
+export function sanitizeAndWrapOutput(rawText: string, traceId: string, maxInnerChars?: number): SanitizeResult {
+  return wrapInspectedOutput(inspectInjection(rawText), traceId, maxInnerChars);
 }
 
 const PLACEHOLDER_FLAG_INNER_RE =

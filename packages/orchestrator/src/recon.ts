@@ -41,6 +41,87 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
   return out;
 }
 
+async function extractSupplementalManifestComponents(
+  sandbox: SandboxHandle,
+  files: ReconProbeResult["files"],
+): Promise<DetectedComponent[]> {
+  const candidates = files
+    .filter((f) => {
+      const base = f.path.split("/").pop()?.toLowerCase() ?? "";
+      return (
+        f.sizeBytes > 0 &&
+        f.sizeBytes <= 256_000 &&
+        (base === "pom.xml" ||
+          base === "build.gradle" ||
+          base === "build.gradle.kts" ||
+          base === "pyproject.toml")
+      );
+    })
+    .slice(0, 6);
+
+  if (candidates.length === 0) return [];
+
+  const out: DetectedComponent[] = [];
+  const seen = new Set<string>();
+  const add = (product: string, version: string, sourceFile: string) => {
+    const p = product.trim().toLowerCase();
+    const v = version.trim().replace(/^[\^~>=<!\s]+/, "");
+    if (!p || !v || !/^[0-9]/.test(v) || out.length >= 30) return;
+    const key = `${p}@${v}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ product: p, version: v, sourceFile });
+  };
+
+  for (const f of candidates) {
+    let text = "";
+    try {
+      const buf = await sandbox.readFile(f.path);
+      text = buf.toString("utf8");
+    } catch {
+      continue;
+    }
+    const base = f.path.split("/").pop()?.toLowerCase() ?? "";
+
+    if (base === "pom.xml") {
+      const props = new Map<string, string>();
+      const propsBlock = /<properties>([\s\S]*?)<\/properties>/i.exec(text)?.[1] ?? "";
+      for (const pm of propsBlock.matchAll(/<([A-Za-z0-9._-]+)>([^<]+)<\/\1>/g)) {
+        props.set(pm[1]!, pm[2]!.trim());
+      }
+      const resolveVal = (raw: string) => {
+        const m = /^\$\{([^}]+)\}$/.exec(raw.trim());
+        return m ? (props.get(m[1]!) ?? raw.trim()) : raw.trim();
+      };
+      for (const block of text.matchAll(/<(?:dependency|parent)>([\s\S]*?)<\/(?:dependency|parent)>/gi)) {
+        const body = block[1]!;
+        const artifact = /<artifactId>([^<]+)<\/artifactId>/i.exec(body)?.[1]?.trim();
+        const verRaw = /<version>([^<]+)<\/version>/i.exec(body)?.[1]?.trim();
+        if (artifact && verRaw) {
+          add(artifact, resolveVal(verRaw), f.path);
+        }
+      }
+    } else if (base === "build.gradle" || base === "build.gradle.kts") {
+      for (const m of text.matchAll(
+        /\bid\s*\(?\s*['"]([A-Za-z0-9._-]+)['"]\s*\)?\s+version\s+['"]([0-9][A-Za-z0-9._-]*)['"]/g,
+      )) {
+        add(m[1]!, m[2]!, f.path);
+      }
+      for (const m of text.matchAll(
+        /['"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([0-9][A-Za-z0-9._-]*)['"]/g,
+      )) {
+        add(m[2]!, m[3]!, f.path);
+      }
+    } else if (base === "pyproject.toml") {
+      for (const m of text.matchAll(/['"]([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([0-9][A-Za-z0-9._-]*)['"]/g)) {
+        add(m[1]!, m[2]!, f.path);
+      }
+    }
+  }
+
+  return out;
+}
+
 export function selectInitialImageProfile(category: ChallengeCategory): SandboxImageProfile {
   switch (category) {
     case "web":
@@ -232,18 +313,44 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   }
 
   const headerComponents = extractComponentsFromHttpHeaders(probe.targetProbe?.headers);
-  const allComponents: DetectedComponent[] = [...probe.components];
-  const seenComp = new Set(allComponents.map((c) => `${c.product.toLowerCase()}@${c.version}`));
-  for (const hc of headerComponents) {
-    const k = `${hc.product.toLowerCase()}@${hc.version}`;
-    if (!seenComp.has(k)) {
-      seenComp.add(k);
-      allComponents.push(hc);
-    }
+  const supplementalComponents = await extractSupplementalManifestComponents(sandbox, probe.files);
+  let manifestTraceId: string | undefined;
+  if (supplementalComponents.length > 0) {
+    manifestTraceId = createId("tc");
+    repos.toolTraces.insert({
+      id: manifestTraceId,
+      jobId,
+      workerId,
+      turnIndex: 0,
+      toolName: "recon_manifest",
+      argsJson: JSON.stringify({ files: [...new Set(supplementalComponents.map((c) => c.sourceFile))] }),
+      rawOutput: JSON.stringify(supplementalComponents),
+      exitCode: 0,
+      durationMs: 0,
+      signalScore: 5,
+      injectionRisk: "none",
+      curatedAt: nowIso(),
+      createdAt: nowIso(),
+    });
   }
+
+  const componentTraceIds = new Map<string, string>();
+  const allComponents: DetectedComponent[] = [];
+  const seenComp = new Set<string>();
+  const registerComp = (c: DetectedComponent, tid: string) => {
+    const k = `${c.product.toLowerCase()}@${c.version}`;
+    if (seenComp.has(k)) return;
+    seenComp.add(k);
+    allComponents.push(c);
+    componentTraceIds.set(k, tid);
+  };
+  for (const c of probe.components) registerComp(c, traceId);
+  for (const hc of headerComponents) registerComp(hc, traceId);
+  for (const sc of supplementalComponents) registerComp(sc, manifestTraceId ?? traceId);
 
   if (allComponents.length <= 5) {
     for (const comp of allComponents) {
+      const cid = componentTraceIds.get(`${comp.product.toLowerCase()}@${comp.version}`) ?? traceId;
       keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
       memory.ledger.upsertEntry({
         jobId,
@@ -252,13 +359,14 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         kind: "environment",
         topic: `component:${comp.product}`,
         claim: `Detected ${comp.product} version ${comp.version} in ${comp.sourceFile}`,
-        citations: [{ traceId, exactQuote: comp.version }],
+        citations: [{ traceId: cid, exactQuote: comp.version }],
         sourceWorkerId: workerId,
         actor: "recon",
       });
     }
   } else {
     const firstComp = allComponents[0]!;
+    const firstCid = componentTraceIds.get(`${firstComp.product.toLowerCase()}@${firstComp.version}`) ?? traceId;
     const compSummary = allComponents
       .slice(0, 15)
       .map((c) => `${c.product}@${c.version}`)
@@ -272,7 +380,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       kind: "environment",
       topic: "detected_components",
       claim: `Detected ${allComponents.length} software components: ${compSummary}${suffix}`,
-      citations: [{ traceId, exactQuote: firstComp.version }],
+      citations: [{ traceId: firstCid, exactQuote: firstComp.version }],
       sourceWorkerId: workerId,
       actor: "recon",
     });
@@ -292,6 +400,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
           if (!hit.versionMatched || recordedCves.has(hit.entry.cveId)) continue;
           recordedCves.add(hit.entry.cveId);
           const e = hit.entry;
+          const cid = componentTraceIds.get(`${comp.product.toLowerCase()}@${comp.version}`) ?? traceId;
           const leadText =
             `${e.cveId} matches ${comp.product}@${comp.version} (affected ${e.affectedVersions}` +
             `${e.cvss !== undefined ? `, CVSS ${e.cvss.toFixed(1)}` : ""}): ${e.summary}` +
@@ -304,7 +413,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
             kind: "cve_lead",
             topic: `cve:${e.cveId}`,
             claim: leadText,
-            citations: [{ traceId, exactQuote: comp.version }],
+            citations: [{ traceId: cid, exactQuote: comp.version }],
             sourceWorkerId: workerId,
             actor: "recon",
           });

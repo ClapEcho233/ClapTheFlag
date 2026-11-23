@@ -487,7 +487,24 @@ export class MemoryAgentRuntime {
     const elapsed = Date.now() - this.lastCuratedAt;
     const isUrgent = trace.signalScore >= this.highSignalThreshold;
 
+    const armIdleTimer = (delayMs: number) => {
+      if (this.idleCurateTimer || this.inFlightCuration) return;
+      this.idleCurateTimer = setTimeout(() => {
+        this.idleCurateTimer = null;
+        if (!this.disposed && this.hasAsyncBudgetRemaining()) {
+          const pendingCount = this.opts.repos.toolTraces.countUncurated(this.opts.jobId);
+          if (pendingCount >= 2) {
+            this.scheduleAsyncCuration(`idle_delay:${trace.id}`);
+          }
+        }
+      }, Math.max(1_500, delayMs));
+      this.idleCurateTimer.unref?.();
+    };
+
     if (!isUrgent && elapsed < this.minCurateIntervalMs) {
+      if (uncuratedCount >= 2) {
+        armIdleTimer(this.minCurateIntervalMs - elapsed);
+      }
       return;
     }
 
@@ -502,19 +519,8 @@ export class MemoryAgentRuntime {
         this.idleCurateTimer = null;
       }
       this.scheduleAsyncCuration(isUrgent ? `urgent:${trace.id}` : `batch:${trace.id}`);
-    } else if (uncuratedCount >= 2 && !this.idleCurateTimer && !this.inFlightCuration) {
-      // Arm a background delay timer so slow-thinking turns never leave 2-4 traces uncurated for 100s+
-      const delayMs = Math.max(2_000, this.curateMaxDelayMs - elapsed);
-      this.idleCurateTimer = setTimeout(() => {
-        this.idleCurateTimer = null;
-        if (!this.disposed && this.hasAsyncBudgetRemaining()) {
-          const pendingCount = this.opts.repos.toolTraces.countUncurated(this.opts.jobId);
-          if (pendingCount >= 2) {
-            this.scheduleAsyncCuration(`idle_delay:${trace.id}`);
-          }
-        }
-      }, delayMs);
-      this.idleCurateTimer.unref?.();
+    } else if (uncuratedCount >= 2) {
+      armIdleTimer(this.curateMaxDelayMs - elapsed);
     }
   }
 
@@ -642,8 +648,10 @@ export class MemoryAgentRuntime {
       return;
     }
 
-    const proposals = this.pendingProposals.splice(0, this.pendingProposals.length);
-    const claims = this.pendingClaims.splice(0, this.pendingClaims.length);
+    const proposalCount = this.pendingProposals.length;
+    const claimCount = this.pendingClaims.length;
+    const proposals = this.pendingProposals.slice(0, proposalCount);
+    const claims = this.pendingClaims.slice(0, claimCount);
     const traceIds = uncurated.map((t) => t.id);
     const batch = this.formatTracesBatch(uncurated, proposals, claims);
     const prompt = [
@@ -703,6 +711,8 @@ export class MemoryAgentRuntime {
       }
       session.dispose();
       if (succeeded) {
+        this.pendingProposals.splice(0, proposalCount);
+        this.pendingClaims.splice(0, claimCount);
         this.opts.repos.toolTraces.markCurated(traceIds);
         for (const id of traceIds) this.curationAttemptsByTrace.delete(id);
         this.lastCuratedAt = Date.now();

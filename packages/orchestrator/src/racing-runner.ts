@@ -72,6 +72,7 @@ export interface EscalatedRaceOptions {
   startedAtMs: number;
   sessionDir: string;
   racingWorkers?: number;
+  priorWorkTar?: Buffer;
   priorCostUsd?: number;
   priorInputTokens?: number;
   priorOutputTokens?: number;
@@ -220,6 +221,17 @@ export class RacingSolverRunner {
         if (prepared.attachmentsDir) {
           await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
         }
+        if (opts.priorWorkTar && opts.priorWorkTar.length > 0) {
+          try {
+            await sandbox.writeFile("/tmp/_ctf_work_l3.tar.gz", opts.priorWorkTar);
+            await sandbox.exec(
+              "mkdir -p /work/.prior_solver && tar -C /work/.prior_solver -xzf /tmp/_ctf_work_l3.tar.gz 2>/dev/null && rm -f /tmp/_ctf_work_l3.tar.gz",
+              { timeoutMs: 15_000 },
+            );
+          } catch {
+            // Non-fatal on mock sandboxes
+          }
+        }
 
         const racerSessionDir = join(sessionDir, workerId);
         mkdirSync(racerSessionDir, { recursive: true });
@@ -279,6 +291,9 @@ export class RacingSolverRunner {
           },
         });
 
+        let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
+        let racerSessionRef: { setThinkingLevel: (level: typeof modelSel.thinkingLevel) => void } | undefined;
+
         const extCtx: CtfExtensionContext = {
           jobId,
           workerId,
@@ -307,6 +322,16 @@ export class RacingSolverRunner {
               repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
               memory.dispose();
               raceAbort.abort();
+            }
+          },
+          onTurnEnd: (turnInfo) => {
+            if (turnInfo.toolCount > 0 && restoreRacerThinking && racerSessionRef) {
+              try {
+                racerSessionRef.setThinkingLevel(restoreRacerThinking);
+              } catch {
+                // ignore
+              }
+              restoreRacerThinking = undefined;
             }
           },
         };
@@ -349,6 +374,7 @@ export class RacingSolverRunner {
             },
           }),
         });
+        racerSessionRef = session;
 
         const onRaceAbort = () => {
           try {
@@ -415,11 +441,13 @@ export class RacingSolverRunner {
             ? ""
             : `\n\n_Note: You are Racing Worker #${racerIdx + 1} (${modelSel.label}) running in your own isolated container. Verified ground-truth discoveries from peers arrive automatically via [MEMORY AGENT UPDATE]; pursue an independent, creative angle._`;
 
-        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${racerDiversityNote}`;
+        const priorFilesNote = opts.priorWorkTar
+          ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference._`
+          : "";
+        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${racerDiversityNote}`;
         let rollbacks = 0;
         let watchdogRecoveries = 0;
         let consecutiveRacerWatchdogs = 0;
-        let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {

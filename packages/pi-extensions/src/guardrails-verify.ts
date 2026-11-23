@@ -29,6 +29,7 @@ import {
   looksLikeStaticCommentFlag,
   sanitizeAndWrapOutput,
   sniffCandidateFlags,
+  wrapInspectedOutput,
 } from "./sanitizer.js";
 import { createSubagentSpawnerExtension } from "./subagent-spawner.js";
 
@@ -41,6 +42,23 @@ const UNTRUSTED_TOOLS = new Set([
   "browser_eval",
   "ghidra_decompile",
 ]);
+
+const SKIP_MEMORY_CURATION_TOOLS = new Set([
+  "ask_memory",
+  "propose_note",
+  "read_trace",
+  "submit_flag",
+]);
+
+const LLM_TOOL_OUTPUT_CHAR_LIMITS: Record<string, number> = {
+  bash: 12_000,
+  read: 18_000,
+  ghidra_decompile: 24_000,
+  browser_eval: 14_000,
+  tty_open: 8_000,
+  tty_send: 8_000,
+  tty_read: 8_000,
+};
 
 function extractTextFromContent(content: Array<{ type: string; text?: string }>): string {
   return content
@@ -163,6 +181,8 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         finalRisk,
       );
 
+      const skipCuration = isSubagent || SKIP_MEMORY_CURATION_TOOLS.has(event.toolName);
+      const now = nowIso();
       const trace: ToolTraceRecord = {
         id: traceId,
         jobId: ctx.jobId,
@@ -179,7 +199,8 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           finalReasons.length > 0 || classifierRationale
             ? JSON.stringify({ reasons: finalReasons, classifierRationale })
             : undefined,
-        createdAt: nowIso(),
+        curatedAt: skipCuration ? now : undefined,
+        createdAt: now,
       };
 
       ctx.repos.toolTraces.insert(trace);
@@ -188,6 +209,8 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         rawText,
         injectionRisk: finalRisk,
         injectionReasons: finalReasons,
+        escapedCount: inspected.escapedCount,
+        sanitizedInnerText: inspected.sanitizedInnerText,
       });
 
       if (event.isError) {
@@ -214,12 +237,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       }
 
       // Notify background Memory Agent asynchronously (never blocks Solver)
-      if (
-        event.toolName !== "ask_memory" &&
-        event.toolName !== "propose_note" &&
-        event.toolName !== "read_trace" &&
-        event.toolName !== "submit_flag"
-      ) {
+      if (!skipCuration) {
         ctx.memory.notifyNewTrace(trace);
       }
     });
@@ -674,8 +692,20 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         return;
       }
 
-      // Lossless invisible-char escaping + randomized Nonce wrapping
-      const sanitized = sanitizeAndWrapOutput(rawText, traceId);
+      // Reuse cached Stage-1 inspection (avoid duplicate regex scans) + apply per-tool LLM view compaction
+      const maxInnerChars = LLM_TOOL_OUTPUT_CHAR_LIMITS[event.toolName] ?? 14_000;
+      const sanitized = snap
+        ? wrapInspectedOutput(
+            {
+              injectionRisk: snap.injectionRisk,
+              reasons: snap.injectionReasons,
+              escapedCount: snap.escapedCount,
+              sanitizedInnerText: snap.sanitizedInnerText,
+            },
+            traceId,
+            maxInnerChars,
+          )
+        : sanitizeAndWrapOutput(rawText, traceId, maxInnerChars);
       const effectiveRisk: InjectionRisk = snap?.injectionRisk ?? sanitized.injectionRisk;
       const effectiveReasons = snap?.injectionReasons ?? sanitized.reasons;
 

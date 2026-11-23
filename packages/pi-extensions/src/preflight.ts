@@ -124,6 +124,30 @@ export function checkBashPreflight(
     };
   }
 
+  // 8. Gratuitous long blind sleep (>= 20s) in top-level shell commands
+  if (!trimmed.includes("<<") && !/\b(?:python3?|sage|node|perl|ruby)\s+-[ce]\b/.test(trimmed)) {
+    const segments = trimmed.split(/&&|\|\||;|\n/);
+    for (const seg of segments) {
+      const s = seg.trim();
+      if (!s || s.endsWith("&") || s.startsWith("(")) continue;
+      const m = /^sleep\s+(\d+(?:\.\d+)?)(s|m|h)?(?:\s|$)/i.exec(s);
+      if (!m) continue;
+      const val = Number(m[1]);
+      const unit = (m[2] ?? "s").toLowerCase();
+      const secs = unit === "h" ? val * 3600 : unit === "m" ? val * 60 : val;
+      if (Number.isFinite(secs) && secs >= 20) {
+        return {
+          blocked: true,
+          category: "cmd_hallucination",
+          reason:
+            `Blocked long blind '${s}' (${Math.round(secs)}s) inside bash — wastes solve wall-clock or hits command timeout. ` +
+            `Poll in a short loop instead (e.g. \`for i in $(seq 1 10); do sleep 1; [ -s /tmp/out ] && break; done\`), ` +
+            `or run the program directly with an explicit bash \`timeout\` parameter (up to 90s).`,
+        };
+      }
+    }
+  }
+
   return { blocked: false };
 }
 
@@ -158,7 +182,9 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
     return `tty_send:${String(input.name ?? "")}:${String(input.specialKey ?? input.input ?? "").slice(0, 60)}`;
   }
   if (toolName === "ghidra_decompile") {
-    return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${String(input.target ?? "")}`;
+    const batchTargets = Array.isArray(input.targets) ? input.targets.join(",") : "";
+    const targetStr = [String(input.target ?? ""), batchTargets].filter(Boolean).join(",");
+    return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${targetStr}`;
   }
   if (toolName === "browser_eval") {
     return `browser_eval:${String(input.url ?? "").slice(0, 80)}:${String(input.js ?? "").slice(0, 40)}`;
@@ -167,21 +193,26 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
   return `${toolName}(${keys})`;
 }
 
-const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send"]);
+const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile"]);
+
+const RUNTIME_ERROR_ZERO_EXIT_RE =
+  /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError):|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
 
 export function classifyErrorFingerprint(rawText: string, isError: boolean, toolName?: string): string | null {
-  // Never treat content dumps (source files or interactive TTY buffers that happen to contain the word "error") as tool failures
+  // Never treat content dumps (source files, decompilation, or interactive TTY buffers) as tool failures
   if (!isError && toolName && CONTENT_READ_TOOLS.has(toolName)) {
     return null;
   }
-  if (!isError && !/\b(error|failed|exception|traceback|command not found|no such file|permission denied|timeout|segmentation fault)\b/i.test(rawText)) {
+  if (!isError && !RUNTIME_ERROR_ZERO_EXIT_RE.test(rawText)) {
     return null;
   }
+  const lineMatcher = isError
+    ? /\b(error|exception|not found|no such file|denied|timeout|segfault|failed)\b/i
+    : RUNTIME_ERROR_ZERO_EXIT_RE;
   const firstErrLine =
     rawText
       .split("\n")
-      .find((line) => /\b(error|exception|not found|no such file|denied|timeout|segfault|failed)\b/i.test(line)) ??
-    rawText.slice(0, 120);
+      .find((line) => lineMatcher.test(line)) ?? rawText.slice(0, 120);
   return firstErrLine
     .replace(/0x[0-9a-fA-F]+/g, "<HEX>")
     .replace(/\b\d+\b/g, "<NUM>")
@@ -212,19 +243,24 @@ export class SemanticLoopTracker {
 
   /**
    * Returns a warning/block reason if calling `signature` again would exceed repeatThreshold
-   * consecutive/windowed failures of the same normalized command pattern.
+   * recent failures with the SAME error fingerprint.
    */
   wouldLoop(signature: string): { isLoop: boolean; count: number; lastError?: string } {
     const recent = this.history.slice(-this.windowSize);
     const failingMatches = recent.filter((e) => e.signature === signature && e.errorFingerprint !== null);
-    if (failingMatches.length >= this.repeatThreshold) {
+    if (failingMatches.length < this.repeatThreshold) {
+      return { isLoop: false, count: failingMatches.length };
+    }
+    const lastErr = failingMatches[failingMatches.length - 1]!.errorFingerprint!;
+    const sameErrCount = failingMatches.filter((e) => e.errorFingerprint === lastErr).length;
+    if (sameErrCount >= this.repeatThreshold) {
       return {
         isLoop: true,
-        count: failingMatches.length,
-        lastError: failingMatches[failingMatches.length - 1]?.errorFingerprint ?? undefined,
+        count: sameErrCount,
+        lastError: lastErr,
       };
     }
-    return { isLoop: false, count: failingMatches.length };
+    return { isLoop: false, count: sameErrCount };
   }
 
   recordOutcome(signature: string, rawText: string, isError: boolean, toolName?: string): void {

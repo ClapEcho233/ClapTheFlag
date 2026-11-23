@@ -279,8 +279,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     // Deterministic trace fallback so parent solver never gets an empty summary
     if (!summary) {
       const recentTraces = opts.repos.toolTraces
-        .listByJob(opts.jobId)
-        .filter((t) => t.workerId === subWorkerId)
+        .listByWorker(subWorkerId, 10)
         .slice(-3);
       if (recentTraces.length > 0) {
         summary =

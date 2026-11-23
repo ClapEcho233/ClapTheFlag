@@ -426,6 +426,8 @@ imageCmd
               ],
               { stdio: ["pipe", "inherit", "inherit"] },
             );
+            ssh.stdin.on("error", () => {});
+            tar.stdout.on("error", () => {});
             tar.stdout.pipe(ssh.stdin);
             tar.on("error", rejectDone);
             ssh.on("error", rejectDone);
@@ -477,6 +479,10 @@ imageCmd
                 ],
                 { stdio: ["pipe", "inherit", "inherit"] },
               );
+              gzip.stdin.on("error", () => {});
+              ssh.stdin.on("error", () => {});
+              save.stdout.on("error", () => {});
+              gzip.stdout.on("error", () => {});
               save.stdout.pipe(gzip.stdin);
               gzip.stdout.pipe(ssh.stdin);
               save.on("error", rejectDone);

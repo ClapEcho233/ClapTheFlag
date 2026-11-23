@@ -89,6 +89,19 @@ function assertNotOrigBackup(containerPath: string): void {
   }
 }
 
+export function extractInlineCommandTimeoutSec(command: string): number | undefined {
+  let maxSec = 0;
+  const re =
+    /(?:^|[;&|]\s*|\s)(?:\/usr\/bin\/)?timeout\s+(?:(?:-[a-zA-Z]+(?:\s+\S+)?|--[a-zA-Z-]+(?:=\S+)?)\s+)*(\d+)(s|m)?\b/g;
+  for (const m of command.matchAll(re)) {
+    const num = Number(m[1]);
+    if (!Number.isFinite(num) || num <= 0) continue;
+    const sec = m[2] === "m" ? num * 60 : num;
+    if (sec > maxSec) maxSec = sec;
+  }
+  return maxSec > 0 ? maxSec : undefined;
+}
+
 export function createSandboxOperations(
   sandbox: SandboxHandle,
   options: SandboxBridgeOptions = {},
@@ -118,20 +131,24 @@ export function createSandboxOperations(
       if (pendingMutations.size > 0) {
         await Promise.allSettled([...pendingMutations]);
       }
-      const hasExplicitTimeout = execOpts.timeout !== undefined;
+      const inlineTimeoutSec =
+        execOpts.timeout === undefined ? extractInlineCommandTimeoutSec(command) : undefined;
+      const inferredExplicitSec =
+        inlineTimeoutSec !== undefined && inlineTimeoutSec > defaultTimeoutSec
+          ? Math.min(inlineTimeoutSec + 5, baseMaxTimeoutSec)
+          : undefined;
+      const hasExplicitTimeout = execOpts.timeout !== undefined || inferredExplicitSec !== undefined;
       const capUpper = hasExplicitTimeout ? baseMaxTimeoutSec : Math.min(baseMaxTimeoutSec, defaultTimeoutSec);
       let dynamicCapSec = capUpper;
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
         if (Number.isFinite(rem) && rem > 0) {
-          // Allow explicit long solver/crypto/SageMath scripts up to 55% of remaining wall-clock (floor 25s),
-          // while keeping unspecified commands tight at <= defaultTimeoutSec (30s) so accidental hangs die fast!
           const budgetRatio = hasExplicitTimeout ? 0.55 : 0.4;
           const floorSec = hasExplicitTimeout ? 25 : 20;
           dynamicCapSec = Math.min(capUpper, Math.max(floorSec, Math.floor(rem * budgetRatio)));
         }
       }
-      const requested = execOpts.timeout ?? defaultTimeoutSec;
+      const requested = execOpts.timeout ?? inferredExplicitSec ?? defaultTimeoutSec;
       const clampedSec = Math.min(Math.max(requested, 1), dynamicCapSec);
       const res = await sandbox.exec(command, {
         cwd: cwd || "/work",

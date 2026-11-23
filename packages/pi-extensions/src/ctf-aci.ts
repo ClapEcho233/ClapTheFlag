@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, posix, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   defineTool,
   type ExtensionFactory,
@@ -10,6 +13,136 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
+type GhidraAction = "overview" | "list_functions" | "decompile" | "xrefs";
+
+interface GhidraQueryItem {
+  key: string;
+  action: GhidraAction;
+  target: string;
+  limit: number;
+}
+
+interface GhidraToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  details: Record<string, unknown>;
+  isError?: boolean;
+}
+
+const GHIDRA_STAGE_DIR = "/tmp/_ctf_ghidra";
+const GHIDRA_STAGED_PY = `${GHIDRA_STAGE_DIR}/ghidra_decompile.py`;
+const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
+const GHIDRA_COALESCE_WINDOW_MS = 15;
+const GHIDRA_MAX_BATCH_QUERIES = 16;
+
+let hostGhidraAssets: { py: Buffer; java: Buffer } | null | undefined;
+const stagedGhidraContainers = new Map<string, Promise<boolean>>();
+
+function loadHostGhidraAssets(): { py: Buffer; java: Buffer } | null {
+  if (hostGhidraAssets !== undefined) return hostGhidraAssets;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../../docker/rev-pwn"),
+    resolve(process.cwd(), "docker/rev-pwn"),
+  ];
+  for (const dir of candidates) {
+    const pyPath = resolve(dir, "ghidra_decompile.py");
+    const javaPath = resolve(dir, "DecompileQuery.java");
+    if (existsSync(pyPath) && existsSync(javaPath)) {
+      hostGhidraAssets = { py: readFileSync(pyPath), java: readFileSync(javaPath) };
+      return hostGhidraAssets;
+    }
+  }
+  hostGhidraAssets = null;
+  return null;
+}
+
+async function ensureGhidraScriptsStaged(sandbox: CtfExtensionContext["sandbox"]): Promise<boolean> {
+  const assets = loadHostGhidraAssets();
+  if (!assets) return false;
+  const cid = sandbox.containerId;
+  const existing = stagedGhidraContainers.get(cid);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      await sandbox.writeFile(GHIDRA_STAGED_PY, assets.py);
+      await sandbox.writeFile(GHIDRA_STAGED_JAVA, assets.java);
+      return true;
+    } catch {
+      stagedGhidraContainers.delete(cid);
+      return false;
+    }
+  })();
+
+  if (stagedGhidraContainers.size >= 64) {
+    const oldest = stagedGhidraContainers.keys().next().value;
+    if (oldest) stagedGhidraContainers.delete(oldest);
+  }
+  stagedGhidraContainers.set(cid, task);
+  return task;
+}
+
+function normalizeBinaryPath(raw: string): string {
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  return trimmed.startsWith("/") ? posix.normalize(trimmed) : posix.normalize(posix.join("/work", trimmed));
+}
+
+function splitTargetList(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let depth = 0;
+  for (const ch of raw) {
+    if (ch === "(" || ch === "<" || ch === "[") depth++;
+    else if (ch === ")" || ch === ">" || ch === "]") depth = Math.max(0, depth - 1);
+    if (ch === "," && depth === 0) {
+      const t = cur.trim();
+      if (t) out.push(t);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function normalizeGhidraItems(params: {
+  action: GhidraAction;
+  target?: string;
+  targets?: string[];
+  limit?: number;
+}): { items?: GhidraQueryItem[]; error?: string } {
+  const defaultLimit = params.action === "overview" ? 40 : 80;
+  const limit = params.limit ?? defaultLimit;
+
+  if (params.action === "overview" || params.action === "list_functions") {
+    return {
+      items: [{ key: `${params.action}|-|${limit}`, action: params.action, target: "-", limit }],
+    };
+  }
+
+  const rawTargets: string[] = [];
+  if (Array.isArray(params.targets)) {
+    for (const t of params.targets) rawTargets.push(...splitTargetList(t));
+  }
+  if (params.target) {
+    rawTargets.push(...splitTargetList(params.target));
+  }
+  const uniqueTargets = [...new Set(rawTargets)].slice(0, 12);
+  if (uniqueTargets.length === 0) {
+    return { error: `ERROR: 'target' or 'targets' is required for action '${params.action}'.` };
+  }
+  return {
+    items: uniqueTargets.map((t) => ({
+      key: `${params.action}|${t}|${limit}`,
+      action: params.action,
+      target: t,
+      limit,
+    })),
+  };
+}
+
 /**
  * `ext-ctf-aci` — Objective CTF tool mechanics (zero prescriptive solving playbooks):
  * - Always mounted: tmux interactive TTY (`tty_open`, `tty_send`, `tty_read`, `tty_close`)
@@ -19,12 +152,11 @@ function shellQuote(arg: string): string {
  *   - `ctf-rev-pwn`: `ghidra_decompile` (cached Ghidra Headless decompiler & xrefs)
  */
 export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactory {
-  // Serialize concurrent ghidra_decompile calls targeting the same binary so Ghidra Headless
-  // never crashes with `ghidra.framework.store.LockException: Unable to lock project!`.
-  // Also cache successful decompile/list/xref responses per (binary, action, target, limit)
-  // so repeat queries (e.g. after branch/compaction) return in 0ms without another 4s JVM cold-start.
+  // Serialize Ghidra Headless batches per (container, binary) and coalesce parallel
+  // same-turn tool calls into ONE JVM startup via a 15ms micro-batch window.
+  // SHA-256 disk result caching happens container-side inside `ghidra_decompile.py`,
+  // preventing stale hits after in-place binary edits (e.g. `upx -d`) and sharing hits with subagents.
   const ghidraLocks = new Map<string, Promise<unknown>>();
-  const ghidraCache = new Map<string, { text: string; exitCode: number | null }>();
   const withBinaryLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
     const prev = ghidraLocks.get(key) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
@@ -35,6 +167,152 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       if (ghidraLocks.get(key) === next) {
         ghidraLocks.delete(key);
       }
+    }
+  };
+
+  interface PendingGhidraCaller {
+    items: GhidraQueryItem[];
+    resolve: (res: GhidraToolResult) => void;
+  }
+  interface PendingGhidraBatch {
+    binaryPath: string;
+    callers: PendingGhidraCaller[];
+    timer: ReturnType<typeof setTimeout>;
+  }
+  const pendingGhidraBatches = new Map<string, PendingGhidraBatch>();
+
+  const flushGhidraBatch = async (batchKey: string): Promise<void> => {
+    const batch = pendingGhidraBatches.get(batchKey);
+    if (!batch) return;
+    pendingGhidraBatches.delete(batchKey);
+    clearTimeout(batch.timer);
+
+    const resolveAllError = (text: string, exitCode: number | null, timedOut: boolean) => {
+      for (const caller of batch.callers) {
+        caller.resolve({
+          content: [{ type: "text", text }],
+          details: { exitCode, timedOut, cached: false, coalescedBatchSize: batch.callers.length },
+          isError: true,
+        });
+      }
+    };
+
+    try {
+      await withBinaryLock(batchKey, async () => {
+        const staged = await ensureGhidraScriptsStaged(ctx.sandbox);
+
+        const uniqueItems: Array<GhidraQueryItem & { id: string }> = [];
+        const idByKey = new Map<string, string>();
+        for (const caller of batch.callers) {
+          for (const item of caller.items) {
+            if (!idByKey.has(item.key)) {
+              const id = `q${uniqueItems.length}`;
+              idByKey.set(item.key, id);
+              uniqueItems.push({ ...item, id });
+            }
+          }
+        }
+
+        const execTimeoutMs = Math.min(120_000, 65_000 + Math.max(0, uniqueItems.length - 1) * 10_000);
+        const pyTimeoutSec = Math.max(20, Math.floor(execTimeoutMs / 1000) - 5);
+        const analysisTimeoutSec = Math.min(35, Math.max(15, pyTimeoutSec - 20));
+        const maxOutputBytes = Math.min(512_000, Math.max(64_000, uniqueItems.length * 36_000));
+
+        const payloadB64 = Buffer.from(
+          JSON.stringify({
+            binary: batch.binaryPath,
+            analysis_timeout: analysisTimeoutSec,
+            timeout: pyTimeoutSec,
+            queries: uniqueItems.map(({ id, action, target, limit }) => ({ id, action, target, limit })),
+          }),
+          "utf8",
+        ).toString("base64");
+
+        const runnerCmd = staged
+          ? `RUNNER=${shellQuote(GHIDRA_STAGED_PY)}; [ -f "$RUNNER" ] || RUNNER=/opt/claptheflag/ghidra_decompile.py; ` +
+            `if [ ! -f "$RUNNER" ]; then echo "ERROR: ghidra_decompile.py missing in container"; exit 1; fi; ` +
+            `python3 "$RUNNER" --batch-b64 ${shellQuote(payloadB64)}`
+          : `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ` +
+            `python3 /opt/claptheflag/ghidra_decompile.py --batch-b64 ${shellQuote(payloadB64)}`;
+
+        const res = await ctx.sandbox.exec(runnerCmd, { timeoutMs: execTimeoutMs, maxOutputBytes });
+        const rawOut = res.stdout.trim() || res.combined.trim();
+        const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+
+        if (res.timedOut) {
+          resolveAllError(
+            `${rawOut || "(empty ghidra_decompile output)"}\n[GHIDRA TIMEOUT after ${Math.round(execTimeoutMs / 1000)}s] ` +
+              `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
+              `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`,
+            res.exitCode,
+            true,
+          );
+          return;
+        }
+
+        let parsed: {
+          ok?: boolean;
+          error?: string;
+          binary_sha256?: string;
+          results?: Record<string, { ok: boolean; cached: boolean; text: string }>;
+        } | null = null;
+        try {
+          const jsonLine = res.stdout.trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
+          if (jsonLine) parsed = JSON.parse(jsonLine);
+        } catch {
+          parsed = null;
+        }
+
+        if (parsed && parsed.results && typeof parsed.results === "object") {
+          for (const caller of batch.callers) {
+            const perItem = caller.items.map((item) => {
+              const id = idByKey.get(item.key)!;
+              return (
+                parsed!.results![id] ?? {
+                  ok: false,
+                  cached: false,
+                  text: parsed!.error ?? "ERROR: Missing batch result",
+                }
+              );
+            });
+            const allFailed = perItem.every((r) => !r.ok);
+            const allCached = perItem.length > 0 && perItem.every((r) => r.cached);
+            const joinedText =
+              perItem.length === 1
+                ? perItem[0]!.text
+                : perItem.map((r) => r.text).join(`\n\n${"=".repeat(60)}\n\n`);
+            caller.resolve({
+              content: [{ type: "text", text: joinedText || "(empty ghidra_decompile output)" }],
+              details: {
+                exitCode: allFailed ? (res.exitCode ?? 1) : 0,
+                timedOut: false,
+                cached: allCached,
+                binarySha256: parsed.binary_sha256,
+                coalescedBatchSize: batch.callers.length,
+                queryCount: uniqueItems.length,
+              },
+              ...(allFailed ? { isError: true } : {}),
+            });
+          }
+          return;
+        }
+
+        if (!failed && batch.callers.length === 1 && uniqueItems.length === 1) {
+          batch.callers[0]!.resolve({
+            content: [{ type: "text", text: rawOut || "(empty ghidra_decompile output)" }],
+            details: { exitCode: res.exitCode, timedOut: false, cached: false, coalescedBatchSize: 1 },
+          });
+          return;
+        }
+
+        resolveAllError(rawOut || "(empty ghidra_decompile output)", res.exitCode, false);
+      });
+    } catch (err) {
+      resolveAllError(
+        `ERROR: ghidra_decompile execution failed: ${err instanceof Error ? err.message : String(err)}`,
+        1,
+        false,
+      );
     }
   };
 
@@ -278,24 +556,34 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       );
     }
 
-    // Conditionally mounted for ctf-rev-pwn (or dynamically enabled after upgrade_sandbox): Cached Ghidra Headless decompiler
+    // Conditionally mounted for ctf-rev-pwn (or dynamically enabled after upgrade_sandbox): Cached batch Ghidra Headless
     if (ctx.sandbox.imageProfile === "ctf-rev-pwn" || Boolean(ctx.upgradeSandbox)) {
       pi.registerTool(
         defineTool({
           name: "ghidra_decompile",
           label: "Decompile binary via cached Ghidra Headless",
           description:
-            "Analyze and decompile an ELF/PE binary using cached Ghidra Headless. Supports listing functions, decompiling a function by name or hex address into pseudo-C, and querying cross-references.",
-          promptSnippet: "List functions, decompile to pseudo-C, or inspect xrefs using cached Ghidra Headless",
+            "Analyze and decompile an ELF/PE binary using cached Ghidra Headless. " +
+            "Use action='overview' first to get top non-thunk functions + decompiled main/entry in ONE JVM run. " +
+            "Pass targets=['fn1','fn2',...] (or comma-separated target) for 'decompile'/'xrefs' to batch multiple functions in ONE JVM startup.",
+          promptSnippet:
+            "Inspect binary overview (top functions + main), list functions, batch-decompile to pseudo-C, or query xrefs via cached Ghidra Headless",
           parameters: Type.Object({
             binary_path: Type.String({ minLength: 1, description: "Path to binary inside container, e.g. /work/chall" }),
             action: Type.Union([
+              Type.Literal("overview"),
               Type.Literal("list_functions"),
               Type.Literal("decompile"),
               Type.Literal("xrefs"),
             ]),
             target: Type.Optional(
-              Type.String({ description: "Function name or hex address (required for 'decompile' and 'xrefs')" }),
+              Type.String({ description: "Function name, hex address, or comma-separated list (e.g. 'main,check,decrypt')" }),
+            ),
+            targets: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 12,
+                description: "Batch of function names or hex addresses to decompile/xref in ONE JVM run",
+              }),
             ),
             limit: Type.Optional(Type.Number({ minimum: 1, maximum: 200 })),
           }),
@@ -312,48 +600,35 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 isError: true,
               };
             }
-            const cacheKey = `${params.binary_path.trim()}|${params.action}|${params.target ?? ""}|${params.limit ?? ""}`;
-            const cached = ghidraCache.get(cacheKey);
-            if (cached) {
+            const normalized = normalizeGhidraItems(params);
+            if (!normalized.items) {
               return {
-                content: [{ type: "text", text: cached.text }],
-                details: { exitCode: cached.exitCode, timedOut: false, cached: true },
+                content: [{ type: "text", text: normalized.error ?? "ERROR: Invalid ghidra_decompile parameters." }],
+                details: { exitCode: 1, timedOut: false, cached: false },
+                isError: true,
               };
             }
-            return withBinaryLock(params.binary_path.trim(), async () => {
-              const cachedAfterWait = ghidraCache.get(cacheKey);
-              if (cachedAfterWait) {
-                return {
-                  content: [{ type: "text", text: cachedAfterWait.text }],
-                  details: { exitCode: cachedAfterWait.exitCode, timedOut: false, cached: true },
-                };
-              }
-              const args = [
-                "python3 /opt/claptheflag/ghidra_decompile.py",
-                `--binary ${shellQuote(params.binary_path)}`,
-                `--action ${shellQuote(params.action)}`,
-              ];
-              if (params.target) args.push(`--target ${shellQuote(params.target)}`);
-              if (params.limit) args.push(`--limit ${params.limit}`);
+            const binaryPath = normalizeBinaryPath(params.binary_path);
+            const batchKey = `${ctx.sandbox.containerId}::${binaryPath}`;
 
-              const res = await ctx.sandbox.exec(
-                `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ${args.join(" ")}`,
-                { timeoutMs: 65_000, maxOutputBytes: 48_000 },
-              );
-              let text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
-              const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
-              if (res.timedOut) {
-                text +=
-                  `\n[GHIDRA TIMEOUT after 65s] Binary '${params.binary_path}' is likely large or statically linked (e.g. Rust/Go). ` +
-                  `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
-              } else if (!failed && text && text !== "(empty ghidra_decompile output)") {
-                ghidraCache.set(cacheKey, { text, exitCode: res.exitCode });
+            return new Promise<GhidraToolResult>((resolveCaller) => {
+              let batch = pendingGhidraBatches.get(batchKey);
+              if (!batch) {
+                const timer = setTimeout(() => {
+                  void flushGhidraBatch(batchKey);
+                }, GHIDRA_COALESCE_WINDOW_MS);
+                batch = { binaryPath, callers: [], timer };
+                pendingGhidraBatches.set(batchKey, batch);
               }
-              return {
-                content: [{ type: "text", text }],
-                details: { exitCode: res.exitCode, timedOut: res.timedOut, cached: false },
-                ...(failed ? { isError: true } : {}),
-              };
+              batch.callers.push({ items: normalized.items!, resolve: resolveCaller });
+
+              const queuedUnique = new Set<string>();
+              for (const c of batch.callers) {
+                for (const it of c.items) queuedUnique.add(it.key);
+              }
+              if (queuedUnique.size >= GHIDRA_MAX_BATCH_QUERIES) {
+                void flushGhidraBatch(batchKey);
+              }
             });
           },
         }),

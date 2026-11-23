@@ -539,19 +539,37 @@ describe("@claptheflag/pi-extensions", () => {
     await ops.bash.exec("echo hi", "/work", { onData: () => {} });
     expect(recordedTimeouts[1]).toBe(20_000);
 
-    // Test ghidra_decompile per-binary serialization mutex
+    // Test ghidra_decompile turn-level micro-batch coalescing (2 parallel calls -> ONE JVM invocation!)
+    // + serialization across sequential waves + SHA-256 disk-cache hit flag propagation
     let activeCalls = 0;
     let maxConcurrent = 0;
-    const callOrder: string[] = [];
+    let batchExecCount = 0;
+    const seenBatchSizes: number[] = [];
     const ghidraSb = new MockSandboxHandle("ctf-rev-pwn", async (cmd) => {
       activeCalls += 1;
       maxConcurrent = Math.max(maxConcurrent, activeCalls);
-      const target = cmd.includes("main") ? "main" : "helper";
-      callOrder.push(`start:${target}`);
-      await new Promise((r) => setTimeout(r, 30));
-      callOrder.push(`end:${target}`);
+      batchExecCount += 1;
+      const m = /--batch-b64\s+'([^']+)'/.exec(cmd);
+      const payload = m
+        ? (JSON.parse(Buffer.from(m[1]!, "base64").toString("utf8")) as {
+            queries: Array<{ id: string; action: string; target: string }>;
+          })
+        : { queries: [] };
+      seenBatchSizes.push(payload.queries.length);
+      await new Promise((r) => setTimeout(r, 25));
       activeCalls -= 1;
-      return { stdout: `decompiled ${target}`, exitCode: 0 };
+      const results: Record<string, { ok: boolean; cached: boolean; text: string }> = {};
+      for (const q of payload.queries) {
+        results[q.id] = {
+          ok: true,
+          cached: batchExecCount > 1,
+          text: `decompiled ${q.target}`,
+        };
+      }
+      return {
+        stdout: JSON.stringify({ ok: true, binary_sha256: "abc123", results }),
+        exitCode: 0,
+      };
     });
 
     let registeredGhidraTool: { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> } | undefined;
@@ -568,25 +586,31 @@ describe("@claptheflag/pi-extensions", () => {
     ext(fakePi as never);
 
     expect(registeredGhidraTool).toBeDefined();
-    await Promise.all([
+    const [resMain, resHelper] = (await Promise.all([
       registeredGhidraTool!.execute("c1", { binary_path: "/work/chall", action: "decompile", target: "main" }),
       registeredGhidraTool!.execute("c2", { binary_path: "/work/chall", action: "decompile", target: "helper" }),
-    ]);
+    ])) as Array<{ content: Array<{ text: string }>; details?: { coalescedBatchSize?: number; cached?: boolean } }>;
 
+    // Both parallel calls coalesced into ONE sandbox.exec batch of 2 queries!
     expect(maxConcurrent).toBe(1);
-    expect(callOrder).toEqual(["start:main", "end:main", "start:helper", "end:helper"]);
+    expect(batchExecCount).toBe(1);
+    expect(seenBatchSizes).toEqual([2]);
+    expect(resMain?.content[0]?.text).toBe("decompiled main");
+    expect(resHelper?.content[0]?.text).toBe("decompiled helper");
+    expect(resMain?.details?.coalescedBatchSize).toBe(2);
 
-    // Repeat call with identical args hits in-memory ghidraCache (0 additional sandbox.exec calls!)
-    const prevExecs = ghidraSb.executedCommands.length;
+    // Explicit multi-target batch (`targets: [...]`) also executes in 1 invocation and propagates container cache hit
     const cachedRes = (await registeredGhidraTool!.execute("c3", {
       binary_path: "/work/chall",
       action: "decompile",
-      target: "main",
-    })) as { details?: { cached?: boolean } };
+      targets: ["main", "decrypt"],
+    })) as { content: Array<{ text: string }>; details?: { cached?: boolean; queryCount?: number } };
     expect(cachedRes.details?.cached).toBe(true);
-    expect(ghidraSb.executedCommands.length).toBe(prevExecs);
+    expect(cachedRes.details?.queryCount).toBe(2);
+    expect(cachedRes.content[0]?.text).toContain("decompiled main");
+    expect(cachedRes.content[0]?.text).toContain("decompiled decrypt");
 
-    // Offline package install preflight block + scoped /work/.orig read-copy allowance
+    // Offline package install preflight block + scoped /work/.orig read-copy allowance + long blind sleep guard
     expect(
       checkBashPreflight("apt-get install -y mono-utils", { offlineInternet: true, currentProfile: "ctf-base" }).blocked,
     ).toBe(true);
@@ -595,6 +619,35 @@ describe("@claptheflag/pi-extensions", () => {
     ).toContain("upgrade_sandbox");
     expect(checkBashPreflight("cp /work/.orig/chall /tmp/chall && chmod +x /tmp/chall").blocked).toBe(false);
     expect(checkBashPreflight("chmod +x /work/.orig/chall").blocked).toBe(true);
+    expect(checkBashPreflight("sleep 60; wc -c /tmp/out.log").blocked).toBe(true);
+    expect(checkBashPreflight("sleep 25 && cat /tmp/out.log").blocked).toBe(true);
+    expect(checkBashPreflight("sleep 2 && curl http://target/").blocked).toBe(false);
+    expect(checkBashPreflight("for i in $(seq 1 10); do sleep 1; [ -s /tmp/out ] && break; done").blocked).toBe(false);
+    expect(checkBashPreflight("python3 -c 'import time; time.sleep(25)'").blocked).toBe(false);
+
+    // Zero-exit JSON {"error": "..."} or disassembly mentioning "failed" must NOT trigger false semantic_loop
+    const benignTracker = new SemanticLoopTracker(6, 4);
+    const probeSig = normalizeCommandSignature("bash", { command: "curl -s http://target/api/1" });
+    for (let i = 0; i < 5; i++) {
+      benignTracker.recordOutcome(probeSig, '{"status": "failed", "error": "invalid token"}', false, "bash");
+    }
+    expect(benignTracker.wouldLoop(probeSig).isLoop).toBe(false);
+
+    // Inline Unix `timeout <N>` auto-raises bash timeout cap even when tool JSON `timeout` param is omitted
+    const inlineTimeouts: number[] = [];
+    const inlineSb = new MockSandboxHandle("ctf-base", async () => ({ stdout: "ok\n", exitCode: 0 }));
+    const origInlineExec = inlineSb.exec.bind(inlineSb);
+    inlineSb.exec = async (cmd, opts) => {
+      if (opts?.timeoutMs !== undefined) inlineTimeouts.push(opts.timeoutMs);
+      return origInlineExec(cmd, opts);
+    };
+    const inlineOps = createSandboxOperations(inlineSb, {
+      defaultTimeoutSec: 30,
+      maxTimeoutSec: 90,
+      getRemainingBudgetSec: () => 200,
+    });
+    await inlineOps.bash.exec("cd /work && timeout 80 ./flecks", "/work", { onData: () => {} });
+    expect(inlineTimeouts[0]).toBe(85_000);
 
     // Strict candidate flag sniffer rejects binary PDF/ELF noise, GUIDs, and template expressions
     const noisy = "rb{gW\x8cwi} chunk{i+1} id{550e8400-e29b-41d4-a716-446655440000} HTB{clean_ascii_flag_1}";

@@ -5,6 +5,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  rmSync,
 } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -271,14 +272,18 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
       : undefined;
     const hasDockerTarget = Boolean(composeFile || existsSync(startScript) || standaloneDf);
 
+    const resolvedHost = targetParsed.host ?? standaloneDf?.serviceName;
+    const resolvedPort = targetParsed.port ?? standaloneDf?.port;
+    const looksLikeHttpTarget =
+      category === "web" || /\bhttps?:\/\/[^\s"'<>]+/i.test(description);
     const resolvedTarget = {
       ...targetParsed,
-      host: targetParsed.host ?? standaloneDf?.serviceName,
-      port: targetParsed.port ?? standaloneDf?.port,
+      host: resolvedHost,
+      port: resolvedPort,
       url:
         targetParsed.url ??
-        (category === "web" && standaloneDf?.port
-          ? `http://${targetParsed.host ?? standaloneDf.serviceName}:${standaloneDf.port}`
+        (looksLikeHttpTarget && resolvedHost && resolvedPort
+          ? `http://${resolvedHost}:${resolvedPort}`
           : undefined),
     };
 
@@ -375,9 +380,13 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
           scriptText,
         );
 
-      if (!copiesToTmp) {
-        // Pure-network / release-dir challenge: NEVER execute docker/apt/pip/nc init_script on host
-        // and NEVER fall back to server-side `challenge/` directory!
+      const stagesDockerBuildContext =
+        Boolean(spec.target?.kind === "docker_compose") &&
+        /\b(?:\.\/build_docker\.sh|build-docker\.sh|docker\s+build)\b/.test(scriptText) &&
+        /\bcp\b[^\n]*(?:\bDockerfile\b|\bbuild_docker\.sh\b|\bchallenge\b)/.test(scriptText) &&
+        !/\b(?:release|dist|public)\//.test(scriptText);
+
+      if (!copiesToTmp || stagesDockerBuildContext) {
         initDeclaresZeroFiles = true;
         stagedByInit = stagePlayerReleaseDirs();
       } else if (hasHostSideEffects) {
@@ -455,11 +464,34 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
       }
     }
 
+    const expectedFlag = this.extractExpectedFlag(task.metadata);
+
+    if (spec.target && expectedFlag && expectedFlag.length >= 8) {
+      const scrubLeakedFlags = (dir: string) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            scrubLeakedFlags(full);
+          } else if (entry.isFile()) {
+            try {
+              const raw = readFileSync(full);
+              if (raw.length <= 2 * 1024 * 1024 && raw.includes(expectedFlag)) {
+                rmSync(full, { force: true });
+              }
+            } catch {
+              // ignore unreadable
+            }
+          }
+        }
+      };
+      scrubLeakedFlags(attachmentsDest);
+    }
+
     return {
       spec,
       stagingDir: workStagingDir,
       attachmentsDir: attachmentsDest,
-      expectedFlag: this.extractExpectedFlag(task.metadata),
+      expectedFlag,
     };
   }
 

@@ -81,6 +81,8 @@ export class StallDetector {
   private branchBaseCostUsd = 0;
   private branchBaseContested = 0;
   private branchBaseSemanticLoops = 0;
+  private branchTimeRatioOverride?: number;
+  private branchMinTurnsOverride?: number;
   private readonly windowEntries: Array<{ sigs: string[]; hadError: boolean }> = [];
 
   constructor(config?: Partial<StallDetectorConfig>, initialObservedCount = 0) {
@@ -95,6 +97,8 @@ export class StallDetector {
     semanticLoopBlocks: number;
     totalCostUsd: number;
     elapsedSec?: number;
+    branchTimeRatioOverride?: number;
+    minTurnsOverride?: number;
   }): void {
     this.branchIndex += 1;
     this.branchStartTurn = params.turnIndex;
@@ -103,6 +107,8 @@ export class StallDetector {
     this.branchBaseCostUsd = params.totalCostUsd;
     this.branchBaseContested = params.contestedCount;
     this.branchBaseSemanticLoops = params.semanticLoopBlocks;
+    this.branchTimeRatioOverride = params.branchTimeRatioOverride;
+    this.branchMinTurnsOverride = params.minTurnsOverride;
     if (params.elapsedSec !== undefined) {
       this.branchStartElapsedSec = params.elapsedSec;
       this.lastProgressElapsedSec = params.elapsedSec;
@@ -124,11 +130,12 @@ export class StallDetector {
       return undefined;
     }
     const scale = this.branchIndex === 0 ? 1 : this.cfg.postEscalationTimeScale;
-    const effectiveRatio = this.cfg.branchTimeRatio * scale;
+    const effectiveRatio = this.branchTimeRatioOverride ?? this.cfg.branchTimeRatio * scale;
     const effectiveMinTurns =
-      this.branchIndex === 0
+      this.branchMinTurnsOverride ??
+      (this.branchIndex === 0
         ? this.cfg.minTurnsForBranchTimeStall
-        : Math.max(4, Math.floor(this.cfg.minTurnsForBranchTimeStall * scale));
+        : Math.max(4, Math.floor(this.cfg.minTurnsForBranchTimeStall * scale)));
     const branchElapsed = Math.max(0, elapsedSec - this.branchStartElapsedSec);
 
     const hardBranch0Ratio = this.cfg.hardBranch0TimeRatio ?? 0;

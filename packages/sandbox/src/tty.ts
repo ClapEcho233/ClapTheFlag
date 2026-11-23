@@ -13,12 +13,15 @@ export function sanitizeSessionName(name: string): string {
 }
 
 export class TmuxTtyManager {
+  private readonly lastCaptureLines = new Map<string, string[]>();
+
   constructor(
     private readonly execFn: (cmd: string, opts?: ExecOptions) => Promise<ExecResult>,
   ) {}
 
   async open(name: string, command: string): Promise<string> {
     const session = sanitizeSessionName(name);
+    this.lastCaptureLines.delete(session);
     // Kill stale session with the same name if any, then spawn detached tmux pane
     // with remain-on-exit enabled so fast-exiting commands preserve their output for inspection.
     const cmd = [
@@ -33,7 +36,7 @@ export class TmuxTtyManager {
     if (res.exitCode !== 0 && !res.stdout) {
       throw new Error(`Failed to open tty session '${name}': ${res.combined.trim()}`);
     }
-    return this.formatCapture(name, res.stdout);
+    return this.formatCapture(name, session, res.stdout, false);
   }
 
   async send(name: string, input: string, options?: TtySendOptions): Promise<string> {
@@ -63,7 +66,7 @@ export class TmuxTtyManager {
     if (res.exitCode !== 0 && !res.stdout) {
       throw new Error(`TTY session '${name}' send failed (closed or missing): ${res.combined.trim()}`);
     }
-    return this.formatCapture(name, res.stdout);
+    return this.formatCapture(name, session, res.stdout, true);
   }
 
   async read(name: string, lines = 60): Promise<string> {
@@ -74,22 +77,42 @@ export class TmuxTtyManager {
     if (res.exitCode !== 0) {
       throw new Error(`TTY session '${name}' not active: ${res.combined.trim()}`);
     }
-    return this.formatCapture(name, res.stdout);
+    return this.formatCapture(name, session, res.stdout, false);
   }
 
   async close(name: string): Promise<void> {
     const session = sanitizeSessionName(name);
+    this.lastCaptureLines.delete(session);
     await this.execFn(`tmux kill-session -t ${shellQuote(session)} 2>/dev/null || true`, {
       timeoutMs: 10_000,
     });
   }
 
-  private formatCapture(name: string, raw: string): string {
+  private formatCapture(name: string, session: string, raw: string, allowDiff: boolean): string {
     const trimmed = raw.replace(/\s+$/g, "");
-    const maxChars = 12_000;
-    if (trimmed.length <= maxChars) {
-      return `[tty:${name}]\n${trimmed}`;
+    const curLines = trimmed.split("\n");
+    const prevLines = this.lastCaptureLines.get(session);
+    this.lastCaptureLines.set(session, curLines);
+
+    let body = trimmed;
+    let headerSuffix = "";
+    if (allowDiff && prevLines && prevLines.length >= 12 && curLines.length >= 12) {
+      let commonPrefix = 0;
+      const minLen = Math.min(prevLines.length, curLines.length);
+      while (commonPrefix < minLen && prevLines[commonPrefix] === curLines[commonPrefix]) {
+        commonPrefix += 1;
+      }
+      if (commonPrefix >= Math.floor(curLines.length * 0.65) && commonPrefix >= 8) {
+        const keepFrom = Math.max(0, commonPrefix - 6);
+        body = curLines.slice(keepFrom).join("\n");
+        headerSuffix = ` (diff: skipped ${keepFrom} unchanged leading lines)`;
+      }
     }
-    return `[tty:${name} (truncated to last ${maxChars} chars)]\n${trimmed.slice(-maxChars)}`;
+
+    const maxChars = 12_000;
+    if (body.length <= maxChars) {
+      return `[tty:${name}${headerSuffix}]\n${body}`;
+    }
+    return `[tty:${name}${headerSuffix} (truncated to last ${maxChars} chars)]\n${body.slice(-maxChars)}`;
   }
 }

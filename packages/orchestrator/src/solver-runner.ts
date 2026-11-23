@@ -260,6 +260,8 @@ export class ProgressiveSolverRunner {
       );
       let escalationLevel = 0; // 0 = standard, 1 = clean-room rollback done, 2 = frontier model done, 3 = racing
       const recentConcreteProgress: boolean[] = [];
+      let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
+      let activeSessionRef: { setThinkingLevel: (level: typeof solverModelSel.thinkingLevel) => void } | undefined;
 
       const spawnSubagent = createSubagentSpawner({
         jobId,
@@ -319,6 +321,14 @@ export class ProgressiveSolverRunner {
           memory?.dispose();
         },
         onTurnEnd: (turnInfo) => {
+          if (turnInfo.toolCount > 0 && restoreThinkingLevelAfterUnlock && activeSessionRef) {
+            try {
+              activeSessionRef.setThinkingLevel(restoreThinkingLevelAfterUnlock);
+            } catch {
+              // ignore
+            }
+            restoreThinkingLevelAfterUnlock = undefined;
+          }
           if (sharedState.acceptedFlag || sharedState.pendingRollback) return;
           // Stop triggering stalls once we've already used Level 1 & Level 2 (and Level 3 if eligible)
           if (escalationLevel >= 3) return;
@@ -395,6 +405,7 @@ export class ProgressiveSolverRunner {
           },
         }),
       });
+      activeSessionRef = session;
 
       let timedOut = false;
       let wallTimer: NodeJS.Timeout | undefined;
@@ -453,13 +464,13 @@ export class ProgressiveSolverRunner {
       let racingWorkersOverride: number | undefined = opts.racingWorkers;
       let watchdogRecoveriesUsed = 0;
       let consecutiveWatchdogAborts = 0;
-      let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
       let earlyGiveupNudgesUsed = 0;
       let frontierErrorFallbacksUsed = 0;
 
       const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
         escalationLevel = 2;
         recentConcreteProgress.length = 0;
+        restoreThinkingLevelAfterUnlock = undefined;
         const frontierPool = modelPool.getFrontierPool();
         const frontierSel = frontierPool[0];
         if (frontierSel) {
@@ -477,6 +488,8 @@ export class ProgressiveSolverRunner {
           semanticLoopBlocks: sharedState.semanticLoopBlocks,
           totalCostUsd: getCurrentCostUsd(),
           elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
+          branchTimeRatioOverride: 0.36,
+          minTurnsOverride: 6,
         });
         eventBus.emit("worker.escalated", {
           jobId,
@@ -726,11 +739,7 @@ export class ProgressiveSolverRunner {
 
             watchdogRecoveriesUsed += 1;
             consecutiveWatchdogAborts += 1;
-            const remTimeRatio =
-              budget.maxDurationSec > 0
-                ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
-                : 0;
-            if (watchdogRecoveriesUsed >= 6 || (watchdogRecoveriesUsed >= 3 && remTimeRatio <= 0.15)) {
+            if (watchdogRecoveriesUsed >= 6) {
               break;
             }
 
@@ -984,9 +993,24 @@ export class ProgressiveSolverRunner {
 
       session.dispose();
 
-      // Level 3 handoff to RacingSolverRunner
+      // Level 3 handoff to RacingSolverRunner (preserve solver /work scripts into /work/.prior_solver/)
       if (escalatedToRacing && !sharedState.acceptedFlag && !control?.cancelled) {
         const currentProfile = sandbox.imageProfile;
+        let priorWorkTar: Buffer | undefined;
+        try {
+          const packRes = await sandbox.exec(
+            "tar -C /work --exclude='./.orig' --exclude='./.logs' --exclude='./.prior_solver' -czf /tmp/_ctf_work_l3.tar.gz . 2>/dev/null",
+            { timeoutMs: 15_000 },
+          );
+          if (packRes.exitCode === 0) {
+            const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
+            if (buf.length > 0 && buf.length <= 32 * 1024 * 1024) {
+              priorWorkTar = buf;
+            }
+          }
+        } catch {
+          priorWorkTar = undefined;
+        }
         await sandbox.destroy();
         sandbox = undefined;
 
@@ -1010,6 +1034,7 @@ export class ProgressiveSolverRunner {
           startedAtMs: solveStartedAtMs,
           sessionDir,
           racingWorkers: racingWorkersOverride,
+          priorWorkTar,
           priorCostUsd: solverCost,
           priorInputTokens: solverInTokens,
           priorOutputTokens: solverOutTokens,

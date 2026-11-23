@@ -246,7 +246,7 @@ export class SshDockerAgent extends http.Agent {
                 return;
               }
               stream.once("close", releaseChannel);
-              stream.once("error", releaseChannel);
+              stream.on("error", () => releaseChannel());
               callback(null, stream);
             },
           );

@@ -80,6 +80,8 @@ export interface TraceSnapshotMeta {
   rawText: string;
   injectionRisk: InjectionRisk;
   injectionReasons: string[];
+  escapedCount: number;
+  sanitizedInnerText: string;
 }
 
 export interface TaintWindowState {

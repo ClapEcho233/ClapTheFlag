@@ -549,42 +549,80 @@ async function uploadDirOverSsh(
   remoteDir: string,
 ): Promise<void> {
   const ssh = buildSshBaseArgs(sandbox);
-  const remoteCmd = `mkdir -p '${remoteDir}' && tar -xf - -C '${remoteDir}'`;
-  await new Promise<void>((resolveDone, rejectDone) => {
-    // Strip macOS AppleDouble (`._*`) & extended attributes so Linux GNU tar never extracts
-    // corrupt binary metadata files into Python/Java/Go/PHP Docker build contexts!
-    const tarArgs = [
-      ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
-      "--exclude=._*",
-      "--exclude=.DS_Store",
-      "-C",
-      localDir,
-      "-cf",
-      "-",
-      ".",
-    ];
-    const tarProc = spawn("tar", tarArgs, {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, COPYFILE_DISABLE: "1" },
-    });
-    const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stderr = "";
-    tarProc.stderr.on("data", (d) => {
-      stderr += String(d);
-    });
-    sshProc.stderr.on("data", (d) => {
-      stderr += String(d);
-    });
-    tarProc.stdout.pipe(sshProc.stdin);
-    tarProc.on("error", rejectDone);
-    sshProc.on("error", rejectDone);
-    sshProc.on("close", (code) => {
-      if (code === 0) resolveDone();
-      else rejectDone(new Error(`SSH target upload failed (code=${code}): ${stderr.trim()}`));
-    });
-  });
+  const remoteCmd = `mkdir -p '${remoteDir}' && tar -xzf - -C '${remoteDir}'`;
+  const maxAttempts = 3;
+  let lastErr: Error | undefined;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await new Promise<void>((resolveDone, rejectDone) => {
+        let settled = false;
+        const fail = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          try {
+            tarProc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          try {
+            sshProc.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          rejectDone(err);
+        };
+        const succeed = () => {
+          if (settled) return;
+          settled = true;
+          resolveDone();
+        };
+
+        // Strip macOS AppleDouble (`._*`) & extended attributes and gzip-compress over SSH
+        const tarArgs = [
+          ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
+          "--exclude=._*",
+          "--exclude=.DS_Store",
+          "-C",
+          localDir,
+          "-czf",
+          "-",
+          ".",
+        ];
+        const tarProc = spawn("tar", tarArgs, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, COPYFILE_DISABLE: "1" },
+        });
+        const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        let stderr = "";
+        tarProc.stderr.on("data", (d) => {
+          stderr += String(d);
+        });
+        sshProc.stderr.on("data", (d) => {
+          stderr += String(d);
+        });
+        // Guard pipe endpoints against unhandled EPIPE socket errors when ssh exits early
+        sshProc.stdin.on("error", () => {});
+        tarProc.stdout.on("error", () => {});
+        tarProc.stdout.pipe(sshProc.stdin);
+        tarProc.on("error", fail);
+        sshProc.on("error", fail);
+        sshProc.on("close", (code) => {
+          if (code === 0) succeed();
+          else fail(new Error(`SSH target upload failed (code=${code}): ${stderr.trim()}`));
+        });
+      });
+      return;
+    } catch (err) {
+      lastErr = err instanceof Error ? err : new Error(String(err));
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, attempt * 1_000));
+      }
+    }
+  }
+  throw lastErr ?? new Error("SSH target upload failed");
 }
 
 export interface StartIsolatedComposeTargetOptions {
@@ -895,12 +933,14 @@ export async function startIsolatedDockerfileTarget(
   try {
     const buildDir = dirname(resolve(opts.dockerfilePath));
     const dockerfileName = relative(buildDir, resolve(opts.dockerfilePath)).split("\\").join("/");
+    const EXCLUDED_BUILD_DIRS = new Set([".git", "metadata", "solution", "solutions", "htb", "writeup"]);
     cpSync(buildDir, join(synthDir, "build_ctx"), {
       recursive: true,
       filter: (src) => {
         const base = src.split(/[\\/]/).pop() ?? "";
         if (base.startsWith("._") || base === ".DS_Store") return false;
-        return !src.includes("/.git") && !src.endsWith("metadata.json");
+        if (EXCLUDED_BUILD_DIRS.has(base)) return false;
+        return !src.endsWith("metadata.json");
       },
     });
     const safeSvc = opts.serviceName.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "target";
