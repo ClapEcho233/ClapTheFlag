@@ -316,7 +316,9 @@ export class DockerSandboxHandle implements SandboxHandle {
   async writeFile(containerPath: string, content: string | Buffer): Promise<void> {
     const abs = normalizeContainerPath(containerPath);
     const dir = posix.dirname(abs);
-    await this.mkdir(dir);
+    if (dir !== "/work" && dir !== "/tmp" && dir !== "/") {
+      await this.mkdir(dir);
+    }
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
     const tarBuf = await packSingleFileToTar(abs, buf);
     await this.container.putArchive(tarBuf, { path: dir });

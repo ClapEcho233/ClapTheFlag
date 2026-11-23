@@ -9,36 +9,103 @@ const ANSI_ESCAPE_RE =
   // eslint-disable-next-line no-control-regex
   /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
 
+// Strip NUL (\x00, e.g. UTF-16LE dumps) and non-whitespace ASCII control bytes
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+// Strip truncation markers injected by MemoryAgent.formatTracesBatch so quotes spanning a preview still work cleanly
+const TRUNCATION_MARKER_RE = /\s*\.\.\.\[truncated\s+\d+\s+chars\]\.\.\.\s*/gi;
+
 export function stripAnsiAndControl(text: string): string {
-  return text.replace(ANSI_ESCAPE_RE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  return text
+    .replace(ANSI_ESCAPE_RE, "")
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
 }
 
 export function normalizeForCitation(text: string): string {
   return stripAnsiAndControl(text).replace(/\s+/g, " ").trim();
 }
 
+function normalizeJsonPunctuation(text: string): string {
+  return text
+    .replace(/:\s+/g, ":")
+    .replace(/,\s+/g, ",")
+    .replace(/\{\s+/g, "{")
+    .replace(/\s+\}/g, "}")
+    .replace(/\[\s+/g, "[")
+    .replace(/\s+\]/g, "]");
+}
+
+function matchesOrderedEllipsis(haystack: string, quote: string): boolean {
+  if (!quote.includes("...") && !quote.includes("…")) {
+    return false;
+  }
+  const segments = quote
+    .split(/\s*(?:\.\.\.+|…)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length < 2 || segments.length > 6) {
+    return false;
+  }
+  const totalNonWs = segments.reduce((sum, s) => sum + s.replace(/\s+/g, "").length, 0);
+  // Require >= 4 chars per segment for 2-segment quotes; allow >= 2 chars when >= 3 ordered segments anchor >= 8 chars total
+  const minSegLen = segments.length >= 3 && totalNonWs >= 8 ? 2 : 4;
+  if (!segments.every((s) => s.length >= minSegLen)) {
+    return false;
+  }
+  let cursor = 0;
+  for (const seg of segments) {
+    const idx = haystack.indexOf(seg, cursor);
+    if (idx === -1) return false;
+    cursor = idx + seg.length;
+  }
+  return true;
+}
+
 function matchesCitationQuote(normOutput: string, normQuote: string): boolean {
-  if (normOutput.includes(normQuote)) {
+  const cleanedQuote = normQuote.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
+  if (normOutput.includes(cleanedQuote)) {
     return true;
   }
-  // Support ordered multi-segment ellipsis quotes (e.g. "0x401000 ... EXIT 124")
-  // when every segment is a genuine >= 4-char verbatim substring in monotonic order.
-  if (normQuote.includes("...") || normQuote.includes("…")) {
-    const segments = normQuote
-      .split(/\s*(?:\.\.\.+|…)\s*/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (segments.length >= 2 && segments.length <= 5 && segments.every((s) => s.length >= 4)) {
-      let cursor = 0;
-      for (const seg of segments) {
-        const idx = normOutput.indexOf(seg, cursor);
-        if (idx === -1) return false;
-        cursor = idx + seg.length;
-      }
-      return true;
+  if (matchesOrderedEllipsis(normOutput, cleanedQuote)) {
+    return true;
+  }
+  // Optional JSON punctuation spacing tolerance (e.g., `"a": 1` vs `"a":1`)
+  if (/[{[\":,]/.test(cleanedQuote)) {
+    const tightOutput = normalizeJsonPunctuation(normOutput);
+    const tightQuote = normalizeJsonPunctuation(cleanedQuote);
+    if (tightQuote.length >= 4) {
+      if (tightOutput.includes(tightQuote)) return true;
+      if (matchesOrderedEllipsis(tightOutput, tightQuote)) return true;
     }
   }
   return false;
+}
+
+function findClosestLineHint(rawOutput: string, normQuote: string): string | undefined {
+  const tokens = normQuote
+    .toLowerCase()
+    .split(/[^a-z0-9_./:-]+/)
+    .filter((t) => t.length >= 3);
+  if (tokens.length === 0) return undefined;
+  let bestLine: string | undefined;
+  let bestScore = 0;
+  for (const rawLine of stripAnsiAndControl(rawOutput).split("\n")) {
+    const line = rawLine.trim();
+    if (line.length < 3) continue;
+    const lower = line.toLowerCase();
+    let score = 0;
+    for (const tok of tokens) {
+      if (lower.includes(tok)) score += 1;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLine = line;
+    }
+  }
+  return bestScore > 0 && bestLine ? bestLine.slice(0, 120) : undefined;
 }
 
 export interface CitationValidationOptions {
@@ -100,10 +167,19 @@ export function validateCitations(
     }
 
     const normOutput = normalizeForCitation(trace.rawOutput);
-    if (!matchesCitationQuote(normOutput, normQuote)) {
+    let matched = matchesCitationQuote(normOutput, normQuote);
+    // For file-mutation tools (`write`, `edit`) whose rawOutput is only a brief confirmation,
+    // also permit verbatim quotes grounded directly in the recorded tool arguments (`argsJson`).
+    if (!matched && (trace.toolName === "write" || trace.toolName === "edit") && trace.argsJson) {
+      const normArgs = normalizeForCitation(trace.argsJson);
+      matched = matchesCitationQuote(normArgs, normQuote);
+    }
+    if (!matched) {
+      const closest = findClosestLineHint(trace.rawOutput, normQuote);
+      const hintSuffix = closest ? ` Closest line in trace: "${closest}"` : "";
       return reject(
         "CITATION_MISMATCH",
-        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'`,
+        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'.${hintSuffix}`,
       );
     }
 

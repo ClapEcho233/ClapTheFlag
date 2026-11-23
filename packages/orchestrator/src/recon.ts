@@ -317,6 +317,12 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
   if (probe.targetProbe) {
     const tp = probe.targetProbe;
+    const endpointParts: string[] = [];
+    if (target?.url) endpointParts.push(target.url);
+    else if (target?.host && target?.port) endpointParts.push(`${target.host}:${target.port}`);
+    else if (target?.host) endpointParts.push(target.host);
+    const endpointLabel = endpointParts.length > 0 ? ` ${endpointParts.join(" / ")}` : "";
+
     const parts: string[] = [];
     if (tp.httpStatus !== undefined) parts.push(`http=${tp.httpStatus}`);
     if (tp.headers && Object.keys(tp.headers).length > 0) {
@@ -329,8 +335,8 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       parts.push(`body=${JSON.stringify(tp.bodySnippet.replace(/\s+/g, " ").trim().slice(0, 280))}`);
     }
     const summary = tp.reachable
-      ? `Target reachable (${parts.join(", ") || "tcp ok"})`
-      : `Target probe failed: ${tp.banner ?? "unreachable"}`;
+      ? `Target${endpointLabel} reachable (${parts.join(", ") || "tcp ok"})`
+      : `Target${endpointLabel} probe failed: ${tp.banner ?? "unreachable"}`;
     keyObservations.push(summary);
     memory.ledger.upsertEntry({
       jobId,

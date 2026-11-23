@@ -190,10 +190,15 @@ export class MemoryLedgerService {
     reason: string,
     citation?: TraceCitation,
     actor: "memory_agent" | "human" | "commander" = "memory_agent",
-  ): { ok: true; entry: MemoryLedgerEntry } | { ok: false; code: string; reason: string } {
+  ): { ok: true; entry: MemoryLedgerEntry; alreadyContested?: boolean } | { ok: false; code: string; reason: string } {
     const existing = this.repos.memory.getLedgerById(entryId);
     if (!existing || existing.jobId !== jobId) {
       return { ok: false, code: "ENTRY_NOT_FOUND", reason: `Ledger entry '${entryId}' not found` };
+    }
+
+    // Idempotent: avoid double-counting or appending repeated [CONTESTED: ...] suffixes
+    if (existing.epistemicStatus === "contested") {
+      return { ok: true, entry: existing, alreadyContested: true };
     }
 
     if (citation) {
@@ -219,7 +224,7 @@ export class MemoryLedgerService {
     this.eventBus?.emit("memory.audit", { jobId, event: audit });
     this.eventBus?.emit("memory.contested", { jobId, entry: updated });
 
-    return { ok: true, entry: updated };
+    return { ok: true, entry: updated, alreadyContested: false };
   }
 
   updateLivingBrief(
@@ -290,7 +295,8 @@ export class MemoryLedgerService {
           (e) =>
             (e.epistemicStatus === "observed" || e.epistemicStatus === "verified") &&
             e.kind !== "ruled_out" &&
-            e.kind !== "hint",
+            e.kind !== "hint" &&
+            e.kind !== "attempt_failed",
         ),
       },
       {
@@ -388,7 +394,7 @@ export class MemoryLedgerService {
       jobId,
       scopes,
       ["inferred"],
-      ["attempt_failed", "hint"],
+      ["attempt_failed", "hint", "candidate_flag"],
     );
     const audit = {
       jobId,
@@ -427,7 +433,8 @@ export class MemoryLedgerService {
       (e) =>
         (e.epistemicStatus === "observed" || e.epistemicStatus === "verified") &&
         e.kind !== "ruled_out" &&
-        e.kind !== "hint",
+        e.kind !== "hint" &&
+        e.kind !== "attempt_failed",
     );
     const hints = entries.filter((e) => e.kind === "hint" && e.epistemicStatus !== "superseded");
     const ruledOut = entries.filter(

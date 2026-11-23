@@ -155,6 +155,9 @@ export class ProgressiveSolverRunner {
         updatedAt: nowIso(),
       });
 
+      let latestSessionCost = 0;
+      let subagentCostUsd = 0;
+
       // 3. Spin up dedicated Memory Agent
       memory = new MemoryAgentRuntime({
         jobId,
@@ -165,6 +168,7 @@ export class ProgressiveSolverRunner {
         modelRuntime: modelPool.runtime,
         thinkingLevel: memoryModelSel.thinkingLevel,
         maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
+        getSolverCostUsd: () => latestSessionCost + subagentCostUsd,
       });
 
       // 4. Phase 0 deterministic Recon + automatic CVE pre-lookup
@@ -234,8 +238,6 @@ export class ProgressiveSolverRunner {
       const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
       const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
-      let latestSessionCost = 0;
-      let subagentCostUsd = 0;
       const getCurrentCostUsd = () => latestSessionCost + subagentCostUsd + (memory?.getCostUsd() ?? 0);
       control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: getCurrentCostUsd });
 

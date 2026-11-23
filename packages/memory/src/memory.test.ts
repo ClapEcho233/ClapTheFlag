@@ -473,6 +473,143 @@ describe("@claptheflag/memory", () => {
     });
     expect(resBad.ok).toBe(false);
 
+    // 4. UTF-16LE NUL bytes stripped + truncation marker + write argsJson citation + idempotent contest
+    const utf16Trace = createId("tc");
+    repos.toolTraces.insert({
+      id: utf16Trace,
+      jobId,
+      workerId,
+      turnIndex: 4,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "strings -el dump.bin" }),
+      rawOutput: "S\x00E\x00C\x00R\x00E\x00T\x00_\x00K\x00E\x00Y\x00=\x004\x002\x00\nmiddle_noise\nEND_TOKEN",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+    const resUtf16 = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "utf16_secret",
+      claim: "Found SECRET_KEY=42 and END_TOKEN",
+      citations: [{ traceId: utf16Trace, exactQuote: "SECRET_KEY=42 ...[truncated 12 chars]... END_TOKEN" }],
+    });
+    expect(resUtf16.ok).toBe(true);
+
+    const writeTrace = createId("tc");
+    repos.toolTraces.insert({
+      id: writeTrace,
+      jobId,
+      workerId,
+      turnIndex: 5,
+      toolName: "write",
+      argsJson: JSON.stringify({ path: "/work/exp.py", content: "payload = b'A'*64" }),
+      rawOutput: "Successfully wrote 17 bytes to /work/exp.py",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+    const resWriteArgs = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "exploit_script",
+      claim: "Created /work/exp.py",
+      citations: [{ traceId: writeTrace, exactQuote: "/work/exp.py" }],
+    });
+    expect(resWriteArgs.ok).toBe(true);
+
+    // Idempotent contestEntry must not duplicate [CONTESTED: ...]
+    const entryId = resUtf16.ok ? resUtf16.entry.id : "";
+    const c1 = ledger.contestEntry(jobId, entryId, "first reason");
+    const c2 = ledger.contestEntry(jobId, entryId, "second reason");
+    expect(c1.ok && !c1.alreadyContested).toBe(true);
+    expect(c2.ok && c2.alreadyContested).toBe(true);
+    if (c2.ok) {
+      expect(c2.entry.claim.match(/\[CONTESTED:/g)?.length).toBe(1);
+    }
+
+    db.close();
+  });
+
+  it("resolves short trace aliases (T1) in MemoryAgentRuntime curation and deduplicates attempt_failed in clean-room briefs", async () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const ts = nowIso();
+    const traceId = createId("tc");
+    repos.toolTraces.insert({
+      id: traceId,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "curl http://target/" }),
+      rawOutput: "HTTP/1.1 200 OK\nServer: nginx/1.18.0\n",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+
+    const faux = fauxProvider({
+      provider: "faux-alias-mem",
+      models: [{ id: "m-alias", contextWindow: 128_000, maxTokens: 4096 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("ledger_upsert", {
+          scope: "shared_ground_truth",
+          epistemicStatus: "observed",
+          kind: "environment",
+          topic: "http_server",
+          claim: "Target runs nginx/1.18.0",
+          citations: [{ traceId: "T1", exactQuote: "Server: nginx/1.18.0" }],
+          sourceWorkerId: workerId,
+        }),
+        fauxToolCall("ledger_upsert", {
+          scope: `worker:${workerId}`,
+          epistemicStatus: "observed",
+          kind: "attempt_failed",
+          topic: "sqli_v1",
+          claim: "Basic SQLi returned 200 without leak",
+          citations: [{ traceId: "#T1", exactQuote: "HTTP/1.1 200 OK" }],
+          sourceWorkerId: workerId,
+        }),
+      ]),
+      fauxAssistantMessage("Done."),
+    ]);
+
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+    });
+
+    await memory.flushCuration("alias-test");
+    const entries = repos.memory.listLedgerByJob(jobId);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.citations[0]?.traceId).toBe(traceId);
+
+    const clean = memory.ledger.renderCleanRoomBrief(jobId, workerId, "test");
+    expect(clean.match(/sqli_v1/g)?.length).toBe(1);
+
+    memory.dispose();
     db.close();
   });
 });

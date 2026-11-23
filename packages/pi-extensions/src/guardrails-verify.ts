@@ -90,9 +90,13 @@ function mergeInjectionRisk(a: InjectionRisk, b: InjectionRisk): InjectionRisk {
 export function createMemoryBridgeExtension(ctx: CtfExtensionContext): ExtensionFactory {
   const callStartByCallId = new Map<string, number>();
 
+  const isSubagent = (ctx.depth ?? 0) >= 1;
+
   return (pi) => {
     pi.on("before_agent_start", async () => {
-      const alertText = ctx.memory.consumePendingAlerts(ctx.workerId);
+      const alertText = ctx.memory.consumePendingAlerts(ctx.workerId, {
+        skipExternalSharedFacts: isSubagent,
+      });
       if (!alertText) return;
       return {
         message: {
@@ -209,7 +213,12 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       }
 
       // Notify background Memory Agent asynchronously (never blocks Solver)
-      if (event.toolName !== "ask_memory" && event.toolName !== "propose_note") {
+      if (
+        event.toolName !== "ask_memory" &&
+        event.toolName !== "propose_note" &&
+        event.toolName !== "read_trace" &&
+        event.toolName !== "submit_flag"
+      ) {
         ctx.memory.notifyNewTrace(trace);
       }
     });
@@ -271,6 +280,30 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         if (outcome?.abortReason) {
           ctx.shared.stallInterruptReason = outcome.abortReason;
           extCtx.abort();
+          return;
+        }
+      }
+
+      // Deliver incremental Memory Agent alerts (corrections, live hints, racing peer verified facts)
+      // mid-run before the next turn instead of waiting for session.prompt() to restart.
+      if (
+        event.toolResults.length > 0 &&
+        !ctx.shared.acceptedFlag &&
+        !ctx.shared.pendingRollback &&
+        !ctx.shared.stallInterruptReason
+      ) {
+        const midRunAlert = ctx.memory.consumePendingAlerts(ctx.workerId, {
+          skipExternalSharedFacts: isSubagent,
+        });
+        if (midRunAlert) {
+          await pi.sendMessage(
+            {
+              customType: "memory_alert",
+              content: midRunAlert,
+              display: false,
+            },
+            { deliverAs: "steer" },
+          );
         }
       }
     });
@@ -318,11 +351,44 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         parameters: Type.Object({
           question: Type.String({ minLength: 3 }),
         }),
-        execute: async (_id, params) => {
-          const answer = await ctx.memory.askMemory(params.question, ctx.workerId);
+        execute: async (_id, params, signal) => {
+          const answer = await ctx.memory.askMemory(params.question, ctx.workerId, signal);
           return {
             content: [{ type: "text", text: answer }],
             details: { question: params.question },
+          };
+        },
+      }),
+    );
+
+    pi.registerTool(
+      defineTool({
+        name: "read_trace",
+        label: "Read raw tool trace by ID",
+        description:
+          "Read a slice of the original raw output stored in SQLite for any earlier trace ID (e.g. 'tc_...' or '#tc_...') at 0 LLM cost.",
+        promptSnippet: "Inspect raw output of an earlier #tc_... tool trace directly without LLM cost",
+        parameters: Type.Object({
+          traceId: Type.String({ minLength: 3, description: "Trace ID such as 'tc_...' or '#tc_...'" }),
+          offset: Type.Optional(Type.Number({ minimum: 0, description: "Character offset into raw output (default 0)" })),
+          limit: Type.Optional(Type.Number({ minimum: 100, maximum: 12_000, description: "Max characters to return (default 4000)" })),
+        }),
+        execute: async (_id, params) => {
+          const cleanId = params.traceId.trim().replace(/^#/, "");
+          const trace = ctx.repos.toolTraces.getById(cleanId);
+          if (!trace || trace.jobId !== ctx.jobId) {
+            return {
+              content: [{ type: "text", text: `Trace '${cleanId}' not found in this job.` }],
+              details: { found: false, traceId: cleanId, totalChars: 0 },
+            };
+          }
+          const offset = Math.max(0, Math.floor(params.offset ?? 0));
+          const limit = Math.min(12_000, Math.max(100, Math.floor(params.limit ?? 4000)));
+          const slice = trace.rawOutput.slice(offset, offset + limit);
+          const header = `[trace #${trace.id} tool=${trace.toolName} turn=${trace.turnIndex} totalChars=${trace.rawOutput.length} showing=${offset}..${offset + slice.length}]`;
+          return {
+            content: [{ type: "text", text: `${header}\n${slice}` }],
+            details: { found: true, traceId: trace.id, totalChars: trace.rawOutput.length },
           };
         },
       }),

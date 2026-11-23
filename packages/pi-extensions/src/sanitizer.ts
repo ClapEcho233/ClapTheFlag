@@ -184,9 +184,10 @@ export function computeSignalScore(
   injectionRisk: InjectionRisk,
 ): number {
   let score = 1;
-  // Urgent high-signal events (>= 8) trigger immediate out-of-band Memory Agent curation
+  // Urgent high-signal events (>= 8) trigger immediate out-of-band Memory Agent curation ONLY for actual injection risk
   if (injectionRisk !== "none") score += 7;
-  if (sniffCandidateFlags(rawText, flagPattern).length > 0) score += 7;
+  // Candidate flag regex hits are notable (+2) but should batch normally rather than firing 1-trace LLM storms
+  if (sniffCandidateFlags(rawText, flagPattern).length > 0) score += 2;
 
   // Routine technical signals contribute modestly so normal turns batch cleanly
   let techBonus = 0;
