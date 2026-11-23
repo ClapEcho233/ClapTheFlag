@@ -843,10 +843,10 @@ export class MemoryAgentRuntime {
    */
   async flushAndRenderSubagentSlice(
     goal: string,
-    _parentWorkerId: string,
-    maxTokens = 600,
+    parentWorkerId: string,
+    maxTokens = 900,
   ): Promise<string> {
-    return this.ledger.renderSubagentSlice(this.opts.jobId, goal, maxTokens);
+    return this.ledger.renderSubagentSlice(this.opts.jobId, goal, maxTokens, parentWorkerId);
   }
 
   /**

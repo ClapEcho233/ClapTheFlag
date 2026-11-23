@@ -36,9 +36,11 @@ export type InjectionClassifierFn = (params: {
 
 export interface SubagentSpawnRequest {
   goal: string;
+  context?: string;
   workingSubdir?: string;
   files?: string[];
   modelTier?: "fast" | "standard";
+  timeoutSec?: number;
   maxCostUsd: number;
 }
 
@@ -47,6 +49,7 @@ export interface SubagentSpawnResult {
   status: "completed" | "failed" | "aborted";
   summary: string;
   artifacts: string[];
+  topTraces?: Array<{ traceId: string; toolName: string; chars: number }>;
   costUsd: number;
   turns: number;
 }
@@ -138,6 +141,8 @@ export interface CtfExtensionContext {
     traceByCallId: Map<string, TraceSnapshotMeta>;
     rejectedFlags: Set<string>;
     honeypotFlags: Set<string>;
+    /** Clean, non-tainted candidate flags observed in this worker's own tool traces (flag -> traceId) */
+    observedCleanFlags: Map<string, string>;
     acceptedFlag?: string;
     lastCleanLeafId?: string;
     hadTaintThisTurn: boolean;
@@ -152,6 +157,8 @@ export interface CtfExtensionContext {
     seenSuccessSignatures: Set<string>;
     stallInterruptReason?: string;
     stallInterruptTrigger?: string;
+    /** Non-terminating tool block during sub-agent final text summary wrap-up */
+    blockAllToolsForWrapUp?: boolean;
   };
 }
 
@@ -161,6 +168,7 @@ export function createSharedExtensionState(initialCleanLeafId?: string): CtfExte
     traceByCallId: new Map(),
     rejectedFlags: new Set(),
     honeypotFlags: new Set(),
+    observedCleanFlags: new Map(),
     lastCleanLeafId: initialCleanLeafId,
     hadTaintThisTurn: false,
     subagentCallsUsed: 0,

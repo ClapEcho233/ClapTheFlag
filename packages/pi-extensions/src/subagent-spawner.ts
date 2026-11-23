@@ -31,6 +31,12 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
             minLength: 8,
             description: "Clear, specific sub-task objective and expected output",
           }),
+          context: Type.Optional(
+            Type.String({
+              maxLength: 2000,
+              description: "Optional concise verified context (addresses, cookies, endpoints, constraints) to hand off to the sub-agent",
+            }),
+          ),
           working_subdir: Type.Optional(
             Type.String({
               description: "Optional subdirectory name inside /work/.sub/ for this sub-agent's scripts",
@@ -44,6 +50,13 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
           model_tier: Type.Optional(
             Type.Union([Type.Literal("fast"), Type.Literal("standard")], {
               description: "Model tier for the sub-agent (default: fast for triage, standard for complex code/math)",
+            }),
+          ),
+          timeout_sec: Type.Optional(
+            Type.Number({
+              minimum: 15,
+              maximum: 150,
+              description: "Optional wall-clock timeout in seconds (clamped to <=35% of parent remaining time, default 65s)",
             }),
           ),
           max_cost_usd: Type.Optional(
@@ -99,19 +112,30 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
             remainingBudget,
           );
 
-          ctx.shared.subagentCallsUsed += 1;
-
           const result = await ctx.spawnSubagent({
             goal: params.goal,
+            context: params.context,
             workingSubdir: params.working_subdir,
             files: params.files,
             modelTier: params.model_tier,
+            timeoutSec: params.timeout_sec,
             maxCostUsd: cappedCost,
           });
+
+          // Only consume a sub-agent slot if the sub-agent actually executed (not skipped for low parent time)
+          if (result.turns > 0 || result.costUsd > 0 || result.status !== "aborted") {
+            ctx.shared.subagentCallsUsed += 1;
+          }
 
           const artifactLines =
             result.artifacts.length > 0
               ? `\nArtifacts created:\n${result.artifacts.map((a) => `- ${a}`).join("\n")}`
+              : "";
+          const traceLines =
+            result.topTraces && result.topTraces.length > 0
+              ? `\nKey traces (call read_trace(id) for exact bytes): ${result.topTraces
+                  .map((t) => `#${t.traceId} (${t.toolName}, ${t.chars}c)`)
+                  .join(", ")}`
               : "";
 
           return {
@@ -120,7 +144,7 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
                 type: "text",
                 text:
                   `[Sub-Agent ${result.subWorkerId} | status=${result.status} | turns=${result.turns} | cost=$${result.costUsd.toFixed(4)}]\n` +
-                  `${result.summary}${artifactLines}`,
+                  `${result.summary}${artifactLines}${traceLines}`,
               },
             ],
             details: result as unknown,

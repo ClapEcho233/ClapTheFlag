@@ -1,3 +1,6 @@
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   createId,
   nowIso,
@@ -15,6 +18,50 @@ import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { RunningTargetHandle } from "@claptheflag/adapters";
 import type { ModelPool } from "./model-factory.js";
+
+const RECON_STAGED_PY = "/tmp/_ctf_recon/recon_probe.py";
+let hostReconProbeAsset: Buffer | null | undefined;
+const stagedReconContainers = new Map<string, Promise<boolean>>();
+
+function loadHostReconProbeAsset(): Buffer | null {
+  if (hostReconProbeAsset !== undefined) return hostReconProbeAsset;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../../docker/base/recon_probe.py"),
+    resolve(process.cwd(), "docker/base/recon_probe.py"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      hostReconProbeAsset = readFileSync(p);
+      return hostReconProbeAsset;
+    }
+  }
+  hostReconProbeAsset = null;
+  return null;
+}
+
+async function ensureReconProbeStaged(sandbox: SandboxHandle): Promise<boolean> {
+  const asset = loadHostReconProbeAsset();
+  if (!asset) return false;
+  const cid = sandbox.containerId;
+  const existing = stagedReconContainers.get(cid);
+  if (existing) return existing;
+  const task = (async () => {
+    try {
+      await sandbox.writeFile(RECON_STAGED_PY, asset);
+      return true;
+    } catch {
+      stagedReconContainers.delete(cid);
+      return false;
+    }
+  })();
+  if (stagedReconContainers.size >= 64) {
+    const oldest = stagedReconContainers.keys().next().value;
+    if (oldest) stagedReconContainers.delete(oldest);
+  }
+  stagedReconContainers.set(cid, task);
+  return task;
+}
 
 /**
  * Extracts `(product, version)` pairs from HTTP response headers such as
@@ -173,18 +220,27 @@ function recommendImageFromProbe(
   if (probe.binaries.length > 0) {
     return "ctf-rev-pwn";
   }
-  const hasRevArtifact = probe.files.some(
-    (f) =>
-      /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(f.path) ||
-      /(ELF|PE32|Mono\/\.Net|Mach-O|Dalvik)/i.test(f.fileType),
-  );
+  const hasRevArtifact =
+    probe.files.some(
+      (f) =>
+        /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(f.path) ||
+        /(ELF|PE32|Mono\/\.Net|Mach-O|Dalvik)/i.test(f.fileType),
+    ) ||
+    (probe.archives ?? []).some((a) =>
+      a.sampleMembers.some((m) => /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(m.name)),
+    );
   if (hasRevArtifact) {
     return "ctf-rev-pwn";
   }
   if (probe.targetProbe?.httpStatus !== undefined || Boolean(challenge.target?.url)) {
     return "ctf-web";
   }
-  const hasCryptoArtifact = probe.files.some((f) => /\.sage$/i.test(f.path));
+  const hasCryptoArtifact =
+    probe.files.some((f) => /\.sage$/i.test(f.path)) ||
+    (probe.archives ?? []).some((a) => a.sampleMembers.some((m) => /\.sage$/i.test(m.name))) ||
+    (probe.cryptoSummary ?? []).some((c) =>
+      (c.imports ?? []).some((imp) => /^(sage|fpylll|Crypto|Cryptodome|ecdsa|gmpy2)$/i.test(imp)),
+    );
   if (hasCryptoArtifact) {
     return "ctf-crypto";
   }
@@ -204,6 +260,11 @@ function parseProbeJson(stdout: string): ReconProbeResult {
         return {
           files: parsed.files,
           binaries: Array.isArray(parsed.binaries) ? parsed.binaries : [],
+          bundledLibs: Array.isArray(parsed.bundledLibs) ? parsed.bundledLibs : undefined,
+          workspaceMap: parsed.workspaceMap,
+          webTopology: parsed.webTopology,
+          archives: Array.isArray(parsed.archives) ? parsed.archives : undefined,
+          cryptoSummary: Array.isArray(parsed.cryptoSummary) ? parsed.cryptoSummary : undefined,
           components: Array.isArray(parsed.components) ? parsed.components : [],
           targetProbe: parsed.targetProbe,
           rawSummary: parsed.rawSummary ?? `files=${parsed.files.length}`,
@@ -246,13 +307,17 @@ export interface RunPhase0ReconOptions {
  */
 export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<ReconReport> {
   const { jobId, workerId, challenge, sandbox, target, repos, memory, eventBus } = opts;
-  const cmdParts = ["python3 /opt/claptheflag/recon_probe.py"];
-  if (target?.url) cmdParts.push(`--target-url '${target.url.replace(/'/g, `'\\''`)}'`);
-  if (target?.host) cmdParts.push(`--target-host '${target.host.replace(/'/g, `'\\''`)}'`);
-  if (target?.port) cmdParts.push(`--target-port ${target.port}`);
+  const staged = await ensureReconProbeStaged(sandbox);
+  const argParts: string[] = [];
+  if (target?.url) argParts.push(`--target-url '${target.url.replace(/'/g, `'\\''`)}'`);
+  if (target?.host) argParts.push(`--target-host '${target.host.replace(/'/g, `'\\''`)}'`);
+  if (target?.port) argParts.push(`--target-port ${target.port}`);
+  const argStr = argParts.length > 0 ? ` ${argParts.join(" ")}` : "";
 
-  const probeCmd = `if [ -f /opt/claptheflag/recon_probe.py ]; then ${cmdParts.join(" ")}; else ls -la /work; fi`;
-  const execRes = await sandbox.exec(probeCmd, { timeoutMs: 20_000, maxOutputBytes: 64_000 });
+  const probeCmd = staged
+    ? `PROBE='${RECON_STAGED_PY}'; [ -f "$PROBE" ] || PROBE='/opt/claptheflag/recon_probe.py'; if [ -f "$PROBE" ]; then python3 "$PROBE"${argStr}; else ls -la /work; fi`
+    : `if [ -f /opt/claptheflag/recon_probe.py ]; then python3 /opt/claptheflag/recon_probe.py${argStr}; else ls -la /work; fi`;
+  const execRes = await sandbox.exec(probeCmd, { timeoutMs: 25_000, maxOutputBytes: 64_000 });
   const rawOutput = execRes.stdout || execRes.combined || "(no output)";
 
   const traceId = createId("tc");
@@ -278,18 +343,29 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   // Record deterministic observed facts directly with exact quotes from rawOutput
   if (probe.files.length > 0) {
     const firstFile = probe.files[0]!;
-    const fileList = probe.files
-      .slice(0, 20)
-      .map((f) => `${f.path} (${f.sizeBytes}B, ${f.fileType.slice(0, 60)})`)
-      .join("; ");
-    keyObservations.push(`Files: ${fileList}`);
+    let fileSummary: string;
+    if (probe.files.length > 20 && probe.workspaceMap) {
+      const dirs = Object.entries(probe.workspaceMap.dirCounts)
+        .slice(0, 10)
+        .map(([d, c]) => `${d}(${c})`)
+        .join(", ");
+      const pri = probe.workspaceMap.priorityFiles.slice(0, 20).join(", ");
+      fileSummary = `${probe.files.length} files across [${dirs}]${pri ? `; key files: ${pri}` : ""}`;
+    } else {
+      const fileList = probe.files
+        .slice(0, 20)
+        .map((f) => `${f.path} (${f.sizeBytes}B, ${f.fileType.slice(0, 60)})`)
+        .join("; ");
+      fileSummary = `${probe.files.length} file(s): ${fileList}`;
+    }
+    keyObservations.push(`Files: ${fileSummary.slice(0, 260)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: "workspace_files",
-      claim: `Workspace contains ${probe.files.length} file(s): ${fileList}`,
+      claim: `Workspace contains ${fileSummary}`,
       citations: [{ traceId, exactQuote: firstFile.path }],
       sourceWorkerId: workerId,
       actor: "recon",
@@ -297,16 +373,115 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   }
 
   for (const bin of probe.binaries) {
-    const desc = `${bin.path} (arch=${bin.arch ?? "?"}) ${bin.checksec ?? ""}`.trim();
-    keyObservations.push(`Binary: ${desc.slice(0, 180)}`);
+    const metaTags: string[] = [`arch=${bin.arch ?? "?"}`];
+    if (bin.langHint) metaTags.push(`lang=${bin.langHint}`);
+    if (bin.static) metaTags.push("static");
+    if (bin.stripped) metaTags.push("stripped");
+    if (bin.interp) metaTags.push(`interp=${bin.interp}`);
+    if (bin.rpath) metaTags.push(`rpath=${bin.rpath}`);
+    if (bin.seccompSyms && bin.seccompSyms.length > 0) metaTags.push(`syms=${bin.seccompSyms.join(",")}`);
+    const desc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
+    keyObservations.push(`Binary: ${desc.slice(0, 200)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: `binary:${bin.path}`,
-      claim: desc.slice(0, 400),
+      claim: desc.slice(0, 420),
       citations: [{ traceId, exactQuote: bin.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.bundledLibs && probe.bundledLibs.length > 0) {
+    const firstLib = probe.bundledLibs[0]!;
+    const libDesc = probe.bundledLibs
+      .map((l) => `${l.path}${l.glibcVersion ? ` [${l.glibcVersion.slice(0, 70)}]` : ""}${l.buildId ? ` buildId=${l.buildId.slice(0, 16)}` : ""}`)
+      .join("; ");
+    keyObservations.push(`Bundled Libs: ${libDesc.slice(0, 220)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "bundled_libs",
+      claim: `Bundled shared libraries: ${libDesc.slice(0, 400)}`,
+      citations: [{ traceId, exactQuote: firstLib.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.archives && probe.archives.length > 0) {
+    const firstArch = probe.archives[0]!;
+    const archDesc = probe.archives
+      .map((a) => {
+        const sample = a.sampleMembers.slice(0, 8).map((m) => m.name).join(", ");
+        return `${a.path} (${a.memberCount} entries${a.encrypted ? ", ENCRYPTED" : ""}: ${sample})`;
+      })
+      .join("; ");
+    keyObservations.push(`Archives: ${archDesc.slice(0, 220)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "archive_contents",
+      claim: `Archive TOC: ${archDesc.slice(0, 400)}`,
+      citations: [{ traceId, exactQuote: firstArch.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.webTopology) {
+    const parts: string[] = [];
+    if (probe.webTopology.composeServices?.length) {
+      parts.push(`services=[${probe.webTopology.composeServices.join(", ")}]`);
+    }
+    if (probe.webTopology.proxyRoutes?.length) {
+      parts.push(`proxy=[${probe.webTopology.proxyRoutes.slice(0, 8).join("; ")}]`);
+    }
+    const quoteAnchor = probe.webTopology.composeServices?.[0] ?? probe.webTopology.proxyRoutes?.[0];
+    if (parts.length > 0 && quoteAnchor) {
+      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 400)}`;
+      keyObservations.push(claim.slice(0, 220));
+      memory.ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "environment",
+        topic: "web_topology",
+        claim,
+        citations: [{ traceId, exactQuote: quoteAnchor }],
+        sourceWorkerId: workerId,
+        actor: "recon",
+      });
+    }
+  }
+
+  if (probe.cryptoSummary && probe.cryptoSummary.length > 0) {
+    const firstC = probe.cryptoSummary[0]!;
+    const cDesc = probe.cryptoSummary
+      .map((c) => {
+        const bits: string[] = [];
+        if (c.imports?.length) bits.push(`imports=${c.imports.join(",")}`);
+        if (c.defs?.length) bits.push(`defs=${c.defs.slice(0, 6).join(",")}`);
+        if (c.vars?.length) bits.push(`vars=${c.vars.slice(0, 6).join(",")}`);
+        return `${c.path} (${bits.join("; ")})`;
+      })
+      .join("; ");
+    keyObservations.push(`Crypto: ${cDesc.slice(0, 220)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "crypto_overview",
+      claim: `Crypto files summary: ${cDesc.slice(0, 400)}`,
+      citations: [{ traceId, exactQuote: firstC.path }],
       sourceWorkerId: workerId,
       actor: "recon",
     });

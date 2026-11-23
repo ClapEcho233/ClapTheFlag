@@ -27,9 +27,11 @@ import {
 } from "@claptheflag/pi-extensions";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { ModelPool } from "./model-factory.js";
+import { attachLlmTurnWatchdog } from "./solver-common.js";
 
-const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agent (maxDepth=1) assisting a primary solver inside the same container.
+const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agent (maxDepth=1) assisting a primary solver inside the same air-gapped Linux container.
 RULES:
+- Container has NO external internet access (apt/pip/npm installs fail); use pre-installed tools and stdlib.
 - Place any helper scripts or temporary outputs you write inside your assigned working directory under /work/.sub/<id>.
 - NEVER modify /work/.orig or overwrite original challenge artifacts.
 - Reason empirically from tool outputs. Never fabricate offsets, addresses, or conclusions.
@@ -87,11 +89,11 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
 
     await opts.sandbox.mkdir(subWorkDir);
 
-    // Sync Gate #3: get verified hard-fact slice relevant to this sub-task
+    // Sync Gate #3: get verified hard-fact slice relevant to this sub-task (includes parent worker verified facts)
     const verifiedSlice = await opts.memory.flushAndRenderSubagentSlice(
       req.goal,
       opts.parentWorkerId,
-      600,
+      900,
     );
 
     const tier = req.modelTier ?? "fast";
@@ -128,13 +130,21 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     const subBudget: SolveBudget = {
       ...opts.budget,
       maxCostUsd: Math.max(0.02, req.maxCostUsd),
-      maxTurnsPerWorker: subMaxTurns,
+      maxTurnsPerWorker: subMaxTurns + 1, // +1 headroom so non-tool wrap-up text synthesis always completes
       maxSubagentCalls: 0,
     };
+
+    const subStartedAtMs = Date.now();
+    const requestedWallMs = Math.min(150_000, Math.max(15_000, (req.timeoutSec ?? 65) * 1000));
+    const subWallCapMs = Math.max(
+      15_000,
+      Math.min(requestedWallMs, Math.floor((opts.budget.maxDurationSec * 1000 - (subStartedAtMs - opts.startedAtMs)) * 0.35)),
+    );
 
     const sharedState = createSharedExtensionState();
     let latestSubCost = 0;
     let wrapUpTriggered = false;
+    let inWrapUp = false;
 
     const subExtCtx: CtfExtensionContext = {
       jobId: opts.jobId,
@@ -159,6 +169,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         reason: "Sub-agents cannot submit flags directly; return verified findings to the parent solver.",
       }),
       onTurnEnd: (turnInfo) => {
+        if (inWrapUp) return undefined;
         // Reserve the final turn so sub-agent synthesizes findings cleanly instead of dying mid-tool
         if (turnInfo.turnIndex >= Math.max(2, subMaxTurns - 1)) {
           wrapUpTriggered = true;
@@ -189,9 +200,17 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       noTools: "builtin",
       customTools: createSandboxTools(opts.sandbox, {
         defaultTimeoutSec: 25,
-        maxTimeoutSec: Math.min(35, Math.ceil(opts.appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+        maxTimeoutSec: Math.min(
+          60,
+          Math.max(25, Math.floor((subWallCapMs / 1000) * 0.6)),
+          Math.ceil(opts.appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+        ),
         maxOutputBytes: opts.appConfig.sandbox.limits.maxOutputBytes,
-        getRemainingBudgetSec: () => Math.max(0, opts.budget.maxDurationSec - (Date.now() - opts.startedAtMs) / 1000),
+        getRemainingBudgetSec: () => {
+          const parentRem = Math.max(0, opts.budget.maxDurationSec - (Date.now() - opts.startedAtMs) / 1000);
+          const subRem = Math.max(0, subWallCapMs / 1000 - (Date.now() - subStartedAtMs) / 1000);
+          return Math.min(parentRem, subRem);
+        },
       }),
       resourceLoader: loader,
       sessionManager,
@@ -211,12 +230,13 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       latestSubCost = session.getSessionStats().cost ?? 0;
     });
 
-    // Cap sub-agent wall-clock to <= 25% of remaining parent budget (max 65s) so heavy sub-tasks stay crisp
-    const subWallCapMs = Math.max(
-      15_000,
-      Math.min(65_000, Math.floor((opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs)) * 0.25)),
-    );
     let timedOut = false;
+    const watchdog = attachLlmTurnWatchdog({
+      session,
+      maxSingleTurnNoToolMs: Math.min(35_000, Math.floor(subWallCapMs * 0.6)),
+      maxThinkingCharsNoTool: 6_500,
+      shouldSuppress: () => inWrapUp || timedOut,
+    });
     const timer = setTimeout(() => {
       timedOut = true;
       session.abort();
@@ -226,37 +246,52 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       req.files && req.files.length > 0
         ? `\n## Focus Files\n${req.files.map((f) => `- \`${f}\``).join("\n")}\n`
         : "";
+    const contextSection = req.context?.trim()
+      ? `\n## Parent Handoff Context (re-verify critical values empirically)\n${req.context.trim().slice(0, 2000)}\n`
+      : "";
+    const envMeta = `- **Container Profile**: \`${opts.sandbox.imageProfile}\` (air-gapped)` +
+      (opts.challenge.target?.url
+        ? ` | **Target URL**: ${opts.challenge.target.url}`
+        : opts.challenge.target?.host && opts.challenge.target?.port
+          ? ` | **Target**: ${opts.challenge.target.host}:${opts.challenge.target.port}`
+          : "");
 
     let status: "completed" | "failed" | "aborted" = "completed";
     let summary = "";
 
+    const wdGuard = watchdog.beginPrompt();
     try {
       await session.prompt(
         `# Sub-Task Assignment\n` +
           `- **Working Subdirectory**: \`${subWorkDir}\` (write any new scripts here)\n` +
+          `${envMeta}\n` +
           `- **Wall-Clock Budget**: ${Math.round(subWallCapMs / 1000)}s (max ${subMaxTurns} turns)\n` +
           `- **Goal**: ${req.goal}\n` +
           filesSection +
+          contextSection +
           `\n${verifiedSlice}\n\n` +
           `Execute focused analysis, save reusable scripts under \`${subWorkDir}\`, and finish with a crisp factual summary of verified results and artifact paths.`,
       );
       summary = session.getLastAssistantText()?.trim() || "";
-      if (timedOut) status = "aborted";
+      if (timedOut || watchdog.didFire()) status = "aborted";
     } catch (err) {
-      if (!wrapUpTriggered) {
+      if (!wrapUpTriggered && !watchdog.didFire()) {
         status = timedOut ? "aborted" : "failed";
         summary = `Sub-agent ${status}: ${err instanceof Error ? err.message : String(err)}`;
       }
     } finally {
+      wdGuard.stopTimer();
       clearTimeout(timer);
     }
 
-    // Final synthesis wrap-up if sub-agent hit turn cap or timed out without emitting a summary
+    // Final synthesis wrap-up if sub-agent hit turn cap, watchdog, or timeout without emitting a summary
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
-    if ((wrapUpTriggered || timedOut || !summary) && parentLeftAfterMs > 15_000) {
+    if ((wrapUpTriggered || timedOut || watchdog.didFire() || !summary) && parentLeftAfterMs > 15_000) {
       await session.waitForIdle().catch(() => {});
       sharedState.stallInterruptReason = undefined;
       sharedState.stallInterruptTrigger = undefined;
+      inWrapUp = true;
+      sharedState.blockAllToolsForWrapUp = true;
       const wrapTimer = setTimeout(() => session.abort(), 12_000);
       try {
         await session.prompt(
@@ -271,9 +306,12 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         // Fallback below extracts deterministic trace tail
       } finally {
         clearTimeout(wrapTimer);
+        sharedState.blockAllToolsForWrapUp = false;
+        inWrapUp = false;
       }
     }
 
+    watchdog.dispose();
     unsub();
 
     // Deterministic trace fallback so parent solver never gets an empty summary
@@ -334,11 +372,19 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       turns: sharedState.turnIndex,
     });
 
+    const topTraces = opts.repos.toolTraces
+      .listByWorker(subWorkerId, 30)
+      .filter((t) => t.toolName !== "ask_memory" && t.toolName !== "propose_note" && t.toolName !== "read_trace")
+      .sort((a, b) => (b.signalScore - a.signalScore) || b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 5)
+      .map((t) => ({ traceId: t.id, toolName: t.toolName, chars: t.rawOutput.length }));
+
     return {
       subWorkerId,
       status,
-      summary: summary.slice(0, 2500),
+      summary: summary.slice(0, 3500),
       artifacts,
+      topTraces,
       costUsd,
       turns: sharedState.turnIndex,
     };

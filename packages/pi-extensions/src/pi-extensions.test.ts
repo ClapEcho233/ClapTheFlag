@@ -633,6 +633,16 @@ describe("@claptheflag/pi-extensions", () => {
     }
     expect(benignTracker.wouldLoop(probeSig).isLoop).toBe(false);
 
+    // browser_eval signature distinguishes different actions/JS and treats target app tracebacks as non-loop content
+    const bSig1 = normalizeCommandSignature("browser_eval", { url: "http://target/", actions: [{ type: "click", selector: "#a" }] });
+    const bSig2 = normalizeCommandSignature("browser_eval", { url: "http://target/", actions: [{ type: "click", selector: "#b" }] });
+    expect(bSig1).not.toBe(bSig2);
+    const bTracker = new SemanticLoopTracker(6, 4);
+    for (let i = 0; i < 5; i++) {
+      bTracker.recordOutcome(bSig1, "Traceback (most recent call last):\nValueError: bad param", false, "browser_eval");
+    }
+    expect(bTracker.wouldLoop(bSig1).isLoop).toBe(false);
+
     // Inline Unix `timeout <N>` auto-raises bash timeout cap even when tool JSON `timeout` param is omitted
     const inlineTimeouts: number[] = [];
     const inlineSb = new MockSandboxHandle("ctf-base", async () => ({ stdout: "ok\n", exitCode: 0 }));

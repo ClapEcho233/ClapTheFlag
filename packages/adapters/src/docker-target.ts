@@ -204,16 +204,30 @@ export function rewriteDockerfileMirrors(
     );
   }
 
-  // Accelerate Alpine `apk` builds via configured mirror origin.
-  // Prepend the sed rewrite cleanly WITHOUT wrapping the rest of the RUN command in `(...)` so
-  // multi-line backslash-continued `RUN apk update && apk add --no-cache \` directives parse cleanly!
+  // Accelerate Alpine `apk` builds via configured mirror origin with automatic fallback
+  // (configured mirror -> Aliyun mirror -> upstream dl-cdn.alpinelinux.org) on single-line RUN apk commands,
+  // while keeping backslash-continued multi-line RUN apk blocks syntactically safe.
   const mirrorOrigin = extractMirrorOrigin(aptMirror);
   if (mirrorOrigin && /\bapk\s+(?:update|add)\b/i.test(out) && !/\/etc\/apk\/repositories/.test(out)) {
     const alpineMirror = `${mirrorOrigin}/alpine`;
+    const aliyunAlpine = "http://mirrors.aliyun.com/alpine";
+    const upstreamAlpine = "https://dl-cdn.alpinelinux.org/alpine";
     out = out.replace(
       /^(\s*RUN\s+)([^\n]*\bapk\s+(?:update|add)\b[^\n]*)$/gim,
-      (_full, runLead: string, cmd: string) =>
-        `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ${cmd}`,
+      (_full, runLead: string, cmd: string) => {
+        const trimmedCmd = cmd.trimEnd();
+        const isMultiLineContinuation = trimmedCmd.endsWith("\\");
+        if (isMultiLineContinuation) {
+          return `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ${cmd}`;
+        }
+        return (
+          `${runLead}( ` +
+          `[ -f /etc/apk/repositories ] && cp /etc/apk/repositories /tmp/.apk_repos.orig 2>/dev/null || true; ` +
+          `( [ -f /tmp/.apk_repos.orig ] && sed 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /tmp/.apk_repos.orig > /etc/apk/repositories 2>/dev/null || true ) && ( ${cmd} ) || ` +
+          `( [ -f /tmp/.apk_repos.orig ] && sed 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${aliyunAlpine}|g' /tmp/.apk_repos.orig > /etc/apk/repositories 2>/dev/null || true && ( ${cmd} ) ) || ` +
+          `( [ -f /tmp/.apk_repos.orig ] && sed 's|https\\?://[^/]*alpinelinux\\.org/alpine|${upstreamAlpine}|g' /tmp/.apk_repos.orig > /etc/apk/repositories 2>/dev/null || true && ( ${cmd} ) ) )`
+        );
+      },
     );
   }
 
@@ -425,7 +439,7 @@ function sanitizeSlug(raw: string): string {
 
 function isTransientBuildError(msg: string): boolean {
   if (
-    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
+    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
       msg,
     )
   ) {
@@ -433,6 +447,9 @@ function isTransientBuildError(msg: string): boolean {
   }
   // BuildKit's truncated summary stderr often omits `Unable to connect` and only shows `apt-get install ... exit code: 100`
   if (/\bapt(?:-get)?\s+(?:update|install)\b/i.test(msg) && /exit code:\s*100\b/i.test(msg)) {
+    return true;
+  }
+  if (/\bapk\s+(?:update|add)\b/i.test(msg) && /exit code:\s*(?:1|2|99)\b/i.test(msg)) {
     return true;
   }
   return false;

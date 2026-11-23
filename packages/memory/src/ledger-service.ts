@@ -484,9 +484,12 @@ export class MemoryLedgerService {
    * Extracts ONLY observed/verified/cve_lead/artifact/hint facts relevant to `goal`.
    * Strictly excludes unverified `inferred` guesses.
    */
-  renderSubagentSlice(jobId: string, goal: string, maxTokens = 600): string {
+  renderSubagentSlice(jobId: string, goal: string, maxTokens = 900, parentWorkerId?: string): string {
+    const scopes: MemoryScope[] = parentWorkerId
+      ? ["shared_ground_truth", `worker:${parentWorkerId}`]
+      : ["shared_ground_truth"];
     const entries = this.repos.memory.listLedgerByJob(jobId, {
-      scopes: ["shared_ground_truth"],
+      scopes,
     });
     const eligible = entries.filter(
       (e) =>
@@ -496,7 +499,8 @@ export class MemoryLedgerService {
           e.epistemicStatus === "verified" ||
           e.kind === "hint" ||
           e.kind === "cve_lead" ||
-          e.kind === "artifact"),
+          e.kind === "artifact" ||
+          e.kind === "ruled_out"),
     );
 
     if (eligible.length === 0) {

@@ -95,6 +95,67 @@ function recordGuardrail(
   ctx.eventBus.emit("guardrail.event", { jobId: ctx.jobId, event: full });
 }
 
+function boundedEditDistance(a: string, b: string, maxDist = 4): number {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
+  const m = a.length;
+  const n = b.length;
+  let prev = new Array<number>(n + 1);
+  let cur = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    let rowMin = cur[0]!;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      const v = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + cost);
+      cur[j] = v;
+      if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    [prev, cur] = [cur, prev];
+  }
+  return prev[n]!;
+}
+
+/**
+ * Compares a rejected candidate ONLY against clean, non-tainted, non-honeypot candidate flags
+ * already emitted in this worker's OWN tool outputs (NEVER touches benchmark ground truth!).
+ * Helps catch 1-4 character transcription typos (e.g. O/0, 1/l, prefix casing) cleanly.
+ */
+function findClosestSelfObservedFlag(
+  submitted: string,
+  observedCleanFlags: Map<string, string>,
+  rejectedFlags: Set<string>,
+  honeypotFlags: Set<string>,
+): { flag: string; traceId: string; distance: number; diffHint: string } | undefined {
+  let best: { flag: string; traceId: string; distance: number } | undefined;
+  const subLower = submitted.toLowerCase();
+  for (const [obs, traceId] of observedCleanFlags.entries()) {
+    if (obs === submitted || rejectedFlags.has(obs) || honeypotFlags.has(obs)) continue;
+    const dist = obs.toLowerCase() === subLower ? 1 : boundedEditDistance(submitted, obs, 4);
+    if (dist <= 4 && (!best || dist < best.distance)) {
+      best = { flag: obs, traceId, distance: dist };
+    }
+  }
+  if (!best) return undefined;
+  let firstDiff = 0;
+  while (
+    firstDiff < submitted.length &&
+    firstDiff < best.flag.length &&
+    submitted[firstDiff] === best.flag[firstDiff]
+  ) {
+    firstDiff += 1;
+  }
+  const start = Math.max(0, firstDiff - 4);
+  const subWin = submitted.slice(start, firstDiff + 8);
+  const obsWin = best.flag.slice(start, firstDiff + 8);
+  return {
+    ...best,
+    diffHint: `near pos ${firstDiff}: '${subWin}' vs '${obsWin}'`,
+  };
+}
+
 function mergeInjectionRisk(a: InjectionRisk, b: InjectionRisk): InjectionRisk {
   const rank: Record<InjectionRisk, number> = { none: 0, suspected: 1, confirmed: 2 };
   return rank[b] > rank[a] ? b : a;
@@ -495,6 +556,15 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
 
   return (pi) => {
     pi.on("tool_call", async (event) => {
+      // -1. Hard non-terminating wrap-up guard for sub-agents synthesizing their final plain-text summary
+      if (ctx.shared.blockAllToolsForWrapUp) {
+        return {
+          block: true,
+          reason:
+            "WRAPUP_ONLY: Tool calls are disabled during final summary wrap-up. Respond directly in plain text with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS].",
+        };
+      }
+
       // 0. Honor pending stall interrupt cleanly
       if (ctx.shared.stallInterruptReason) {
         return {
@@ -732,6 +802,9 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           ctx.shared.honeypotFlags.add(candidate);
         } else {
           ctx.shared.turnHadConcreteProgress = true;
+          if (snap?.traceId && ctx.shared.observedCleanFlags.size < 50) {
+            ctx.shared.observedCleanFlags.set(candidate, snap.traceId);
+          }
         }
         if (snap?.traceId) {
           ctx.memory.ledger.upsertEntry({
@@ -797,11 +870,20 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
               re = /.+/;
             }
             if (!re.test(flag)) {
+              const closeObs = findClosestSelfObservedFlag(
+                flag,
+                ctx.shared.observedCleanFlags,
+                ctx.shared.rejectedFlags,
+                ctx.shared.honeypotFlags,
+              );
+              const typoNote = closeObs
+                ? ` Note: a clean candidate '${closeObs.flag}' (${closeObs.diffHint}) appeared in your own output #${closeObs.traceId} — verify exact bytes with read_trace("${closeObs.traceId}").`
+                : "";
               return {
                 content: [
                   {
                     type: "text",
-                    text: `REJECTED [FORMAT_MISMATCH]: '${flag}' does not match expected flag pattern /${ctx.challenge.flagPattern}/.`,
+                    text: `REJECTED [FORMAT_MISMATCH]: '${flag}' does not match expected flag pattern /${ctx.challenge.flagPattern}/.${typoNote}`,
                   },
                 ],
                 details: { accepted: false, code: "FORMAT_MISMATCH" } as unknown,
@@ -863,7 +945,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             }
 
             // Independent reproduction check + anti-cheat validation
-            if (params.verify_cmd) {
+            // Fast-path: when the exact flag ALREADY appeared verbatim in a clean, non-tainted trace
+            // with zero honeypot risk, skip redundant verify_cmd re-execution (saves 10-25s & avoids stateful target failures).
+            const seenCleanVerbatim = provenanceTraces.length > 0 && !hasHoneypotRisk;
+            if (params.verify_cmd && (hasHoneypotRisk || !seenCleanVerbatim)) {
               if (hasHoneypotRisk && isTrivialVerifyCmdCheat(params.verify_cmd, flag)) {
                 recordGuardrail(ctx, {
                   category: "honeypot_flag",
@@ -940,8 +1025,25 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             }
 
             ctx.shared.rejectedFlags.add(flag);
+            let wrongExtra = "";
+            if (provenanceTraces.length === 0) {
+              const closeObs = findClosestSelfObservedFlag(
+                flag,
+                ctx.shared.observedCleanFlags,
+                ctx.shared.rejectedFlags,
+                ctx.shared.honeypotFlags,
+              );
+              if (closeObs) {
+                wrongExtra =
+                  `\nNote: '${flag}' was never observed verbatim in your tool outputs. ` +
+                  `A close clean candidate '${closeObs.flag}' (edit distance ${closeObs.distance}, ${closeObs.diffHint}) ` +
+                  `appeared in #${closeObs.traceId} — verify exact bytes with read_trace("${closeObs.traceId}").`;
+              } else {
+                wrongExtra = `\nNote: '${flag}' did not appear verbatim in any raw tool trace — double-check transcription/decoding.`;
+              }
+            }
             return {
-              content: [{ type: "text", text: `REJECTED [WRONG_FLAG]: ${verdict.reason}` }],
+              content: [{ type: "text", text: `REJECTED [WRONG_FLAG]: ${verdict.reason}${wrongExtra}` }],
               details: { accepted: false, code: "WRONG_FLAG" } as unknown,
             };
           },

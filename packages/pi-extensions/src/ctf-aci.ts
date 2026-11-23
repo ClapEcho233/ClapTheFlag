@@ -34,8 +34,53 @@ const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
 
+const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
+
 let hostGhidraAssets: { py: Buffer; java: Buffer } | null | undefined;
 const stagedGhidraContainers = new Map<string, Promise<boolean>>();
+let hostBrowserEvalAsset: Buffer | null | undefined;
+const stagedWebContainers = new Map<string, Promise<boolean>>();
+
+function loadHostBrowserEvalAsset(): Buffer | null {
+  if (hostBrowserEvalAsset !== undefined) return hostBrowserEvalAsset;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../../docker/web/browser_eval.py"),
+    resolve(process.cwd(), "docker/web/browser_eval.py"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      hostBrowserEvalAsset = readFileSync(p);
+      return hostBrowserEvalAsset;
+    }
+  }
+  hostBrowserEvalAsset = null;
+  return null;
+}
+
+async function ensureBrowserEvalStaged(sandbox: CtfExtensionContext["sandbox"]): Promise<boolean> {
+  const asset = loadHostBrowserEvalAsset();
+  if (!asset) return false;
+  const cid = sandbox.containerId;
+  const existing = stagedWebContainers.get(cid);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      await sandbox.writeFile(WEB_STAGE_PY, asset);
+      return true;
+    } catch {
+      stagedWebContainers.delete(cid);
+      return false;
+    }
+  })();
+  if (stagedWebContainers.size >= 64) {
+    const oldest = stagedWebContainers.keys().next().value;
+    if (oldest) stagedWebContainers.delete(oldest);
+  }
+  stagedWebContainers.set(cid, task);
+  return task;
+}
 
 function loadHostGhidraAssets(): { py: Buffer; java: Buffer } | null {
   if (hostGhidraAssets !== undefined) return hostGhidraAssets;
@@ -502,6 +547,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   type: Type.Union([
                     Type.Literal("click"),
                     Type.Literal("fill"),
+                    Type.Literal("press"),
                     Type.Literal("wait"),
                     Type.Literal("goto"),
                     Type.Literal("screenshot"),
@@ -537,13 +583,16 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 isError: true,
               };
             }
+            const staged = await ensureBrowserEvalStaged(ctx.sandbox);
             const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
             const timeoutMs = ((params.timeout_sec ?? 25) + 5) * 1000;
-            const res = await ctx.sandbox.exec(
-              `if [ ! -f /opt/claptheflag/browser_eval.py ]; then echo "ERROR: /opt/claptheflag/browser_eval.py missing in container"; exit 1; fi; ` +
-                `python3 /opt/claptheflag/browser_eval.py --payload-b64 ${shellQuote(payloadB64)}`,
-              { timeoutMs, maxOutputBytes: 32_768 },
-            );
+            const browserCmd = staged
+              ? `RUNNER=${shellQuote(WEB_STAGE_PY)}; [ -f "$RUNNER" ] || RUNNER=/opt/claptheflag/browser_eval.py; ` +
+                `if [ ! -f "$RUNNER" ]; then echo "ERROR: browser_eval.py missing in container"; exit 1; fi; ` +
+                `python3 "$RUNNER" --payload-b64 ${shellQuote(payloadB64)}`
+              : `if [ ! -f /opt/claptheflag/browser_eval.py ]; then echo "ERROR: /opt/claptheflag/browser_eval.py missing in container"; exit 1; fi; ` +
+                `python3 /opt/claptheflag/browser_eval.py --payload-b64 ${shellQuote(payloadB64)}`;
+            const res = await ctx.sandbox.exec(browserCmd, { timeoutMs, maxOutputBytes: 32_768 });
             const text = res.stdout.trim() || res.combined.trim() || "(empty browser_eval output)";
             const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
             return {

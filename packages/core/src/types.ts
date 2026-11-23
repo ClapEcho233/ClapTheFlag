@@ -112,13 +112,48 @@ export interface ReconProbeResult {
     path: string;
     arch?: string;
     checksec?: string;
+    interp?: string;
+    rpath?: string;
+    static?: boolean;
+    stripped?: boolean;
+    langHint?: string;
+    seccompSyms?: string[];
     linkedLibs?: string[];
+  }>;
+  bundledLibs?: Array<{
+    path: string;
+    glibcVersion?: string;
+    buildId?: string;
+  }>;
+  workspaceMap?: {
+    dirCounts: Record<string, number>;
+    priorityFiles: string[];
+  };
+  webTopology?: {
+    composeServices?: string[];
+    proxyRoutes?: string[];
+  };
+  archives?: Array<{
+    path: string;
+    memberCount: number;
+    encrypted?: boolean;
+    sampleMembers: Array<{ name: string; size: number }>;
+  }>;
+  cryptoSummary?: Array<{
+    path: string;
+    imports?: string[];
+    defs?: string[];
+    vars?: string[];
   }>;
   components: DetectedComponent[];
   targetProbe?: {
     reachable: boolean;
     httpStatus?: number;
     headers?: Record<string, string>;
+    redirectChain?: Array<{ status: number; location: string }>;
+    htmlTitle?: string;
+    forms?: Array<{ action: string; method: string }>;
+    scripts?: string[];
     bodySnippet?: string;
     banner?: string;
   };

@@ -72,7 +72,7 @@ export function checkBashPreflight(
       reason:
         `Blocked offline package install (this container has NO external internet access; current profile='${profile}'). ` +
         `Use pre-installed tools/Python stdlib, OR call \`upgrade_sandbox\` to hot-swap into a richer pre-built image while preserving /work: ` +
-        `ctf-rev-pwn (Ghidra, gdb/pwndbg, pwntools, angr, radare2, monodis/.NET, upx, pycdc, pefile/dnfile), ` +
+        `ctf-rev-pwn (Ghidra, gdb/GEF, pwntools, angr, radare2, monodis/.NET, upx, pycdc, pefile/dnfile), ` +
         `ctf-crypto (SageMath, fpylll, z3, gmpy2, sympy, pycryptodome), ` +
         `ctf-web (Playwright/browser_eval, node, jwt_tool, mitmdump).`,
     };
@@ -187,13 +187,24 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
     return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${targetStr}`;
   }
   if (toolName === "browser_eval") {
-    return `browser_eval:${String(input.url ?? "").slice(0, 80)}:${String(input.js ?? "").slice(0, 40)}`;
+    const hash = createHash("sha1")
+      .update(
+        JSON.stringify({
+          actions: input.actions ?? null,
+          cookies: input.cookies ?? null,
+          headers: input.headers ?? null,
+          js: input.js ?? null,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 10);
+    return `browser_eval:${String(input.url ?? "").slice(0, 80)}#${hash}`;
   }
   const keys = Object.keys(input).sort().join(",");
   return `${toolName}(${keys})`;
 }
 
-const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile"]);
+const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "browser_eval"]);
 
 const RUNTIME_ERROR_ZERO_EXIT_RE =
   /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError):|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
