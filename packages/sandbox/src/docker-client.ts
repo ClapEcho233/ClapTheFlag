@@ -26,11 +26,36 @@ export function resolveLocalDockerSocket(configuredPath: string): string {
   return configuredPath || "/var/run/docker.sock";
 }
 
+export interface SshDockerAgentConfig {
+  host: string;
+  port: number;
+  username: string;
+  privateKeyPath?: string;
+  privateKey?: Buffer;
+  remoteSocketPath: string;
+  /** Idle teardown timeout in ms when zero channels are active (default: 45_000) */
+  idleTimeoutMs?: number;
+  /** Optional SSH client factory (primarily for deterministic unit testing) */
+  createClient?: () => SshClient;
+}
+
+interface InternalSocketHandle {
+  setNoDelay?: (noDelay?: boolean) => void;
+  setKeepAlive?: (enable?: boolean, initialDelay?: number) => void;
+  ref?: () => void;
+  unref?: () => void;
+}
+
 /**
- * HTTP Agent that tunnels Docker Engine API calls over an SSH streamlocal forward
- * to a remote Linux host's `/var/run/docker.sock`.
+ * HTTP Agent that tunnels Docker Engine API calls over a **persistent multiplexed**
+ * SSH connection (`openssh_forwardOutStreamLocal`), avoiding a full TCP + Ed25519
+ * handshake on every Docker API call.
+ *
+ * Automatically reconnects on broken links, retries once on stale channels, and
+ * unrefs its underlying TCP socket + idle timer when zero channels are active so
+ * Node.js CLI commands exit promptly.
  */
-class SshDockerAgent extends http.Agent {
+export class SshDockerAgent extends http.Agent {
   private readonly sshConfig: {
     host: string;
     port: number;
@@ -38,22 +63,200 @@ class SshDockerAgent extends http.Agent {
     privateKey: Buffer;
     remoteSocketPath: string;
   };
+  private readonly idleTimeoutMs: number;
+  private readonly createClientFn: () => SshClient;
 
-  constructor(cfg: {
-    host: string;
-    port: number;
-    username: string;
-    privateKeyPath: string;
-    remoteSocketPath: string;
-  }) {
+  private conn: SshClient | null = null;
+  private connectPromise: Promise<SshClient> | null = null;
+  private activeChannels = 0;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private destroyedAgent = false;
+
+  constructor(cfg: SshDockerAgentConfig) {
     super({ keepAlive: false });
+    const privateKey =
+      cfg.privateKey ??
+      (cfg.privateKeyPath ? readFileSync(expandHome(cfg.privateKeyPath)) : Buffer.alloc(0));
     this.sshConfig = {
       host: cfg.host,
       port: cfg.port,
       username: cfg.username,
-      privateKey: readFileSync(expandHome(cfg.privateKeyPath)),
+      privateKey,
       remoteSocketPath: cfg.remoteSocketPath,
     };
+    this.idleTimeoutMs = cfg.idleTimeoutMs ?? 45_000;
+    this.createClientFn = cfg.createClient ?? (() => new SshClient());
+  }
+
+  private getUnderlyingSocket(conn: SshClient | null): InternalSocketHandle | undefined {
+    if (!conn) return undefined;
+    return (conn as unknown as { _sock?: InternalSocketHandle })._sock;
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.clearIdleTimer();
+    if (this.activeChannels > 0 || !this.conn || this.idleTimeoutMs <= 0) return;
+    const sock = this.getUnderlyingSocket(this.conn);
+    sock?.unref?.();
+    const targetConn = this.conn;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.activeChannels === 0 && this.conn === targetConn) {
+        this.invalidateConnection(targetConn);
+        try {
+          targetConn.end();
+        } catch {
+          // ignore
+        }
+      }
+    }, this.idleTimeoutMs);
+    this.idleTimer.unref?.();
+  }
+
+  private invalidateConnection(target: SshClient): void {
+    if (this.conn === target) {
+      this.conn = null;
+    }
+    this.clearIdleTimer();
+  }
+
+  private ensureConnected(): Promise<SshClient> {
+    if (this.destroyedAgent) {
+      return Promise.reject(new Error("SshDockerAgent has been destroyed"));
+    }
+    if (this.conn) {
+      return Promise.resolve(this.conn);
+    }
+    if (this.connectPromise) {
+      return this.connectPromise;
+    }
+
+    const promise = new Promise<SshClient>((resolve, reject) => {
+      const client = this.createClientFn();
+      let settled = false;
+
+      const onDrop = () => {
+        this.invalidateConnection(client);
+        if (this.connectPromise === promise) {
+          this.connectPromise = null;
+        }
+      };
+
+      client.once("ready", () => {
+        settled = true;
+        this.conn = client;
+        if (this.connectPromise === promise) {
+          this.connectPromise = null;
+        }
+        const sock = this.getUnderlyingSocket(client);
+        sock?.setNoDelay?.(true);
+        sock?.setKeepAlive?.(true, 15_000);
+        if (this.activeChannels === 0) {
+          this.scheduleIdleClose();
+        }
+        resolve(client);
+      });
+
+      client.on("error", (err) => {
+        onDrop();
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+
+      client.on("close", () => {
+        onDrop();
+        if (!settled) {
+          settled = true;
+          reject(new Error("SSH connection closed before ready"));
+        }
+      });
+
+      client.on("end", () => {
+        onDrop();
+      });
+
+      try {
+        client.connect({
+          host: this.sshConfig.host,
+          port: this.sshConfig.port,
+          username: this.sshConfig.username,
+          privateKey: this.sshConfig.privateKey,
+          readyTimeout: 20_000,
+        });
+      } catch (err) {
+        onDrop();
+        if (!settled) {
+          settled = true;
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+    });
+
+    this.connectPromise = promise;
+    return promise;
+  }
+
+  private openChannel(attempt: number, callback: (err: Error | null, stream?: any) => void): void {
+    this.ensureConnected()
+      .then((conn) => {
+        this.activeChannels += 1;
+        this.clearIdleTimer();
+        this.getUnderlyingSocket(conn)?.ref?.();
+
+        let channelDone = false;
+        const releaseChannel = () => {
+          if (channelDone) return;
+          channelDone = true;
+          this.activeChannels = Math.max(0, this.activeChannels - 1);
+          if (this.activeChannels === 0) {
+            this.scheduleIdleClose();
+          }
+        };
+
+        const handleOpenFailure = (err: Error) => {
+          releaseChannel();
+          this.invalidateConnection(conn);
+          try {
+            conn.end();
+          } catch {
+            // ignore
+          }
+          if (attempt === 0 && !this.destroyedAgent) {
+            this.openChannel(1, callback);
+            return;
+          }
+          callback(err);
+        };
+
+        try {
+          conn.openssh_forwardOutStreamLocal(
+            this.sshConfig.remoteSocketPath,
+            (err, stream) => {
+              if (err || !stream) {
+                handleOpenFailure(err ?? new Error("Failed to open SSH streamlocal channel"));
+                return;
+              }
+              stream.once("close", releaseChannel);
+              stream.once("error", releaseChannel);
+              callback(null, stream);
+            },
+          );
+        } catch (syncErr) {
+          handleOpenFailure(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+        }
+      })
+      .catch((err) => {
+        callback(err instanceof Error ? err : new Error(String(err)));
+      });
   }
 
   // @ts-expect-error dockerode/modem passes callback-style createConnection
@@ -61,31 +264,23 @@ class SshDockerAgent extends http.Agent {
     _options: http.ClientRequestArgs,
     callback: (err: Error | null, stream?: any) => void,
   ): void {
-    const conn = new SshClient();
-    conn
-      .on("ready", () => {
-        conn.openssh_forwardOutStreamLocal(
-          this.sshConfig.remoteSocketPath,
-          (err, stream) => {
-            if (err) {
-              conn.end();
-              callback(err);
-              return;
-            }
-            stream.on("close", () => conn.end());
-            callback(null, stream);
-          },
-        );
-      })
-      .on("error", (err) => {
-        callback(err);
-      })
-      .connect({
-        host: this.sshConfig.host,
-        port: this.sshConfig.port,
-        username: this.sshConfig.username,
-        privateKey: this.sshConfig.privateKey,
-      });
+    this.openChannel(0, callback);
+  }
+
+  override destroy(): void {
+    this.destroyedAgent = true;
+    this.clearIdleTimer();
+    const active = this.conn;
+    this.conn = null;
+    this.connectPromise = null;
+    if (active) {
+      try {
+        active.end();
+      } catch {
+        // ignore
+      }
+    }
+    super.destroy();
   }
 }
 

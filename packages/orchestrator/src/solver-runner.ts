@@ -30,7 +30,7 @@ import {
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import { attachSessionStreamEvents } from "./job-control.js";
 import { RacingSolverRunner } from "./racing-runner.js";
-import { runPhase0Recon } from "./recon.js";
+import { runPhase0Recon, selectInitialImageProfile } from "./recon.js";
 import {
   buildInitialUserPrompt,
   createSandboxUpgrader,
@@ -119,10 +119,17 @@ export class ProgressiveSolverRunner {
           ? "online_ctf"
           : appConfig.sandbox.networkMode;
 
+      // Pre-select specialized image from declared category before container #1 so known
+      // web/pwn/rev/crypto tasks avoid creating, uploading, and destroying a throwaway ctf-base container.
+      let initialImage = selectInitialImageProfile(spec.category);
+      if (initialImage !== "ctf-base" && !(await sandboxProvider.hasImage(initialImage))) {
+        initialImage = "ctf-base";
+      }
+
       sandbox = await sandboxProvider.create({
         jobId,
         workerId,
-        imageProfile: "ctf-base",
+        imageProfile: initialImage,
         networkMode,
         targetNetworkName: targetHandle?.networkName,
         targetEnv: targetHandle?.env,
@@ -131,6 +138,8 @@ export class ProgressiveSolverRunner {
       if (prepared.attachmentsDir) {
         await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
       }
+
+      repos.jobs.update(jobId, { imageProfile: sandbox.imageProfile });
 
       repos.workers.create({
         id: workerId,
@@ -176,25 +185,22 @@ export class ProgressiveSolverRunner {
         hasImage: (p) => sandboxProvider.hasImage(p),
       });
 
-      // 4b. Automatically upgrade sandbox to specialized layered image if recommended & built
-      if (reconReport.recommendedImage !== "ctf-base") {
-        const specializedReady = await sandboxProvider.hasImage(reconReport.recommendedImage);
-        if (specializedReady) {
-          const prevSandbox = sandbox;
-          sandbox = await sandboxProvider.create({
-            jobId,
-            workerId,
-            imageProfile: reconReport.recommendedImage,
-            networkMode,
-            targetNetworkName: targetHandle?.networkName,
-            targetEnv: targetHandle?.env,
-          });
-          if (prepared.attachmentsDir) {
-            await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
-          }
-          await prevSandbox.destroy();
-          repos.workers.update(workerId, { sandboxId: sandbox.id });
+      // 4b. Upgrade sandbox only if Phase 0 probe discovered a different specialized image (already verified available)
+      if (reconReport.recommendedImage !== sandbox.imageProfile) {
+        const prevSandbox = sandbox;
+        sandbox = await sandboxProvider.create({
+          jobId,
+          workerId,
+          imageProfile: reconReport.recommendedImage,
+          networkMode,
+          targetNetworkName: targetHandle?.networkName,
+          targetEnv: targetHandle?.env,
+        });
+        if (prepared.attachmentsDir) {
+          await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
         }
+        await prevSandbox.destroy();
+        repos.workers.update(workerId, { sandboxId: sandbox.id });
       }
 
       const swappableSandbox = new SwappableSandboxHandle(sandbox);
@@ -341,7 +347,8 @@ export class ProgressiveSolverRunner {
         thinkingLevel: solverModelSel.thinkingLevel,
         noTools: "builtin",
         customTools: createSandboxTools(sandbox, {
-          maxTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+          defaultTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+          maxTimeoutSec: Math.max(120, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
         }),
         resourceLoader: loader,

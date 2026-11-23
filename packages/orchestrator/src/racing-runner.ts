@@ -329,7 +329,8 @@ export class RacingSolverRunner {
           thinkingLevel: modelSel.thinkingLevel,
           noTools: "builtin",
           customTools: createSandboxTools(sandbox, {
-            maxTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+            defaultTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+            maxTimeoutSec: Math.max(120, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
           }),
           resourceLoader: loader,

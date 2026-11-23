@@ -32,6 +32,136 @@ function normalizeContainerPath(inputPath: string): string {
   return posix.normalize(posix.join("/work", clean));
 }
 
+/**
+ * Bounded head+tail byte accumulator so massive container outputs never OOM the host
+ * and preserve BOTH initial headers/banners AND trailing tracebacks/flags.
+ */
+export class HeadTailBuffer {
+  private readonly headBudget: number;
+  private readonly tailBudget: number;
+  private readonly headChunks: Buffer[] = [];
+  private headBytes = 0;
+  private tailChunks: Buffer[] = [];
+  private tailBytes = 0;
+  private totalBytes = 0;
+  private overflowed = false;
+
+  constructor(readonly maxBytes: number) {
+    const safeMax = Math.max(256, maxBytes);
+    this.headBudget = Math.floor(safeMax * 0.4);
+    this.tailBudget = safeMax - this.headBudget;
+  }
+
+  append(chunk: Buffer): { liveHeadChunk?: Buffer } {
+    if (chunk.length === 0) return {};
+    this.totalBytes += chunk.length;
+
+    let offset = 0;
+    let liveHeadChunk: Buffer | undefined;
+
+    if (this.headBytes < this.headBudget) {
+      const take = Math.min(chunk.length, this.headBudget - this.headBytes);
+      const headSlice = chunk.subarray(0, take);
+      this.headChunks.push(headSlice);
+      this.headBytes += take;
+      liveHeadChunk = headSlice;
+      offset = take;
+    }
+
+    if (offset < chunk.length) {
+      const rem = chunk.subarray(offset);
+      if (rem.length >= this.tailBudget) {
+        this.overflowed = true;
+        this.tailChunks = [rem.subarray(rem.length - this.tailBudget)];
+        this.tailBytes = this.tailBudget;
+      } else {
+        this.tailChunks.push(rem);
+        this.tailBytes += rem.length;
+        while (this.tailBytes > this.tailBudget && this.tailChunks.length > 0) {
+          this.overflowed = true;
+          const excess = this.tailBytes - this.tailBudget;
+          const first = this.tailChunks[0]!;
+          if (first.length <= excess) {
+            this.tailChunks.shift();
+            this.tailBytes -= first.length;
+          } else {
+            this.tailChunks[0] = first.subarray(excess);
+            this.tailBytes -= excess;
+          }
+        }
+      }
+    }
+
+    return { liveHeadChunk };
+  }
+
+  get truncated(): boolean {
+    return this.overflowed || this.totalBytes > this.maxBytes;
+  }
+
+  get bytesReceived(): number {
+    return this.totalBytes;
+  }
+
+  getHead(): Buffer {
+    return this.headChunks.length > 0 ? Buffer.concat(this.headChunks) : Buffer.alloc(0);
+  }
+
+  getTail(): Buffer {
+    return this.tailChunks.length > 0 ? Buffer.concat(this.tailChunks) : Buffer.alloc(0);
+  }
+
+  /**
+   * Returns the tail segment (prefixed with a concise truncation marker if overflowed)
+   * suitable for flushing after live head emission.
+   */
+  getFinalTailBuffer(): Buffer {
+    const tail = this.getTail();
+    if (!this.truncated) {
+      return tail;
+    }
+    const omitted = Math.max(0, this.totalBytes - this.headBytes - tail.length);
+    const marker = Buffer.from(
+      `\n... [TRUNCATED: omitted ${omitted} bytes (${this.totalBytes}B total > ${this.maxBytes}B cap). Re-run with grep/head/tail or redirect to /work/.logs/out.txt] ...\n`,
+      "utf8",
+    );
+    return Buffer.concat([marker, tail]);
+  }
+
+  toString(): string {
+    const head = this.getHead();
+    const tail = this.getFinalTailBuffer();
+    if (head.length === 0) return tail.toString("utf8");
+    if (tail.length === 0) return head.toString("utf8");
+    return Buffer.concat([head, tail]).toString("utf8");
+  }
+}
+
+/**
+ * Caps excessive line counts (e.g. 5000 tiny 2-byte lines inside a 16KB buffer) so
+ * downstream Pi tool wrappers never trigger host temp-file spillovers.
+ */
+function capLinesHeadTail(buf: Buffer, maxLines = 1200): { buffer: Buffer; truncated: boolean } {
+  let newlineCount = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) newlineCount += 1;
+  }
+  if (newlineCount <= maxLines) {
+    return { buffer: buf, truncated: false };
+  }
+  const text = buf.toString("utf8");
+  const lines = text.split("\n");
+  const headCount = Math.floor(maxLines * 0.4);
+  const tailCount = maxLines - headCount;
+  const omitted = Math.max(0, lines.length - headCount - tailCount);
+  const compact = [
+    ...lines.slice(0, headCount),
+    `... [TRUNCATED: omitted ${omitted} lines (${lines.length} total > ${maxLines} line cap)] ...`,
+    ...lines.slice(lines.length - tailCount),
+  ].join("\n");
+  return { buffer: Buffer.from(compact, "utf8"), truncated: true };
+}
+
 export class DockerSandboxHandle implements SandboxHandle {
   readonly id: string;
   readonly containerId: string;
@@ -58,6 +188,7 @@ export class DockerSandboxHandle implements SandboxHandle {
     }
     const start = Date.now();
     const timeoutMs = options?.timeoutMs ?? this.defaultTimeoutMs;
+    const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
     const maxBytes = options?.maxOutputBytes ?? this.defaultMaxOutputBytes;
     const cwd = options?.cwd ? normalizeContainerPath(options.cwd) : "/work";
 
@@ -68,8 +199,10 @@ export class DockerSandboxHandle implements SandboxHandle {
       }
     }
 
+    // Enforce container-side process-group timeout (-k 3 sends SIGKILL 3s after SIGTERM)
+    // so timed-out commands never leak orphan CPU/RAM/PID zombies inside the container.
     const exec = await this.container.exec({
-      Cmd: ["bash", "-lc", command],
+      Cmd: ["timeout", "-k", "3", String(timeoutSec), "bash", "-lc", command],
       WorkingDir: cwd,
       AttachStdout: true,
       AttachStderr: true,
@@ -79,32 +212,22 @@ export class DockerSandboxHandle implements SandboxHandle {
 
     const stream = await exec.start({ hijack: true, stdin: false });
 
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    const combinedChunks: Buffer[] = [];
-    let totalBytes = 0;
-    let truncated = false;
+    const stdoutBuf = new HeadTailBuffer(maxBytes);
+    const stderrBuf = new HeadTailBuffer(maxBytes);
+    const combinedBuf = new HeadTailBuffer(maxBytes);
     let timedOut = false;
 
     const stdoutSink = new PassThrough();
     const stderrSink = new PassThrough();
 
-    const capture = (target: Buffer[], chunk: Buffer) => {
-      options?.onData?.(chunk);
-      if (totalBytes >= maxBytes) {
-        truncated = true;
-        return;
-      }
-      const remaining = maxBytes - totalBytes;
-      const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
-      if (chunk.length > remaining) truncated = true;
-      totalBytes += slice.length;
-      target.push(slice);
-      combinedChunks.push(slice);
-    };
-
-    stdoutSink.on("data", (chunk: Buffer) => capture(stdoutChunks, chunk));
-    stderrSink.on("data", (chunk: Buffer) => capture(stderrChunks, chunk));
+    stdoutSink.on("data", (chunk: Buffer) => {
+      stdoutBuf.append(chunk);
+      combinedBuf.append(chunk);
+    });
+    stderrSink.on("data", (chunk: Buffer) => {
+      stderrBuf.append(chunk);
+      combinedBuf.append(chunk);
+    });
 
     this.container.modem.demuxStream(stream, stdoutSink, stderrSink);
 
@@ -125,10 +248,13 @@ export class DockerSandboxHandle implements SandboxHandle {
         finish();
       };
 
+      // Host safety timer sits 5s past container-side `timeout -k 3` so GNU timeout
+      // can SIGTERM/SIGKILL the process group and flush final output cleanly first.
+      const hostSafetyMs = timeoutSec * 1000 + 5_000;
       const timer = setTimeout(() => {
         timedOut = true;
         finish();
-      }, timeoutMs);
+      }, hostSafetyMs);
 
       if (options?.signal) {
         if (options.signal.aborted) {
@@ -151,11 +277,24 @@ export class DockerSandboxHandle implements SandboxHandle {
       } catch {
         exitCode = null;
       }
+      const elapsedMs = Date.now() - start;
+      if ((exitCode === 124 || exitCode === 137) && elapsedMs >= timeoutSec * 1000 - 500) {
+        timedOut = true;
+      }
     }
 
-    const stdout = Buffer.concat(stdoutChunks).toString("utf8");
-    const stderr = Buffer.concat(stderrChunks).toString("utf8");
-    const combined = Buffer.concat(combinedChunks).toString("utf8");
+    const stdout = stdoutBuf.toString();
+    const stderr = stderrBuf.toString();
+    const combinedRaw = Buffer.from(combinedBuf.toString(), "utf8");
+    const capped = capLinesHeadTail(combinedRaw, 1200);
+    const combined = capped.buffer.toString("utf8");
+    const truncated = combinedBuf.truncated || capped.truncated;
+
+    // Emit bounded head+tail output to onData AFTER enforcing byte & line caps so
+    // Pi's bash tool never spills to host `/var/folders/.../pi-bash-*.log` temp paths.
+    if (options?.onData && capped.buffer.length > 0) {
+      options.onData(capped.buffer);
+    }
 
     return {
       stdout,

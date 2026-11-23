@@ -36,6 +36,10 @@ export const CustomProviderConfigSchema = z.object({
   baseUrl: z.string().min(1),
   apiKeyEnv: z.string().min(1),
   api: z.string().default("openai-completions"),
+  /** Optional max concurrent in-flight LLM API streams for this provider (prevents 429 rate-limit bursts) */
+  maxConcurrentRequests: z.number().int().positive().optional(),
+  /** Optional minimum launch spacing in ms between consecutive API requests to this provider */
+  minRequestIntervalMs: z.number().int().nonnegative().optional(),
   models: z
     .array(
       z.object({

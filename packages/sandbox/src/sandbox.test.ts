@@ -1,15 +1,18 @@
+import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, Readable } from "node:stream";
 import { describe, expect, it } from "vitest";
 import {
   extractSingleFileFromTar,
+  HeadTailBuffer,
   MockSandboxHandle,
   packDirectoryToTar,
   packSingleFileToTar,
   sanitizeSessionName,
   shellQuote,
+  SshDockerAgent,
   TmuxTtyManager,
 } from "./index.js";
 
@@ -70,5 +73,93 @@ describe("@claptheflag/sandbox", () => {
     expect((await sbx.readFile("/work/notes.txt")).toString("utf8")).toBe("offset=0x40");
     await expect(sbx.access("/work/missing")).rejects.toThrow("ENOENT");
     expect(await sbx.ttyOpen("nc1", "nc target 1337")).toContain("started: nc target 1337");
+  });
+
+  it("multiplexes Docker API channels over a single persistent SshClient and reconnects on drop", async () => {
+    let connectCalls = 0;
+    let forwardCalls = 0;
+    let failFirstForward = false;
+
+    const createMockClient = () => {
+      const ee = new EventEmitter() as any;
+      let ended = false;
+      ee._sock = {
+        setNoDelay: () => {},
+        setKeepAlive: () => {},
+        ref: () => {},
+        unref: () => {},
+      };
+      ee.connect = () => {
+        connectCalls += 1;
+        setTimeout(() => ee.emit("ready"), 5);
+      };
+      ee.openssh_forwardOutStreamLocal = (_path: string, cb: (err: Error | null, stream?: any) => void) => {
+        forwardCalls += 1;
+        if (failFirstForward) {
+          failFirstForward = false;
+          cb(new Error("stale channel"));
+          return;
+        }
+        const s = new PassThrough();
+        cb(null, s);
+      };
+      ee.end = () => {
+        if (!ended) {
+          ended = true;
+          ee.emit("close");
+        }
+      };
+      return ee;
+    };
+
+    const agent = new SshDockerAgent({
+      host: "127.0.0.1",
+      port: 22,
+      username: "root",
+      privateKey: Buffer.from("dummy"),
+      remoteSocketPath: "/var/run/docker.sock",
+      idleTimeoutMs: 5000,
+      createClient: createMockClient,
+    });
+
+    try {
+      // 5 concurrent createConnection calls must coalesce into 1 SSH connect + 5 streamlocal forwards
+      const openOne = () =>
+        new Promise<PassThrough>((resolve, reject) => {
+          agent.createConnection({}, (err, stream) => {
+            if (err) reject(err);
+            else resolve(stream);
+          });
+        });
+
+      const streams = await Promise.all([openOne(), openOne(), openOne(), openOne(), openOne()]);
+      expect(connectCalls).toBe(1);
+      expect(forwardCalls).toBe(5);
+      streams.forEach((s) => s.destroy());
+
+      // Stale channel error must trigger automatic reconnect & retry once
+      failFirstForward = true;
+      const recovered = await openOne();
+      expect(connectCalls).toBe(2);
+      expect(forwardCalls).toBe(7); // 5 + 1 failed + 1 retry
+      recovered.destroy();
+    } finally {
+      agent.destroy();
+    }
+  });
+
+  it("preserves both head and tail on overflow in HeadTailBuffer", () => {
+    const small = new HeadTailBuffer(512);
+    small.append(Buffer.from("hello world"));
+    expect(small.truncated).toBe(false);
+    expect(small.toString()).toBe("hello world");
+
+    const big = new HeadTailBuffer(300);
+    big.append(Buffer.from("HEAD_BANNER_" + "A".repeat(400) + "_TAIL_FLAG{ok}"));
+    expect(big.truncated).toBe(true);
+    const out = big.toString();
+    expect(out.startsWith("HEAD_BANNER_")).toBe(true);
+    expect(out).toContain("TRUNCATED: omitted");
+    expect(out.endsWith("_TAIL_FLAG{ok}")).toBe(true);
   });
 });

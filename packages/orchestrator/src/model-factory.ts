@@ -1,9 +1,280 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { lazyStream, type Api, type Model } from "@earendil-works/pi-ai";
 import type { AvailableModelOption, ModelRef, ModelsConfig } from "@claptheflag/core";
 
 export { ModelRuntime } from "@earendil-works/pi-coding-agent";
 export { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+
+export interface ProviderConcurrencyPolicy {
+  maxConcurrent: number;
+  minIntervalMs?: number;
+}
+
+interface QueuedWaiter {
+  priority: number;
+  enqueuedAt: number;
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanupAbort?: () => void;
+}
+
+interface ProviderBucket {
+  maxConcurrent: number;
+  minIntervalMs: number;
+  active: number;
+  peakActive: number;
+  totalAcquired: number;
+  lastLaunchAt: number;
+  spacingTimer: NodeJS.Timeout | null;
+  queue: QueuedWaiter[];
+}
+
+/**
+ * Global per-provider async semaphore coordinating concurrent in-flight LLM API streams
+ * across Solvers, Racers, Sub-Agents, Memory Agents, Injection Classifiers, and Commander.
+ * Supports abort-safe waiting, optional launch pacing, and starvation-free priority
+ * (foreground solver turns ahead of background async memory curation).
+ */
+export class ProviderConcurrencyLimiter {
+  private readonly buckets = new Map<string, ProviderBucket>();
+  private readonly defaultPolicy?: ProviderConcurrencyPolicy;
+
+  constructor(
+    policies: Record<string, ProviderConcurrencyPolicy> = {},
+    defaultPolicy?: ProviderConcurrencyPolicy,
+  ) {
+    this.defaultPolicy = defaultPolicy;
+    for (const [provider, policy] of Object.entries(policies)) {
+      this.setPolicy(provider, policy);
+    }
+  }
+
+  setPolicy(provider: string, policy: ProviderConcurrencyPolicy): void {
+    const existing = this.buckets.get(provider);
+    if (existing) {
+      existing.maxConcurrent = Math.max(1, Math.floor(policy.maxConcurrent));
+      existing.minIntervalMs = Math.max(0, Math.floor(policy.minIntervalMs ?? 0));
+      this.drain(existing);
+      return;
+    }
+    this.buckets.set(provider, {
+      maxConcurrent: Math.max(1, Math.floor(policy.maxConcurrent)),
+      minIntervalMs: Math.max(0, Math.floor(policy.minIntervalMs ?? 0)),
+      active: 0,
+      peakActive: 0,
+      totalAcquired: 0,
+      lastLaunchAt: 0,
+      spacingTimer: null,
+      queue: [],
+    });
+  }
+
+  hasPolicy(provider: string): boolean {
+    return this.buckets.has(provider) || this.defaultPolicy !== undefined;
+  }
+
+  private getOrCreateBucket(provider: string): ProviderBucket | undefined {
+    const existing = this.buckets.get(provider);
+    if (existing) return existing;
+    if (!this.defaultPolicy) return undefined;
+    this.setPolicy(provider, this.defaultPolicy);
+    return this.buckets.get(provider);
+  }
+
+  private pickNextWaiterIndex(queue: QueuedWaiter[]): number {
+    if (queue.length <= 1) return 0;
+    const now = Date.now();
+    let bestIdx = 0;
+    let bestEffectivePriority = -Infinity;
+    for (let i = 0; i < queue.length; i++) {
+      const w = queue[i]!;
+      // Prevent starvation: background tasks waiting > 5s get promoted to foreground priority
+      const agedPriority = w.priority + (now - w.enqueuedAt >= 5_000 ? 1 : 0);
+      if (agedPriority > bestEffectivePriority) {
+        bestEffectivePriority = agedPriority;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private drain(bucket: ProviderBucket): void {
+    if (bucket.spacingTimer) return;
+    while (bucket.active < bucket.maxConcurrent && bucket.queue.length > 0) {
+      const now = Date.now();
+      const waitForSpacing = bucket.minIntervalMs > 0 ? bucket.lastLaunchAt + bucket.minIntervalMs - now : 0;
+      if (waitForSpacing > 0) {
+        bucket.spacingTimer = setTimeout(() => {
+          bucket.spacingTimer = null;
+          this.drain(bucket);
+        }, waitForSpacing);
+        bucket.spacingTimer.unref?.();
+        return;
+      }
+      const nextIdx = this.pickNextWaiterIndex(bucket.queue);
+      const waiter = bucket.queue.splice(nextIdx, 1)[0]!;
+      waiter.cleanupAbort?.();
+      bucket.active += 1;
+      bucket.totalAcquired += 1;
+      if (bucket.active > bucket.peakActive) {
+        bucket.peakActive = bucket.active;
+      }
+      bucket.lastLaunchAt = Date.now();
+      waiter.resolve();
+    }
+  }
+
+  async acquire(
+    provider: string,
+    options?: { signal?: AbortSignal; priority?: number },
+  ): Promise<() => void> {
+    const bucket = this.getOrCreateBucket(provider);
+    if (!bucket) {
+      return () => {};
+    }
+    if (options?.signal?.aborted) {
+      throw new Error(`Aborted before acquiring concurrency slot for provider '${provider}'`);
+    }
+
+    const now = Date.now();
+    const spacingReady =
+      bucket.minIntervalMs === 0 || now - bucket.lastLaunchAt >= bucket.minIntervalMs;
+
+    if (bucket.active < bucket.maxConcurrent && bucket.queue.length === 0 && spacingReady) {
+      bucket.active += 1;
+      bucket.totalAcquired += 1;
+      if (bucket.active > bucket.peakActive) {
+        bucket.peakActive = bucket.active;
+      }
+      bucket.lastLaunchAt = now;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const waiter: QueuedWaiter = {
+          priority: options?.priority ?? 1,
+          enqueuedAt: Date.now(),
+          resolve,
+          reject,
+        };
+        if (options?.signal) {
+          const onAbort = () => {
+            const idx = bucket.queue.indexOf(waiter);
+            if (idx >= 0) {
+              bucket.queue.splice(idx, 1);
+            }
+            reject(new Error(`Aborted while queued for provider '${provider}' concurrency slot`));
+          };
+          options.signal.addEventListener("abort", onAbort, { once: true });
+          waiter.cleanupAbort = () => {
+            options.signal?.removeEventListener("abort", onAbort);
+          };
+        }
+        bucket.queue.push(waiter);
+        this.drain(bucket);
+      });
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      bucket.active = Math.max(0, bucket.active - 1);
+      this.drain(bucket);
+    };
+  }
+
+  getStats(): Record<
+    string,
+    { maxConcurrent: number; active: number; queued: number; peakActive: number; totalAcquired: number }
+  > {
+    const out: Record<
+      string,
+      { maxConcurrent: number; active: number; queued: number; peakActive: number; totalAcquired: number }
+    > = {};
+    for (const [provider, b] of this.buckets.entries()) {
+      out[provider] = {
+        maxConcurrent: b.maxConcurrent,
+        active: b.active,
+        queued: b.queue.length,
+        peakActive: b.peakActive,
+        totalAcquired: b.totalAcquired,
+      };
+    }
+    return out;
+  }
+}
+
+function inferRequestPriority(context: unknown): number {
+  const sys =
+    context && typeof context === "object" && typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
+      ? ((context as { systemPrompt: string }).systemPrompt)
+      : "";
+  if (sys.startsWith("You are the dedicated Memory Agent")) {
+    return 0;
+  }
+  return 1;
+}
+
+const CONCURRENCY_WRAPPED = Symbol("claptheflag.concurrencyWrapped");
+
+function attachProviderConcurrencyLimiter(
+  runtime: ModelRuntime,
+  limiter: ProviderConcurrencyLimiter,
+): void {
+  const markerHost = runtime as unknown as Record<symbol, boolean>;
+  if (markerHost[CONCURRENCY_WRAPPED]) return;
+  markerHost[CONCURRENCY_WRAPPED] = true;
+
+  const origStream = runtime.stream.bind(runtime);
+  const origStreamSimple = runtime.streamSimple.bind(runtime);
+
+  runtime.stream = ((model, context, options) => {
+    if (!limiter.hasPolicy(model.provider)) {
+      return origStream(model, context, options);
+    }
+    let releaseFn: (() => void) | undefined;
+    return lazyStream(
+      model,
+      async () => {
+        releaseFn = await limiter.acquire(model.provider, {
+          signal: options?.signal,
+          priority: inferRequestPriority(context),
+        });
+        return origStream(model, context, options);
+      },
+      {
+        onResult: () => {
+          releaseFn?.();
+          releaseFn = undefined;
+        },
+      },
+      options?.signal,
+    );
+  }) as typeof runtime.stream;
+
+  runtime.streamSimple = ((model, context, options) => {
+    if (!limiter.hasPolicy(model.provider)) {
+      return origStreamSimple(model, context, options);
+    }
+    let releaseFn: (() => void) | undefined;
+    return lazyStream(
+      model,
+      async () => {
+        releaseFn = await limiter.acquire(model.provider, {
+          signal: options?.signal,
+          priority: inferRequestPriority(context),
+        });
+        return origStreamSimple(model, context, options);
+      },
+      {
+        onResult: () => {
+          releaseFn?.();
+          releaseFn = undefined;
+        },
+      },
+      options?.signal,
+    );
+  }) as typeof runtime.streamSimple;
+}
 
 export type ModelTier = "fast" | "memory" | "standard" | "commander" | "frontier";
 
@@ -22,6 +293,8 @@ export interface ModelPoolOverrides {
   standard?: ResolvedModelSelection;
   commander?: ResolvedModelSelection;
   frontier?: ResolvedModelSelection[];
+  /** Optional explicit per-provider concurrency caps (used by tests or custom runtimes) */
+  providerConcurrencyLimits?: Record<string, ProviderConcurrencyPolicy>;
 }
 
 export class ModelPool {
@@ -29,6 +302,7 @@ export class ModelPool {
     readonly runtime: ModelRuntime,
     private readonly config: ModelsConfig,
     private readonly overrides: ModelPoolOverrides = {},
+    readonly concurrencyLimiter?: ProviderConcurrencyLimiter,
   ) {}
 
   static async create(
@@ -42,6 +316,10 @@ export class ModelPool {
         allowModelNetwork: false,
         modelsPath: null,
       }));
+
+    const policies: Record<string, ProviderConcurrencyPolicy> = {
+      ...(overrides.providerConcurrencyLimits ?? {}),
+    };
 
     // Register any user-configured custom OpenAI-compatible gateways
     for (const custom of config.customProviders) {
@@ -62,9 +340,27 @@ export class ModelPool {
           ...(m.compat ? { compat: m.compat } : {}),
         })),
       });
+      if (custom.maxConcurrentRequests && !policies[custom.name]) {
+        policies[custom.name] = {
+          maxConcurrent: custom.maxConcurrentRequests,
+          minIntervalMs: custom.minRequestIntervalMs,
+        };
+      }
     }
 
-    return new ModelPool(runtime, config, overrides);
+    const envCapRaw = Number(process.env.CLAPTHEFLAG_MAX_CONCURRENT_LLM_REQUESTS || "0");
+    const defaultPolicy =
+      Number.isFinite(envCapRaw) && envCapRaw >= 1
+        ? { maxConcurrent: Math.floor(envCapRaw), minIntervalMs: 50 }
+        : undefined;
+
+    let limiter: ProviderConcurrencyLimiter | undefined;
+    if (Object.keys(policies).length > 0 || defaultPolicy) {
+      limiter = new ProviderConcurrencyLimiter(policies, defaultPolicy);
+      attachProviderConcurrencyLimiter(runtime, limiter);
+    }
+
+    return new ModelPool(runtime, config, overrides, limiter);
   }
 
   private resolveRef(ref: ModelRef, defaultThinking: ResolvedModelSelection["thinkingLevel"]): ResolvedModelSelection {

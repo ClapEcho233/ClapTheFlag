@@ -41,7 +41,7 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
   return out;
 }
 
-function mapCategoryToImage(category: ChallengeCategory): SandboxImageProfile {
+export function selectInitialImageProfile(category: ChallengeCategory): SandboxImageProfile {
   switch (category) {
     case "web":
       return "ctf-web";
@@ -75,6 +75,39 @@ function inferCategoryDeterministically(
     return "crypto";
   }
   return "misc";
+}
+
+function recommendImageFromProbe(
+  challenge: ChallengeSpec,
+  inferredCategory: ChallengeCategory,
+  probe: ReconProbeResult,
+): SandboxImageProfile {
+  const base = selectInitialImageProfile(inferredCategory);
+  if (base !== "ctf-base") {
+    return base;
+  }
+
+  // Upgrade forensics/misc containers proactively when Phase 0 probe finds embedded artifacts
+  // requiring specialized static/crypto/web toolchains.
+  if (probe.binaries.length > 0) {
+    return "ctf-rev-pwn";
+  }
+  const hasRevArtifact = probe.files.some(
+    (f) =>
+      /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(f.path) ||
+      /(ELF|PE32|Mono\/\.Net|Mach-O|Dalvik)/i.test(f.fileType),
+  );
+  if (hasRevArtifact) {
+    return "ctf-rev-pwn";
+  }
+  if (probe.targetProbe?.httpStatus !== undefined || Boolean(challenge.target?.url)) {
+    return "ctf-web";
+  }
+  const hasCryptoArtifact = probe.files.some((f) => /\.sage$/i.test(f.path));
+  if (hasCryptoArtifact) {
+    return "ctf-crypto";
+  }
+  return "ctf-base";
 }
 
 function parseProbeJson(stdout: string): ReconProbeResult {
@@ -209,16 +242,37 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     }
   }
 
-  for (const comp of allComponents) {
-    keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
+  if (allComponents.length <= 5) {
+    for (const comp of allComponents) {
+      keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
+      memory.ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "environment",
+        topic: `component:${comp.product}`,
+        claim: `Detected ${comp.product} version ${comp.version} in ${comp.sourceFile}`,
+        citations: [{ traceId, exactQuote: comp.version }],
+        sourceWorkerId: workerId,
+        actor: "recon",
+      });
+    }
+  } else {
+    const firstComp = allComponents[0]!;
+    const compSummary = allComponents
+      .slice(0, 15)
+      .map((c) => `${c.product}@${c.version}`)
+      .join(", ");
+    const suffix = allComponents.length > 15 ? ` (+${allComponents.length - 15} more)` : "";
+    keyObservations.push(`Components (${allComponents.length}): ${compSummary}${suffix}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
-      topic: `component:${comp.product}`,
-      claim: `Detected ${comp.product} version ${comp.version} in ${comp.sourceFile}`,
-      citations: [{ traceId, exactQuote: comp.version }],
+      topic: "detected_components",
+      claim: `Detected ${allComponents.length} software components: ${compSummary}${suffix}`,
+      citations: [{ traceId, exactQuote: firstComp.version }],
       sourceWorkerId: workerId,
       actor: "recon",
     });
@@ -263,8 +317,19 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
   if (probe.targetProbe) {
     const tp = probe.targetProbe;
+    const parts: string[] = [];
+    if (tp.httpStatus !== undefined) parts.push(`http=${tp.httpStatus}`);
+    if (tp.headers && Object.keys(tp.headers).length > 0) {
+      parts.push(`headers=${JSON.stringify(tp.headers).slice(0, 220)}`);
+    }
+    if (tp.banner && tp.banner.trim()) {
+      parts.push(`banner=${JSON.stringify(tp.banner.trim().slice(0, 260))}`);
+    }
+    if (tp.bodySnippet && tp.bodySnippet.trim()) {
+      parts.push(`body=${JSON.stringify(tp.bodySnippet.replace(/\s+/g, " ").trim().slice(0, 280))}`);
+    }
     const summary = tp.reachable
-      ? `Target reachable (http=${tp.httpStatus ?? "n/a"}, headers=${JSON.stringify(tp.headers ?? {}).slice(0, 200)})`
+      ? `Target reachable (${parts.join(", ") || "tcp ok"})`
       : `Target probe failed: ${tp.banner ?? "unreachable"}`;
     keyObservations.push(summary);
     memory.ledger.upsertEntry({
@@ -281,11 +346,11 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   }
 
   const inferredCategory = inferCategoryDeterministically(challenge, probe);
-  let recommendedImage = mapCategoryToImage(inferredCategory);
-  if (recommendedImage !== "ctf-base" && opts.hasImage) {
+  let recommendedImage = recommendImageFromProbe(challenge, inferredCategory, probe);
+  if (recommendedImage !== sandbox.imageProfile && recommendedImage !== "ctf-base" && opts.hasImage) {
     const exists = await opts.hasImage(recommendedImage);
     if (!exists) {
-      recommendedImage = "ctf-base";
+      recommendedImage = sandbox.imageProfile;
     }
   }
 

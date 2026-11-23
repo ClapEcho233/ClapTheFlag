@@ -24,6 +24,7 @@ import {
   formatEvalSummaryMarkdown,
   ModelPool,
   ProgressiveSolverRunner,
+  ProviderConcurrencyLimiter,
   RacingSolverRunner,
   StallDetector,
 } from "./index.js";
@@ -787,5 +788,44 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       rmSync(sessionsDir, { recursive: true, force: true });
       db.close();
     }
+  });
+
+  it("enforces per-provider LLM concurrency caps and abort-safe queuing in ProviderConcurrencyLimiter", async () => {
+    const limiter = new ProviderConcurrencyLimiter({
+      bigmodel: { maxConcurrent: 2, minIntervalMs: 0 },
+    });
+
+    let active = 0;
+    let peak = 0;
+    const runTask = async (ms: number, priority = 1, signal?: AbortSignal) => {
+      const release = await limiter.acquire("bigmodel", { priority, signal });
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        await new Promise((r) => setTimeout(r, ms));
+      } finally {
+        active -= 1;
+        release();
+      }
+    };
+
+    const ac = new AbortController();
+    const t1 = runTask(40, 1);
+    const t2 = runTask(40, 1);
+    const tAborted = runTask(40, 1, ac.signal);
+    const t3 = runTask(20, 1);
+    const t4 = runTask(20, 0);
+
+    // Abort tAborted while queued — must reject immediately without leaking a permit
+    ac.abort();
+    await expect(tAborted).rejects.toThrow("Aborted");
+
+    await Promise.all([t1, t2, t3, t4]);
+    expect(peak).toBeLessThanOrEqual(2);
+    const stats = limiter.getStats().bigmodel;
+    expect(stats?.active).toBe(0);
+    expect(stats?.queued).toBe(0);
+    expect(stats?.peakActive).toBe(2);
+    expect(stats?.totalAcquired).toBe(4);
   });
 });

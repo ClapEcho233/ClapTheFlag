@@ -88,6 +88,8 @@ function mergeInjectionRisk(a: InjectionRisk, b: InjectionRisk): InjectionRisk {
  * and hooks both `session_before_compact` and `session_before_tree` for clean-room summaries.
  */
 export function createMemoryBridgeExtension(ctx: CtfExtensionContext): ExtensionFactory {
+  const callStartByCallId = new Map<string, number>();
+
   return (pi) => {
     pi.on("before_agent_start", async () => {
       const alertText = ctx.memory.consumePendingAlerts(ctx.workerId);
@@ -101,7 +103,14 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       };
     });
 
+    pi.on("tool_call", async (event) => {
+      callStartByCallId.set(event.toolCallId, Date.now());
+    });
+
     pi.on("tool_result", async (event) => {
+      const startedAt = callStartByCallId.get(event.toolCallId);
+      callStartByCallId.delete(event.toolCallId);
+      const durationMs = startedAt !== undefined ? Math.max(0, Date.now() - startedAt) : undefined;
       const rawText = extractTextFromContent(event.content);
       const traceId = createId("tc");
 
@@ -158,6 +167,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         argsJson: JSON.stringify(event.input ?? {}),
         rawOutput: rawText.slice(0, 256 * 1024),
         exitCode: event.isError ? 1 : 0,
+        durationMs,
         signalScore,
         injectionRisk: finalRisk,
         injectionDetailJson:
@@ -502,10 +512,6 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           });
           return { block: true, reason: preflight.reason };
         }
-        // Cap timeout defensively
-        if (event.input.timeout === undefined || event.input.timeout > 60) {
-          event.input.timeout = 60;
-        }
       }
 
       // 4. Protect /work/.orig on write/edit
@@ -558,6 +564,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
 
     pi.on("tool_result", async (event) => {
       const snap = ctx.shared.traceByCallId.get(event.toolCallId);
+      ctx.shared.traceByCallId.delete(event.toolCallId);
       const rawText = snap?.rawText ?? extractTextFromContent(event.content);
       const traceId = snap?.traceId ?? event.toolCallId;
 

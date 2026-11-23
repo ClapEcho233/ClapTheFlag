@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import subprocess
 import urllib.error
 import urllib.request
@@ -33,21 +34,40 @@ def run_cmd(args: list[str], timeout: int = 5) -> str:
 
 
 def collect_files(root: Path) -> list[dict]:
-    items = []
+    entries: list[tuple[Path, str, int]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for fname in sorted(filenames):
-            if len(items) >= MAX_FILES:
-                return items
+            if len(entries) >= MAX_FILES:
+                break
             full = Path(dirpath) / fname
             rel = str(full.relative_to(root))
             try:
                 size = full.stat().st_size
             except OSError:
                 size = 0
-            ftype = run_cmd(["file", "-b", str(full)], timeout=3).strip()
-            items.append({"path": f"/work/{rel}", "sizeBytes": size, "fileType": ftype})
-    return items
+            entries.append((full, rel, size))
+        if len(entries) >= MAX_FILES:
+            break
+
+    file_types: list[str] = [""] * len(entries)
+    chunk_size = 50
+    for start in range(0, len(entries), chunk_size):
+        chunk = entries[start : start + chunk_size]
+        paths = [str(e[0]) for e in chunk]
+        out = run_cmd(["file", "-b", "--", *paths], timeout=8)
+        lines = out.splitlines()
+        if len(lines) == len(chunk):
+            for idx, line in enumerate(lines):
+                file_types[start + idx] = line.strip()
+        else:
+            for idx, p in enumerate(paths):
+                file_types[start + idx] = run_cmd(["file", "-b", "--", p], timeout=3).strip()
+
+    return [
+        {"path": f"/work/{rel}", "sizeBytes": size, "fileType": file_types[i]}
+        for i, (_full, rel, size) in enumerate(entries)
+    ]
 
 
 def inspect_binaries(files: list[dict]) -> list[dict]:
@@ -145,7 +165,8 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0 Safari/537.36"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            ctx = ssl._create_unverified_context() if url.lower().startswith("https://") else None
+            with urllib.request.urlopen(req, timeout=5, context=ctx) as resp:
                 body = resp.read(1024).decode("utf-8", errors="replace")
                 return {
                     "reachable": True,

@@ -36,8 +36,8 @@ export function createSandboxOperations(
   write: WriteOperations;
   edit: EditOperations;
 } {
-  const maxTimeoutSec = options.maxTimeoutSec ?? 60;
   const defaultTimeoutSec = options.defaultTimeoutSec ?? 60;
+  const maxTimeoutSec = Math.max(options.maxTimeoutSec ?? 120, defaultTimeoutSec);
   const maxOutputBytes = options.maxOutputBytes ?? 16_384;
 
   const bash: BashOperations = {

@@ -33,6 +33,8 @@ customProviders: []
 #    baseUrl: "${OPENAI_COMPAT_BASE_URL}"
 #    apiKeyEnv: OPENAI_COMPAT_API_KEY
 #    api: openai-completions
+#    maxConcurrentRequests: 4
+#    minRequestIntervalMs: 80
 
 defaults:
   strategyMode: progressive # progressive | racing
