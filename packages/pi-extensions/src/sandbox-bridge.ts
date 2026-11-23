@@ -99,7 +99,7 @@ export function createSandboxOperations(
   edit: EditOperations;
 } {
   const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
-  const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 60, defaultTimeoutSec);
+  const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 90, defaultTimeoutSec);
   const maxOutputBytes = options.maxOutputBytes ?? 16_384;
 
   // Barrier tracking in-flight `write`/`edit` mutations so a parallel `[write('x.py'), bash('python3 x.py')]`
@@ -118,13 +118,17 @@ export function createSandboxOperations(
       if (pendingMutations.size > 0) {
         await Promise.allSettled([...pendingMutations]);
       }
-      let dynamicCapSec = baseMaxTimeoutSec;
+      const hasExplicitTimeout = execOpts.timeout !== undefined;
+      const capUpper = hasExplicitTimeout ? baseMaxTimeoutSec : Math.min(baseMaxTimeoutSec, defaultTimeoutSec);
+      let dynamicCapSec = capUpper;
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
         if (Number.isFinite(rem) && rem > 0) {
-          // Never allow a single command to consume > 45% of remaining wall-clock budget (floor 20s)
-          // so explicit multi-round exploit/solver scripts (e.g. 25-45s) aren't prematurely killed at 15s!
-          dynamicCapSec = Math.min(baseMaxTimeoutSec, Math.max(20, Math.floor(rem * 0.45)));
+          // Allow explicit long solver/crypto/SageMath scripts up to 55% of remaining wall-clock (floor 25s),
+          // while keeping unspecified commands tight at <= defaultTimeoutSec (30s) so accidental hangs die fast!
+          const budgetRatio = hasExplicitTimeout ? 0.55 : 0.4;
+          const floorSec = hasExplicitTimeout ? 25 : 20;
+          dynamicCapSec = Math.min(capUpper, Math.max(floorSec, Math.floor(rem * budgetRatio)));
         }
       }
       const requested = execOpts.timeout ?? defaultTimeoutSec;

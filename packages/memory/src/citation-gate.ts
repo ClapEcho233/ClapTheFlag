@@ -168,11 +168,39 @@ export function validateCitations(
 
     const normOutput = normalizeForCitation(trace.rawOutput);
     let matched = matchesCitationQuote(normOutput, normQuote);
-    // For file-mutation tools (`write`, `edit`) whose rawOutput is only a brief confirmation,
-    // also permit verbatim quotes grounded directly in the recorded tool arguments (`argsJson`).
-    if (!matched && (trace.toolName === "write" || trace.toolName === "edit") && trace.argsJson) {
+    // For file-mutation & command tools (`write`, `edit`, `bash`), also permit verbatim quotes
+    // grounded directly in the recorded unescaped tool arguments (`argsJson`), e.g. citing an
+    // attempted bash command or written file content without fabricating outputs.
+    if (
+      !matched &&
+      (trace.toolName === "write" || trace.toolName === "edit" || trace.toolName === "bash") &&
+      trace.argsJson
+    ) {
       const normArgs = normalizeForCitation(trace.argsJson);
       matched = matchesCitationQuote(normArgs, normQuote);
+      if (!matched) {
+        try {
+          const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
+          const argTexts: string[] = [];
+          for (const key of ["command", "content", "path", "newText", "oldText"]) {
+            if (typeof parsed[key] === "string") argTexts.push(parsed[key] as string);
+          }
+          if (Array.isArray(parsed.edits)) {
+            for (const ed of parsed.edits) {
+              if (ed && typeof ed === "object") {
+                const e = ed as { newText?: unknown; oldText?: unknown };
+                if (typeof e.newText === "string") argTexts.push(e.newText);
+                if (typeof e.oldText === "string") argTexts.push(e.oldText);
+              }
+            }
+          }
+          if (argTexts.length > 0) {
+            matched = matchesCitationQuote(normalizeForCitation(argTexts.join("\n")), normQuote);
+          }
+        } catch {
+          // ignore malformed argsJson
+        }
+      }
     }
     if (!matched) {
       const closest = findClosestLineHint(trace.rawOutput, normQuote);

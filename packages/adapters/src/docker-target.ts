@@ -204,14 +204,16 @@ export function rewriteDockerfileMirrors(
     );
   }
 
-  // Accelerate Alpine `apk` builds via configured mirror origin with automatic fallback to dl-cdn
+  // Accelerate Alpine `apk` builds via configured mirror origin.
+  // Prepend the sed rewrite cleanly WITHOUT wrapping the rest of the RUN command in `(...)` so
+  // multi-line backslash-continued `RUN apk update && apk add --no-cache \` directives parse cleanly!
   const mirrorOrigin = extractMirrorOrigin(aptMirror);
   if (mirrorOrigin && /\bapk\s+(?:update|add)\b/i.test(out) && !/\/etc\/apk\/repositories/.test(out)) {
     const alpineMirror = `${mirrorOrigin}/alpine`;
     out = out.replace(
       /^(\s*RUN\s+)([^\n]*\bapk\s+(?:update|add)\b[^\n]*)$/gim,
       (_full, runLead: string, cmd: string) =>
-        `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ( (${cmd}) || ( [ -f /etc/apk/repositories ] && sed -i 's|${alpineMirror}|https://dl-cdn.alpinelinux.org/alpine|g' /etc/apk/repositories 2>/dev/null || true; ${cmd} ) )`,
+        `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ${cmd}`,
     );
   }
 
@@ -332,6 +334,11 @@ export function isolateComposeYaml(
     }
     delete svc.container_name;
     delete svc.ports;
+    // Automatically restart target containers on transient startup race / fuzzing panic
+    // (e.g. multi-container frontend dialing a backend before it binds, or pwn/web service crash).
+    if (!svc.restart) {
+      svc.restart = "on-failure:5";
+    }
     // Remove obsolete `version` warnings cleanly if present
     if (svc.build && options.cacheImagePrefix && options.cacheHash) {
       const safeSvc = svcName.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
@@ -524,8 +531,9 @@ function buildTcpReadinessCmd(
     `import socket,sys,time; end=time.time()+${waitSec}; ` +
     `exec("while time.time()<end:\\n try:\\n  s=socket.create_connection(('${safeHost}',${port}),1.0); s.close(); sys.exit(0)\\n except Exception:\\n  time.sleep(0.5)\\nsys.exit(0)")`;
   // Poll TCP readiness on the isolated network using the already-present ctf-base image;
-  // fall back gracefully to a short sleep if probeImage is absent (e.g. fresh local setup).
+  // pause briefly (1.5s) first so multi-container backends (e.g. nginx behind rcache) bind before the probe connects.
   return (
+    `sleep 1.5; ` +
     `if docker image inspect '${probeImage}' >/dev/null 2>&1; then ` +
     `docker run --rm --network '${networkName}' '${probeImage}' python3 -c "${pyProbe}" >/dev/null 2>&1 || true; ` +
     `else sleep 3; fi; ` +

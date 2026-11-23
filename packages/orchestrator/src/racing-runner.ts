@@ -332,7 +332,7 @@ export class RacingSolverRunner {
           noTools: "builtin",
           customTools: createSandboxTools(sandbox, {
             defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-            maxTimeoutSec: Math.min(60, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+            maxTimeoutSec: Math.min(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
             getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
           }),
@@ -418,6 +418,8 @@ export class RacingSolverRunner {
         let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${racerDiversityNote}`;
         let rollbacks = 0;
         let watchdogRecoveries = 0;
+        let consecutiveRacerWatchdogs = 0;
+        let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
@@ -428,8 +430,8 @@ export class RacingSolverRunner {
               repos.workers.update(workerId, { status: "running" });
             }
             const promptGuard = watchdog.beginPrompt(
-              watchdogRecoveries >= 1
-                ? { maxSingleTurnNoToolMs: 100_000, maxThinkingCharsNoTool: 20_000 }
+              consecutiveRacerWatchdogs >= 1
+                ? { maxSingleTurnNoToolMs: 95_000, maxThinkingCharsNoTool: 20_000 }
                 : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
             );
             try {
@@ -459,20 +461,34 @@ export class RacingSolverRunner {
               sharedState.stallInterruptTrigger = undefined;
               sharedState.pendingRollback = undefined;
               watchdogRecoveries += 1;
+              consecutiveRacerWatchdogs += 1;
               if (watchdogRecoveries >= 5) break;
-              try {
-                session.setThinkingLevel("low");
-              } catch {
-                // ignore
+              if (consecutiveRacerWatchdogs >= 2) {
+                if (!restoreRacerThinking) restoreRacerThinking = modelSel.thinkingLevel;
+                try {
+                  session.setThinkingLevel("off");
+                } catch {
+                  // ignore
+                }
               }
+              const activeLimits = watchdog.getActiveLimits();
               const detail =
                 watchdog.getReason() === "thinking_spiral"
-                  ? `exceeded ${racerWatchdogChars} thinking chars without a tool call`
-                  : `exceeded ${Math.round(racerWatchdogMs / 1000)}s without executing a tool`;
+                  ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without a tool call`
+                  : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing a tool`;
               nextPrompt =
                 `[TURN WATCHDOG] Your previous turn ${detail}. ` +
                 `Stop extended reasoning immediately — emit a short tool call (\`write\` or \`bash\`) to test your exploit empirically right now.`;
               continue;
+            }
+            consecutiveRacerWatchdogs = 0;
+            if (restoreRacerThinking) {
+              try {
+                session.setThinkingLevel(restoreRacerThinking);
+              } catch {
+                // ignore
+              }
+              restoreRacerThinking = undefined;
             }
 
             const pendingAction = control?.shiftPendingAction(workerId);

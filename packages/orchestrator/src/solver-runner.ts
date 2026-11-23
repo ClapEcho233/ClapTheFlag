@@ -378,7 +378,7 @@ export class ProgressiveSolverRunner {
         noTools: "builtin",
         customTools: createSandboxTools(sandbox, {
           defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-          maxTimeoutSec: Math.min(60, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+          maxTimeoutSec: Math.min(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
           getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000),
         }),
@@ -453,6 +453,7 @@ export class ProgressiveSolverRunner {
       let racingWorkersOverride: number | undefined = opts.racingWorkers;
       let watchdogRecoveriesUsed = 0;
       let consecutiveWatchdogAborts = 0;
+      let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
       let earlyGiveupNudgesUsed = 0;
       let frontierErrorFallbacksUsed = 0;
 
@@ -505,8 +506,8 @@ export class ProgressiveSolverRunner {
             escalationLevel >= 2
               ? consecutiveWatchdogAborts >= 1
                 ? {
-                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 105_000),
-                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 22_000),
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 95_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 20_000),
                   }
                 : {
                     maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 75_000),
@@ -581,6 +582,15 @@ export class ProgressiveSolverRunner {
 
           if (!turnWatchdogFired) {
             consecutiveWatchdogAborts = 0;
+            // Restore full Frontier reasoning immediately after a one-turn `thinking=off` action-unlock succeeds!
+            if (restoreThinkingLevelAfterUnlock) {
+              try {
+                session.setThinkingLevel(restoreThinkingLevelAfterUnlock);
+              } catch {
+                // ignore
+              }
+              restoreThinkingLevelAfterUnlock = undefined;
+            }
           }
 
           // Operator / Commander live control actions (highest priority after flag/cancel)
@@ -736,11 +746,18 @@ export class ProgressiveSolverRunner {
               continue;
             }
 
-            // If already on Frontier (glm-5.3) and stuck in CoT spiral, step thinking down medium -> low
-            // (never `off`, which Zhipu ignores mid-session!) so recovery emits concise tool calls.
-            if (escalationLevel >= 2) {
+            // On Frontier (glm-5.3):
+            // - 1st abort: keep full reasoning and let next turn run with extended 95s/20k budget.
+            // - 2nd+ consecutive abort (still ZERO tool calls even at 20k chars, e.g. diffecient):
+            //   temporarily switch thinkingLevel -> "off" (`thinking: { type: "disabled" }`) for ONE action-unlock turn
+            //   to force an immediate tool call in ~2s, then auto-restore Frontier reasoning once a tool runs!
+            if (escalationLevel >= 2 && consecutiveWatchdogAborts >= 2) {
+              if (!restoreThinkingLevelAfterUnlock) {
+                const frontierSel = modelPool.getFrontierPool()[0];
+                restoreThinkingLevelAfterUnlock = frontierSel?.thinkingLevel ?? "medium";
+              }
               try {
-                session.setThinkingLevel("low");
+                session.setThinkingLevel("off");
               } catch {
                 // ignore
               }

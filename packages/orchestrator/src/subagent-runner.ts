@@ -211,10 +211,10 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       latestSubCost = session.getSessionStats().cost ?? 0;
     });
 
-    // Cap sub-agent wall-clock to <= 35% of remaining parent budget (max 90s) so a stuck sub-task never starves the parent
+    // Cap sub-agent wall-clock to <= 25% of remaining parent budget (max 65s) so heavy sub-tasks stay crisp
     const subWallCapMs = Math.max(
       15_000,
-      Math.min(90_000, Math.floor((opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs)) * 0.35)),
+      Math.min(65_000, Math.floor((opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs)) * 0.25)),
     );
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -257,7 +257,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       await session.waitForIdle().catch(() => {});
       sharedState.stallInterruptReason = undefined;
       sharedState.stallInterruptTrigger = undefined;
-      const wrapTimer = setTimeout(() => session.abort(), 20_000);
+      const wrapTimer = setTimeout(() => session.abort(), 12_000);
       try {
         await session.prompt(
           "Sub-task budget reached. Do NOT call any tools. Output ONLY a concise structured summary with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS] grounded strictly in the tool outputs above.",

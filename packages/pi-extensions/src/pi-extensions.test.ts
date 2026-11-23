@@ -521,10 +521,10 @@ describe("@claptheflag/pi-extensions", () => {
     };
     await mockSb.writeFile("/work/fallback.png", pngMagic);
 
-    let remainingSec = 100; // 45% = 45s (capped at baseMaxTimeoutSec=60 when requested=60)
+    let remainingSec = 100; // explicit timeout: 55% = 55s (capped at baseMaxTimeoutSec=90 when requested=60 -> 55s)
     const ops = createSandboxOperations(mockSb, {
       defaultTimeoutSec: 30,
-      maxTimeoutSec: 60,
+      maxTimeoutSec: 90,
       getRemainingBudgetSec: () => remainingSec,
     });
 
@@ -533,9 +533,9 @@ describe("@claptheflag/pi-extensions", () => {
     expect(await ops.read.detectImageMimeType?.("/work/notes.txt")).toBeNull();
 
     await ops.bash.exec("echo hi", "/work", { timeout: 60, onData: () => {} });
-    expect(recordedTimeouts[0]).toBe(45_000);
+    expect(recordedTimeouts[0]).toBe(55_000);
 
-    remainingSec = 30; // 45% = 13s -> clamped to 20s floor
+    remainingSec = 30; // unspecified timeout: 40% = 12s -> clamped to 20s floor
     await ops.bash.exec("echo hi", "/work", { onData: () => {} });
     expect(recordedTimeouts[1]).toBe(20_000);
 

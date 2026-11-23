@@ -435,10 +435,12 @@ networks:
     }
   });
 
-  it("remaps deprecated openjdk & rolling alpine:edge, handles CRLF + apk mirror + DEB822-safe bullseye archive, and sanitizes hybrid pip init_script", async () => {
+  it("remaps deprecated openjdk & rolling alpine:edge, handles CRLF + multi-line apk mirror + DEB822-safe bullseye archive, and sanitizes hybrid pip init_script", async () => {
     const locktalkDf = [
       "FROM alpine:edge",
-      "RUN apk add --no-cache python3 py3-pip",
+      "RUN apk update && apk add --no-cache \\",
+      "    supervisor \\",
+      "    python3",
       "RUN pip3 install -r requirements.txt",
     ].join("\r\n");
     const rewrittenAlpine = rewriteDockerfileMirrors(
@@ -450,6 +452,8 @@ networks:
     expect(rewrittenAlpine).toContain("FROM m.daocloud.io/docker.io/library/alpine:3.19");
     expect(rewrittenAlpine).toContain('PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"');
     expect(rewrittenAlpine).toContain("http://mirrors.tuna.tsinghua.edu.cn/alpine");
+    // Multi-line backslash continuation must stay intact at end of line (never wrapped inside `(...)`)
+    expect(rewrittenAlpine).toContain("apk add --no-cache \\\n    supervisor");
 
     const javaDf = [
       "FROM gradle:7.5-jdk11 AS build",
