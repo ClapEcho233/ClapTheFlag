@@ -81,6 +81,7 @@ export class MemoryAgentRuntime {
   private readonly pendingClaims: SolverClaimSnippet[] = [];
   private readonly deliveredAlertIdsByWorker = new Map<string, Set<string>>();
   private readonly contestedCountByWorker = new Map<string, number>();
+  private readonly curationAttemptsByTrace = new Map<string, number>();
   private activeSession?: AgentSession;
   private inFlightCuration: Promise<void> | null = null;
   private pendingAsyncReason: string | null = null;
@@ -119,7 +120,10 @@ export class MemoryAgentRuntime {
     return cleaned;
   }
 
-  private buildCuratorTools(aliasMap?: Map<string, string>): ToolDefinition[] {
+  private buildCuratorTools(
+    aliasMap?: Map<string, string>,
+    citedTraceIds?: Set<string>,
+  ): ToolDefinition[] {
     const { repos, jobId } = this.opts;
 
     const searchTraces = defineTool({
@@ -225,6 +229,9 @@ export class MemoryAgentRuntime {
             content: [{ type: "text", text: `REJECTED [${res.code}]: ${res.reason}` }],
             details: res as unknown,
           };
+        }
+        if (citedTraceIds && resolvedCitations) {
+          for (const c of resolvedCitations) citedTraceIds.add(c.traceId);
         }
         return {
           content: [
@@ -632,7 +639,8 @@ export class MemoryAgentRuntime {
       `Audit the new traces directly against the existing ledger and solver claims above. Contest any contradicted ledger entries via ledger_contest, upsert only genuinely new/material verified facts (shared_ground_truth) or worker-private hypotheses/failed attempts (worker:<id>) citing T1..T${uncurated.length} (or full tc_... IDs), then refresh update_living_brief for 'shared_ground_truth'.`,
     ].join("\n");
 
-    const session = await this.createEphemeralSession(this.buildCuratorTools(batch.aliasMap));
+    const citedTraceIds = new Set<string>();
+    const session = await this.createEphemeralSession(this.buildCuratorTools(batch.aliasMap, citedTraceIds));
     this.activeSession = session;
     let succeeded = false;
     let timedOut = false;
@@ -677,7 +685,27 @@ export class MemoryAgentRuntime {
       session.dispose();
       if (succeeded) {
         this.opts.repos.toolTraces.markCurated(traceIds);
+        for (const id of traceIds) this.curationAttemptsByTrace.delete(id);
         this.lastCuratedAt = Date.now();
+      } else {
+        // Prevent timed-out / partially completed curation passes from pinning `listUncurated(..., 16)`
+        // permanently on old traces: mark any already-cited traces curated, and retire traces stuck >= 2 attempts.
+        const toMark = new Set<string>();
+        for (const id of citedTraceIds) {
+          if (traceIds.includes(id)) toMark.add(id);
+        }
+        for (const id of traceIds) {
+          const attempts = (this.curationAttemptsByTrace.get(id) ?? 0) + 1;
+          this.curationAttemptsByTrace.set(id, attempts);
+          if (timedOut && attempts >= 2) {
+            toMark.add(id);
+            this.curationAttemptsByTrace.delete(id);
+          }
+        }
+        if (toMark.size > 0) {
+          this.opts.repos.toolTraces.markCurated([...toMark]);
+          this.lastCuratedAt = Date.now();
+        }
       }
     }
 

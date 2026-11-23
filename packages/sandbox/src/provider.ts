@@ -414,12 +414,26 @@ export class DockerSandboxProvider implements SandboxProvider {
 
   async hasImage(profile: SandboxImageProfile): Promise<boolean> {
     const tag = resolveImageTag(this.config, profile);
-    try {
-      await this.docker.getImage(tag).inspect();
-      return true;
-    } catch {
-      return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.docker.getImage(tag).inspect();
+        return true;
+      } catch (err) {
+        const statusCode = (err as { statusCode?: number })?.statusCode;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Definitive 404 / No such image — do not retry
+        if (statusCode === 404 || /no such image/i.test(msg)) {
+          return false;
+        }
+        // Transient SSH/network blip — retry before reporting unavailable
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+          continue;
+        }
+        return false;
+      }
     }
+    return false;
   }
 
   async create(options: SandboxCreateOptions): Promise<SandboxHandle> {

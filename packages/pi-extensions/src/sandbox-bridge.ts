@@ -16,6 +16,68 @@ export interface SandboxBridgeOptions {
   maxTimeoutSec?: number;
   defaultTimeoutSec?: number;
   maxOutputBytes?: number;
+  /** Optional callback returning remaining job wall-clock budget in seconds to prevent single-command hangs from starving the job */
+  getRemainingBudgetSec?: () => number;
+}
+
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const MAX_TEXT_READ_BYTES = 4 * 1024 * 1024;
+
+export function sniffImageMimeFromMagic(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF (excluding JPEG-LS 0xF7)
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff && buf[3] !== 0xf7) {
+    return "image/jpeg";
+  }
+  // GIF: GIF87a / GIF89a
+  if (
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) &&
+    buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  // BMP: BM + plausible DIB header size
+  if (buf[0] === 0x42 && buf[1] === 0x4d && buf.length >= 18) {
+    const dibSize = buf.readUInt32LE(14);
+    if (dibSize === 12 || dibSize === 40 || dibSize === 52 || dibSize === 56 || dibSize === 108 || dibSize === 124) {
+      return "image/bmp";
+    }
+  }
+  return null;
+}
+
+function shellQuote(val: string): string {
+  return `'${val.replace(/'/g, `'\\''`)}'`;
 }
 
 function assertNotOrigBackup(containerPath: string): void {
@@ -36,13 +98,22 @@ export function createSandboxOperations(
   write: WriteOperations;
   edit: EditOperations;
 } {
-  const defaultTimeoutSec = options.defaultTimeoutSec ?? 60;
-  const maxTimeoutSec = Math.max(options.maxTimeoutSec ?? 120, defaultTimeoutSec);
+  const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
+  const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 45, defaultTimeoutSec);
   const maxOutputBytes = options.maxOutputBytes ?? 16_384;
 
   const bash: BashOperations = {
     async exec(command, cwd, execOpts) {
-      const clampedSec = Math.min(Math.max(execOpts.timeout ?? defaultTimeoutSec, 1), maxTimeoutSec);
+      let dynamicCapSec = baseMaxTimeoutSec;
+      if (options.getRemainingBudgetSec) {
+        const rem = options.getRemainingBudgetSec();
+        if (Number.isFinite(rem) && rem > 0) {
+          // Never allow a single hanging command to burn > 20% of remaining wall-clock budget (floor 15s)
+          dynamicCapSec = Math.min(baseMaxTimeoutSec, Math.max(15, Math.floor(rem * 0.2)));
+        }
+      }
+      const requested = execOpts.timeout ?? defaultTimeoutSec;
+      const clampedSec = Math.min(Math.max(requested, 1), dynamicCapSec);
       const res = await sandbox.exec(command, {
         cwd: cwd || "/work",
         timeoutMs: clampedSec * 1000,
@@ -54,7 +125,7 @@ export function createSandboxOperations(
       if (res.timedOut) {
         execOpts.onData(
           Buffer.from(
-            `\n[TIMEOUT after ${clampedSec}s. For interactive tools like gdb/nc use tty_open; for long scripts run with bounds.]\n`,
+            `\n[TIMEOUT after ${clampedSec}s. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or use tty_open for interactive programs.]\n`,
             "utf8",
           ),
         );
@@ -65,8 +136,42 @@ export function createSandboxOperations(
   };
 
   const read: ReadOperations = {
-    readFile: (absPath) => sandbox.readFile(absPath),
+    async readFile(absPath) {
+      const buf = await sandbox.readFile(absPath);
+      if (buf.length > MAX_TEXT_READ_BYTES && !sniffImageMimeFromMagic(buf)) {
+        throw new Error(
+          `File '${absPath}' is ${(buf.length / (1024 * 1024)).toFixed(1)}MB (>4MB limit for read). Inspect it selectively with bash (head/tail/strings/tshark/python3).`,
+        );
+      }
+      return buf;
+    },
     access: (absPath) => sandbox.access(absPath),
+    async detectImageMimeType(absPath) {
+      // Fast path: only probe files with image extensions or sniff first 32 bytes via base64 head
+      // (avoids transferring multi-MB text/binary files twice over SSH).
+      if (IMAGE_EXT_RE.test(absPath)) {
+        try {
+          const probe = await sandbox.exec(
+            `head -c 32 ${shellQuote(absPath)} 2>/dev/null | base64 -w0 2>/dev/null || head -c 32 ${shellQuote(absPath)} 2>/dev/null | base64`,
+            { timeoutMs: 5_000, maxOutputBytes: 1024 },
+          );
+          const b64 = probe.stdout.replace(/\s+/g, "");
+          if (b64.length >= 16) {
+            const mime = sniffImageMimeFromMagic(Buffer.from(b64, "base64"));
+            if (mime) return mime;
+          }
+        } catch {
+          // Fallback below for mock sandboxes
+        }
+        try {
+          const buf = await sandbox.readFile(absPath);
+          return sniffImageMimeFromMagic(buf);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    },
   };
 
   const write: WriteOperations = {

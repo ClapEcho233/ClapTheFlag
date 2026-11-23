@@ -349,9 +349,10 @@ export class ProgressiveSolverRunner {
         thinkingLevel: solverModelSel.thinkingLevel,
         noTools: "builtin",
         customTools: createSandboxTools(sandbox, {
-          defaultTimeoutSec: Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
-          maxTimeoutSec: Math.max(120, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+          defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+          maxTimeoutSec: Math.min(45, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
+          getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
         }),
         resourceLoader: loader,
         sessionManager,

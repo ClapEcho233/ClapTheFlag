@@ -25,8 +25,10 @@ import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxHandle } from "@claptheflag/sandbox";
 import {
   checkBashPreflight,
+  createCtfAciExtension,
   createPhase1ExtensionFactories,
   createPhase2ExtensionFactories,
+  createSandboxOperations,
   createSandboxTools,
   createSharedExtensionState,
   detectHijackBashInTaintWindow,
@@ -35,6 +37,7 @@ import {
   sanitizeAndWrapOutput,
   SemanticLoopTracker,
   sniffCandidateFlags,
+  sniffImageMimeFromMagic,
   type CtfExtensionContext,
 } from "./index.js";
 
@@ -479,5 +482,98 @@ describe("@claptheflag/pi-extensions", () => {
     memory.dispose();
     cveKb.close();
     db.close();
+  });
+
+  it("sniffs image magic bytes, clamps dynamic bash timeout by remaining budget, and serializes parallel ghidra_decompile per binary", async () => {
+    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const jpegMagic = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+    const gifMagic = Buffer.from("GIF89a\x01\x00\x01\x00\x80\x00", "latin1");
+    const webpMagic = Buffer.from("RIFF\x24\x00\x00\x00WEBPVP8 ", "latin1");
+    const bmpMagic = Buffer.alloc(18);
+    bmpMagic[0] = 0x42;
+    bmpMagic[1] = 0x4d;
+    bmpMagic.writeUInt32LE(40, 14);
+
+    expect(sniffImageMimeFromMagic(pngMagic)).toBe("image/png");
+    expect(sniffImageMimeFromMagic(jpegMagic)).toBe("image/jpeg");
+    expect(sniffImageMimeFromMagic(gifMagic)).toBe("image/gif");
+    expect(sniffImageMimeFromMagic(webpMagic)).toBe("image/webp");
+    expect(sniffImageMimeFromMagic(bmpMagic)).toBe("image/bmp");
+    expect(sniffImageMimeFromMagic(Buffer.from("hello plain text world"))).toBeNull();
+
+    // Test detectImageMimeType (both base64-head fast path and readFile fallback) + dynamic timeout clamp
+    const recordedTimeouts: number[] = [];
+    const mockSb = new MockSandboxHandle("ctf-rev-pwn", async (cmd) => {
+      if (cmd.includes("head -c 32") && cmd.includes("maze.png")) {
+        return { stdout: pngMagic.toString("base64"), exitCode: 0 };
+      }
+      if (cmd.includes("head -c 32") && cmd.includes("fallback.png")) {
+        return { stdout: "", exitCode: 1 };
+      }
+      return { stdout: "ok\n", exitCode: 0 };
+    });
+    const origExec = mockSb.exec.bind(mockSb);
+    mockSb.exec = async (cmd, opts) => {
+      if (cmd === "echo hi" && opts?.timeoutMs !== undefined) {
+        recordedTimeouts.push(opts.timeoutMs);
+      }
+      return origExec(cmd, opts);
+    };
+    await mockSb.writeFile("/work/fallback.png", pngMagic);
+
+    let remainingSec = 100; // 20% = 20s (< default 30s, >= floor 15s)
+    const ops = createSandboxOperations(mockSb, {
+      defaultTimeoutSec: 30,
+      maxTimeoutSec: 45,
+      getRemainingBudgetSec: () => remainingSec,
+    });
+
+    expect(await ops.read.detectImageMimeType?.("/work/maze.png")).toBe("image/png");
+    expect(await ops.read.detectImageMimeType?.("/work/fallback.png")).toBe("image/png");
+    expect(await ops.read.detectImageMimeType?.("/work/notes.txt")).toBeNull();
+
+    await ops.bash.exec("echo hi", "/work", { timeout: 60, onData: () => {} });
+    expect(recordedTimeouts[0]).toBe(20_000);
+
+    remainingSec = 30; // 20% = 6s -> clamped to 15s floor
+    await ops.bash.exec("echo hi", "/work", { onData: () => {} });
+    expect(recordedTimeouts[1]).toBe(15_000);
+
+    // Test ghidra_decompile per-binary serialization mutex
+    let activeCalls = 0;
+    let maxConcurrent = 0;
+    const callOrder: string[] = [];
+    const ghidraSb = new MockSandboxHandle("ctf-rev-pwn", async (cmd) => {
+      activeCalls += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeCalls);
+      const target = cmd.includes("main") ? "main" : "helper";
+      callOrder.push(`start:${target}`);
+      await new Promise((r) => setTimeout(r, 30));
+      callOrder.push(`end:${target}`);
+      activeCalls -= 1;
+      return { stdout: `decompiled ${target}`, exitCode: 0 };
+    });
+
+    let registeredGhidraTool: { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> } | undefined;
+    const fakePi = {
+      registerTool(def: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }) {
+        if (def.name === "ghidra_decompile") {
+          registeredGhidraTool = def;
+        }
+      },
+    };
+    const ext = createCtfAciExtension({
+      sandbox: ghidraSb,
+    } as unknown as CtfExtensionContext);
+    ext(fakePi as never);
+
+    expect(registeredGhidraTool).toBeDefined();
+    await Promise.all([
+      registeredGhidraTool!.execute("c1", { binary_path: "/work/chall", action: "decompile", target: "main" }),
+      registeredGhidraTool!.execute("c2", { binary_path: "/work/chall", action: "decompile", target: "helper" }),
+    ]);
+
+    expect(maxConcurrent).toBe(1);
+    expect(callOrder).toEqual(["start:main", "end:main", "start:helper", "end:helper"]);
   });
 });

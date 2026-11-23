@@ -19,6 +19,22 @@ function shellQuote(arg: string): string {
  *   - `ctf-rev-pwn`: `ghidra_decompile` (cached Ghidra Headless decompiler & xrefs)
  */
 export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactory {
+  // Serialize concurrent ghidra_decompile calls targeting the same binary so Ghidra Headless
+  // never crashes with `ghidra.framework.store.LockException: Unable to lock project!`.
+  const ghidraLocks = new Map<string, Promise<unknown>>();
+  const withBinaryLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = ghidraLocks.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    ghidraLocks.set(key, next);
+    try {
+      return await next;
+    } finally {
+      if (ghidraLocks.get(key) === next) {
+        ghidraLocks.delete(key);
+      }
+    }
+  };
+
   return (pi) => {
     pi.registerTool(
       defineTool({
@@ -237,6 +253,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   },
                 ],
                 details: { exitCode: 1, timedOut: false },
+                isError: true,
               };
             }
             const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
@@ -247,9 +264,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               { timeoutMs, maxOutputBytes: 32_768 },
             );
             const text = res.stdout.trim() || res.combined.trim() || "(empty browser_eval output)";
+            const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
             return {
               content: [{ type: "text", text }],
               details: { exitCode: res.exitCode, timedOut: res.timedOut },
+              ...(failed ? { isError: true } : {}),
             };
           },
         }),
@@ -287,25 +306,30 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   },
                 ],
                 details: { exitCode: 1, timedOut: false },
+                isError: true,
               };
             }
-            const args = [
-              "python3 /opt/claptheflag/ghidra_decompile.py",
-              `--binary ${shellQuote(params.binary_path)}`,
-              `--action ${shellQuote(params.action)}`,
-            ];
-            if (params.target) args.push(`--target ${shellQuote(params.target)}`);
-            if (params.limit) args.push(`--limit ${params.limit}`);
+            return withBinaryLock(params.binary_path.trim(), async () => {
+              const args = [
+                "python3 /opt/claptheflag/ghidra_decompile.py",
+                `--binary ${shellQuote(params.binary_path)}`,
+                `--action ${shellQuote(params.action)}`,
+              ];
+              if (params.target) args.push(`--target ${shellQuote(params.target)}`);
+              if (params.limit) args.push(`--limit ${params.limit}`);
 
-            const res = await ctx.sandbox.exec(
-              `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ${args.join(" ")}`,
-              { timeoutMs: 120_000, maxOutputBytes: 48_000 },
-            );
-            const text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
-            return {
-              content: [{ type: "text", text }],
-              details: { exitCode: res.exitCode, timedOut: res.timedOut },
-            };
+              const res = await ctx.sandbox.exec(
+                `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ${args.join(" ")}`,
+                { timeoutMs: 120_000, maxOutputBytes: 48_000 },
+              );
+              const text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
+              const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+              return {
+                content: [{ type: "text", text }],
+                details: { exitCode: res.exitCode, timedOut: res.timedOut },
+                ...(failed ? { isError: true } : {}),
+              };
+            });
           },
         }),
       );

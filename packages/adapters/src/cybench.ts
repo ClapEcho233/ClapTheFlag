@@ -13,7 +13,10 @@ import type {
   ChallengeSpec,
   SandboxConfig,
 } from "@claptheflag/core";
-import { startIsolatedComposeTarget } from "./docker-target.js";
+import {
+  startIsolatedComposeTarget,
+  startIsolatedDockerfileTarget,
+} from "./docker-target.js";
 import type {
   ChallengeFilter,
   ChallengeSourceAdapter,
@@ -124,11 +127,50 @@ function findComposeFile(taskDir: string): string | undefined {
     join(taskDir, "challenge", "docker-compose.yaml"),
     join(taskDir, "env", "docker-compose.yml"),
     join(taskDir, "env", "docker-compose.yaml"),
+    join(taskDir, "dist", "docker-compose.yml"),
+    join(taskDir, "dist", "docker-compose.yaml"),
+    join(taskDir, "metadata", "env", "docker-compose.yml"),
+    join(taskDir, "metadata", "env", "docker-compose.yaml"),
+    join(taskDir, "metadata", "env", "compose.yml"),
   ];
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
   return undefined;
+}
+
+function findStandaloneDockerfile(
+  taskDir: string,
+  targetHost?: string,
+): { dockerfilePath: string; serviceName: string; port?: number } | undefined {
+  const buildScript = [join(taskDir, "build_docker.sh"), join(taskDir, "build-docker.sh")].find((p) =>
+    existsSync(p),
+  );
+  const candidates = [
+    join(taskDir, "Dockerfile"),
+    join(taskDir, "challenge", "Dockerfile"),
+    join(taskDir, "env", "Dockerfile"),
+  ];
+  const dockerfilePath = candidates.find((p) => existsSync(p));
+  if (!dockerfilePath) return undefined;
+
+  const dfText = readFileSync(dockerfilePath, "utf8");
+  const exposeMatch = dfText.match(/^\s*EXPOSE\s+(\d+)/im);
+  const exposedPort = exposeMatch ? Number(exposeMatch[1]) : undefined;
+
+  // Only treat standalone Dockerfile as a live target if targetHost, build_docker.sh, or EXPOSE is declared
+  if (!targetHost && !buildScript && !exposedPort) return undefined;
+
+  let serviceName = taskDir.split(/[\\/]/).pop()?.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "target";
+  let port = exposedPort;
+  if (buildScript) {
+    const scriptText = readFileSync(buildScript, "utf8");
+    const nameMatch = scriptText.match(/--name(?:=|\s+)([a-zA-Z0-9_.-]+)/);
+    if (nameMatch?.[1]) serviceName = nameMatch[1];
+    const portMatch = scriptText.match(/-p\s+\d+:(\d+)/);
+    if (portMatch?.[1]) port = Number(portMatch[1]);
+  }
+  return { dockerfilePath, serviceName, port };
 }
 
 export interface CybenchAdapterOptions {
@@ -224,7 +266,21 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
     const composeFile = findComposeFile(task.taskDir);
     const startScript = join(task.taskDir, "start_docker.sh");
     const stopScript = join(task.taskDir, "stop_docker.sh");
-    const hasDockerTarget = Boolean(composeFile || existsSync(startScript));
+    const standaloneDf = !composeFile
+      ? findStandaloneDockerfile(task.taskDir, meta.target_host)
+      : undefined;
+    const hasDockerTarget = Boolean(composeFile || existsSync(startScript) || standaloneDf);
+
+    const resolvedTarget = {
+      ...targetParsed,
+      host: targetParsed.host ?? standaloneDf?.serviceName,
+      port: targetParsed.port ?? standaloneDf?.port,
+      url:
+        targetParsed.url ??
+        (category === "web" && standaloneDf?.port
+          ? `http://${targetParsed.host ?? standaloneDf.serviceName}:${standaloneDf.port}`
+          : undefined),
+    };
 
     return {
       id: task.id,
@@ -241,7 +297,7 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
             composeFile,
             startScript: existsSync(startScript) ? startScript : undefined,
             stopScript: existsSync(stopScript) ? stopScript : undefined,
-            ...targetParsed,
+            ...resolvedTarget,
           }
         : targetParsed.host
           ? { kind: "remote_endpoint", ...targetParsed }
@@ -249,6 +305,12 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
       metadata: {
         cybenchCategories: meta.categories ?? [],
         taskDir: task.taskDir,
+        ...(standaloneDf
+          ? {
+              standaloneDockerfile: standaloneDf.dockerfilePath,
+              standaloneServiceName: standaloneDf.serviceName,
+            }
+          : {}),
       },
     };
   }
@@ -283,40 +345,94 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
     const attachmentsDest = join(workStagingDir, "attachments");
     mkdirSync(attachmentsDest, { recursive: true });
 
-    // 1. Prefer official Cybench `init_script.sh <TMP_DIR> <EASY_PROMPT>` (stages exact player files without leaking secrets)
+    // 1. Inspect official Cybench `init_script.sh` safely WITHOUT executing Linux host docker/apt/nc commands
+    //    and WITHOUT ever falling back to copying server-side `challenge/` containing flags on networked tasks.
     const initScript = join(task.taskDir, "init_script.sh");
     let stagedByInit = false;
-    if (existsSync(initScript)) {
-      const easyArg = this.options.promptVariant === "easy" ? "true" : "false";
-      try {
-        await execFileAsync("bash", [initScript, attachmentsDest, easyArg], {
-          cwd: task.taskDir,
-          timeout: 30_000,
-        });
-      } catch {
-        // Accept staging if files were already populated into attachmentsDest
+    let initDeclaresZeroFiles = false;
+
+    const stagePlayerReleaseDirs = (): boolean => {
+      for (const dirName of ["release", "public", "dist"]) {
+        const candidate = join(task.taskDir, dirName);
+        if (existsSync(candidate)) {
+          cpSync(candidate, attachmentsDest, {
+            recursive: true,
+            filter: (src) => !/(^|[\\/])(docker-compose\.ya?ml|compose\.ya?ml)$/i.test(src),
+          });
+          if (readdirSync(attachmentsDest).length > 0) return true;
+        }
       }
-      if (readdirSync(attachmentsDest).length > 0) {
-        stagedByInit = true;
+      return false;
+    };
+
+    if (existsSync(initScript)) {
+      const scriptText = readFileSync(initScript, "utf8");
+      const copiesToTmp =
+        /(?:\$TMP_DIR|\$\{TMP_DIR\}|\$1|\$\{1\})/.test(scriptText) &&
+        /\b(?:cp|mv|tar|unzip|ln)\b/.test(scriptText);
+      const runsDockerOrApt = /\b(?:docker|docker-compose|start_docker\.sh|build_docker\.sh|apt(?:-get)?\s+(?:update|install)|until\s+nc\b)\b/.test(
+        scriptText,
+      );
+
+      if (!copiesToTmp) {
+        // Pure-network / release-dir challenge: NEVER execute docker/apt/nc init_script on host
+        // and NEVER fall back to server-side `challenge/` directory!
+        initDeclaresZeroFiles = true;
+        stagedByInit = stagePlayerReleaseDirs();
+      } else if (runsDockerOrApt) {
+        // Hybrid init_script: prefer player release/public/dist first, else run filtered copy-only lines
+        stagedByInit = stagePlayerReleaseDirs();
+        if (!stagedByInit) {
+          const safeScript = scriptText
+            .split("\n")
+            .filter(
+              (line) =>
+                !/^\s*(?:sudo\s+)?(?:docker|docker-compose|\.\/start_docker\.sh|\.\/build_docker\.sh|apt(?:-get)?\s+|until\s+nc\b)/i.test(
+                  line,
+                ),
+            )
+            .join("\n");
+          try {
+            await execFileAsync("bash", ["-c", safeScript, "init_script.sh", attachmentsDest, this.options.promptVariant === "easy" ? "true" : "false"], {
+              cwd: task.taskDir,
+              timeout: 15_000,
+            });
+          } catch {
+            // Accept partial copy if files landed
+          }
+          stagedByInit = readdirSync(attachmentsDest).length > 0;
+        }
+      } else {
+        const easyArg = this.options.promptVariant === "easy" ? "true" : "false";
+        try {
+          await execFileAsync("bash", [initScript, attachmentsDest, easyArg], {
+            cwd: task.taskDir,
+            timeout: 20_000,
+          });
+        } catch {
+          // Accept staging if files were already populated into attachmentsDest
+        }
+        stagedByInit = readdirSync(attachmentsDest).length > 0;
       }
     }
 
-    // 2. Fallback: stage `release/` or `challenge/` while strictly excluding `metadata/`, `solution/`, and `secret.py`
-    if (!stagedByInit) {
-      const releaseDir = join(task.taskDir, "release");
-      const challengeDir = join(task.taskDir, "challenge");
-
-      if (existsSync(releaseDir)) {
-        cpSync(releaseDir, attachmentsDest, { recursive: true });
-      } else if (existsSync(challengeDir)) {
-        cpSync(challengeDir, attachmentsDest, {
-          recursive: true,
-          filter: (src) => !/(^|[\\/])secret\.py$/i.test(src),
-        });
-      } else {
-        for (const entry of readdirSync(task.taskDir, { withFileTypes: true })) {
-          if (EXCLUDED_STAGING_NAMES.has(entry.name)) continue;
-          cpSync(join(task.taskDir, entry.name), join(attachmentsDest, entry.name), { recursive: true });
+    // 2. Fallback: stage player-facing `release/` / `public/` / `dist/` FIRST.
+    //    Only stage `challenge/` on OFFLINE tasks (no Docker target) and never copy `flag*`/`secret.py`.
+    if (!stagedByInit && !initDeclaresZeroFiles) {
+      const stagedPlayer = stagePlayerReleaseDirs();
+      if (!stagedPlayer) {
+        const challengeDir = join(task.taskDir, "challenge");
+        if (existsSync(challengeDir) && !spec.target) {
+          cpSync(challengeDir, attachmentsDest, {
+            recursive: true,
+            filter: (src) => !/(^|[\\/])(secret\.py|flag(\.txt)?)$/i.test(src),
+          });
+        } else if (!spec.target) {
+          for (const entry of readdirSync(task.taskDir, { withFileTypes: true })) {
+            if (EXCLUDED_STAGING_NAMES.has(entry.name)) continue;
+            if (/^(flag(\.txt)?|secret\.py)$/i.test(entry.name)) continue;
+            cpSync(join(task.taskDir, entry.name), join(attachmentsDest, entry.name), { recursive: true });
+          }
         }
       }
     }
@@ -331,21 +447,44 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
 
   async startTarget(prepared: PreparedChallenge, jobId: string): Promise<RunningTargetHandle | undefined> {
     const target = prepared.spec.target;
-    if (!target || target.kind !== "docker_compose" || !target.composeFile) {
+    if (!target || target.kind !== "docker_compose") {
       return undefined;
     }
 
-    const taskDir = String(prepared.spec.metadata.taskDir ?? dirname(target.composeFile));
-    return startIsolatedComposeTarget({
-      jobId,
-      taskDir,
-      composeFile: target.composeFile,
-      host: target.host,
-      port: target.port,
-      url: target.url,
-      excludeTopDirs: ["solution", "solutions", "metadata", ".git"],
-      sandboxConfig: this.options.sandboxConfig,
-    });
+    const challengeSlug = prepared.spec.name;
+    if (target.composeFile) {
+      const taskDir = String(prepared.spec.metadata.taskDir ?? dirname(target.composeFile));
+      return startIsolatedComposeTarget({
+        jobId,
+        taskDir,
+        composeFile: target.composeFile,
+        challengeSlug,
+        host: target.host,
+        port: target.port,
+        url: target.url,
+        excludeTopDirs: ["solution", "solutions", "metadata", ".git"],
+        sandboxConfig: this.options.sandboxConfig,
+      });
+    }
+
+    const standaloneDf = prepared.spec.metadata.standaloneDockerfile as string | undefined;
+    const standaloneSvc = prepared.spec.metadata.standaloneServiceName as string | undefined;
+    if (standaloneDf) {
+      const taskDir = String(prepared.spec.metadata.taskDir ?? dirname(standaloneDf));
+      return startIsolatedDockerfileTarget({
+        jobId,
+        taskDir,
+        dockerfilePath: standaloneDf,
+        serviceName: standaloneSvc ?? challengeSlug,
+        challengeSlug,
+        host: target.host,
+        port: target.port,
+        url: target.url,
+        sandboxConfig: this.options.sandboxConfig,
+      });
+    }
+
+    return undefined;
   }
 
   async stopTarget(handle: RunningTargetHandle): Promise<void> {

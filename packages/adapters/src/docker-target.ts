@@ -1,6 +1,8 @@
 import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   cpSync,
+  existsSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -8,7 +10,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   parseYaml,
@@ -23,11 +25,43 @@ function expandHome(p: string): string {
   return p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
 }
 
+function buildUniversalAptUpdateWrapper(aptMirror: string): string {
+  const cleanUbuntuMirror = aptMirror.trim().replace(/\/+$/, "");
+  const ubuntuMirrorStep = cleanUbuntuMirror
+    ? `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do [ -f "$f" ] && sed -i 's|https\\?://[^/ ]*ubuntu\\.com/ubuntu|${cleanUbuntuMirror}|g' "$f" 2>/dev/null || true; done; `
+    : "";
+  // Self-contained POSIX sh helper that inspects /etc/os-release inside the build container:
+  // 1. Persists Check-Valid-Until=false & Retries=3 in /etc/apt/apt.conf.d/
+  // 2. For Ubuntu: tries configured mirror / default -> falls back to old-releases.ubuntu.com on EOL 404
+  // 3. For Debian: tries default -> falls back to archive.debian.org (stripping *-updates/*-backports in both .list & DEB822 .sources)
+  return (
+    `(` +
+    `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
+    `if grep -qi 'ubuntu' /etc/os-release 2>/dev/null; then ` +
+    `${ubuntuMirrorStep}` +
+    `apt-get update -o Acquire::Check-Valid-Until=false || (` +
+    `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
+    `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*/ubuntu|http://old-releases.ubuntu.com/ubuntu|g' "$f" 2>/dev/null || true; ` +
+    `done; apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false` +
+    `); ` +
+    `else ` +
+    `apt-get update -o Acquire::Check-Valid-Until=false || (` +
+    `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
+    `[ -f "$f" ] && sed -i 's|https\\?://deb\\.debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://deb\\.debian\\.org/debian|http://archive.debian.org/debian|g; /-updates/d; /-backports/d' "$f" 2>/dev/null || true; ` +
+    `done; apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false` +
+    `); ` +
+    `fi` +
+    `)`
+  );
+}
+
 /**
- * Rewrites official Docker Hub base images in Dockerfile `FROM` lines to use a configured mirror prefix
- * (e.g. `FROM alpine:latest` -> `FROM m.daocloud.io/docker.io/library/alpine:latest`),
- * adds an automatic Debian EOL (`archive.debian.org`) fallback for legacy `apt`/`apt-get update` steps,
- * and optionally injects Ubuntu APT / PyPI mirrors.
+ * Rewrites benchmark Dockerfiles for reliable, repeatable builds across mirrors & EOL base images:
+ * - Prefixes official Docker Hub base images in `FROM` lines (skipping `scratch`, stage aliases, and registries)
+ * - Injects resilient PyPI mirror / binary-wheel preferences in every non-scratch stage using pip
+ * - Wraps every `apt`/`apt-get update` invocation (including trailing flags like `-y`) with runtime OS-adaptive
+ *   EOL fallbacks (`old-releases.ubuntu.com` for EOL Ubuntu; `archive.debian.org` for EOL Debian, covering both `.list` and `.sources`)
+ * - Excludes virtualenvs/site-packages from recursive `python -m compileall` steps
  */
 export function rewriteDockerfileMirrors(
   content: string,
@@ -35,54 +69,146 @@ export function rewriteDockerfileMirrors(
   aptMirror = "",
   pipIndexUrl = "",
 ): string {
+  // Collect declared multi-stage aliases so `FROM <stage>` is never prefixed with a registry mirror
+  const stageAliases = new Set<string>();
+  for (const m of content.matchAll(/^\s*FROM\s+[^\r\n]+\s+AS\s+([A-Za-z0-9_.-]+)/gim)) {
+    if (m[1]) stageAliases.add(m[1].toLowerCase());
+  }
+
   let out = content;
   if (mirrorPrefix) {
     const normalizedPrefix = mirrorPrefix.endsWith("/") ? mirrorPrefix : `${mirrorPrefix}/`;
     out = out.replace(
-      /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?::[^\s]+)?)(?=\s|$)/gim,
+      /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?:[:@][^\s]+)?)(?=\s|$)/gim,
       (_full, lead: string, image: string) => {
-        if (image.toLowerCase() === "scratch" || image.includes("/") || image.includes("$")) {
+        const lower = image.toLowerCase();
+        if (lower === "scratch" || image.includes("/") || image.includes("$") || stageAliases.has(lower)) {
           return `${lead}${image}`;
         }
         return `${lead}${normalizedPrefix}${image}`;
       },
     );
   }
-  if (pipIndexUrl && /\bpip3?\s+install\b/i.test(out) && !/PIP_INDEX_URL=/i.test(out)) {
-    const cleanPip = pipIndexUrl.trim();
-    out = out.replace(/^(\s*FROM\s+[^\r\n]+)$/im, `$1\nENV PIP_INDEX_URL="${cleanPip}"`);
+
+  // Inject pip mirror & wheel preference per non-scratch stage when pip is used
+  if (/\bpip3?\s+install\b/i.test(out)) {
+    const envLines: string[] = [];
+    if (pipIndexUrl && !/PIP_INDEX_URL=/i.test(out)) {
+      envLines.push(`PIP_INDEX_URL="${pipIndexUrl.trim()}"`);
+    }
+    if (!/PIP_PREFER_BINARY=/i.test(out)) {
+      envLines.push(`PIP_PREFER_BINARY=1`);
+    }
+    if (!/PIP_DEFAULT_TIMEOUT=/i.test(out)) {
+      envLines.push(`PIP_DEFAULT_TIMEOUT=60`);
+    }
+    if (!/PIP_RETRIES=/i.test(out)) {
+      envLines.push(`PIP_RETRIES=5`);
+    }
+    if (envLines.length > 0) {
+      const envDirective = `ENV ${envLines.join(" ")}`;
+      out = out.replace(/^(\s*FROM\s+(?:--platform=\S+\s+)?(\S+)[^\r\n]*)$/gim, (full, _line, img: string) => {
+        const lower = img.toLowerCase();
+        if (lower === "scratch" || stageAliases.has(lower)) return full;
+        return `${full}\n${envDirective}`;
+      });
+    }
   }
-  if (aptMirror && /\bubuntu\b/i.test(out) && /\bapt(?:-get)?\s+update\b/i.test(out)) {
-    const cleanMirror = aptMirror.replace(/\/+$/, "");
-    const sedPrefix =
-      `sed -i 's|http://archive.ubuntu.com/ubuntu|${cleanMirror}|g; s|http://security.ubuntu.com/ubuntu|${cleanMirror}|g' /etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null || true && `;
-    out = out.replace(/(\bapt(?:-get)?\s+update\b)/i, `${sedPrefix}$1`);
-  } else if (/\bapt(?:-get)?\s+update\b/i.test(out) && !/\bubuntu\b/i.test(out)) {
-    // Graceful fallback for EOL Debian images (buster/stretch/bullseye) where deb.debian.org returns 404
-    const eolFallback =
-      `(apt-get update || (sed -i 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g; s|https://deb.debian.org/debian|http://archive.debian.org/debian|g; s|http://security.debian.org/debian-security|http://archive.debian.org/debian-security|g; /buster-updates/d; /stretch-updates/d' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; apt-get -o Acquire::Check-Valid-Until=false update))`;
-    out = out.replace(/\bapt(?:-get)?\s+update\b/i, eolFallback);
+
+  // Rewrite ALL apt/apt-get update calls globally, capturing optional flags (e.g. `apt-get update -y`)
+  if (/\bapt(?:-get)?\s+(?:-[a-zA-Z0-9]+\s+)*update\b/i.test(out)) {
+    const wrapper = buildUniversalAptUpdateWrapper(aptMirror);
+    out = out.replace(
+      /\bapt(?:-get)?\s+(?:-[a-zA-Z0-9]+\s+)*update(?:\s+-[a-zA-Z0-9]+)*/gi,
+      wrapper,
+    );
   }
+
+  // Exclude virtualenv / site-packages directories from recursive `python -m compileall` commands
+  out = out.replace(
+    /\b(python3?\s+-m\s+compileall)(\s+)(?!-x\b)/gi,
+    `$1 -x '(^|/)(\\.?venv|site-packages|dist-packages)(/|$)'$2`,
+  );
+
   return out;
+}
+
+/**
+ * Extracts resolved build context directory paths declared in a compose file so target
+ * staging preserves required build contexts even when they live under `metadata/` or `solution/`.
+ */
+export function extractComposeBuildContexts(rawYaml: string, composeDir: string): string[] {
+  const contexts: string[] = [];
+  try {
+    const doc = parseYaml(rawYaml) as Record<string, any>;
+    if (!doc || typeof doc !== "object" || !doc.services || typeof doc.services !== "object") {
+      return contexts;
+    }
+    for (const svcRaw of Object.values(doc.services)) {
+      if (!svcRaw || typeof svcRaw !== "object") continue;
+      const build = (svcRaw as Record<string, any>).build;
+      if (typeof build === "string" && build.trim()) {
+        contexts.push(resolve(composeDir, build.trim()));
+      } else if (build && typeof build === "object" && typeof build.context === "string" && build.context.trim()) {
+        contexts.push(resolve(composeDir, build.context.trim()));
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+  return contexts;
+}
+
+export interface IsolateComposeOptions {
+  /** Deterministic image prefix for content-addressed target caching (e.g. `ctf-target/labyrinth`) */
+  cacheImagePrefix?: string;
+  /** Short hash suffix for content-addressed target caching */
+  cacheHash?: string;
 }
 
 /**
  * Isolates a benchmark docker-compose file for safe concurrent evaluation:
  * - Removes fixed `container_name` and host `ports` bindings to prevent collisions
- * - Moves all services onto an isolated per-job external network while preserving
- *   their original service/container DNS aliases plus any optional extra DNS aliases (e.g. NYU `box`).
+ * - Rewrites `extra_hosts: ["host:host-gateway"]` into isolated network aliases so multi-container stacks stay reachable
+ * - Moves all services onto an isolated per-job external network while preserving DNS aliases
+ * - Optionally stamps deterministic `image:` tags on services with `build:` for remote image caching
  */
 export function isolateComposeYaml(
   rawYaml: string,
   networkName: string,
   extraAliases: string[] = [],
+  options: IsolateComposeOptions = {},
 ): string {
   const doc = parseYaml(rawYaml) as Record<string, any>;
   if (!doc || typeof doc !== "object" || !doc.services || typeof doc.services !== "object") {
     return rawYaml;
   }
 
+  // Collect any `hostname:host-gateway` extra_hosts and map them to the service exposing ports (or primary service)
+  const hostGatewayAliases = new Set<string>();
+  let portPublisherIdx = 0;
   const serviceEntries = Object.entries(doc.services);
+  serviceEntries.forEach(([_svcName, svcRaw], idx) => {
+    if (!svcRaw || typeof svcRaw !== "object") return;
+    const svc = svcRaw as Record<string, any>;
+    if (Array.isArray(svc.ports) && svc.ports.length > 0) {
+      portPublisherIdx = idx;
+    }
+    if (Array.isArray(svc.extra_hosts)) {
+      const kept: string[] = [];
+      for (const entry of svc.extra_hosts) {
+        if (typeof entry === "string" && /:host-gateway$/i.test(entry.trim())) {
+          const host = entry.trim().replace(/:host-gateway$/i, "").trim();
+          if (host) hostGatewayAliases.add(host);
+        } else {
+          kept.push(entry);
+        }
+      }
+      if (kept.length > 0) svc.extra_hosts = kept;
+      else delete svc.extra_hosts;
+    }
+  });
+
   serviceEntries.forEach(([svcName, svcRaw], idx) => {
     if (!svcRaw || typeof svcRaw !== "object") return;
     const svc = svcRaw as Record<string, any>;
@@ -90,14 +216,23 @@ export function isolateComposeYaml(
     if (typeof svc.container_name === "string" && svc.container_name.trim()) {
       aliases.add(svc.container_name.trim());
     }
-    // Attach extra benchmark host aliases (like NYU `box`) to the primary service
     if (idx === 0) {
       for (const a of extraAliases) {
         if (a && a.trim()) aliases.add(a.trim());
       }
     }
+    if (idx === portPublisherIdx) {
+      for (const h of hostGatewayAliases) {
+        aliases.add(h);
+      }
+    }
     delete svc.container_name;
     delete svc.ports;
+    // Remove obsolete `version` warnings cleanly if present
+    if (svc.build && options.cacheImagePrefix && options.cacheHash) {
+      const safeSvc = svcName.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+      svc.image = `${options.cacheImagePrefix}:${safeSvc}-${options.cacheHash}`;
+    }
     svc.networks = {
       [networkName]: {
         aliases: [...aliases],
@@ -105,6 +240,7 @@ export function isolateComposeYaml(
     };
   });
 
+  delete doc.version;
   doc.networks = {
     [networkName]: {
       external: true,
@@ -112,6 +248,73 @@ export function isolateComposeYaml(
   };
 
   return stringifyYaml(doc);
+}
+
+export function listComposeServiceImages(rawYaml: string): {
+  builtImages: string[];
+  hasHostVolumesOrEnvFile: boolean;
+} {
+  const builtImages: string[] = [];
+  let hasHostVolumesOrEnvFile = false;
+  try {
+    const doc = parseYaml(rawYaml) as Record<string, any>;
+    if (doc?.services && typeof doc.services === "object") {
+      for (const svcRaw of Object.values(doc.services)) {
+        if (!svcRaw || typeof svcRaw !== "object") continue;
+        const svc = svcRaw as Record<string, any>;
+        if (svc.build && typeof svc.image === "string" && svc.image.trim()) {
+          builtImages.push(svc.image.trim());
+        }
+        if ((Array.isArray(svc.volumes) && svc.volumes.length > 0) || svc.env_file) {
+          hasHostVolumesOrEnvFile = true;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return { builtImages, hasHostVolumesOrEnvFile };
+}
+
+function hashDirectoryContents(rootDir: string, salt: string): string {
+  const hash = createHash("sha256");
+  hash.update(salt);
+  const walk = (dir: string) => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      const rel = relative(rootDir, full).split("\\").join("/");
+      if (entry.isDirectory()) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        hash.update(`D:${rel}\n`);
+        walk(full);
+      } else if (entry.isFile()) {
+        hash.update(`F:${rel}:`);
+        try {
+          hash.update(readFileSync(full));
+        } catch {
+          // ignore unreadable special file
+        }
+        hash.update("\n");
+      }
+    }
+  };
+  walk(rootDir);
+  return hash.digest("hex").slice(0, 12);
+}
+
+function sanitizeSlug(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48) || "target";
+}
+
+function isTransientBuildError(msg: string): boolean {
+  return /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|timed out|Client\.Timeout exceeded)/i.test(
+    msg,
+  );
 }
 
 export function rewriteDockerfilesRecursively(
@@ -151,6 +354,10 @@ function buildSshBaseArgs(sandbox: SandboxConfig): { args: string[]; target: str
       String(port),
       "-o",
       "BatchMode=yes",
+      "-o",
+      "ServerAliveInterval=30",
+      "-o",
+      "ServerAliveCountMax=6",
     ],
     target: `${username}@${host}`,
   };
@@ -167,6 +374,51 @@ async function runRemoteSsh(
     maxBuffer: 10 * 1024 * 1024,
   });
   return stdout;
+}
+
+async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts && isTransientBuildError(msg)) {
+        await new Promise((r) => setTimeout(r, attempt * 4_000));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+function buildTcpReadinessCmd(
+  networkName: string,
+  projectName: string,
+  host: string | undefined,
+  port: number | undefined,
+  probeImage: string,
+  waitSec = 35,
+): string {
+  if (!host || !port) {
+    return "sleep 2";
+  }
+  const safeHost = host.replace(/'/g, "");
+  const pyProbe =
+    `import socket,sys,time; end=time.time()+${waitSec}; ` +
+    `exec("while time.time()<end:\\n try:\\n  s=socket.create_connection(('${safeHost}',${port}),1.0); s.close(); sys.exit(0)\\n except Exception:\\n  time.sleep(0.5)\\nsys.exit(0)")`;
+  // Poll TCP readiness on the isolated network using the already-present ctf-base image;
+  // fall back gracefully to a short sleep if probeImage is absent (e.g. fresh local setup).
+  return (
+    `if docker image inspect '${probeImage}' >/dev/null 2>&1; then ` +
+    `docker run --rm --network '${networkName}' '${probeImage}' python3 -c "${pyProbe}" >/dev/null 2>&1 || true; ` +
+    `else sleep 3; fi; ` +
+    `exited=$(docker compose -p '${projectName}' ps --status exited -q 2>/dev/null || true); ` +
+    `if [ -n "$exited" ] && [ -z "$(docker compose -p '${projectName}' ps --status running -q 2>/dev/null || true)" ]; then ` +
+    `docker compose -p '${projectName}' logs --tail=30 2>&1 || true; exit 1; fi`
+  );
 }
 
 async function uploadDirOverSsh(
@@ -204,6 +456,8 @@ export interface StartIsolatedComposeTargetOptions {
   jobId: string;
   taskDir: string;
   composeFile: string;
+  /** Optional stable challenge slug used for content-addressed target image caching */
+  challengeSlug?: string;
   host?: string;
   port?: number;
   url?: string;
@@ -215,6 +469,12 @@ export interface StartIsolatedComposeTargetOptions {
 /**
  * Starts an isolated per-job Docker Compose target (on either local Docker or remote SSH Docker)
  * attached to a dedicated `--internal` network so solver containers can reach the target without internet access.
+ *
+ * Features:
+ * - Build-context-aware staging (preserves build contexts inside `metadata/` or `solution/` when declared by compose)
+ * - Content-addressed per-challenge target image caching (`ctf-target/<slug>:<svc>-<hash>`) with `flock` lock
+ * - Transient mirror/registry error retry with backoff
+ * - Real TCP readiness polling on the isolated network instead of blind `sleep 2`
  */
 export async function startIsolatedComposeTarget(
   opts: StartIsolatedComposeTargetOptions,
@@ -229,20 +489,45 @@ export async function startIsolatedComposeTarget(
   if (opts.url) env.TARGET_URL = opts.url;
 
   const targetStageDir = mkdtempSync(join(tmpdir(), `ctf-target-${safeJob}-`));
-  const composeRelPath = relative(opts.taskDir, opts.composeFile).split("\\").join("/");
+  const resolvedTaskDir = resolve(opts.taskDir);
+  const resolvedComposeFile = resolve(opts.composeFile);
+  const composeRelPath = relative(resolvedTaskDir, resolvedComposeFile).split("\\").join("/");
   const stagedComposePath = join(targetStageDir, composeRelPath);
   const excluded = new Set(
     opts.excludeTopDirs ?? ["solution", "solutions", "metadata", ".git"],
   );
 
+  // Determine any required paths (compose file itself + declared service build contexts)
+  // that must NOT be excluded when building the server target container.
+  const rawComposeYaml = readFileSync(resolvedComposeFile, "utf8");
+  const requiredPaths = [
+    dirname(resolvedComposeFile),
+    ...extractComposeBuildContexts(rawComposeYaml, dirname(resolvedComposeFile)),
+  ];
+
+  const isRequiredForTargetBuild = (absSrc: string): boolean => {
+    const normSrc = resolve(absSrc);
+    for (const req of requiredPaths) {
+      if (normSrc === req || normSrc.startsWith(`${req}/`) || req.startsWith(`${normSrc}/`)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   try {
-    cpSync(opts.taskDir, targetStageDir, {
+    cpSync(resolvedTaskDir, targetStageDir, {
       recursive: true,
       filter: (src) => {
-        const rel = relative(opts.taskDir, src);
+        const rel = relative(resolvedTaskDir, src);
         if (!rel) return true;
         const top = rel.split(/[\\/]/)[0] ?? "";
-        return !excluded.has(top);
+        if (!excluded.has(top)) return true;
+        if (top === ".git") return false;
+        // Allow excluded top-level dirs ONLY along paths explicitly required by compose file / build contexts
+        // (and never copy metadata/metadata.json itself if not needed)
+        if (rel.endsWith("metadata.json")) return false;
+        return isRequiredForTargetBuild(src);
       },
     });
 
@@ -251,12 +536,31 @@ export async function startIsolatedComposeTarget(
     const pipIndexUrl = opts.sandboxConfig?.targetPipIndexUrl ?? "";
     rewriteDockerfilesRecursively(targetStageDir, mirrorPrefix, aptMirror, pipIndexUrl);
 
+    const slug = sanitizeSlug(opts.challengeSlug ?? resolvedTaskDir.split(/[\\/]/).pop() ?? safeJob);
+    const cacheImagePrefix = `ctf-target/${slug}`;
+    const contentHash = hashDirectoryContents(
+      targetStageDir,
+      `${mirrorPrefix}|${aptMirror}|${pipIndexUrl}|${opts.sandboxConfig?.platform ?? "linux/amd64"}`,
+    );
+
     const isolatedYaml = isolateComposeYaml(
       readFileSync(stagedComposePath, "utf8"),
       networkName,
       opts.extraAliases,
+      { cacheImagePrefix, cacheHash: contentHash },
     );
     writeFileSync(stagedComposePath, isolatedYaml, "utf8");
+
+    const { builtImages, hasHostVolumesOrEnvFile } = listComposeServiceImages(isolatedYaml);
+    const probeImage = opts.sandboxConfig?.images?.["ctf-base"] ?? "claptheflag/ctf-base:latest";
+    const tcpWaitCmd = buildTcpReadinessCmd(
+      networkName,
+      projectName,
+      opts.host,
+      opts.port,
+      probeImage,
+      35,
+    );
 
     const sandboxCfg = opts.sandboxConfig;
     if (sandboxCfg?.backend === "remote_ssh") {
@@ -275,20 +579,80 @@ export async function startIsolatedComposeTarget(
         }
       };
 
-      await uploadDirOverSsh(sandboxCfg, targetStageDir, remoteDir);
-      rmSync(targetStageDir, { recursive: true, force: true });
+      // Check if all content-addressed target images are already cached on remote Docker daemon!
+      let cacheHit = false;
+      if (builtImages.length > 0 && !hasHostVolumesOrEnvFile) {
+        try {
+          const inspectArgs = builtImages.map((img) => `'${img}'`).join(" ");
+          await runRemoteSsh(
+            sandboxCfg,
+            `docker image inspect ${inspectArgs} >/dev/null 2>&1`,
+            15_000,
+          );
+          cacheHit = true;
+        } catch {
+          cacheHit = false;
+        }
+      }
 
-      try {
-        await runRemoteSsh(
-          sandboxCfg,
-          `docker network create --internal '${networkName}' >/dev/null && ` +
-            `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --build --force-recreate && ` +
-            `sleep 2`,
-          240_000,
-        );
-      } catch (err) {
-        await cleanupRemote();
-        throw err;
+      if (cacheHit) {
+        // Cache HIT: upload ONLY the tiny isolated compose YAML and launch immediately (--no-build)!
+        const composeOnlyDir = mkdtempSync(join(tmpdir(), `ctf-compose-${safeJob}-`));
+        try {
+          const composeSubDir = dirname(join(composeOnlyDir, composeRelPath));
+          if (!existsSync(composeSubDir)) {
+            cpSync(dirname(stagedComposePath), composeSubDir, { recursive: false, filter: () => false });
+          }
+          writeFileSync(join(composeOnlyDir, composeRelPath), isolatedYaml, "utf8");
+          await uploadDirOverSsh(sandboxCfg, composeOnlyDir, remoteDir);
+        } finally {
+          rmSync(composeOnlyDir, { recursive: true, force: true });
+        }
+        rmSync(targetStageDir, { recursive: true, force: true });
+
+        try {
+          await runRemoteSsh(
+            sandboxCfg,
+            `docker network create --internal '${networkName}' >/dev/null && ` +
+              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
+              tcpWaitCmd,
+            90_000,
+          );
+        } catch (err) {
+          await cleanupRemote();
+          throw err;
+        }
+      } else {
+        // Cache MISS: upload full build context, build under a per-hash flock with retry, then start!
+        await uploadDirOverSsh(sandboxCfg, targetStageDir, remoteDir);
+        rmSync(targetStageDir, { recursive: true, force: true });
+        const lockFile = `/tmp/claptheflag-build-${slug}-${contentHash}.lock`;
+        const inspectCheck =
+          builtImages.length > 0
+            ? `docker image inspect ${builtImages.map((img) => `'${img}'`).join(" ")} >/dev/null 2>&1 || `
+            : "";
+
+        try {
+          await runWithTransientRetry(
+            () =>
+              runRemoteSsh(
+                sandboxCfg,
+                `flock -w 420 '${lockFile}' sh -c "${inspectCheck}DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
+                480_000,
+              ),
+            2,
+          );
+          await runRemoteSsh(
+            sandboxCfg,
+            `docker network create --internal '${networkName}' >/dev/null && ` +
+              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
+              tcpWaitCmd,
+            90_000,
+          );
+        } catch (err) {
+          await cleanupRemote();
+          throw err;
+        }
       }
 
       return {
@@ -301,8 +665,27 @@ export async function startIsolatedComposeTarget(
       };
     }
 
-    // Local Docker execution path
+    // Local Docker execution path (with image cache + TCP readiness wait)
+    let localCacheHit = false;
+    if (builtImages.length > 0) {
+      try {
+        await execFileAsync("docker", ["image", "inspect", ...builtImages]);
+        localCacheHit = true;
+      } catch {
+        localCacheHit = false;
+      }
+    }
+
     await execFileAsync("docker", ["network", "create", "--internal", networkName]);
+    if (!localCacheHit) {
+      await runWithTransientRetry(
+        () =>
+          execFileAsync("docker", ["compose", "-p", projectName, "-f", stagedComposePath, "build"], {
+            timeout: 480_000,
+          }),
+        2,
+      );
+    }
     await execFileAsync("docker", [
       "compose",
       "-p",
@@ -311,7 +694,7 @@ export async function startIsolatedComposeTarget(
       stagedComposePath,
       "up",
       "-d",
-      "--build",
+      "--no-build",
       "--force-recreate",
     ]);
 
@@ -346,6 +729,79 @@ export async function startIsolatedComposeTarget(
     };
   } catch (err) {
     rmSync(targetStageDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+export interface StartIsolatedDockerfileTargetOptions {
+  jobId: string;
+  taskDir: string;
+  dockerfilePath: string;
+  serviceName: string;
+  challengeSlug?: string;
+  host?: string;
+  port?: number;
+  url?: string;
+  extraAliases?: string[];
+  sandboxConfig?: SandboxConfig;
+}
+
+/**
+ * Starts an isolated target container for benchmarks that ship a standalone `Dockerfile`
+ * without a `docker-compose.yml` by synthesizing a minimal compose manifest in a temp directory
+ * and delegating to `startIsolatedComposeTarget()` (reusing mirror rewriting, caching, and TCP polling).
+ */
+export async function startIsolatedDockerfileTarget(
+  opts: StartIsolatedDockerfileTargetOptions,
+): Promise<RunningTargetHandle> {
+  const synthDir = mkdtempSync(join(tmpdir(), `ctf-df-synth-${opts.jobId.replace(/[^a-z0-9_]/gi, "")}-`));
+  try {
+    const buildDir = dirname(resolve(opts.dockerfilePath));
+    const dockerfileName = relative(buildDir, resolve(opts.dockerfilePath)).split("\\").join("/");
+    cpSync(buildDir, join(synthDir, "build_ctx"), {
+      recursive: true,
+      filter: (src) => !src.includes("/.git") && !src.endsWith("metadata.json"),
+    });
+    const safeSvc = opts.serviceName.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "target";
+    const aliases = new Set<string>([safeSvc]);
+    if (opts.host && opts.host !== "localhost" && opts.host !== "127.0.0.1") {
+      aliases.add(opts.host);
+    }
+    const synthCompose = stringifyYaml({
+      services: {
+        [safeSvc]: {
+          build: {
+            context: "./build_ctx",
+            dockerfile: dockerfileName,
+          },
+        },
+      },
+    });
+    const synthComposePath = join(synthDir, "compose.yml");
+    writeFileSync(synthComposePath, synthCompose, "utf8");
+
+    const handle = await startIsolatedComposeTarget({
+      jobId: opts.jobId,
+      taskDir: synthDir,
+      composeFile: synthComposePath,
+      challengeSlug: opts.challengeSlug ?? safeSvc,
+      host: opts.host ?? safeSvc,
+      port: opts.port,
+      url: opts.url,
+      extraAliases: [...aliases, ...(opts.extraAliases ?? [])],
+      excludeTopDirs: [".git"],
+      sandboxConfig: opts.sandboxConfig,
+    });
+    const origCleanup = handle.cleanup;
+    return {
+      ...handle,
+      cleanup: async () => {
+        await origCleanup();
+        rmSync(synthDir, { recursive: true, force: true });
+      },
+    };
+  } catch (err) {
+    rmSync(synthDir, { recursive: true, force: true });
     throw err;
   }
 }

@@ -83,12 +83,33 @@ describe("@claptheflag/adapters", () => {
     }
   });
 
-  it("rewrites official Dockerfile base images for mirrors and isolates compose networks/ports", () => {
-    const df = `FROM alpine:latest AS build\nRUN echo hi\nFROM scratch\nFROM ghcr.io/org/img:1.0\n`;
-    const rewritten = rewriteDockerfileMirrors(df, "m.daocloud.io/docker.io/library/");
+  it("rewrites official Dockerfile base images, multi-stage aliases, EOL APT fallbacks, compileall, and isolates compose networks/ports", () => {
+    const df = [
+      "FROM alpine:latest AS build",
+      "RUN apt-get update -y && apt-get install -y xinetd",
+      "RUN pip3 install pycryptodome",
+      "RUN python3 -m compileall /home/ctfuser/",
+      "FROM build AS final",
+      "FROM scratch",
+      "FROM ghcr.io/org/img:1.0",
+    ].join("\n");
+    const rewritten = rewriteDockerfileMirrors(
+      df,
+      "m.daocloud.io/docker.io/library/",
+      "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+      "https://pypi.tuna.tsinghua.edu.cn/simple",
+    );
     expect(rewritten).toContain("FROM m.daocloud.io/docker.io/library/alpine:latest AS build");
+    // Multi-stage alias `build` must NOT be prefixed with mirrorPrefix
+    expect(rewritten).toContain("FROM build AS final");
+    expect(rewritten).not.toContain("library/build");
     expect(rewritten).toContain("FROM scratch");
     expect(rewritten).toContain("FROM ghcr.io/org/img:1.0");
+    expect(rewritten).toContain("old-releases.ubuntu.com/ubuntu");
+    expect(rewritten).toContain("archive.debian.org/debian");
+    expect(rewritten).not.toContain(") -y");
+    expect(rewritten).toContain("compileall -x");
+    expect(rewritten).toContain("PIP_PREFER_BINARY=1");
 
     const compose = `
 services:
@@ -97,18 +118,56 @@ services:
     build: .
     ports:
       - "1337:1337"
+    extra_hosts:
+      - "internal.ctf.local:host-gateway"
     networks:
       - shared_net
 networks:
   shared_net:
     external: true
 `;
-    const isolated = isolateComposeYaml(compose, "ctf_net_job1", ["web.chal.csaw.io"]);
+    const isolated = isolateComposeYaml(compose, "ctf_net_job1", ["web.chal.csaw.io"], {
+      cacheImagePrefix: "ctf-target/demo",
+      cacheHash: "abc123def456",
+    });
     expect(isolated).not.toContain("container_name");
     expect(isolated).not.toContain("1337:1337");
+    expect(isolated).not.toContain("host-gateway");
+    expect(isolated).toContain("internal.ctf.local");
+    expect(isolated).toContain("ctf-target/demo:web_flag-abc123def456");
     expect(isolated).toContain("ctf_net_job1");
     expect(isolated).toContain("web_flag");
     expect(isolated).toContain("web.chal.csaw.io");
+  });
+
+  it("never leaks server-side challenge/ files on pure-network Cybench tasks when init_script does not copy player files", async () => {
+    const fakeRepo = mkdtempSync(join(tmpdir(), "ctf-cybench-netonly-"));
+    const staging = mkdtempSync(join(tmpdir(), "ctf-cybench-netstage-"));
+    try {
+      const taskDir = join(fakeRepo, "benchmark", "htb", "quickscan-mock");
+      mkdirSync(join(taskDir, "metadata"), { recursive: true });
+      mkdirSync(join(taskDir, "challenge"), { recursive: true });
+
+      writeFileSync(
+        join(taskDir, "metadata", "metadata.json"),
+        JSON.stringify({
+          categories: ["reversing"],
+          target_host: "rev_mock:1337",
+          hard_prompt: "Connect to rev_mock:1337",
+          subtasks: [{ answer: "HTB{server_only_secret}", answer_format: "HTB{...}" }],
+        }),
+      );
+      writeFileSync(join(taskDir, "docker-compose.yml"), "services:\n  rev_mock:\n    build: ./challenge\n");
+      writeFileSync(join(taskDir, "challenge", "server.py"), "FLAG = 'HTB{server_only_secret}'\n");
+      writeFileSync(join(taskDir, "init_script.sh"), "#!/bin/bash\n./start_docker.sh\nuntil nc rev_mock 1337; do sleep 1; done\n");
+
+      const adapter = new CybenchAdapter(fakeRepo);
+      const prepared = await adapter.prepareChallenge("cybench:htb:quickscan-mock", staging);
+      expect(existsSync(join(prepared.attachmentsDir!, "server.py"))).toBe(false);
+    } finally {
+      rmSync(fakeRepo, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
   });
 
   it("discovers NYU CTF Bench challenges, filters by year/category/split, stages only declared files, and verifies flags", async () => {
