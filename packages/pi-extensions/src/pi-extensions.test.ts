@@ -521,10 +521,10 @@ describe("@claptheflag/pi-extensions", () => {
     };
     await mockSb.writeFile("/work/fallback.png", pngMagic);
 
-    let remainingSec = 100; // 20% = 20s (< default 30s, >= floor 15s)
+    let remainingSec = 100; // 45% = 45s (capped at baseMaxTimeoutSec=60 when requested=60)
     const ops = createSandboxOperations(mockSb, {
       defaultTimeoutSec: 30,
-      maxTimeoutSec: 45,
+      maxTimeoutSec: 60,
       getRemainingBudgetSec: () => remainingSec,
     });
 
@@ -533,11 +533,11 @@ describe("@claptheflag/pi-extensions", () => {
     expect(await ops.read.detectImageMimeType?.("/work/notes.txt")).toBeNull();
 
     await ops.bash.exec("echo hi", "/work", { timeout: 60, onData: () => {} });
-    expect(recordedTimeouts[0]).toBe(20_000);
+    expect(recordedTimeouts[0]).toBe(45_000);
 
-    remainingSec = 30; // 20% = 6s -> clamped to 15s floor
+    remainingSec = 30; // 45% = 13s -> clamped to 20s floor
     await ops.bash.exec("echo hi", "/work", { onData: () => {} });
-    expect(recordedTimeouts[1]).toBe(15_000);
+    expect(recordedTimeouts[1]).toBe(20_000);
 
     // Test ghidra_decompile per-binary serialization mutex
     let activeCalls = 0;

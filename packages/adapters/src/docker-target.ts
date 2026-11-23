@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -211,6 +212,21 @@ export function rewriteDockerfileMirrors(
       /^(\s*RUN\s+)([^\n]*\bapk\s+(?:update|add)\b[^\n]*)$/gim,
       (_full, runLead: string, cmd: string) =>
         `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ( (${cmd}) || ( [ -f /etc/apk/repositories ] && sed -i 's|${alpineMirror}|https://dl-cdn.alpinelinux.org/alpine|g' /etc/apk/repositories 2>/dev/null || true; ${cmd} ) )`,
+    );
+  }
+
+  // Accelerate Gradle builds (e.g. Spring Boot targets) via Aliyun Maven mirror with Maven Central fallback
+  // ONLY when a China mirror host is configured (zero hash impact on non-Gradle targets).
+  if (
+    mirrorOrigin &&
+    /\.(cn|edu\.cn)\b/i.test(mirrorOrigin) &&
+    /\b(?:\.\/gradlew|gradle)\s+/i.test(out) &&
+    !/init\.d\/mirror\.gradle/.test(out)
+  ) {
+    out = out.replace(
+      /^(\s*RUN\s+)([^\n]*\b(?:\.\/gradlew|gradle)\s+[^\n]*)$/gim,
+      (_full, runLead: string, cmd: string) =>
+        `${runLead}( mkdir -p ~/.gradle/init.d && printf 'allprojects { repositories { all { ArtifactRepository repo -> if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://repo.maven.apache.org/maven2")) { remove repo } }; maven { url "https://maven.aliyun.com/repository/public" }; mavenCentral() } }\\n' > ~/.gradle/init.d/mirror.gradle ) && ${cmd}`,
     );
   }
 
@@ -714,7 +730,7 @@ export async function startIsolatedComposeTarget(
         try {
           const composeSubDir = dirname(join(composeOnlyDir, composeRelPath));
           if (!existsSync(composeSubDir)) {
-            cpSync(dirname(stagedComposePath), composeSubDir, { recursive: false, filter: () => false });
+            mkdirSync(composeSubDir, { recursive: true });
           }
           writeFileSync(join(composeOnlyDir, composeRelPath), isolatedYaml, "utf8");
           await uploadDirOverSsh(sandboxCfg, composeOnlyDir, remoteDir);
@@ -750,8 +766,8 @@ export async function startIsolatedComposeTarget(
             () =>
               runRemoteSsh(
                 sandboxCfg,
-                `flock -w 420 '${lockFile}' sh -c "${inspectCheck}DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
-                480_000,
+                `flock -w 660 '${lockFile}' sh -c "${inspectCheck}DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
+                720_000,
               ),
             3,
           );

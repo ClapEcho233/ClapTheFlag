@@ -99,7 +99,7 @@ export function createSandboxOperations(
   edit: EditOperations;
 } {
   const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
-  const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 45, defaultTimeoutSec);
+  const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 60, defaultTimeoutSec);
   const maxOutputBytes = options.maxOutputBytes ?? 16_384;
 
   // Barrier tracking in-flight `write`/`edit` mutations so a parallel `[write('x.py'), bash('python3 x.py')]`
@@ -122,8 +122,9 @@ export function createSandboxOperations(
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
         if (Number.isFinite(rem) && rem > 0) {
-          // Never allow a single hanging command to burn > 20% of remaining wall-clock budget (floor 15s)
-          dynamicCapSec = Math.min(baseMaxTimeoutSec, Math.max(15, Math.floor(rem * 0.2)));
+          // Never allow a single command to consume > 45% of remaining wall-clock budget (floor 20s)
+          // so explicit multi-round exploit/solver scripts (e.g. 25-45s) aren't prematurely killed at 15s!
+          dynamicCapSec = Math.min(baseMaxTimeoutSec, Math.max(20, Math.floor(rem * 0.45)));
         }
       }
       const requested = execOpts.timeout ?? defaultTimeoutSec;

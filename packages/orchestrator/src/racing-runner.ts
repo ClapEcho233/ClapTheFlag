@@ -332,7 +332,7 @@ export class RacingSolverRunner {
           noTools: "builtin",
           customTools: createSandboxTools(sandbox, {
             defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-            maxTimeoutSec: Math.min(45, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+            maxTimeoutSec: Math.min(60, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
             getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
           }),
@@ -382,10 +382,10 @@ export class RacingSolverRunner {
           },
         });
 
-        // Attach the shared LLM-only Turn Watchdog to EVERY racer so a single racer can never
-        // spiral 140s+ in pure thinking or starve flagship API concurrency slots across the fleet!
-        const racerWatchdogMs = 55_000;
-        const racerWatchdogChars = 8_500;
+        // Attach the shared LLM-only Turn Watchdog to EVERY racer with adaptive recovery headroom
+        // so racers never spiral 140s+ in pure thinking OR loop infinitely on tight char caps!
+        const racerWatchdogMs = 70_000;
+        const racerWatchdogChars = 13_000;
         const watchdog = attachLlmTurnWatchdog({
           session,
           maxSingleTurnNoToolMs: racerWatchdogMs,
@@ -427,7 +427,11 @@ export class RacingSolverRunner {
               if (raceAbort.signal.aborted) break;
               repos.workers.update(workerId, { status: "running" });
             }
-            const promptGuard = watchdog.beginPrompt();
+            const promptGuard = watchdog.beginPrompt(
+              watchdogRecoveries >= 1
+                ? { maxSingleTurnNoToolMs: 100_000, maxThinkingCharsNoTool: 20_000 }
+                : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
+            );
             try {
               await session.prompt(nextPrompt);
             } catch (err) {

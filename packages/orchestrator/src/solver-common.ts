@@ -332,9 +332,13 @@ export function createSandboxUpgrader(params: {
 }
 
 export interface LlmTurnWatchdogHandle {
-  beginPrompt: () => { stopTimer: () => void };
+  beginPrompt: (overrides?: {
+    maxSingleTurnNoToolMs?: number;
+    maxThinkingCharsNoTool?: number;
+  }) => { stopTimer: () => void };
   didFire: () => boolean;
   getReason: () => "no_tool_timeout" | "thinking_spiral" | undefined;
+  getActiveLimits: () => { maxSingleTurnNoToolMs: number; maxThinkingCharsNoTool: number };
   getResolvedProviderError: (msgCountBefore: number) => string | undefined;
   dispose: () => void;
 }
@@ -344,7 +348,7 @@ export interface LlmTurnWatchdogHandle {
  * used by both `ProgressiveSolverRunner` and `RacingSolverRunner`.
  * - Starts timing ONLY on assistant `message_start` (after concurrency semaphore & retry wait)
  * - Pauses during in-flight tool execution, compaction, and API auto-retry
- * - Aborts runaway pure-thinking spirals (`maxThinkingCharsNoTool`) or hung LLM turns (`maxSingleTurnNoToolMs`)
+ * - Supports per-prompt adaptive limits so Frontier deep math/heap derivations aren't trapped in repeat abort loops
  */
 export function attachLlmTurnWatchdog(params: {
   session: AgentSession;
@@ -352,7 +356,9 @@ export function attachLlmTurnWatchdog(params: {
   maxThinkingCharsNoTool: number;
   shouldSuppress: () => boolean;
 }): LlmTurnWatchdogHandle {
-  const { session, maxSingleTurnNoToolMs, maxThinkingCharsNoTool, shouldSuppress } = params;
+  const { session, shouldSuppress } = params;
+  let activeMaxNoToolMs = params.maxSingleTurnNoToolMs;
+  let activeMaxThinkingChars = params.maxThinkingCharsNoTool;
 
   let llmTurnActive = false;
   let llmTurnStartedAtMs = 0;
@@ -402,7 +408,7 @@ export function attachLlmTurnWatchdog(params: {
       } else if (ae?.type === "thinking_delta" && ae.delta) {
         turnThinkingChars += ae.delta.length;
         if (
-          maxThinkingCharsNoTool > 0 &&
+          activeMaxThinkingChars > 0 &&
           llmTurnActive &&
           inFlightToolCalls === 0 &&
           !isCompacting &&
@@ -410,7 +416,7 @@ export function attachLlmTurnWatchdog(params: {
           !turnSawToolCall &&
           !turnWatchdogFired &&
           !shouldSuppress() &&
-          turnThinkingChars >= maxThinkingCharsNoTool
+          turnThinkingChars >= activeMaxThinkingChars
         ) {
           turnWatchdogFired = true;
           turnWatchdogReason = "thinking_spiral";
@@ -439,11 +445,10 @@ export function attachLlmTurnWatchdog(params: {
     }
   });
 
-  const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(maxSingleTurnNoToolMs, 100) / 4)));
-  const silentSocketTimeoutMs = Math.max(maxSingleTurnNoToolMs * 2, 120_000);
-
   return {
-    beginPrompt() {
+    beginPrompt(overrides) {
+      activeMaxNoToolMs = overrides?.maxSingleTurnNoToolMs ?? params.maxSingleTurnNoToolMs;
+      activeMaxThinkingChars = overrides?.maxThinkingCharsNoTool ?? params.maxThinkingCharsNoTool;
       turnWatchdogFired = false;
       turnWatchdogReason = undefined;
       lastAgentEndError = undefined;
@@ -453,8 +458,10 @@ export function attachLlmTurnWatchdog(params: {
       turnThinkingChars = 0;
       promptStartedAtMs = Date.now();
 
+      const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(activeMaxNoToolMs, 100) / 4)));
+      const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs * 2, 120_000);
       const timer =
-        maxSingleTurnNoToolMs > 0
+        activeMaxNoToolMs > 0
           ? setInterval(() => {
               if (
                 shouldSuppress() ||
@@ -467,7 +474,7 @@ export function attachLlmTurnWatchdog(params: {
                 return;
               }
               const now = Date.now();
-              const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= maxSingleTurnNoToolMs;
+              const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= activeMaxNoToolMs;
               const hitSilentSocketTimeout = !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
               if (hitActiveLlmTimeout || hitSilentSocketTimeout) {
                 turnWatchdogFired = true;
@@ -486,6 +493,10 @@ export function attachLlmTurnWatchdog(params: {
     },
     didFire: () => turnWatchdogFired,
     getReason: () => turnWatchdogReason,
+    getActiveLimits: () => ({
+      maxSingleTurnNoToolMs: activeMaxNoToolMs,
+      maxThinkingCharsNoTool: activeMaxThinkingChars,
+    }),
     getResolvedProviderError(msgCountBefore: number) {
       if (lastAgentEndError) return lastAgentEndError;
       const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{

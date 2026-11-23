@@ -378,7 +378,7 @@ export class ProgressiveSolverRunner {
         noTools: "builtin",
         customTools: createSandboxTools(sandbox, {
           defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-          maxTimeoutSec: Math.min(45, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+          maxTimeoutSec: Math.min(60, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
           getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000),
         }),
@@ -497,7 +497,26 @@ export class ProgressiveSolverRunner {
           }
 
           const msgCountBefore = session.state.messages.length;
-          const promptGuard = watchdog.beginPrompt();
+          // Adaptive Frontier watchdog ceilings:
+          // - Standard (`glm-5.3-flash`): tight 55s / 9k chars (escalates in-place to Frontier after 2 aborts)
+          // - Frontier (`glm-5.3`): generous 75s / 13.5k chars on turn 1, escalating to 105s / 22k chars on recovery
+          //   so deep crypto/pwn derivations finish and emit tool calls instead of abort-looping at 8.5k!
+          const promptLimits =
+            escalationLevel >= 2
+              ? consecutiveWatchdogAborts >= 1
+                ? {
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 105_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 22_000),
+                  }
+                : {
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 75_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 13_500),
+                  }
+              : {
+                  maxSingleTurnNoToolMs,
+                  maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 9_000),
+                };
+          const promptGuard = watchdog.beginPrompt(promptLimits);
 
           try {
             await session.prompt(nextPrompt);
@@ -727,10 +746,11 @@ export class ProgressiveSolverRunner {
               }
             }
 
+            const activeLimits = watchdog.getActiveLimits();
             const detail =
               turnWatchdogReason === "thinking_spiral"
-                ? `exceeded ${maxThinkingCharsNoTool} thinking chars without emitting a tool call`
-                : `exceeded ${Math.round(maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
+                ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
+                : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
             nextPrompt =
               `[TURN WATCHDOG] Your previous LLM turn ${detail}. ` +
               `Stop lengthy in-head calculation immediately — emit a short tool call (\`write\` or \`bash\`) to test your hypothesis empirically right now.`;
