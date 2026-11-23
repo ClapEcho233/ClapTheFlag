@@ -41,6 +41,7 @@ import { attachSessionStreamEvents, type LiveJobControl } from "./job-control.js
 import type { ModelPool, ResolvedModelSelection } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
+  attachLlmTurnWatchdog,
   buildInitialUserPrompt,
   createSandboxUpgrader,
   extractAllowedTargetHosts,
@@ -381,9 +382,33 @@ export class RacingSolverRunner {
           },
         });
 
+        // Attach the shared LLM-only Turn Watchdog to EVERY racer so a single racer can never
+        // spiral 140s+ in pure thinking or starve flagship API concurrency slots across the fleet!
+        const racerWatchdogMs = 55_000;
+        const racerWatchdogChars = 8_500;
+        const watchdog = attachLlmTurnWatchdog({
+          session,
+          maxSingleTurnNoToolMs: racerWatchdogMs,
+          maxThinkingCharsNoTool: racerWatchdogChars,
+          shouldSuppress: () => Boolean(raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag || control?.paused),
+        });
+
+        // Synthesize a live deterministic handoff brief across shared_ground_truth AND any prior solver worker scopes
+        // so L3 Racing workers inherit verified facts & failed attempts instead of starting blind from rev=1 recon!
+        const priorWorkerScopes = repos.workers
+          .listByJob(jobId)
+          .filter((w) => w.id !== workerId && w.role === "solver")
+          .map((w) => `worker:${w.id}` as const);
+        const handoffScopes: Array<"shared_ground_truth" | `worker:${string}`> = [
+          "shared_ground_truth",
+          ...priorWorkerScopes,
+        ];
+        const deterministicBrief = memory.ledger.renderDeterministicBrief(jobId, handoffScopes, 1200);
+        const persistedBrief = repos.memory.getBrief(jobId, "shared_ground_truth");
         const initialBrief =
-          repos.memory.getBrief(jobId, "shared_ground_truth")?.markdown ??
-          memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
+          priorWorkerScopes.length > 0 || !persistedBrief?.markdown || persistedBrief.revision <= 1
+            ? deterministicBrief || persistedBrief?.markdown || ""
+            : persistedBrief.markdown;
 
         const racerDiversityNote =
           racerIdx === 0
@@ -392,6 +417,7 @@ export class RacingSolverRunner {
 
         let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${racerDiversityNote}`;
         let rollbacks = 0;
+        let watchdogRecoveries = 0;
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
@@ -401,22 +427,48 @@ export class RacingSolverRunner {
               if (raceAbort.signal.aborted) break;
               repos.workers.update(workerId, { status: "running" });
             }
+            const promptGuard = watchdog.beginPrompt();
             try {
               await session.prompt(nextPrompt);
             } catch (err) {
               if (
                 !raceAbort.signal.aborted &&
                 !acceptedFlag &&
+                !watchdog.didFire() &&
                 !sharedState.pendingRollback &&
                 !control?.paused &&
                 !control?.hasPendingAction(workerId)
               ) {
                 throw err;
               }
+            } finally {
+              promptGuard.stopTimer();
             }
 
             if (raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag) {
               break;
+            }
+
+            if (watchdog.didFire()) {
+              await session.waitForIdle().catch(() => {});
+              sharedState.stallInterruptReason = undefined;
+              sharedState.stallInterruptTrigger = undefined;
+              sharedState.pendingRollback = undefined;
+              watchdogRecoveries += 1;
+              if (watchdogRecoveries >= 5) break;
+              try {
+                session.setThinkingLevel("low");
+              } catch {
+                // ignore
+              }
+              const detail =
+                watchdog.getReason() === "thinking_spiral"
+                  ? `exceeded ${racerWatchdogChars} thinking chars without a tool call`
+                  : `exceeded ${Math.round(racerWatchdogMs / 1000)}s without executing a tool`;
+              nextPrompt =
+                `[TURN WATCHDOG] Your previous turn ${detail}. ` +
+                `Stop extended reasoning immediately — emit a short tool call (\`write\` or \`bash\`) to test your exploit empirically right now.`;
+              continue;
             }
 
             const pendingAction = control?.shiftPendingAction(workerId);
@@ -498,6 +550,7 @@ export class RacingSolverRunner {
         } finally {
           control?.unregisterWorker(workerId);
           raceAbort.signal.removeEventListener("abort", onRaceAbort);
+          watchdog.dispose();
           unsub();
         }
 

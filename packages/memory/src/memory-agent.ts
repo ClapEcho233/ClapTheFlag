@@ -85,6 +85,7 @@ export class MemoryAgentRuntime {
   private activeSession?: AgentSession;
   private inFlightCuration: Promise<void> | null = null;
   private pendingAsyncReason: string | null = null;
+  private idleCurateTimer: NodeJS.Timeout | null = null;
   private lastCuratedAt = Date.now();
   private cumulativeCostUsd = 0;
   private curationPassCount = 0;
@@ -493,10 +494,27 @@ export class MemoryAgentRuntime {
     const shouldCurate =
       isUrgent ||
       uncuratedCount >= this.curateEveryNTraces ||
-      (uncuratedCount >= 3 && elapsed >= this.curateMaxDelayMs);
+      (uncuratedCount >= 2 && elapsed >= this.curateMaxDelayMs);
 
     if (shouldCurate) {
+      if (this.idleCurateTimer) {
+        clearTimeout(this.idleCurateTimer);
+        this.idleCurateTimer = null;
+      }
       this.scheduleAsyncCuration(isUrgent ? `urgent:${trace.id}` : `batch:${trace.id}`);
+    } else if (uncuratedCount >= 2 && !this.idleCurateTimer && !this.inFlightCuration) {
+      // Arm a background delay timer so slow-thinking turns never leave 2-4 traces uncurated for 100s+
+      const delayMs = Math.max(2_000, this.curateMaxDelayMs - elapsed);
+      this.idleCurateTimer = setTimeout(() => {
+        this.idleCurateTimer = null;
+        if (!this.disposed && this.hasAsyncBudgetRemaining()) {
+          const pendingCount = this.opts.repos.toolTraces.countUncurated(this.opts.jobId);
+          if (pendingCount >= 2) {
+            this.scheduleAsyncCuration(`idle_delay:${trace.id}`);
+          }
+        }
+      }, delayMs);
+      this.idleCurateTimer.unref?.();
     }
   }
 
@@ -572,7 +590,7 @@ export class MemoryAgentRuntime {
         const nextReason = currentReason;
         currentReason = null;
         try {
-          await this.runCurationPass(nextReason, 20_000);
+          await this.runCurationPass(nextReason, 35_000);
         } catch {
           // Non-fatal background curation failure; deterministic brief remains intact
         }
@@ -640,6 +658,7 @@ export class MemoryAgentRuntime {
     ].join("\n");
 
     const citedTraceIds = new Set<string>();
+    const prevSharedRev = this.opts.repos.memory.getBrief(this.opts.jobId, "shared_ground_truth")?.revision ?? 0;
     const session = await this.createEphemeralSession(this.buildCuratorTools(batch.aliasMap, citedTraceIds));
     this.activeSession = session;
     let succeeded = false;
@@ -705,6 +724,30 @@ export class MemoryAgentRuntime {
         if (toMark.size > 0) {
           this.opts.repos.toolTraces.markCurated([...toMark]);
           this.lastCuratedAt = Date.now();
+        }
+      }
+      // Deterministically refresh `shared_ground_truth` living brief whenever ledger promotions happened
+      // during this pass and the LLM didn't reach `update_living_brief` (fixes `rev=1` brief freeze!).
+      if (citedTraceIds.size > 0) {
+        const curSharedRev = this.opts.repos.memory.getBrief(this.opts.jobId, "shared_ground_truth")?.revision ?? 0;
+        if (curSharedRev === prevSharedRev) {
+          const freshMd = this.ledger.renderDeterministicBrief(
+            this.opts.jobId,
+            ["shared_ground_truth"],
+            this.maxBriefTokens,
+          );
+          if (freshMd) {
+            this.opts.repos.memory.upsertBrief({
+              jobId: this.opts.jobId,
+              scope: "shared_ground_truth",
+              revision: curSharedRev + 1,
+              tokenCount: Math.ceil(freshMd.length / 4),
+              maxTokens: this.maxBriefTokens,
+              markdown: freshMd,
+              referencedLedgerIds: [],
+              updatedAt: nowIso(),
+            });
+          }
         }
       }
     }
@@ -958,6 +1001,10 @@ export class MemoryAgentRuntime {
 
   dispose(): void {
     this.disposed = true;
+    if (this.idleCurateTimer) {
+      clearTimeout(this.idleCurateTimer);
+      this.idleCurateTimer = null;
+    }
     try {
       this.activeSession?.abort();
     } catch {

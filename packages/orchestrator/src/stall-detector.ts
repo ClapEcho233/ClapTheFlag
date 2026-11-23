@@ -21,6 +21,8 @@ export interface StallDetectorConfig {
   minTurnsForBranchTimeStall: number;
   /** Scale applied to branchTimeRatio & minTurnsForBranchTimeStall after L1 escalation (default: 0.6) */
   postEscalationTimeScale: number;
+  /** Optional hard Branch #0 time share cap regardless of turn count (min 3 turns) to prevent slow-thinking turns from delaying Frontier upgrade (default: 0 = disabled) */
+  hardBranch0TimeRatio?: number;
 }
 
 export const DEFAULT_STALL_CONFIG: StallDetectorConfig = {
@@ -129,11 +131,19 @@ export class StallDetector {
         : Math.max(4, Math.floor(this.cfg.minTurnsForBranchTimeStall * scale));
     const branchElapsed = Math.max(0, elapsedSec - this.branchStartElapsedSec);
 
-    if (branchTurns >= effectiveMinTurns && branchElapsed >= maxDurationSec * effectiveRatio) {
+    const hardBranch0Ratio = this.cfg.hardBranch0TimeRatio ?? 0;
+    const hitHardBranch0Cap =
+      this.branchIndex === 0 &&
+      hardBranch0Ratio > 0 &&
+      branchTurns >= 3 &&
+      branchElapsed >= maxDurationSec * hardBranch0Ratio;
+
+    if ((branchTurns >= effectiveMinTurns && branchElapsed >= maxDurationSec * effectiveRatio) || hitHardBranch0Cap) {
+      const capPct = ((hitHardBranch0Cap ? hardBranch0Ratio : effectiveRatio) * 100).toFixed(0);
       return {
         stalled: true,
         trigger: "branch_time_share",
-        reason: `Branch #${this.branchIndex} spent ${branchElapsed.toFixed(0)}s (>= ${(effectiveRatio * 100).toFixed(0)}% of ${maxDurationSec}s budget) across ${branchTurns} turns without solving`,
+        reason: `Branch #${this.branchIndex} spent ${branchElapsed.toFixed(0)}s (>= ${capPct}% of ${maxDurationSec}s budget) across ${branchTurns} turns without solving`,
       };
     }
     return undefined;

@@ -599,5 +599,24 @@ describe("@claptheflag/pi-extensions", () => {
     // Strict candidate flag sniffer rejects binary PDF/ELF noise, GUIDs, and template expressions
     const noisy = "rb{gW\x8cwi} chunk{i+1} id{550e8400-e29b-41d4-a716-446655440000} HTB{clean_ascii_flag_1}";
     expect(sniffCandidateFlags(noisy, "[A-Za-z0-9_]+\\{[^}\\s]+\\}")).toEqual(["HTB{clean_ascii_flag_1}"]);
+
+    // Verify write+bash mutation barrier: bash.exec waits for concurrent writeFile in the same turn
+    const barrierOrder: string[] = [];
+    const raceSb = new MockSandboxHandle("ctf-base", async () => {
+      barrierOrder.push("bash_exec");
+      return { stdout: "ok\n", exitCode: 0 };
+    });
+    const origWrite = raceSb.writeFile.bind(raceSb);
+    raceSb.writeFile = async (p, c) => {
+      await new Promise((r) => setTimeout(r, 35));
+      barrierOrder.push("write_done");
+      return origWrite(p, c);
+    };
+    const raceOps = createSandboxOperations(raceSb);
+    await Promise.all([
+      raceOps.write.writeFile("/work/gen.py", "print(1)"),
+      raceOps.bash.exec("python3 /work/gen.py", "/work", { onData: () => {} }),
+    ]);
+    expect(barrierOrder).toEqual(["write_done", "bash_exec"]);
   });
 });

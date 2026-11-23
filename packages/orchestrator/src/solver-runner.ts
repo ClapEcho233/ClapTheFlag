@@ -32,6 +32,7 @@ import { attachSessionStreamEvents } from "./job-control.js";
 import { RacingSolverRunner } from "./racing-runner.js";
 import { runPhase0Recon, selectInitialImageProfile } from "./recon.js";
 import {
+  attachLlmTurnWatchdog,
   buildInitialUserPrompt,
   createSandboxUpgrader,
   extractAllowedTargetHosts,
@@ -248,8 +249,17 @@ export class ProgressiveSolverRunner {
       const initialObservedCount = repos.memory.countLedger(jobId, {
         statuses: ["observed", "verified"],
       });
-      const stallDetector = new StallDetector(opts.stallConfig, initialObservedCount);
+      const stallDetector = new StallDetector(
+        {
+          branchTimeRatio: 0.36,
+          minTurnsForBranchTimeStall: 6,
+          hardBranch0TimeRatio: 0.45,
+          ...opts.stallConfig,
+        },
+        initialObservedCount,
+      );
       let escalationLevel = 0; // 0 = standard, 1 = clean-room rollback done, 2 = frontier model done, 3 = racing
+      const recentConcreteProgress: boolean[] = [];
 
       const spawnSubagent = createSubagentSpawner({
         jobId,
@@ -312,6 +322,8 @@ export class ProgressiveSolverRunner {
           if (sharedState.acceptedFlag || sharedState.pendingRollback) return;
           // Stop triggering stalls once we've already used Level 1 & Level 2 (and Level 3 if eligible)
           if (escalationLevel >= 3) return;
+          recentConcreteProgress.push(turnInfo.hadConcreteProgress);
+          if (recentConcreteProgress.length > 3) recentConcreteProgress.shift();
           const observedVerifiedCount = repos.memory.countLedger(jobId, {
             statuses: ["observed", "verified"],
           });
@@ -329,8 +341,14 @@ export class ProgressiveSolverRunner {
             maxDurationSec: budget.maxDurationSec,
           });
           if (evalRes.stalled && evalRes.reason) {
-            // Never disrupt an actively progressing Frontier branch on a pure branch-time clock tick
-            if (escalationLevel >= 2 && turnInfo.hadConcreteProgress && evalRes.trigger === "branch_time_share") {
+            // Never abort an actively progressing Frontier (L2) branch into L3 Racing because of a single
+            // rc=1 test turn — protect it whenever ANY of the last 3 turns made concrete progress!
+            const hadRecentProgress = recentConcreteProgress.some(Boolean);
+            if (
+              escalationLevel >= 2 &&
+              hadRecentProgress &&
+              (evalRes.trigger === "branch_time_share" || evalRes.trigger === "no_progress_time")
+            ) {
               return undefined;
             }
             return { abortReason: evalRes.reason, trigger: evalRes.trigger };
@@ -404,100 +422,15 @@ export class ProgressiveSolverRunner {
         },
       });
 
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 70_000;
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? 12_000;
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 55_000;
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? 8_500;
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
-      // Event-driven LLM-only watchdog & resolved stopReason="error" tracker:
-      // - Starts timing ONLY on assistant `message_start` (after concurrency semaphore & retry wait)
-      // - Pauses during in-flight tool execution (e.g., Ghidra/Playwright), compaction, and API auto-retry
-      // - Catches runaway 12k+ char pure-thinking spirals immediately without cutting 4k-6k productive derivations
-      let llmTurnActive = false;
-      let llmTurnStartedAtMs = 0;
-      let promptStartedAtMs = Date.now();
-      let inFlightToolCalls = 0;
-      let isCompacting = false;
-      let isRetrying = false;
-      let turnSawToolCall = false;
-      let turnThinkingChars = 0;
-      let turnWatchdogFired = false;
-      let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | undefined;
-      let lastAgentEndError: string | undefined;
-
-      const unsubWatchdogEvents = session.subscribe((rawEvent) => {
-        const ev = rawEvent as {
-          type?: string;
-          willRetry?: boolean;
-          message?: { role?: string; stopReason?: string; errorMessage?: string };
-          messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
-          assistantMessageEvent?: { type?: string; delta?: string };
-        };
-        if (ev.type === "tool_execution_start") {
-          inFlightToolCalls += 1;
-          turnSawToolCall = true;
-          llmTurnActive = false;
-        } else if (ev.type === "tool_execution_end") {
-          inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
-        } else if (ev.type === "auto_retry_start") {
-          isRetrying = true;
-          llmTurnActive = false;
-        } else if (ev.type === "auto_retry_end") {
-          isRetrying = false;
-        } else if (ev.type === "compaction_start") {
-          isCompacting = true;
-          llmTurnActive = false;
-        } else if (ev.type === "compaction_end") {
-          isCompacting = false;
-        } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
-          llmTurnActive = true;
-          llmTurnStartedAtMs = Date.now();
-          turnSawToolCall = false;
-          turnThinkingChars = 0;
-        } else if (ev.type === "message_update") {
-          const ae = ev.assistantMessageEvent;
-          if (ae?.type === "toolcall_start" || ae?.type === "toolcall_delta" || ae?.type === "toolcall_end") {
-            turnSawToolCall = true;
-          } else if (ae?.type === "thinking_delta" && ae.delta) {
-            turnThinkingChars += ae.delta.length;
-            if (
-              maxThinkingCharsNoTool > 0 &&
-              llmTurnActive &&
-              inFlightToolCalls === 0 &&
-              !isCompacting &&
-              !isRetrying &&
-              !turnSawToolCall &&
-              !turnWatchdogFired &&
-              !timedOut &&
-              !control?.cancelled &&
-              !control?.paused &&
-              !sharedState.acceptedFlag &&
-              turnThinkingChars >= maxThinkingCharsNoTool
-            ) {
-              turnWatchdogFired = true;
-              turnWatchdogReason = "thinking_spiral";
-              llmTurnActive = false;
-              void session.abort();
-            }
-          }
-        } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
-          llmTurnActive = false;
-        } else if (ev.type === "agent_end") {
-          llmTurnActive = false;
-          inFlightToolCalls = 0;
-          isRetrying = false;
-          isCompacting = false;
-          if (!ev.willRetry && Array.isArray(ev.messages)) {
-            for (let i = ev.messages.length - 1; i >= 0; i--) {
-              const m = ev.messages[i];
-              if (m?.role === "assistant") {
-                if (m.stopReason === "error") {
-                  lastAgentEndError = m.errorMessage || "non_retryable_provider_error";
-                }
-                break;
-              }
-            }
-          }
-        }
+      const watchdog = attachLlmTurnWatchdog({
+        session,
+        maxSingleTurnNoToolMs,
+        maxThinkingCharsNoTool,
+        shouldSuppress: () => Boolean(timedOut || control?.cancelled || control?.paused || sharedState.acceptedFlag),
       });
 
       const unsub = attachSessionStreamEvents({
@@ -525,6 +458,7 @@ export class ProgressiveSolverRunner {
 
       const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
         escalationLevel = 2;
+        recentConcreteProgress.length = 0;
         const frontierPool = modelPool.getFrontierPool();
         const frontierSel = frontierPool[0];
         if (frontierSel) {
@@ -562,45 +496,8 @@ export class ProgressiveSolverRunner {
             repos.workers.update(workerId, { status: "running" });
           }
 
-          turnWatchdogFired = false;
-          turnWatchdogReason = undefined;
-          lastAgentEndError = undefined;
-          llmTurnActive = false;
-          llmTurnStartedAtMs = 0;
-          turnSawToolCall = false;
-          turnThinkingChars = 0;
-          promptStartedAtMs = Date.now();
           const msgCountBefore = session.state.messages.length;
-
-          const pollMs = Math.min(1_500, Math.max(20, Math.floor(maxSingleTurnNoToolMs / 4)));
-          const silentSocketTimeoutMs = Math.max(maxSingleTurnNoToolMs * 2, 140_000);
-          const turnWatchdog =
-            maxSingleTurnNoToolMs > 0
-              ? setInterval(() => {
-                  if (
-                    timedOut ||
-                    control?.cancelled ||
-                    control?.paused ||
-                    sharedState.acceptedFlag ||
-                    turnWatchdogFired ||
-                    inFlightToolCalls > 0 ||
-                    isCompacting ||
-                    isRetrying ||
-                    turnSawToolCall
-                  ) {
-                    return;
-                  }
-                  const now = Date.now();
-                  const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= maxSingleTurnNoToolMs;
-                  const hitSilentSocketTimeout = !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
-                  if (hitActiveLlmTimeout || hitSilentSocketTimeout) {
-                    turnWatchdogFired = true;
-                    turnWatchdogReason = "no_tool_timeout";
-                    llmTurnActive = false;
-                    void session.abort();
-                  }
-                }, pollMs)
-              : undefined;
+          const promptGuard = watchdog.beginPrompt();
 
           try {
             await session.prompt(nextPrompt);
@@ -611,7 +508,7 @@ export class ProgressiveSolverRunner {
               !control?.cancelled &&
               !control?.paused &&
               !control?.hasPendingAction(workerId) &&
-              !turnWatchdogFired &&
+              !watchdog.didFire() &&
               !sharedState.pendingRollback &&
               !sharedState.stallInterruptReason
             ) {
@@ -630,31 +527,18 @@ export class ProgressiveSolverRunner {
               throw err;
             }
           } finally {
-            if (turnWatchdog) clearInterval(turnWatchdog);
+            promptGuard.stopTimer();
           }
 
           if (sharedState.acceptedFlag || timedOut || control?.cancelled) {
             break;
           }
 
+          const turnWatchdogFired = watchdog.didFire();
+          const turnWatchdogReason = watchdog.getReason();
+
           // Detect resolved non-retryable provider errors (`stopReason === "error"` does not throw from session.prompt)
-          let resolvedProviderErr: string | undefined = lastAgentEndError;
-          if (!resolvedProviderErr) {
-            const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
-              role?: string;
-              stopReason?: string;
-              errorMessage?: string;
-            }>;
-            for (let i = newMsgs.length - 1; i >= 0; i--) {
-              const m = newMsgs[i];
-              if (m?.role === "assistant") {
-                if (m.stopReason === "error") {
-                  resolvedProviderErr = m.errorMessage || "provider_stop_reason_error";
-                }
-                break;
-              }
-            }
-          }
+          const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
           if (
             resolvedProviderErr &&
             !turnWatchdogFired &&
@@ -831,6 +715,16 @@ export class ProgressiveSolverRunner {
                   `You are now running on the frontier model. Immediately emit a concrete tool call (write/run a short Python verification script via \`bash\`) instead of lengthy in-head derivations.`,
               );
               continue;
+            }
+
+            // If already on Frontier (glm-5.3) and stuck in CoT spiral, step thinking down medium -> low
+            // (never `off`, which Zhipu ignores mid-session!) so recovery emits concise tool calls.
+            if (escalationLevel >= 2) {
+              try {
+                session.setThinkingLevel("low");
+              } catch {
+                // ignore
+              }
             }
 
             const detail =
@@ -1030,7 +924,7 @@ export class ProgressiveSolverRunner {
         if (wallTimer) clearTimeout(wallTimer);
         unsubBudget?.();
         control?.unregisterWorker(workerId);
-        unsubWatchdogEvents();
+        watchdog.dispose();
         unsub();
       }
 

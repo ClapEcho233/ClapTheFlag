@@ -863,16 +863,26 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 const otherFlags = sniffCandidateFlags(verifyRes.combined, ctx.challenge.flagPattern).filter(
                   (f) => f !== flag,
                 );
-                // When flag has NO honeypot risk and verify_cmd simply timed out / errored without printing a
-                // conflicting flag, treat verify_cmd as advisory so transient target glitches don't block valid flags.
+                // Bypass VERIFY_CMD_FAILED when the flag has NO honeypot risk, no conflicting flag was printed, AND either:
+                // (a) the exact flag ALREADY appeared verbatim in a clean non-tainted raw tool trace (handles `| tail -5`
+                //     clipping or one-shot server output while still catching 1-char transcription typos!), OR
+                // (b) verify_cmd transiently timed out / exited non-zero.
+                const seenCleanVerbatim = provenanceTraces.length > 0 && !hasHoneypotRisk;
                 const advisoryBypass =
                   !hasHoneypotRisk &&
                   otherFlags.length === 0 &&
-                  (verifyRes.timedOut || (verifyRes.exitCode !== null && verifyRes.exitCode !== 0));
+                  (seenCleanVerbatim ||
+                    verifyRes.timedOut ||
+                    (verifyRes.exitCode !== null && verifyRes.exitCode !== 0));
                 if (!advisoryBypass) {
                   const hintParts = [
                     `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode}${verifyRes.timedOut ? " (timed out)" : ""} and output did not contain '${flag}'.`,
                   ];
+                  if (provenanceTraces.length === 0) {
+                    hintParts.push(
+                      `Warning: '${flag}' was never observed verbatim in any raw tool trace — check carefully for 1-char transcription typos (use \`read_trace\` to inspect exact bytes).`,
+                    );
+                  }
                   if (otherFlags.length > 0) {
                     hintParts.push(`Detected flag-like string(s) in verify_cmd output: ${otherFlags.slice(0, 3).join(", ")} (check for 1-char transcription typos!).`);
                   }

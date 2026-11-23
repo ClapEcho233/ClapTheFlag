@@ -26,11 +26,11 @@ Reason freely from first principles and empirical evidence. Do NOT follow rigid 
 ENVIRONMENT & TOOLS:
 - Files in /work are challenge artifacts (an immutable read-only backup lives at /work/.orig — never modify it).
 - Containers are AIR-GAPPED (NO external internet access): \`apt\`/\`pip\`/\`npm\`/\`apk\` installs will fail. Rely on pre-installed tools or call \`upgrade_sandbox\` to switch to a richer pre-built image.
-- Use bash, read, write, edit for scripts and non-interactive commands (prefer write/edit over long heredocs, set explicit short socket/process timeouts like timeout=5 in network/pwn scripts so commands never hang, and redirect stdout/stderr/stdin when starting background daemons).
-- Use tty_open / tty_send / tty_read / tty_close for interactive programs (gdb, interactive nc, ssh, REPLs).
+- Use bash, read, write, edit for scripts and non-interactive commands (prefer write/edit over long heredocs or \`sed -i\` which silently no-ops on mismatch; set explicit short socket/process timeouts like timeout=5 in network/pwn scripts so commands never hang; redirect stdout/stderr/stdin when starting background daemons).
+- Use tty_open / tty_send / tty_read / tty_close for interactive programs (gdb, interactive nc, ssh, REPLs). When invoking \`gdb -batch\`, pass \`-ex "set debuginfod enabled off" -ex "set disable-randomization off"\` to avoid debuginfod prompts and container ASLR ptrace errors.
 - Use search_cve(product?, version?, query?, cwe?) when you identify a specific software component and version.
 - Use browser_eval (if available) for JS-rendered web targets, DOM/network/cookie inspection.
-- Use ghidra_decompile (if available) for cached headless decompilation and cross-references on binaries (for huge static Go/Rust binaries, prefer objdump/readelf/nm/strings/radare2/gdb -batch).
+- Use ghidra_decompile (if available) FIRST for compiled C/C++ binaries and especially relocatable ELF objects/kernel modules (\`.o\`/\`.ko\`) where raw AT&T \`objdump\` shows unresolved \`0x0(%rip)\` relocations (for huge static Go/Rust binaries, use \`objdump -M intel\` / \`readelf\` / \`nm\` / \`strings\` / \`radare2\` / \`gdb -batch\`).
 - Use upgrade_sandbox(target_profile, reason) whenever your current container lacks a needed tool (preserving /work; note /tmp is not migrated across container swaps): \`ctf-rev-pwn\` has Ghidra/gdb/pwndbg/pwntools/angr/radare2/monodis (.NET)/upx/pycdc/pefile/dnfile; \`ctf-crypto\` has SageMath/fpylll/z3/gmpy2/sympy/pycryptodome; \`ctf-web\` has Playwright (\`browser_eval\`)/node/jwt_tool/mitmdump.
 - Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks (binary analysis, crypto scripts, large file parsing) into an isolated context under /work/.sub/.
 - Use read_trace(traceId, offset?, limit?) to inspect earlier truncated raw tool outputs at zero LLM cost, or ask_memory(question) to search earlier turns.
@@ -60,9 +60,9 @@ export interface SolveChallengeOptions {
   racingWorkers?: number;
   budget?: Partial<SolveBudget>;
   stallConfig?: Partial<StallDetectorConfig>;
-  /** Single-turn LLM-only no-tool watchdog timeout in ms (paused during tools/retry/compaction; default: 70_000) */
+  /** Single-turn LLM-only no-tool watchdog timeout in ms (paused during tools/retry/compaction; default: 55_000) */
   maxSingleTurnNoToolMs?: number;
-  /** Max continuous thinking characters streamed in one LLM turn without a tool call before aborting (default: 12_000) */
+  /** Max continuous thinking characters streamed in one LLM turn without a tool call before aborting (default: 8_500) */
   maxThinkingCharsNoTool?: number;
   /** Max continuation nudges when solver stops early without flag after >=1 tool turn (default: 2) */
   maxEarlyGiveupNudges?: number;
@@ -328,5 +328,184 @@ export function createSandboxUpgrader(params: {
       currentProfile: targetProfile,
       message: `Upgraded container '${prevProfile}' -> '${targetProfile}' (reason: ${reason}). Preserved /work files. Available toolchain: ${PROFILE_TOOL_HINTS[targetProfile]}.`,
     };
+  };
+}
+
+export interface LlmTurnWatchdogHandle {
+  beginPrompt: () => { stopTimer: () => void };
+  didFire: () => boolean;
+  getReason: () => "no_tool_timeout" | "thinking_spiral" | undefined;
+  getResolvedProviderError: (msgCountBefore: number) => string | undefined;
+  dispose: () => void;
+}
+
+/**
+ * Shared event-driven LLM-only Turn Watchdog & resolved `stopReason === "error"` detector
+ * used by both `ProgressiveSolverRunner` and `RacingSolverRunner`.
+ * - Starts timing ONLY on assistant `message_start` (after concurrency semaphore & retry wait)
+ * - Pauses during in-flight tool execution, compaction, and API auto-retry
+ * - Aborts runaway pure-thinking spirals (`maxThinkingCharsNoTool`) or hung LLM turns (`maxSingleTurnNoToolMs`)
+ */
+export function attachLlmTurnWatchdog(params: {
+  session: AgentSession;
+  maxSingleTurnNoToolMs: number;
+  maxThinkingCharsNoTool: number;
+  shouldSuppress: () => boolean;
+}): LlmTurnWatchdogHandle {
+  const { session, maxSingleTurnNoToolMs, maxThinkingCharsNoTool, shouldSuppress } = params;
+
+  let llmTurnActive = false;
+  let llmTurnStartedAtMs = 0;
+  let promptStartedAtMs = Date.now();
+  let inFlightToolCalls = 0;
+  let isCompacting = false;
+  let isRetrying = false;
+  let turnSawToolCall = false;
+  let turnThinkingChars = 0;
+  let turnWatchdogFired = false;
+  let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | undefined;
+  let lastAgentEndError: string | undefined;
+
+  const unsub = session.subscribe((rawEvent) => {
+    const ev = rawEvent as {
+      type?: string;
+      willRetry?: boolean;
+      message?: { role?: string; stopReason?: string; errorMessage?: string };
+      messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
+      assistantMessageEvent?: { type?: string; delta?: string };
+    };
+    if (ev.type === "tool_execution_start") {
+      inFlightToolCalls += 1;
+      turnSawToolCall = true;
+      llmTurnActive = false;
+    } else if (ev.type === "tool_execution_end") {
+      inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+    } else if (ev.type === "auto_retry_start") {
+      isRetrying = true;
+      llmTurnActive = false;
+    } else if (ev.type === "auto_retry_end") {
+      isRetrying = false;
+    } else if (ev.type === "compaction_start") {
+      isCompacting = true;
+      llmTurnActive = false;
+    } else if (ev.type === "compaction_end") {
+      isCompacting = false;
+    } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
+      llmTurnActive = true;
+      llmTurnStartedAtMs = Date.now();
+      turnSawToolCall = false;
+      turnThinkingChars = 0;
+    } else if (ev.type === "message_update") {
+      const ae = ev.assistantMessageEvent;
+      if (ae?.type === "toolcall_start" || ae?.type === "toolcall_delta" || ae?.type === "toolcall_end") {
+        turnSawToolCall = true;
+      } else if (ae?.type === "thinking_delta" && ae.delta) {
+        turnThinkingChars += ae.delta.length;
+        if (
+          maxThinkingCharsNoTool > 0 &&
+          llmTurnActive &&
+          inFlightToolCalls === 0 &&
+          !isCompacting &&
+          !isRetrying &&
+          !turnSawToolCall &&
+          !turnWatchdogFired &&
+          !shouldSuppress() &&
+          turnThinkingChars >= maxThinkingCharsNoTool
+        ) {
+          turnWatchdogFired = true;
+          turnWatchdogReason = "thinking_spiral";
+          llmTurnActive = false;
+          void session.abort();
+        }
+      }
+    } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+      llmTurnActive = false;
+    } else if (ev.type === "agent_end") {
+      llmTurnActive = false;
+      inFlightToolCalls = 0;
+      isRetrying = false;
+      isCompacting = false;
+      if (!ev.willRetry && Array.isArray(ev.messages)) {
+        for (let i = ev.messages.length - 1; i >= 0; i--) {
+          const m = ev.messages[i];
+          if (m?.role === "assistant") {
+            if (m.stopReason === "error") {
+              lastAgentEndError = m.errorMessage || "non_retryable_provider_error";
+            }
+            break;
+          }
+        }
+      }
+    }
+  });
+
+  const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(maxSingleTurnNoToolMs, 100) / 4)));
+  const silentSocketTimeoutMs = Math.max(maxSingleTurnNoToolMs * 2, 120_000);
+
+  return {
+    beginPrompt() {
+      turnWatchdogFired = false;
+      turnWatchdogReason = undefined;
+      lastAgentEndError = undefined;
+      llmTurnActive = false;
+      llmTurnStartedAtMs = 0;
+      turnSawToolCall = false;
+      turnThinkingChars = 0;
+      promptStartedAtMs = Date.now();
+
+      const timer =
+        maxSingleTurnNoToolMs > 0
+          ? setInterval(() => {
+              if (
+                shouldSuppress() ||
+                turnWatchdogFired ||
+                inFlightToolCalls > 0 ||
+                isCompacting ||
+                isRetrying ||
+                turnSawToolCall
+              ) {
+                return;
+              }
+              const now = Date.now();
+              const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= maxSingleTurnNoToolMs;
+              const hitSilentSocketTimeout = !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
+              if (hitActiveLlmTimeout || hitSilentSocketTimeout) {
+                turnWatchdogFired = true;
+                turnWatchdogReason = "no_tool_timeout";
+                llmTurnActive = false;
+                void session.abort();
+              }
+            }, pollMs)
+          : undefined;
+
+      return {
+        stopTimer() {
+          if (timer) clearInterval(timer);
+        },
+      };
+    },
+    didFire: () => turnWatchdogFired,
+    getReason: () => turnWatchdogReason,
+    getResolvedProviderError(msgCountBefore: number) {
+      if (lastAgentEndError) return lastAgentEndError;
+      const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
+        role?: string;
+        stopReason?: string;
+        errorMessage?: string;
+      }>;
+      for (let i = newMsgs.length - 1; i >= 0; i--) {
+        const m = newMsgs[i];
+        if (m?.role === "assistant") {
+          if (m.stopReason === "error") {
+            return m.errorMessage || "provider_stop_reason_error";
+          }
+          break;
+        }
+      }
+      return undefined;
+    },
+    dispose() {
+      unsub();
+    },
   };
 }

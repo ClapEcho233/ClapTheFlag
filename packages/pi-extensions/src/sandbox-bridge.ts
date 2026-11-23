@@ -102,8 +102,22 @@ export function createSandboxOperations(
   const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 45, defaultTimeoutSec);
   const maxOutputBytes = options.maxOutputBytes ?? 16_384;
 
+  // Barrier tracking in-flight `write`/`edit` mutations so a parallel `[write('x.py'), bash('python3 x.py')]`
+  // emitted in the same assistant turn NEVER races ahead of the file write completing.
+  const pendingMutations = new Set<Promise<unknown>>();
+  const trackMutation = <T>(p: Promise<T>): Promise<T> => {
+    pendingMutations.add(p);
+    p.finally(() => {
+      pendingMutations.delete(p);
+    }).catch(() => {});
+    return p;
+  };
+
   const bash: BashOperations = {
     async exec(command, cwd, execOpts) {
+      if (pendingMutations.size > 0) {
+        await Promise.allSettled([...pendingMutations]);
+      }
       let dynamicCapSec = baseMaxTimeoutSec;
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
@@ -177,11 +191,11 @@ export function createSandboxOperations(
   const write: WriteOperations = {
     async writeFile(absPath, content) {
       assertNotOrigBackup(absPath);
-      await sandbox.writeFile(absPath, content);
+      await trackMutation(sandbox.writeFile(absPath, content));
     },
     async mkdir(dir) {
       assertNotOrigBackup(dir);
-      await sandbox.mkdir(dir);
+      await trackMutation(sandbox.mkdir(dir));
     },
   };
 
@@ -189,7 +203,7 @@ export function createSandboxOperations(
     readFile: (absPath) => sandbox.readFile(absPath),
     async writeFile(absPath, content) {
       assertNotOrigBackup(absPath);
-      await sandbox.writeFile(absPath, content);
+      await trackMutation(sandbox.writeFile(absPath, content));
     },
     access: (absPath) => sandbox.access(absPath),
   };

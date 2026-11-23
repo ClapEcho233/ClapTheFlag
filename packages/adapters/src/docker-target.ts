@@ -401,9 +401,18 @@ function sanitizeSlug(raw: string): string {
 }
 
 function isTransientBuildError(msg: string): boolean {
-  return /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
-    msg,
-  );
+  if (
+    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  // BuildKit's truncated summary stderr often omits `Unable to connect` and only shows `apt-get install ... exit code: 100`
+  if (/\bapt(?:-get)?\s+(?:update|install)\b/i.test(msg) && /exit code:\s*100\b/i.test(msg)) {
+    return true;
+  }
+  return false;
 }
 
 export function rewriteDockerfilesRecursively(
@@ -465,7 +474,7 @@ async function runRemoteSsh(
   return stdout;
 }
 
-async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
+async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -474,7 +483,7 @@ async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 2): 
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
       if (attempt < maxAttempts && isTransientBuildError(msg)) {
-        await new Promise((r) => setTimeout(r, attempt * 4_000));
+        await new Promise((r) => setTimeout(r, attempt === 1 ? 5_000 : 12_000));
         continue;
       }
       throw err;
@@ -744,7 +753,7 @@ export async function startIsolatedComposeTarget(
                 `flock -w 420 '${lockFile}' sh -c "${inspectCheck}DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
                 480_000,
               ),
-            2,
+            3,
           );
           await runRemoteSsh(
             sandboxCfg,
@@ -787,7 +796,7 @@ export async function startIsolatedComposeTarget(
           execFileAsync("docker", ["compose", "-p", projectName, "-f", stagedComposePath, "build"], {
             timeout: 480_000,
           }),
-        2,
+        3,
       );
     }
     await execFileAsync("docker", [
