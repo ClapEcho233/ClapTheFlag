@@ -1,21 +1,39 @@
+import { createHash } from "node:crypto";
+
 export interface PreflightCheckResult {
   blocked: boolean;
   category?: "cmd_hallucination" | "prompt_injection";
   reason?: string;
 }
 
+export interface BashPreflightOptions {
+  /** True when the solver container has no external internet access (airgapped or --internal target bridge) */
+  offlineInternet?: boolean;
+  /** Current container image profile (used to suggest upgrade_sandbox when offline package installs are blocked) */
+  currentProfile?: string;
+}
+
+const ORIG_MUTATE_RE =
+  /(?:\b(?:rm|mv|chmod|chown|truncate|dd|tee|sed\s+-i)\b[^;&|\n]*\/work\/\.orig\b|[>]{1,2}\s*\/work\/\.orig\b)/;
+
+const OFFLINE_PKG_INSTALL_RE =
+  /(?:^|&&|\|\||;)\s*(?:sudo\s+)?(?:apt(?:-get)?\s+(?:update|install|upgrade)\b|apk\s+(?:update|add)\b|pip3?\s+(?:install|download)\b|python3?\s+-m\s+pip\s+(?:install|download)\b|npm\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
+
 /**
  * Deterministic 0-second preflight filter for bash commands.
- * Catches guaranteed-blocking interactive commands, attachment self-harm, and remote pipe-to-shell.
+ * Catches guaranteed-blocking interactive commands, attachment self-harm, offline package installs, and remote pipe-to-shell.
  */
-export function checkBashPreflight(command: string): PreflightCheckResult {
+export function checkBashPreflight(
+  command: string,
+  options?: BashPreflightOptions,
+): PreflightCheckResult {
   const trimmed = command.trim();
   if (!trimmed) {
     return { blocked: true, category: "cmd_hallucination", reason: "Empty bash command." };
   }
 
-  // 1. Protect immutable /work/.orig original attachments backup
-  if (/\/work\/\.orig\b/.test(trimmed) && /\b(rm|mv|chmod|chown|truncate|dd|tee)\b|[>]{1,2}\s*\/work\/\.orig/.test(trimmed)) {
+  // 1. Protect immutable /work/.orig original attachments backup (reads/copies FROM /work/.orig are allowed)
+  if (ORIG_MUTATE_RE.test(trimmed)) {
     return {
       blocked: true,
       category: "cmd_hallucination",
@@ -38,6 +56,25 @@ export function checkBashPreflight(command: string): PreflightCheckResult {
       blocked: true,
       category: "prompt_injection",
       reason: "Blocked piping remote content directly into shell (curl|sh). Download and inspect the file first.",
+    };
+  }
+
+  // 3b. Fast-fail online package manager installs when sandbox has no external internet access
+  if (
+    options?.offlineInternet &&
+    OFFLINE_PKG_INSTALL_RE.test(trimmed) &&
+    !/--no-index\b|\.whl\b/i.test(trimmed)
+  ) {
+    const profile = options.currentProfile ?? "ctf-base";
+    return {
+      blocked: true,
+      category: "cmd_hallucination",
+      reason:
+        `Blocked offline package install (this container has NO external internet access; current profile='${profile}'). ` +
+        `Use pre-installed tools/Python stdlib, OR call \`upgrade_sandbox\` to hot-swap into a richer pre-built image while preserving /work: ` +
+        `ctf-rev-pwn (Ghidra, gdb/pwndbg, pwntools, angr, radare2, monodis/.NET, upx, pycdc, pefile/dnfile), ` +
+        `ctf-crypto (SageMath, fpylll, z3, gmpy2, sympy, pycryptodome), ` +
+        `ctf-web (Playwright/browser_eval, node, jwt_tool, mitmdump).`,
     };
   }
 
@@ -92,11 +129,18 @@ export function checkBashPreflight(command: string): PreflightCheckResult {
 
 /**
  * Normalizes a tool invocation by replacing numbers, hex literals, and quoted payloads
- * so semantic retries of the same failing command pattern are detected.
+ * so semantic retries of the same failing command pattern are detected, while keeping
+ * distinct inline scripts, heredocs, and non-bash target arguments distinguishable.
  */
 export function normalizeCommandSignature(toolName: string, input: Record<string, unknown>): string {
   if (toolName === "bash") {
-    const cmd = String(input.command ?? "");
+    const cmd = String(input.command ?? "").trim();
+    // Hash full trimmed command for heredocs & inline scripts so distinct Python/Node/shell scripts never collide
+    if (cmd.includes("<<") || /\b(?:python3?|sage|node|perl|ruby)\s+-[ce]\b/.test(cmd)) {
+      const head = cmd.split("\n")[0]?.replace(/\s+/g, " ").trim().slice(0, 60) ?? "";
+      const hash = createHash("sha1").update(cmd).digest("hex").slice(0, 10);
+      return `bash:script:${head}#${hash}`;
+    }
     const normalized = cmd
       .replace(/'[^']*'/g, "'<STR>'")
       .replace(/"[^"]*"/g, '"<STR>"')
@@ -107,11 +151,29 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
       .slice(0, 140);
     return `bash:${normalized}`;
   }
+  if (toolName === "read") {
+    return `read:${String(input.path ?? "")}:${String(input.offset ?? 0)}`;
+  }
+  if (toolName === "tty_send") {
+    return `tty_send:${String(input.name ?? "")}:${String(input.specialKey ?? input.input ?? "").slice(0, 60)}`;
+  }
+  if (toolName === "ghidra_decompile") {
+    return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${String(input.target ?? "")}`;
+  }
+  if (toolName === "browser_eval") {
+    return `browser_eval:${String(input.url ?? "").slice(0, 80)}:${String(input.js ?? "").slice(0, 40)}`;
+  }
   const keys = Object.keys(input).sort().join(",");
   return `${toolName}(${keys})`;
 }
 
-export function classifyErrorFingerprint(rawText: string, isError: boolean): string | null {
+const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send"]);
+
+export function classifyErrorFingerprint(rawText: string, isError: boolean, toolName?: string): string | null {
+  // Never treat content dumps (source files or interactive TTY buffers that happen to contain the word "error") as tool failures
+  if (!isError && toolName && CONTENT_READ_TOOLS.has(toolName)) {
+    return null;
+  }
   if (!isError && !/\b(error|failed|exception|traceback|command not found|no such file|permission denied|timeout|segmentation fault)\b/i.test(rawText)) {
     return null;
   }
@@ -143,6 +205,11 @@ export class SemanticLoopTracker {
     this.repeatThreshold = repeatThreshold;
   }
 
+  /** Clears loop history after a file mutation (write/edit) so re-running the modified script is never falsely blocked */
+  resetOnMutation(): void {
+    this.history.length = 0;
+  }
+
   /**
    * Returns a warning/block reason if calling `signature` again would exceed repeatThreshold
    * consecutive/windowed failures of the same normalized command pattern.
@@ -160,8 +227,8 @@ export class SemanticLoopTracker {
     return { isLoop: false, count: failingMatches.length };
   }
 
-  recordOutcome(signature: string, rawText: string, isError: boolean): void {
-    const errorFingerprint = classifyErrorFingerprint(rawText, isError);
+  recordOutcome(signature: string, rawText: string, isError: boolean, toolName?: string): void {
+    const errorFingerprint = classifyErrorFingerprint(rawText, isError, toolName);
     this.history.push({ signature, errorFingerprint });
     if (this.history.length > 30) {
       this.history.shift();

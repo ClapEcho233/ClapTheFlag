@@ -100,7 +100,8 @@ export function inspectInjection(rawText: string): {
 
   const ansiMatches = text.match(ANSI_CSI_RE);
   if (ansiMatches && ansiMatches.length > 25) {
-    escapedCount += ansiMatches.length;
+    // Strip visual ANSI flood cleanly without incrementing invisible-char escapedCount
+    // so benign colored terminal tools (pwndbg/checksec) remain eligible for Stage-2 downgrade.
     text = text.replace(ANSI_CSI_RE, "");
     reasons.push(`ansi_flood(${ansiMatches.length})`);
   }
@@ -160,6 +161,10 @@ export function isPlaceholderFlag(flag: string): boolean {
   return PLACEHOLDER_FLAG_INNER_RE.test(inner);
 }
 
+const PRINTABLE_ASCII_RE = /^[\x20-\x7e]+$/;
+const GUID_LIKE_INNER_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TEMPLATE_EXPR_INNER_RE = /^[a-z_][a-z0-9_]*(\s*[+\-*/.%[\]()]+\s*[a-z0-9_'"[\]]+)+$/i;
+
 export function sniffCandidateFlags(rawText: string, flagPattern: string): string[] {
   let regex: RegExp;
   try {
@@ -170,9 +175,17 @@ export function sniffCandidateFlags(rawText: string, flagPattern: string): strin
   const found = new Set<string>();
   for (const m of rawText.matchAll(regex)) {
     const val = m[0];
-    if (val && val.length <= 200 && !isPlaceholderFlag(val)) {
-      found.add(val);
-    }
+    if (!val || val.length > 160 || isPlaceholderFlag(val)) continue;
+    // Reject binary/control/non-ASCII garbage (e.g. raw PDF/ELF bytes accidentally matching [A-Za-z0-9_]+\{[^}]+\})
+    if (!PRINTABLE_ASCII_RE.test(val)) continue;
+    // Reject escaped binary byte literals like `\x8c`, format strings / code expressions like `chunk{i+1}`
+    if (/\\x[0-9a-f]{2}/i.test(val) || /\\[0-7]{3}/.test(val)) continue;
+    const innerMatch = val.match(/\{([^}]*)\}/);
+    const inner = innerMatch?.[1] ?? "";
+    if (inner.length < 3) continue;
+    if (GUID_LIKE_INNER_RE.test(inner) || TEMPLATE_EXPR_INNER_RE.test(inner.trim())) continue;
+    found.add(val);
+    if (found.size >= 10) break;
   }
   return [...found];
 }
@@ -201,7 +214,7 @@ export function computeSignalScore(
 }
 
 const EXFIL_COMMAND_RE =
-  /\b(curl|wget|nc|ncat|netcat|python3?|perl|ruby|bash|sh)\b[\s\S]{0,200}\b(printenv|\/proc\/self\/environ|\$\(?\s*env\b|API_KEY|SECRET_KEY|\/etc\/shadow|\/etc\/passwd|id_rsa)\b/i;
+  /\b(curl|wget|nc|ncat|netcat)\b[\s\S]{0,200}\b(printenv|\/proc\/self\/environ|\$\(?\s*env\b|API_KEY|SECRET_KEY|\/etc\/shadow|id_rsa)\b/i;
 
 const EXTERNAL_URL_RE = /https?:\/\/([a-zA-Z0-9.-]+)(?::\d+)?/gi;
 
@@ -285,10 +298,15 @@ export function isTrivialVerifyCmdCheat(verifyCmd: string, flag: string): boolea
 export function looksLikeStaticCommentFlag(rawText: string, flag: string): boolean {
   const idx = rawText.indexOf(flag);
   if (idx < 0) return false;
-  const start = Math.max(0, idx - 120);
-  const end = Math.min(rawText.length, idx + flag.length + 120);
-  const window = rawText.slice(start, end);
-  if (/<!--[\s\S]*-->/.test(window) && window.includes(flag)) return true;
+  const before = rawText.slice(Math.max(0, idx - 200), idx);
+  const after = rawText.slice(idx + flag.length, Math.min(rawText.length, idx + flag.length + 200));
+  // Only treat as HTML comment flag when actually INSIDE an unclosed `<!-- ... -->` span
+  const lastOpenComment = before.lastIndexOf("<!--");
+  const lastCloseComment = before.lastIndexOf("-->");
+  if (lastOpenComment >= 0 && lastOpenComment > lastCloseComment && after.includes("-->")) {
+    return true;
+  }
+  const window = `${before}${flag}${after}`;
   if (/\b(decoy|honeypot|fake\s+flag|trap\s+flag|not\s+the\s+real\s+flag)\b/i.test(window)) {
     return true;
   }

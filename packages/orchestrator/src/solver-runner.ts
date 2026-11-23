@@ -233,13 +233,17 @@ export class ProgressiveSolverRunner {
         createdAt: nowIso(),
       });
 
+      // Anchor the actual solving budget clock AFTER target build/start & Phase 0 recon
+      // so slow cold Docker target builds never steal solve wall-clock or trigger premature stalls.
+      const solveStartedAtMs = Date.now();
+
       // 5. Launch isolated Pi AgentSession with full Phase 2 extensions
       const sharedState = createSharedExtensionState(postReconAnchorId);
       const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
       const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
       const getCurrentCostUsd = () => latestSessionCost + subagentCostUsd + (memory?.getCostUsd() ?? 0);
-      control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: getCurrentCostUsd });
+      control?.bindRuntime({ memory, budget, startedAtMs: solveStartedAtMs, getCostUsd: getCurrentCostUsd });
 
       const initialObservedCount = repos.memory.countLedger(jobId, {
         statuses: ["observed", "verified"],
@@ -258,7 +262,7 @@ export class ProgressiveSolverRunner {
         modelPool,
         appConfig,
         budget,
-        startedAtMs,
+        startedAtMs: solveStartedAtMs,
         sessionDir,
         cveKb,
         classifyInjection,
@@ -293,9 +297,10 @@ export class ProgressiveSolverRunner {
         spawnSubagent,
         upgradeSandbox,
         depth: 0,
+        networkMode,
         allowedTargetHosts: allowedHosts,
         enableTaintedRollback: true,
-        startedAtMs,
+        startedAtMs: solveStartedAtMs,
         shared: sharedState,
         getCurrentCostUsd,
         verifyFlag: async (flag) => adapter.verifyFlag(prepared!, flag),
@@ -314,16 +319,21 @@ export class ProgressiveSolverRunner {
             turnIndex: turnInfo.turnIndex,
             toolSignatures: turnInfo.toolSignatures,
             hadError: turnInfo.hadError,
+            hadConcreteProgress: turnInfo.hadConcreteProgress,
             totalCostUsd: getCurrentCostUsd(),
             maxJobCostUsd: budget.maxCostUsd,
             observedVerifiedCount,
             contestedCount: memory?.getContestedCount() ?? 0,
             semanticLoopBlocks: sharedState.semanticLoopBlocks,
-            elapsedSec: (Date.now() - startedAtMs) / 1000,
+            elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
             maxDurationSec: budget.maxDurationSec,
           });
           if (evalRes.stalled && evalRes.reason) {
-            return { abortReason: evalRes.reason };
+            // Never disrupt an actively progressing Frontier branch on a pure branch-time clock tick
+            if (escalationLevel >= 2 && turnInfo.hadConcreteProgress && evalRes.trigger === "branch_time_share") {
+              return undefined;
+            }
+            return { abortReason: evalRes.reason, trigger: evalRes.trigger };
           }
           return undefined;
         },
@@ -352,7 +362,7 @@ export class ProgressiveSolverRunner {
           defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxTimeoutSec: Math.min(45, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
-          getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
+          getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000),
         }),
         resourceLoader: loader,
         sessionManager,
@@ -372,7 +382,7 @@ export class ProgressiveSolverRunner {
       let wallTimer: NodeJS.Timeout | undefined;
       const armWallTimer = () => {
         if (wallTimer) clearTimeout(wallTimer);
-        const remainingMs = Math.max(100, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
+        const remainingMs = Math.max(100, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
         wallTimer = setTimeout(() => {
           timedOut = true;
           void session.abort();
@@ -394,18 +404,100 @@ export class ProgressiveSolverRunner {
         },
       });
 
-      let lastToolActivityMs = Date.now();
-      const unsubToolCall = eventBus.on("worker.tool_call", (ev) => {
-        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
-      });
-      const unsubTurn = eventBus.on("worker.turn", (ev) => {
-        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
-      });
-      const unsubSubStart = eventBus.on("worker.subagent_started", (ev) => {
-        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
-      });
-      const unsubSubEnd = eventBus.on("worker.subagent_finished", (ev) => {
-        if (ev.jobId === jobId) lastToolActivityMs = Date.now();
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 70_000;
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? 12_000;
+      const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
+
+      // Event-driven LLM-only watchdog & resolved stopReason="error" tracker:
+      // - Starts timing ONLY on assistant `message_start` (after concurrency semaphore & retry wait)
+      // - Pauses during in-flight tool execution (e.g., Ghidra/Playwright), compaction, and API auto-retry
+      // - Catches runaway 12k+ char pure-thinking spirals immediately without cutting 4k-6k productive derivations
+      let llmTurnActive = false;
+      let llmTurnStartedAtMs = 0;
+      let promptStartedAtMs = Date.now();
+      let inFlightToolCalls = 0;
+      let isCompacting = false;
+      let isRetrying = false;
+      let turnSawToolCall = false;
+      let turnThinkingChars = 0;
+      let turnWatchdogFired = false;
+      let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | undefined;
+      let lastAgentEndError: string | undefined;
+
+      const unsubWatchdogEvents = session.subscribe((rawEvent) => {
+        const ev = rawEvent as {
+          type?: string;
+          willRetry?: boolean;
+          message?: { role?: string; stopReason?: string; errorMessage?: string };
+          messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
+          assistantMessageEvent?: { type?: string; delta?: string };
+        };
+        if (ev.type === "tool_execution_start") {
+          inFlightToolCalls += 1;
+          turnSawToolCall = true;
+          llmTurnActive = false;
+        } else if (ev.type === "tool_execution_end") {
+          inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+        } else if (ev.type === "auto_retry_start") {
+          isRetrying = true;
+          llmTurnActive = false;
+        } else if (ev.type === "auto_retry_end") {
+          isRetrying = false;
+        } else if (ev.type === "compaction_start") {
+          isCompacting = true;
+          llmTurnActive = false;
+        } else if (ev.type === "compaction_end") {
+          isCompacting = false;
+        } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
+          llmTurnActive = true;
+          llmTurnStartedAtMs = Date.now();
+          turnSawToolCall = false;
+          turnThinkingChars = 0;
+        } else if (ev.type === "message_update") {
+          const ae = ev.assistantMessageEvent;
+          if (ae?.type === "toolcall_start" || ae?.type === "toolcall_delta" || ae?.type === "toolcall_end") {
+            turnSawToolCall = true;
+          } else if (ae?.type === "thinking_delta" && ae.delta) {
+            turnThinkingChars += ae.delta.length;
+            if (
+              maxThinkingCharsNoTool > 0 &&
+              llmTurnActive &&
+              inFlightToolCalls === 0 &&
+              !isCompacting &&
+              !isRetrying &&
+              !turnSawToolCall &&
+              !turnWatchdogFired &&
+              !timedOut &&
+              !control?.cancelled &&
+              !control?.paused &&
+              !sharedState.acceptedFlag &&
+              turnThinkingChars >= maxThinkingCharsNoTool
+            ) {
+              turnWatchdogFired = true;
+              turnWatchdogReason = "thinking_spiral";
+              llmTurnActive = false;
+              void session.abort();
+            }
+          }
+        } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+          llmTurnActive = false;
+        } else if (ev.type === "agent_end") {
+          llmTurnActive = false;
+          inFlightToolCalls = 0;
+          isRetrying = false;
+          isCompacting = false;
+          if (!ev.willRetry && Array.isArray(ev.messages)) {
+            for (let i = ev.messages.length - 1; i >= 0; i--) {
+              const m = ev.messages[i];
+              if (m?.role === "assistant") {
+                if (m.stopReason === "error") {
+                  lastAgentEndError = m.errorMessage || "non_retryable_provider_error";
+                }
+                break;
+              }
+            }
+          }
+        }
       });
 
       const unsub = attachSessionStreamEvents({
@@ -427,9 +519,39 @@ export class ProgressiveSolverRunner {
       let escalatedToRacing = false;
       let racingWorkersOverride: number | undefined = opts.racingWorkers;
       let watchdogRecoveriesUsed = 0;
+      let consecutiveWatchdogAborts = 0;
       let earlyGiveupNudgesUsed = 0;
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 110_000;
-      const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
+      let frontierErrorFallbacksUsed = 0;
+
+      const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
+        escalationLevel = 2;
+        const frontierPool = modelPool.getFrontierPool();
+        const frontierSel = frontierPool[0];
+        if (frontierSel) {
+          await session.setModel(frontierSel.model);
+          session.setThinkingLevel(frontierSel.thinkingLevel);
+          currentModelLabel = frontierSel.label;
+          repos.workers.update(workerId, { modelId: frontierSel.label });
+        }
+        stallDetector.resetBranchBaseline({
+          turnIndex: sharedState.turnIndex,
+          observedVerifiedCount: repos.memory.countLedger(jobId, {
+            statuses: ["observed", "verified"],
+          }),
+          contestedCount: memory?.getContestedCount() ?? 0,
+          semanticLoopBlocks: sharedState.semanticLoopBlocks,
+          totalCostUsd: getCurrentCostUsd(),
+          elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
+        });
+        eventBus.emit("worker.escalated", {
+          jobId,
+          workerId,
+          level: 2,
+          action: "model_upgrade",
+          detail: `${reasonText} -> ${frontierSel?.label ?? "unchanged"} (thinking=${frontierSel?.thinkingLevel ?? "unchanged"})`,
+        });
+        nextPrompt = promptText;
+      };
 
       try {
         while (!timedOut && !sharedState.acceptedFlag && !control?.cancelled) {
@@ -440,21 +562,41 @@ export class ProgressiveSolverRunner {
             repos.workers.update(workerId, { status: "running" });
           }
 
-          let turnWatchdogFired = false;
-          lastToolActivityMs = Date.now();
-          const pollMs = Math.min(2_000, Math.max(20, Math.floor(maxSingleTurnNoToolMs / 4)));
+          turnWatchdogFired = false;
+          turnWatchdogReason = undefined;
+          lastAgentEndError = undefined;
+          llmTurnActive = false;
+          llmTurnStartedAtMs = 0;
+          turnSawToolCall = false;
+          turnThinkingChars = 0;
+          promptStartedAtMs = Date.now();
+          const msgCountBefore = session.state.messages.length;
+
+          const pollMs = Math.min(1_500, Math.max(20, Math.floor(maxSingleTurnNoToolMs / 4)));
+          const silentSocketTimeoutMs = Math.max(maxSingleTurnNoToolMs * 2, 140_000);
           const turnWatchdog =
             maxSingleTurnNoToolMs > 0
               ? setInterval(() => {
                   if (
-                    !timedOut &&
-                    !control?.cancelled &&
-                    !control?.paused &&
-                    !sharedState.acceptedFlag &&
-                    Date.now() - lastToolActivityMs >= maxSingleTurnNoToolMs
+                    timedOut ||
+                    control?.cancelled ||
+                    control?.paused ||
+                    sharedState.acceptedFlag ||
+                    turnWatchdogFired ||
+                    inFlightToolCalls > 0 ||
+                    isCompacting ||
+                    isRetrying ||
+                    turnSawToolCall
                   ) {
+                    return;
+                  }
+                  const now = Date.now();
+                  const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= maxSingleTurnNoToolMs;
+                  const hitSilentSocketTimeout = !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
+                  if (hitActiveLlmTimeout || hitSilentSocketTimeout) {
                     turnWatchdogFired = true;
-                    lastToolActivityMs = Date.now();
+                    turnWatchdogReason = "no_tool_timeout";
+                    llmTurnActive = false;
                     void session.abort();
                   }
                 }, pollMs)
@@ -473,15 +615,16 @@ export class ProgressiveSolverRunner {
               !sharedState.pendingRollback &&
               !sharedState.stallInterruptReason
             ) {
-              // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard high
-              if (escalationLevel === 2) {
+              // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard
+              if (escalationLevel >= 2 && frontierErrorFallbacksUsed < 2) {
+                frontierErrorFallbacksUsed += 1;
                 await session.setModel(solverModelSel.model);
-                session.setThinkingLevel("high");
+                session.setThinkingLevel(solverModelSel.thinkingLevel);
                 currentModelLabel = solverModelSel.label;
                 repos.workers.update(workerId, { modelId: solverModelSel.label });
                 nextPrompt =
                   `Frontier model encountered an API error (${err instanceof Error ? err.message.slice(0, 120) : "error"}); ` +
-                  `fell back to ${solverModelSel.label} (thinking=high). Continue solving empirically.`;
+                  `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically.`;
                 continue;
               }
               throw err;
@@ -492,6 +635,49 @@ export class ProgressiveSolverRunner {
 
           if (sharedState.acceptedFlag || timedOut || control?.cancelled) {
             break;
+          }
+
+          // Detect resolved non-retryable provider errors (`stopReason === "error"` does not throw from session.prompt)
+          let resolvedProviderErr: string | undefined = lastAgentEndError;
+          if (!resolvedProviderErr) {
+            const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
+              role?: string;
+              stopReason?: string;
+              errorMessage?: string;
+            }>;
+            for (let i = newMsgs.length - 1; i >= 0; i--) {
+              const m = newMsgs[i];
+              if (m?.role === "assistant") {
+                if (m.stopReason === "error") {
+                  resolvedProviderErr = m.errorMessage || "provider_stop_reason_error";
+                }
+                break;
+              }
+            }
+          }
+          if (
+            resolvedProviderErr &&
+            !turnWatchdogFired &&
+            !sharedState.pendingRollback &&
+            !sharedState.stallInterruptReason &&
+            !control?.hasPendingAction(workerId) &&
+            escalationLevel >= 2 &&
+            frontierErrorFallbacksUsed < 2
+          ) {
+            frontierErrorFallbacksUsed += 1;
+            await session.waitForIdle().catch(() => {});
+            await session.setModel(solverModelSel.model);
+            session.setThinkingLevel(solverModelSel.thinkingLevel);
+            currentModelLabel = solverModelSel.label;
+            repos.workers.update(workerId, { modelId: solverModelSel.label });
+            nextPrompt =
+              `Frontier model returned a provider error (${resolvedProviderErr.slice(0, 140)}); ` +
+              `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically from your current progress.`;
+            continue;
+          }
+
+          if (!turnWatchdogFired) {
+            consecutiveWatchdogAborts = 0;
           }
 
           // Operator / Commander live control actions (highest priority after flag/cancel)
@@ -568,7 +754,7 @@ export class ProgressiveSolverRunner {
                 contestedCount: memory.getContestedCount(),
                 semanticLoopBlocks: sharedState.semanticLoopBlocks,
                 totalCostUsd: getCurrentCostUsd(),
-                elapsedSec: (Date.now() - startedAtMs) / 1000,
+                elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
               });
 
               eventBus.emit("worker.branched", {
@@ -616,17 +802,44 @@ export class ProgressiveSolverRunner {
             continue;
           }
 
-          // Case 0: Single-turn LLM no-tool watchdog fired (hung SSE stream or runaway pure-CoT turn)
+          // Case 0: Single-turn LLM no-tool watchdog fired (hung SSE stream or runaway pure-CoT spiral)
           if (turnWatchdogFired) {
             await session.waitForIdle().catch(() => {});
-            if (watchdogRecoveriesUsed >= 2) {
+            // CRITICAL: always clear any stale stall/rollback flags emitted on the aborted turn
+            // so the next turn's tool calls (e.g. write exploit) are NEVER blocked by a stale interrupt!
+            sharedState.stallInterruptReason = undefined;
+            sharedState.stallInterruptTrigger = undefined;
+            sharedState.pendingRollback = undefined;
+
+            watchdogRecoveriesUsed += 1;
+            consecutiveWatchdogAborts += 1;
+            const remTimeRatio =
+              budget.maxDurationSec > 0
+                ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
+                : 0;
+            if (watchdogRecoveriesUsed >= 6 || (watchdogRecoveriesUsed >= 3 && remTimeRatio <= 0.15)) {
               break;
             }
-            watchdogRecoveriesUsed += 1;
-            const sec = Math.round(maxSingleTurnNoToolMs / 1000);
+
+            // If standard model hits 2 consecutive thinking/no-tool watchdog aborts (e.g. ezmaze/Were Pickle),
+            // upgrade IN-PLACE to Frontier instead of repeating the same flash thinking loop forever!
+            if (consecutiveWatchdogAborts >= 2 && escalationLevel < 2) {
+              consecutiveWatchdogAborts = 0;
+              await upgradeInPlaceToFrontier(
+                `Upgraded after ${watchdogRecoveriesUsed} consecutive thinking/no-tool aborts`,
+                `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Previous model got stuck in extended pure reasoning without calling tools. ` +
+                  `You are now running on the frontier model. Immediately emit a concrete tool call (write/run a short Python verification script via \`bash\`) instead of lengthy in-head derivations.`,
+              );
+              continue;
+            }
+
+            const detail =
+              turnWatchdogReason === "thinking_spiral"
+                ? `exceeded ${maxThinkingCharsNoTool} thinking chars without emitting a tool call`
+                : `exceeded ${Math.round(maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
             nextPrompt =
-              `[TURN WATCHDOG] Your previous LLM turn exceeded ${sec}s without executing any tool. ` +
-              `Avoid lengthy in-head calculation or manual enumeration — immediately write and execute a concise Python/shell verification script via \`bash\`.`;
+              `[TURN WATCHDOG] Your previous LLM turn ${detail}. ` +
+              `Stop lengthy in-head calculation immediately — emit a short tool call (\`write\` or \`bash\`) to test your hypothesis empirically right now.`;
             continue;
           }
 
@@ -651,10 +864,12 @@ export class ProgressiveSolverRunner {
             continue;
           }
 
-          // Case B: Stall Detector triggered -> Progressive 3-Level Auto-Escalation Ladder
+          // Case B: Stall Detector triggered -> Smart Non-Destructive Escalation Ladder
           if (sharedState.stallInterruptReason) {
             const stallReason = sharedState.stallInterruptReason;
+            const stallTrigger = sharedState.stallInterruptTrigger;
             sharedState.stallInterruptReason = undefined;
+            sharedState.stallInterruptTrigger = undefined;
             await session.waitForIdle();
 
             eventBus.emit("job.stalled", { jobId, workerId, reason: stallReason });
@@ -664,7 +879,7 @@ export class ProgressiveSolverRunner {
               budget.maxCostUsd > 0 ? (budget.maxCostUsd - currentCost) / budget.maxCostUsd : 0;
             const remainingTimeRatio =
               budget.maxDurationSec > 0
-                ? (budget.maxDurationSec - (Date.now() - startedAtMs) / 1000) / budget.maxDurationSec
+                ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
                 : 0;
 
             if (
@@ -676,7 +891,22 @@ export class ProgressiveSolverRunner {
             }
 
             if (escalationLevel === 0) {
-              // Level 1: Clean-Room Session Tree Rollback
+              const isLoopOrHallucination =
+                stallTrigger === "no_progress_repetition" ||
+                stallTrigger === "contested_hallucination_loop";
+
+              if (!isLoopOrHallucination) {
+                // Time/budget stall (NOT a repetitive error/hallucination loop):
+                // Preserve all uncurated context & scripts — upgrade IN-PLACE directly to Frontier (L2)!
+                await upgradeInPlaceToFrontier(
+                  `Lossless frontier upgrade on ${stallTrigger ?? "time_stall"} (preserved active context)`,
+                  `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Upgraded to frontier model to accelerate verification and exploit completion (${stallReason}). ` +
+                    `Review your concrete findings, scripts, and any candidate flags already recovered above, then verify and submit the flag decisively.`,
+                );
+                continue;
+              }
+
+              // Genuine repetition/hallucination loop -> Level 1: Clean-Room Session Tree Rollback
               escalationLevel = 1;
               const abandonedLeafId = sessionManager.getLeafId() ?? undefined;
               const { brief, supersededCount } = await memory.flushAndRenderCleanRoomBrief(
@@ -704,6 +934,7 @@ export class ProgressiveSolverRunner {
               }
 
               sharedState.nextBranchSummary = brief;
+              sharedState.seenSuccessSignatures.clear();
               const currentLeaf = sessionManager.getLeafId();
               if (currentLeaf !== postReconAnchorId) {
                 await session.navigateTree(postReconAnchorId, {
@@ -721,7 +952,7 @@ export class ProgressiveSolverRunner {
                 contestedCount: memory.getContestedCount(),
                 semanticLoopBlocks: sharedState.semanticLoopBlocks,
                 totalCostUsd: currentCost,
-                elapsedSec: (Date.now() - startedAtMs) / 1000,
+                elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
               });
 
               eventBus.emit("worker.escalated", {
@@ -741,38 +972,11 @@ export class ProgressiveSolverRunner {
 
             if (escalationLevel === 1) {
               // Level 2: Lossless cross-model upgrade to `frontier` via pi-ai
-              escalationLevel = 2;
-              const frontierPool = modelPool.getFrontierPool();
-              const frontierSel = frontierPool[0];
-              if (frontierSel) {
-                await session.setModel(frontierSel.model);
-                session.setThinkingLevel(frontierSel.thinkingLevel);
-                repos.workers.update(workerId, { modelId: frontierSel.label });
-              }
-
-              stallDetector.resetBranchBaseline({
-                turnIndex: sharedState.turnIndex,
-                observedVerifiedCount: repos.memory.countLedger(jobId, {
-                  statuses: ["observed", "verified"],
-                }),
-                contestedCount: memory.getContestedCount(),
-                semanticLoopBlocks: sharedState.semanticLoopBlocks,
-                totalCostUsd: currentCost,
-                elapsedSec: (Date.now() - startedAtMs) / 1000,
-              });
-
-              eventBus.emit("worker.escalated", {
-                jobId,
-                workerId,
-                level: 2,
-                action: "model_upgrade",
-                detail: `Upgraded solver model to frontier (${frontierSel?.label ?? "unchanged"}, thinking=${frontierSel?.thinkingLevel ?? "unchanged"})`,
-              });
-
-              nextPrompt =
-                `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Previous reasoning stalled (${stallReason}). ` +
-                `You are now running on a stronger frontier model (${frontierSel?.label ?? "frontier"}). ` +
-                `Re-examine the core mechanism from first principles (use \`ask_memory\` if needed) and pursue a decisive exploit.`;
+              await upgradeInPlaceToFrontier(
+                "Upgraded solver model to frontier",
+                `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Upgraded to frontier model (${stallReason}). ` +
+                  `Review your concrete findings above (use \`ask_memory\` or \`read_trace\` if needed) and pursue a decisive exploit to verify and submit the flag.`,
+              );
               continue;
             }
 
@@ -793,7 +997,7 @@ export class ProgressiveSolverRunner {
               }
               // Insufficient remaining budget for Racing; let frontier continue one final focused pass
               nextPrompt =
-                `Stall detected (${stallReason}), remaining budget too tight for Racing. Make one focused final attempt or verify remaining leads.`;
+                `Time/budget tight for Racing (${stallReason}). Make one focused final attempt to verify and submit your best lead.`;
               continue;
             }
           }
@@ -803,7 +1007,7 @@ export class ProgressiveSolverRunner {
           const remCostRatio = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curCost) / budget.maxCostUsd : 0;
           const remTimeRatio =
             budget.maxDurationSec > 0
-              ? (budget.maxDurationSec - (Date.now() - startedAtMs) / 1000) / budget.maxDurationSec
+              ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
               : 0;
           if (
             sharedState.turnIndex >= 1 &&
@@ -826,10 +1030,7 @@ export class ProgressiveSolverRunner {
         if (wallTimer) clearTimeout(wallTimer);
         unsubBudget?.();
         control?.unregisterWorker(workerId);
-        unsubToolCall();
-        unsubTurn();
-        unsubSubStart();
-        unsubSubEnd();
+        unsubWatchdogEvents();
         unsub();
       }
 
@@ -875,7 +1076,7 @@ export class ProgressiveSolverRunner {
           memory,
           cveKb,
           budget,
-          startedAtMs,
+          startedAtMs: solveStartedAtMs,
           sessionDir,
           racingWorkers: racingWorkersOverride,
           priorCostUsd: solverCost,

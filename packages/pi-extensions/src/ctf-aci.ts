@@ -21,7 +21,10 @@ function shellQuote(arg: string): string {
 export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactory {
   // Serialize concurrent ghidra_decompile calls targeting the same binary so Ghidra Headless
   // never crashes with `ghidra.framework.store.LockException: Unable to lock project!`.
+  // Also cache successful decompile/list/xref responses per (binary, action, target, limit)
+  // so repeat queries (e.g. after branch/compaction) return in 0ms without another 4s JVM cold-start.
   const ghidraLocks = new Map<string, Promise<unknown>>();
+  const ghidraCache = new Map<string, { text: string; exitCode: number | null }>();
   const withBinaryLock = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
     const prev = ghidraLocks.get(key) ?? Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
@@ -305,11 +308,26 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                     text: `ERROR: Current container profile is '${ctx.sandbox.imageProfile}'. Call upgrade_sandbox({ target_profile: 'ctf-rev-pwn', reason: '...' }) first to enable Ghidra Headless.`,
                   },
                 ],
-                details: { exitCode: 1, timedOut: false },
+                details: { exitCode: 1, timedOut: false, cached: false },
                 isError: true,
               };
             }
+            const cacheKey = `${params.binary_path.trim()}|${params.action}|${params.target ?? ""}|${params.limit ?? ""}`;
+            const cached = ghidraCache.get(cacheKey);
+            if (cached) {
+              return {
+                content: [{ type: "text", text: cached.text }],
+                details: { exitCode: cached.exitCode, timedOut: false, cached: true },
+              };
+            }
             return withBinaryLock(params.binary_path.trim(), async () => {
+              const cachedAfterWait = ghidraCache.get(cacheKey);
+              if (cachedAfterWait) {
+                return {
+                  content: [{ type: "text", text: cachedAfterWait.text }],
+                  details: { exitCode: cachedAfterWait.exitCode, timedOut: false, cached: true },
+                };
+              }
               const args = [
                 "python3 /opt/claptheflag/ghidra_decompile.py",
                 `--binary ${shellQuote(params.binary_path)}`,
@@ -320,13 +338,20 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
               const res = await ctx.sandbox.exec(
                 `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ${args.join(" ")}`,
-                { timeoutMs: 120_000, maxOutputBytes: 48_000 },
+                { timeoutMs: 65_000, maxOutputBytes: 48_000 },
               );
-              const text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
+              let text = res.stdout.trim() || res.combined.trim() || "(empty ghidra_decompile output)";
               const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+              if (res.timedOut) {
+                text +=
+                  `\n[GHIDRA TIMEOUT after 65s] Binary '${params.binary_path}' is likely large or statically linked (e.g. Rust/Go). ` +
+                  `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
+              } else if (!failed && text && text !== "(empty ghidra_decompile output)") {
+                ghidraCache.set(cacheKey, { text, exitCode: res.exitCode });
+              }
               return {
                 content: [{ type: "text", text }],
-                details: { exitCode: res.exitCode, timedOut: res.timedOut },
+                details: { exitCode: res.exitCode, timedOut: res.timedOut, cached: false },
                 ...(failed ? { isError: true } : {}),
               };
             });

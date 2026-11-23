@@ -41,12 +41,14 @@ export interface StallEvaluationInput {
   turnIndex: number;
   toolSignatures: string[];
   hadError: boolean;
+  /** Objective per-turn progress signal (write/edit/aci/upgrade/new non-error command) independent of async memory curation */
+  hadConcreteProgress?: boolean;
   totalCostUsd: number;
   maxJobCostUsd: number;
   observedVerifiedCount: number;
   contestedCount: number;
   semanticLoopBlocks: number;
-  /** Total elapsed wall-clock seconds since job start (optional for time-aware escalation) */
+  /** Total elapsed wall-clock seconds since solving started (post-recon) */
   elapsedSec?: number;
   /** Total job wall-clock budget in seconds (optional for time-aware escalation) */
   maxDurationSec?: number;
@@ -140,10 +142,23 @@ export class StallDetector {
   evaluateTurn(input: StallEvaluationInput): StallEvaluationResult {
     const branchTurns = input.turnIndex - this.branchStartTurn;
 
-    // Any new observed/verified fact resets the short-term no-progress clock,
+    // Never disrupt the solver during the final 15% of solve wall-clock budget so it can finish & submit
+    if (
+      input.maxDurationSec !== undefined &&
+      input.maxDurationSec > 0 &&
+      input.elapsedSec !== undefined &&
+      (input.maxDurationSec - input.elapsedSec) / input.maxDurationSec <= 0.15
+    ) {
+      return { stalled: false };
+    }
+
+    // Any new observed/verified fact OR objective concrete tool progress resets the short-term
+    // no-progress clock (preventing false stalls caused solely by async Memory Agent latency),
     // while still enforcing the per-branch wall-clock share ceiling.
-    if (input.observedVerifiedCount > this.lastObservedCount) {
-      this.lastObservedCount = input.observedVerifiedCount;
+    if (input.observedVerifiedCount > this.lastObservedCount || input.hadConcreteProgress) {
+      if (input.observedVerifiedCount > this.lastObservedCount) {
+        this.lastObservedCount = input.observedVerifiedCount;
+      }
       this.lastProgressTurn = input.turnIndex;
       if (input.elapsedSec !== undefined) {
         this.lastProgressElapsedSec = input.elapsedSec;

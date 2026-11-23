@@ -20,11 +20,13 @@ export class TmuxTtyManager {
   async open(name: string, command: string): Promise<string> {
     const session = sanitizeSessionName(name);
     // Kill stale session with the same name if any, then spawn detached tmux pane
+    // with remain-on-exit enabled so fast-exiting commands preserve their output for inspection.
     const cmd = [
       `tmux kill-session -t ${shellQuote(session)} 2>/dev/null || true`,
       `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(command)}`,
+      `tmux set-option -t ${shellQuote(session)} remain-on-exit on 2>/dev/null || true`,
       `sleep 0.35`,
-      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -80`,
+      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -60`,
     ].join(" && ");
 
     const res = await this.execFn(cmd, { timeoutMs: 15_000 });
@@ -37,7 +39,7 @@ export class TmuxTtyManager {
   async send(name: string, input: string, options?: TtySendOptions): Promise<string> {
     const session = sanitizeSessionName(name);
     const waitSec = Math.min(Math.max((options?.waitMs ?? 450) / 1000, 0.1), 10);
-    const lines = Math.min(Math.max(options?.lines ?? 80, 10), 400);
+    const lines = Math.min(Math.max(options?.lines ?? 60, 10), 400);
 
     const steps: string[] = [
       `tmux has-session -t ${shellQuote(session)}`,
@@ -64,7 +66,7 @@ export class TmuxTtyManager {
     return this.formatCapture(name, res.stdout);
   }
 
-  async read(name: string, lines = 80): Promise<string> {
+  async read(name: string, lines = 60): Promise<string> {
     const session = sanitizeSessionName(name);
     const clamped = Math.min(Math.max(lines, 10), 400);
     const cmd = `tmux has-session -t ${shellQuote(session)} && tmux capture-pane -p -J -t ${shellQuote(session)} -S -${clamped}`;

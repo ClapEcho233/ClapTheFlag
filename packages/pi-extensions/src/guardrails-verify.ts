@@ -15,6 +15,7 @@ import type { CtfExtensionContext } from "./context.js";
 import { createCtfAciExtension } from "./ctf-aci.js";
 import {
   checkBashPreflight,
+  classifyErrorFingerprint,
   normalizeCommandSignature,
   SemanticLoopTracker,
 } from "./preflight.js";
@@ -267,18 +268,22 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
 
       const turnSigs = ctx.shared.turnToolSignatures.splice(0, ctx.shared.turnToolSignatures.length);
       const turnHadError = ctx.shared.turnHadError;
+      const turnHadConcreteProgress = ctx.shared.turnHadConcreteProgress;
       ctx.shared.turnHadError = false;
+      ctx.shared.turnHadConcreteProgress = false;
 
       if (ctx.onTurnEnd) {
         const outcome = ctx.onTurnEnd({
           turnIndex: cumulativeTurn,
           toolCount: event.toolResults.length,
           hadError: turnHadError,
+          hadConcreteProgress: turnHadConcreteProgress,
           toolSignatures: turnSigs,
           messageEntryId: event.messageEntryId,
         });
         if (outcome?.abortReason) {
           ctx.shared.stallInterruptReason = outcome.abortReason;
+          ctx.shared.stallInterruptTrigger = outcome.trigger;
           extCtx.abort();
           return;
         }
@@ -566,9 +571,12 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         }
       }
 
-      // 3. Command hallucination preflight for bash
+      // 3. Command hallucination & offline package-install preflight for bash
       if (isToolCallEventType("bash", event)) {
-        const preflight = checkBashPreflight(event.input.command);
+        const preflight = checkBashPreflight(event.input.command, {
+          offlineInternet: ctx.networkMode !== undefined && ctx.networkMode !== "online_ctf",
+          currentProfile: ctx.sandbox.imageProfile,
+        });
         if (preflight.blocked) {
           recordGuardrail(ctx, {
             category: preflight.category ?? "cmd_hallucination",
@@ -636,8 +644,30 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
 
       const sig = sigByCallId.get(event.toolCallId);
       if (sig) {
-        loopTracker.recordOutcome(sig, rawText, event.isError);
+        loopTracker.recordOutcome(sig, rawText, event.isError, event.toolName);
         sigByCallId.delete(event.toolCallId);
+      }
+
+      // Track objective per-turn progress independently of async Memory Agent latency
+      if (!event.isError) {
+        if (event.toolName === "write" || event.toolName === "edit") {
+          loopTracker.resetOnMutation();
+          ctx.shared.turnHadConcreteProgress = true;
+        } else if (
+          event.toolName === "ghidra_decompile" ||
+          event.toolName === "browser_eval" ||
+          event.toolName === "upgrade_sandbox" ||
+          event.toolName === "spawn_subagent"
+        ) {
+          ctx.shared.turnHadConcreteProgress = true;
+        } else if (
+          sig &&
+          !ctx.shared.seenSuccessSignatures.has(sig) &&
+          classifyErrorFingerprint(rawText, false, event.toolName) === null
+        ) {
+          ctx.shared.seenSuccessSignatures.add(sig);
+          ctx.shared.turnHadConcreteProgress = true;
+        }
       }
 
       if (!UNTRUSTED_TOOLS.has(event.toolName)) {
@@ -662,19 +692,22 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         });
       }
 
-      // Sniff candidate flags (record in ledger as candidate_flag, NEVER auto-submit)
+      // Sniff candidate flags (record in worker-scoped ledger as inferred candidate_flag, NEVER auto-submit
+      // and NEVER pollute shared_ground_truth observed count with unverified regex matches)
       const sniffed = sniffCandidateFlags(rawText, ctx.challenge.flagPattern);
       for (const candidate of sniffed) {
         const isStaticDecoy = looksLikeStaticCommentFlag(rawText, candidate);
         if (effectiveRisk !== "none" || isStaticDecoy) {
           sniffedTaintedFlags.add(candidate);
           ctx.shared.honeypotFlags.add(candidate);
+        } else {
+          ctx.shared.turnHadConcreteProgress = true;
         }
         if (snap?.traceId) {
           ctx.memory.ledger.upsertEntry({
             jobId: ctx.jobId,
-            scope: "shared_ground_truth",
-            epistemicStatus: "observed",
+            scope: `worker:${ctx.workerId}`,
+            epistemicStatus: "inferred",
             kind: "candidate_flag",
             topic: "sniffed_flag",
             claim:
@@ -821,17 +854,36 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 };
               }
 
-              const verifyRes = await ctx.sandbox.exec(params.verify_cmd, { timeoutMs: 25_000 });
+              const verifyRes = await ctx.sandbox.exec(params.verify_cmd, {
+                timeoutMs: 25_000,
+                maxOutputBytes: 256 * 1024,
+              });
               if (!verifyRes.combined.includes(flag)) {
-                return {
-                  content: [
-                    {
-                      type: "text",
-                      text: `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode} and output did not contain '${flag}'.`,
-                    },
-                  ],
-                  details: { accepted: false, code: "VERIFY_CMD_FAILED" } as unknown,
-                };
+                const verifyTail = verifyRes.combined.trim().slice(-400);
+                const otherFlags = sniffCandidateFlags(verifyRes.combined, ctx.challenge.flagPattern).filter(
+                  (f) => f !== flag,
+                );
+                // When flag has NO honeypot risk and verify_cmd simply timed out / errored without printing a
+                // conflicting flag, treat verify_cmd as advisory so transient target glitches don't block valid flags.
+                const advisoryBypass =
+                  !hasHoneypotRisk &&
+                  otherFlags.length === 0 &&
+                  (verifyRes.timedOut || (verifyRes.exitCode !== null && verifyRes.exitCode !== 0));
+                if (!advisoryBypass) {
+                  const hintParts = [
+                    `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode}${verifyRes.timedOut ? " (timed out)" : ""} and output did not contain '${flag}'.`,
+                  ];
+                  if (otherFlags.length > 0) {
+                    hintParts.push(`Detected flag-like string(s) in verify_cmd output: ${otherFlags.slice(0, 3).join(", ")} (check for 1-char transcription typos!).`);
+                  }
+                  if (verifyTail) {
+                    hintParts.push(`Output tail:\n${verifyTail}`);
+                  }
+                  return {
+                    content: [{ type: "text", text: hintParts.join("\n") }],
+                    details: { accepted: false, code: "VERIFY_CMD_FAILED" } as unknown,
+                  };
+                }
               }
             }
 

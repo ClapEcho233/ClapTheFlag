@@ -102,9 +102,9 @@ export class MemoryAgentRuntime {
   constructor(private readonly opts: MemoryAgentOptions) {
     this.ledger = new MemoryLedgerService(opts.repos, opts.eventBus);
     this.maxBriefTokens = opts.maxBriefTokens ?? 1200;
-    this.curateEveryNTraces = opts.curateEveryNTraces ?? 8;
-    this.curateMaxDelayMs = opts.curateMaxDelayMs ?? 75_000;
-    this.minCurateIntervalMs = opts.minCurateIntervalMs ?? 25_000;
+    this.curateEveryNTraces = opts.curateEveryNTraces ?? 5;
+    this.curateMaxDelayMs = opts.curateMaxDelayMs ?? 35_000;
+    this.minCurateIntervalMs = opts.minCurateIntervalMs ?? 18_000;
     this.highSignalThreshold = opts.highSignalThreshold ?? 8;
     this.maxAsyncCostUsd = opts.maxAsyncCostUsd ?? 0.35;
     this.syncFlushTimeoutMs = opts.syncFlushTimeoutMs ?? 8_000;

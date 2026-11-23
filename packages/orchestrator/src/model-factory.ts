@@ -69,8 +69,53 @@ export class ProviderConcurrencyLimiter {
     });
   }
 
-  hasPolicy(provider: string): boolean {
-    return this.buckets.has(provider) || this.defaultPolicy !== undefined;
+  hasPolicy(key: string): boolean {
+    return this.buckets.has(key) || this.defaultPolicy !== undefined;
+  }
+
+  hasExplicitPolicy(key: string): boolean {
+    return this.buckets.has(key);
+  }
+
+  /**
+   * Acquires BOTH an optional per-model bucket (`provider/model`) and the provider bucket
+   * in a deterministic lock order (`model -> provider`), releasing the model bucket cleanly
+   * if acquiring the provider bucket fails or aborts.
+   */
+  async acquireForModel(
+    provider: string,
+    modelId: string,
+    options?: { signal?: AbortSignal; priority?: number },
+  ): Promise<() => void> {
+    const modelKey = `${provider}/${modelId}`;
+    const hasModelCap = this.hasExplicitPolicy(modelKey);
+    const hasProviderCap = this.hasPolicy(provider);
+
+    if (!hasModelCap && !hasProviderCap) {
+      return () => {};
+    }
+
+    let releaseModel: (() => void) | undefined;
+    let releaseProvider: (() => void) | undefined;
+    try {
+      if (hasModelCap) {
+        releaseModel = await this.acquire(modelKey, options);
+      }
+      if (hasProviderCap) {
+        releaseProvider = await this.acquire(provider, options);
+      }
+    } catch (err) {
+      releaseModel?.();
+      throw err;
+    }
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      releaseProvider?.();
+      releaseModel?.();
+    };
   }
 
   private getOrCreateBucket(provider: string): ProviderBucket | undefined {
@@ -208,8 +253,10 @@ function inferRequestPriority(context: unknown): number {
     context && typeof context === "object" && typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
       ? ((context as { systemPrompt: string }).systemPrompt)
       : "";
+  // Give tiny 1-2s Memory Agent curation calls priority 2 (ahead of long solver turns at 1)
+  // so 4 concurrent solvers cannot starve Memory Agent for 200s+ before mid-run checkpoints.
   if (sys.startsWith("You are the dedicated Memory Agent")) {
-    return 0;
+    return 2;
   }
   return 1;
 }
@@ -228,14 +275,15 @@ function attachProviderConcurrencyLimiter(
   const origStreamSimple = runtime.streamSimple.bind(runtime);
 
   runtime.stream = ((model, context, options) => {
-    if (!limiter.hasPolicy(model.provider)) {
+    const modelKey = `${model.provider}/${model.id}`;
+    if (!limiter.hasPolicy(model.provider) && !limiter.hasExplicitPolicy(modelKey)) {
       return origStream(model, context, options);
     }
     let releaseFn: (() => void) | undefined;
     return lazyStream(
       model,
       async () => {
-        releaseFn = await limiter.acquire(model.provider, {
+        releaseFn = await limiter.acquireForModel(model.provider, model.id, {
           signal: options?.signal,
           priority: inferRequestPriority(context),
         });
@@ -252,14 +300,15 @@ function attachProviderConcurrencyLimiter(
   }) as typeof runtime.stream;
 
   runtime.streamSimple = ((model, context, options) => {
-    if (!limiter.hasPolicy(model.provider)) {
+    const modelKey = `${model.provider}/${model.id}`;
+    if (!limiter.hasPolicy(model.provider) && !limiter.hasExplicitPolicy(modelKey)) {
       return origStreamSimple(model, context, options);
     }
     let releaseFn: (() => void) | undefined;
     return lazyStream(
       model,
       async () => {
-        releaseFn = await limiter.acquire(model.provider, {
+        releaseFn = await limiter.acquireForModel(model.provider, model.id, {
           signal: options?.signal,
           priority: inferRequestPriority(context),
         });
@@ -345,6 +394,15 @@ export class ModelPool {
           maxConcurrent: custom.maxConcurrentRequests,
           minIntervalMs: custom.minRequestIntervalMs,
         };
+      }
+      for (const m of custom.models ?? []) {
+        const modelKey = `${custom.name}/${m.id}`;
+        if (m.maxConcurrentRequests && !policies[modelKey]) {
+          policies[modelKey] = {
+            maxConcurrent: m.maxConcurrentRequests,
+            minIntervalMs: m.minRequestIntervalMs ?? custom.minRequestIntervalMs,
+          };
+        }
       }
     }
 

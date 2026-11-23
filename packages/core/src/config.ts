@@ -48,6 +48,10 @@ export const CustomProviderConfigSchema = z.object({
         reasoning: z.boolean().default(false),
         contextWindow: z.number().int().positive().default(128_000),
         maxTokens: z.number().int().positive().default(16_384),
+        /** Optional per-model concurrency cap (applied alongside provider maxConcurrentRequests) */
+        maxConcurrentRequests: z.number().int().positive().optional(),
+        /** Optional per-model minimum launch spacing in ms */
+        minRequestIntervalMs: z.number().int().nonnegative().optional(),
         cost: z
           .object({
             input: z.number().nonnegative().default(0),

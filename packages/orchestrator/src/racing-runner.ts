@@ -292,6 +292,7 @@ export class RacingSolverRunner {
           spawnSubagent,
           upgradeSandbox,
           depth: 0,
+          networkMode,
           allowedTargetHosts: allowedHosts,
           enableTaintedRollback: true,
           startedAtMs,

@@ -827,5 +827,64 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(stats?.queued).toBe(0);
     expect(stats?.peakActive).toBe(2);
     expect(stats?.totalAcquired).toBe(4);
+
+    // Verify per-model bucket (`bigmodel/glm-5.3`: 1) enforced jointly with provider bucket (`bigmodel`: 2)
+    const dualLimiter = new ProviderConcurrencyLimiter({
+      bigmodel: { maxConcurrent: 2, minIntervalMs: 0 },
+      "bigmodel/glm-5.3": { maxConcurrent: 1, minIntervalMs: 0 },
+    });
+    let flagshipActive = 0;
+    let flagshipPeak = 0;
+    const runModel = async (modelId: string, ms: number) => {
+      const rel = await dualLimiter.acquireForModel("bigmodel", modelId);
+      if (modelId === "glm-5.3") {
+        flagshipActive += 1;
+        flagshipPeak = Math.max(flagshipPeak, flagshipActive);
+      }
+      try {
+        await new Promise((r) => setTimeout(r, ms));
+      } finally {
+        if (modelId === "glm-5.3") flagshipActive -= 1;
+        rel();
+      }
+    };
+    await Promise.all([runModel("glm-5.3", 30), runModel("glm-5.3", 30), runModel("glm-5.3-flash", 30)]);
+    expect(flagshipPeak).toBe(1);
+    expect(dualLimiter.getStats()["bigmodel/glm-5.3"]?.active).toBe(0);
+    expect(dualLimiter.getStats().bigmodel?.active).toBe(0);
+
+    // Verify StallDetector concrete progress reset & final 15% grace period
+    const progressDet = new StallDetector({ noProgressTimeRatio: 0.22, minTurnsForTimeStall: 3 }, 0);
+    expect(
+      progressDet.evaluateTurn({
+        turnIndex: 3,
+        toolSignatures: ["write:/work/solve.py"],
+        hadError: false,
+        hadConcreteProgress: true,
+        totalCostUsd: 0.01,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 0,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+        elapsedSec: 100,
+        maxDurationSec: 360,
+      }).stalled,
+    ).toBe(false);
+    // Final 15% of wall-clock (320s / 360s -> 11% left) must never trigger stall interrupt
+    expect(
+      progressDet.evaluateTurn({
+        turnIndex: 12,
+        toolSignatures: ["bash:a"],
+        hadError: true,
+        hadConcreteProgress: false,
+        totalCostUsd: 0.05,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 0,
+        contestedCount: 3,
+        semanticLoopBlocks: 3,
+        elapsedSec: 320,
+        maxDurationSec: 360,
+      }).stalled,
+    ).toBe(false);
   });
 });

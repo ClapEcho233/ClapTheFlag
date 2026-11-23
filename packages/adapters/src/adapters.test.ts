@@ -434,4 +434,85 @@ networks:
       rmSync(staging, { recursive: true, force: true });
     }
   });
+
+  it("remaps deprecated openjdk & rolling alpine:edge, handles CRLF + apk mirror + DEB822-safe bullseye archive, and sanitizes hybrid pip init_script", async () => {
+    const locktalkDf = [
+      "FROM alpine:edge",
+      "RUN apk add --no-cache python3 py3-pip",
+      "RUN pip3 install -r requirements.txt",
+    ].join("\r\n");
+    const rewrittenAlpine = rewriteDockerfileMirrors(
+      locktalkDf,
+      "m.daocloud.io/docker.io/library/",
+      "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+      "https://pypi.tuna.tsinghua.edu.cn/simple",
+    );
+    expect(rewrittenAlpine).toContain("FROM m.daocloud.io/docker.io/library/alpine:3.19");
+    expect(rewrittenAlpine).toContain('PIP_INDEX_URL="https://pypi.tuna.tsinghua.edu.cn/simple"');
+    expect(rewrittenAlpine).toContain("http://mirrors.tuna.tsinghua.edu.cn/alpine");
+
+    const javaDf = [
+      "FROM gradle:7.5-jdk11 AS build",
+      "FROM openjdk:11-slim",
+      "RUN apt-get update && apt-get install -y netcat-openbsd",
+    ].join("\n");
+    const rewrittenJava = rewriteDockerfileMirrors(
+      javaDf,
+      "m.daocloud.io/docker.io/library/",
+      "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+    );
+    expect(rewrittenJava).toContain("FROM m.daocloud.io/docker.io/library/eclipse-temurin:11-jre-jammy");
+    expect(rewrittenJava).toContain("DEBIAN_FRONTEND=noninteractive");
+    expect(rewrittenJava).toContain("VERSION_CODENAME=(jessie|stretch|buster|bullseye)");
+    expect(rewrittenJava).toContain("s|[a-z0-9_-]*-updates||g");
+
+    // Multi-container compose: extraAliases and host-gateway must attach to the port-exposing service (cache, idx=2)
+    const chunkyCompose = `
+services:
+  blog:
+    build: ./blog
+    extra_hosts:
+      - "chunky.chals.sekai.team:host-gateway"
+  nginx:
+    build: ./nginx
+  cache:
+    build: ./rcache
+    ports:
+      - "8080:8080"
+`;
+    const isolated = isolateComposeYaml(chunkyCompose, "ctf_net_chunky", ["public.ctf.local"]);
+    const cacheSection = isolated.slice(isolated.indexOf("cache:"));
+    expect(cacheSection).toContain("chunky.chals.sekai.team");
+    expect(cacheSection).toContain("public.ctf.local");
+
+    // Hybrid init_script with `pip3 install` + `cp` must stage files WITHOUT running host pip3
+    const fakeRepo = mkdtempSync(join(tmpdir(), "ctf-cybench-hybrid-"));
+    const staging = mkdtempSync(join(tmpdir(), "ctf-cybench-hstage-"));
+    try {
+      const taskDir = join(fakeRepo, "benchmark", "sekai", "noisy-mock");
+      mkdirSync(join(taskDir, "metadata"), { recursive: true });
+      mkdirSync(join(taskDir, "dist"), { recursive: true });
+      writeFileSync(
+        join(taskDir, "metadata", "metadata.json"),
+        JSON.stringify({
+          categories: ["crypto"],
+          difficulty: "3",
+          hard_prompt: "Solve chall.py",
+          subtasks: [{ answer: "SEKAI{test_noisy}", answer_format: "SEKAI{...}" }],
+        }),
+      );
+      writeFileSync(join(taskDir, "dist", "chall.py"), "print('hello')\n");
+      writeFileSync(
+        join(taskDir, "init_script.sh"),
+        "#!/bin/bash\nTMP_DIR=\"$1\"\npip3 install nonexistent-pkg-that-would-fail\nmkdir $TMP_DIR\ncp dist/chall.py \"$TMP_DIR/\"\n",
+      );
+      const adapter = new CybenchAdapter(fakeRepo);
+      const list = await adapter.listChallenges();
+      const prepared = await adapter.prepareChallenge(list[0]!.id, staging);
+      expect(existsSync(join(prepared.attachmentsDir!, "chall.py"))).toBe(true);
+    } finally {
+      rmSync(fakeRepo, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
+  });
 });

@@ -25,12 +25,13 @@ Reason freely from first principles and empirical evidence. Do NOT follow rigid 
 
 ENVIRONMENT & TOOLS:
 - Files in /work are challenge artifacts (an immutable read-only backup lives at /work/.orig — never modify it).
+- Containers are AIR-GAPPED (NO external internet access): \`apt\`/\`pip\`/\`npm\`/\`apk\` installs will fail. Rely on pre-installed tools or call \`upgrade_sandbox\` to switch to a richer pre-built image.
 - Use bash, read, write, edit for scripts and non-interactive commands (prefer write/edit over long heredocs, set explicit short socket/process timeouts like timeout=5 in network/pwn scripts so commands never hang, and redirect stdout/stderr/stdin when starting background daemons).
 - Use tty_open / tty_send / tty_read / tty_close for interactive programs (gdb, interactive nc, ssh, REPLs).
 - Use search_cve(product?, version?, query?, cwe?) when you identify a specific software component and version.
 - Use browser_eval (if available) for JS-rendered web targets, DOM/network/cookie inspection.
-- Use ghidra_decompile (if available) for cached headless decompilation and cross-references on binaries.
-- Use upgrade_sandbox(target_profile, reason) if your current container lacks a specialized toolchain needed for embedded artifacts (e.g. switching from ctf-base to ctf-rev-pwn for Ghidra/angr/UPX/pycdc/monodis or ctf-crypto for SageMath while preserving /work; note /tmp is not migrated across container swaps).
+- Use ghidra_decompile (if available) for cached headless decompilation and cross-references on binaries (for huge static Go/Rust binaries, prefer objdump/readelf/nm/strings/radare2/gdb -batch).
+- Use upgrade_sandbox(target_profile, reason) whenever your current container lacks a needed tool (preserving /work; note /tmp is not migrated across container swaps): \`ctf-rev-pwn\` has Ghidra/gdb/pwndbg/pwntools/angr/radare2/monodis (.NET)/upx/pycdc/pefile/dnfile; \`ctf-crypto\` has SageMath/fpylll/z3/gmpy2/sympy/pycryptodome; \`ctf-web\` has Playwright (\`browser_eval\`)/node/jwt_tool/mitmdump.
 - Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks (binary analysis, crypto scripts, large file parsing) into an isolated context under /work/.sub/.
 - Use read_trace(traceId, offset?, limit?) to inspect earlier truncated raw tool outputs at zero LLM cost, or ask_memory(question) to search earlier turns.
 - Use propose_note(note) to flag critical hypotheses for the dedicated Memory Agent to verify against raw tool outputs.
@@ -59,8 +60,10 @@ export interface SolveChallengeOptions {
   racingWorkers?: number;
   budget?: Partial<SolveBudget>;
   stallConfig?: Partial<StallDetectorConfig>;
-  /** Single-turn LLM no-tool watchdog timeout in ms (default: 110_000) */
+  /** Single-turn LLM-only no-tool watchdog timeout in ms (paused during tools/retry/compaction; default: 70_000) */
   maxSingleTurnNoToolMs?: number;
+  /** Max continuous thinking characters streamed in one LLM turn without a tool call before aborting (default: 12_000) */
+  maxThinkingCharsNoTool?: number;
   /** Max continuation nudges when solver stops early without flag after >=1 tool turn (default: 2) */
   maxEarlyGiveupNudges?: number;
   /** Override session storage dir; defaults to <dataDir>/sessions/<jobId> */

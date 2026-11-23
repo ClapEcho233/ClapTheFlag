@@ -69,6 +69,8 @@ export interface TurnEndCallbackInfo {
   turnIndex: number;
   toolCount: number;
   hadError: boolean;
+  /** True when this turn made objective tool progress (write/edit/aci/upgrade/new non-error command/new clean flag) */
+  hadConcreteProgress: boolean;
   toolSignatures: string[];
   messageEntryId: string;
 }
@@ -120,12 +122,14 @@ export interface CtfExtensionContext {
   readonly upgradeSandbox?: SandboxUpgradeFn;
   /** Nesting depth: 0 for primary Solver/Racer, 1 for Sub-Agent (enforces maxDepth=1) */
   readonly depth?: number;
+  /** Sandbox network mode (used by preflight to fast-fail offline package installs when airgapped/internal) */
+  readonly networkMode?: "benchmark_bridge" | "online_ctf" | "airgapped";
   /** Allowed target hostnames/IPs for distinguishing legitimate target access from exfiltration */
   readonly allowedTargetHosts?: string[];
   /** Enable active Session Tree tainted branch rollback termination (enabled in Orchestrator loops) */
   readonly enableTaintedRollback?: boolean;
   /** Optional hook notified on every turn_end (e.g. StallDetector) */
-  readonly onTurnEnd?: (info: TurnEndCallbackInfo) => { abortReason?: string } | void;
+  readonly onTurnEnd?: (info: TurnEndCallbackInfo) => { abortReason?: string; trigger?: string } | void;
   /** Mutable shared coordination state between extensions within one worker */
   readonly shared: {
     turnIndex: number;
@@ -142,7 +146,10 @@ export interface CtfExtensionContext {
     semanticLoopBlocks: number;
     turnToolSignatures: string[];
     turnHadError: boolean;
+    turnHadConcreteProgress: boolean;
+    seenSuccessSignatures: Set<string>;
     stallInterruptReason?: string;
+    stallInterruptTrigger?: string;
   };
 }
 
@@ -158,5 +165,7 @@ export function createSharedExtensionState(initialCleanLeafId?: string): CtfExte
     semanticLoopBlocks: 0,
     turnToolSignatures: [],
     turnHadError: false,
+    turnHadConcreteProgress: false,
+    seenSuccessSignatures: new Set(),
   };
 }

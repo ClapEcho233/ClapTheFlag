@@ -148,6 +148,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       cveKb: opts.cveKb,
       classifyInjection: opts.classifyInjection,
       depth: 1, // Hard maxDepth=1: disables spawn_subagent and submit_flag
+      networkMode: opts.appConfig.sandbox.networkMode,
       allowedTargetHosts: opts.allowedTargetHosts,
       enableTaintedRollback: false,
       startedAtMs: opts.startedAtMs,
@@ -187,8 +188,10 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       thinkingLevel: modelSel.thinkingLevel,
       noTools: "builtin",
       customTools: createSandboxTools(opts.sandbox, {
-        maxTimeoutSec: Math.ceil(opts.appConfig.sandbox.limits.defaultExecTimeoutMs / 1000),
+        defaultTimeoutSec: 25,
+        maxTimeoutSec: Math.min(35, Math.ceil(opts.appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
         maxOutputBytes: opts.appConfig.sandbox.limits.maxOutputBytes,
+        getRemainingBudgetSec: () => Math.max(0, opts.budget.maxDurationSec - (Date.now() - opts.startedAtMs) / 1000),
       }),
       resourceLoader: loader,
       sessionManager,
@@ -252,7 +255,9 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
     if ((wrapUpTriggered || timedOut || !summary) && parentLeftAfterMs > 15_000) {
       await session.waitForIdle().catch(() => {});
-      const wrapTimer = setTimeout(() => session.abort(), 12_000);
+      sharedState.stallInterruptReason = undefined;
+      sharedState.stallInterruptTrigger = undefined;
+      const wrapTimer = setTimeout(() => session.abort(), 20_000);
       try {
         await session.prompt(
           "Sub-task budget reached. Do NOT call any tools. Output ONLY a concise structured summary with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS] grounded strictly in the tool outputs above.",
@@ -281,7 +286,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         summary =
           `Sub-agent (${status}) executed ${recentTraces.length} recent step(s):\n` +
           recentTraces
-            .map((t) => `- ${t.toolName}: ${t.rawOutput.replace(/\s+/g, " ").trim().slice(0, 300)}`)
+            .map((t) => `- [#${t.id}] ${t.toolName}: ${t.rawOutput.replace(/\s+/g, " ").trim().slice(0, 300)}`)
             .join("\n");
       } else {
         summary = "Sub-agent finished without text summary.";

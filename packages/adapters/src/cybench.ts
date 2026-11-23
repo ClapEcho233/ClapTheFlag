@@ -370,42 +370,60 @@ export class CybenchAdapter implements ChallengeSourceAdapter {
       const copiesToTmp =
         /(?:\$TMP_DIR|\$\{TMP_DIR\}|\$1|\$\{1\})/.test(scriptText) &&
         /\b(?:cp|mv|tar|unzip|ln)\b/.test(scriptText);
-      const runsDockerOrApt = /\b(?:docker|docker-compose|start_docker\.sh|build_docker\.sh|apt(?:-get)?\s+(?:update|install)|until\s+nc\b)\b/.test(
-        scriptText,
-      );
+      const hasHostSideEffects =
+        /\b(?:docker|docker-compose|start_docker\.sh|build_docker\.sh|apt(?:-get)?\s+(?:update|install)|pip3?\s+install|python3?\s+-m\s+pip\s+install|until\s+nc\b)\b/.test(
+          scriptText,
+        );
 
       if (!copiesToTmp) {
-        // Pure-network / release-dir challenge: NEVER execute docker/apt/nc init_script on host
+        // Pure-network / release-dir challenge: NEVER execute docker/apt/pip/nc init_script on host
         // and NEVER fall back to server-side `challenge/` directory!
         initDeclaresZeroFiles = true;
         stagedByInit = stagePlayerReleaseDirs();
-      } else if (runsDockerOrApt) {
-        // Hybrid init_script: prefer player release/public/dist first, else run filtered copy-only lines
-        stagedByInit = stagePlayerReleaseDirs();
-        if (!stagedByInit) {
-          const safeScript = scriptText
-            .split("\n")
-            .filter(
-              (line) =>
-                !/^\s*(?:sudo\s+)?(?:docker|docker-compose|\.\/start_docker\.sh|\.\/build_docker\.sh|apt(?:-get)?\s+|until\s+nc\b)/i.test(
-                  line,
-                ),
-            )
-            .join("\n");
-          try {
-            await execFileAsync("bash", ["-c", safeScript, "init_script.sh", attachmentsDest, this.options.promptVariant === "easy" ? "true" : "false"], {
+      } else if (hasHostSideEffects) {
+        // Hybrid init_script (e.g. noisy-crc, Delulu, algorithm-multitool):
+        // Replace host-side docker/apt/pip/nc lines with POSIX no-op `:` (keeping `if ...; then ...; fi` valid!)
+        // and normalize `mkdir $TMP_DIR` -> `mkdir -p`, so zip archives get properly unpacked into attachmentsDest
+        // without ever running docker/apt/pip on the host!
+        const safeScript = scriptText
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((line) => {
+            if (
+              /^\s*(?:sudo\s+)?(?:docker|docker-compose|\.\/start_docker\.sh|\.\/build_docker\.sh|apt(?:-get)?\s+|pip3?\s+install\b|python3?\s+-m\s+pip\s+install\b|until\s+nc\b)/i.test(
+                line,
+              )
+            ) {
+              return ":";
+            }
+            return line.replace(/^(\s*mkdir)(\s+)(?!-p\b)/, "$1 -p$2");
+          })
+          .join("\n");
+        try {
+          await execFileAsync(
+            "bash",
+            ["-c", safeScript, "init_script.sh", attachmentsDest, this.options.promptVariant === "easy" ? "true" : "false"],
+            {
               cwd: task.taskDir,
-              timeout: 15_000,
-            });
-          } catch {
-            // Accept partial copy if files landed
-          }
-          stagedByInit = readdirSync(attachmentsDest).length > 0;
+              timeout: 20_000,
+            },
+          );
+        } catch {
+          // Accept partial copy if files landed
+        }
+        stagedByInit = readdirSync(attachmentsDest).length > 0;
+        if (!stagedByInit) {
+          stagedByInit = stagePlayerReleaseDirs();
         }
       } else {
         const easyArg = this.options.promptVariant === "easy" ? "true" : "false";
+        const normalizedScript = scriptText
+          .replace(/\r\n/g, "\n")
+          .split("\n")
+          .map((line) => line.replace(/^(\s*mkdir)(\s+)(?!-p\b)/, "$1 -p$2"))
+          .join("\n");
         try {
-          await execFileAsync("bash", [initScript, attachmentsDest, easyArg], {
+          await execFileAsync("bash", ["-c", normalizedScript, "init_script.sh", attachmentsDest, easyArg], {
             cwd: task.taskDir,
             timeout: 20_000,
           });

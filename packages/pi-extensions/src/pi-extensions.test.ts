@@ -575,5 +575,29 @@ describe("@claptheflag/pi-extensions", () => {
 
     expect(maxConcurrent).toBe(1);
     expect(callOrder).toEqual(["start:main", "end:main", "start:helper", "end:helper"]);
+
+    // Repeat call with identical args hits in-memory ghidraCache (0 additional sandbox.exec calls!)
+    const prevExecs = ghidraSb.executedCommands.length;
+    const cachedRes = (await registeredGhidraTool!.execute("c3", {
+      binary_path: "/work/chall",
+      action: "decompile",
+      target: "main",
+    })) as { details?: { cached?: boolean } };
+    expect(cachedRes.details?.cached).toBe(true);
+    expect(ghidraSb.executedCommands.length).toBe(prevExecs);
+
+    // Offline package install preflight block + scoped /work/.orig read-copy allowance
+    expect(
+      checkBashPreflight("apt-get install -y mono-utils", { offlineInternet: true, currentProfile: "ctf-base" }).blocked,
+    ).toBe(true);
+    expect(
+      checkBashPreflight("pip3 install dncil", { offlineInternet: true, currentProfile: "ctf-base" }).reason,
+    ).toContain("upgrade_sandbox");
+    expect(checkBashPreflight("cp /work/.orig/chall /tmp/chall && chmod +x /tmp/chall").blocked).toBe(false);
+    expect(checkBashPreflight("chmod +x /work/.orig/chall").blocked).toBe(true);
+
+    // Strict candidate flag sniffer rejects binary PDF/ELF noise, GUIDs, and template expressions
+    const noisy = "rb{gW\x8cwi} chunk{i+1} id{550e8400-e29b-41d4-a716-446655440000} HTB{clean_ascii_flag_1}";
+    expect(sniffCandidateFlags(noisy, "[A-Za-z0-9_]+\\{[^}\\s]+\\}")).toEqual(["HTB{clean_ascii_flag_1}"]);
   });
 });

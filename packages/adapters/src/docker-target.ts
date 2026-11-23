@@ -25,15 +25,49 @@ function expandHome(p: string): string {
   return p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
 }
 
+function extractMirrorOrigin(aptMirror: string): string {
+  const clean = aptMirror.trim().replace(/\/+$/, "");
+  if (!clean) return "";
+  try {
+    const u = new URL(clean);
+    return `${u.protocol}//${u.host}`;
+  } catch {
+    return "";
+  }
+}
+
 function buildUniversalAptUpdateWrapper(aptMirror: string): string {
   const cleanUbuntuMirror = aptMirror.trim().replace(/\/+$/, "");
+  const mirrorOrigin = extractMirrorOrigin(cleanUbuntuMirror);
+
   const ubuntuMirrorStep = cleanUbuntuMirror
     ? `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do [ -f "$f" ] && sed -i 's|https\\?://[^/ ]*ubuntu\\.com/ubuntu|${cleanUbuntuMirror}|g' "$f" 2>/dev/null || true; done; `
     : "";
+
+  // DEB822-safe stripping of -updates and -backports:
+  // - On .list files: delete lines targeting `<suite>-updates` or `<suite>-backports` (preserving `<suite>/updates` security repos!)
+  // - On .sources files: remove only `-updates`/`-backports` tokens from Suites lines (never delete the entire Suites line!)
+  const debianArchiveRewrite =
+    `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do ` +
+    `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org|http://archive.debian.org/debian-security|g; s|https\\?://[^/ ]*debian\\.org/debian|http://archive.debian.org/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d' "$f" 2>/dev/null || true; ` +
+    `done; ` +
+    `for f in /etc/apt/sources.list.d/*.sources; do ` +
+    `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org|http://archive.debian.org/debian-security|g; s|https\\?://[^/ ]*debian\\.org/debian|http://archive.debian.org/debian|g; s|[a-z0-9_-]*-updates||g; s|[a-z0-9_-]*-backports||g' "$f" 2>/dev/null || true; ` +
+    `done; ` +
+    `apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false`;
+
+  const activeDebianMirrorStep = mirrorOrigin
+    ? `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
+      `[ -f "$f" ] && sed -i 's|https\\?://deb\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://security\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://deb\\.debian\\.org/debian|${mirrorOrigin}/debian|g' "$f" 2>/dev/null || true; ` +
+      `done; `
+    : "";
+
   // Self-contained POSIX sh helper that inspects /etc/os-release inside the build container:
   // 1. Persists Check-Valid-Until=false & Retries=3 in /etc/apt/apt.conf.d/
   // 2. For Ubuntu: tries configured mirror / default -> falls back to old-releases.ubuntu.com on EOL 404
-  // 3. For Debian: tries default -> falls back to archive.debian.org (stripping *-updates/*-backports in both .list & DEB822 .sources)
+  // 3. For EOL Debian (jessie/stretch/buster/bullseye): proactively routes to archive.debian.org BEFORE update
+  //    so stale security.debian.org indices cannot succeed on `update` and then 404 on `install`
+  // 4. For active Debian (bookworm/trixie+): uses configured mirror origin if present, falling back to archive.debian.org
   return (
     `(` +
     `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
@@ -44,24 +78,60 @@ function buildUniversalAptUpdateWrapper(aptMirror: string): string {
     `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*/ubuntu|http://old-releases.ubuntu.com/ubuntu|g' "$f" 2>/dev/null || true; ` +
     `done; apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false` +
     `); ` +
+    `elif grep -qiE 'VERSION_CODENAME=(jessie|stretch|buster|bullseye)\\b' /etc/os-release 2>/dev/null || grep -qE '^(8|9|10|11)(\\.|$)' /etc/debian_version 2>/dev/null; then ` +
+    `${debianArchiveRewrite}; ` +
     `else ` +
-    `apt-get update -o Acquire::Check-Valid-Until=false || (` +
-    `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
-    `[ -f "$f" ] && sed -i 's|https\\?://deb\\.debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://deb\\.debian\\.org/debian|http://archive.debian.org/debian|g; /-updates/d; /-backports/d' "$f" 2>/dev/null || true; ` +
-    `done; apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false` +
-    `); ` +
+    `${activeDebianMirrorStep}` +
+    `apt-get update -o Acquire::Check-Valid-Until=false || (${debianArchiveRewrite}); ` +
     `fi` +
     `)`
   );
 }
 
 /**
+ * Maps known deprecated/blocked or broken rolling official Docker Hub base images to
+ * drop-in compatible official equivalents before applying registry mirror prefixes.
+ */
+function remapDeprecatedOfficialImage(image: string): string {
+  // Deprecated `openjdk:*` repo is blocked/removed on mirrors and Docker Hub; map to `eclipse-temurin:*`
+  // pinning `-jammy` (Ubuntu 22.04) so UID/GID 1000 stays free (Ubuntu 24.04 Noble reserves 1000 for `ubuntu`).
+  const jdkAlpine = image.match(/^openjdk:(\d+)(?:-(jre|jdk))?-alpine$/i);
+  if (jdkAlpine) {
+    return `eclipse-temurin:${jdkAlpine[1]}-${(jdkAlpine[2] || "jre").toLowerCase()}-alpine`;
+  }
+  const jdkSlim = image.match(/^openjdk:(\d+)-jdk(?:-slim)?$/i);
+  if (jdkSlim) {
+    return `eclipse-temurin:${jdkSlim[1]}-jdk-jammy`;
+  }
+  const jreSlim = image.match(/^openjdk:(\d+)(?:-jre)?-slim$/i);
+  if (jreSlim) {
+    return `eclipse-temurin:${jreSlim[1]}-jre-jammy`;
+  }
+  const jreBare = image.match(/^openjdk:(\d+)-jre$/i);
+  if (jreBare) {
+    return `eclipse-temurin:${jreBare[1]}-jre-jammy`;
+  }
+  const jdkBare = image.match(/^openjdk:(\d+)$/i);
+  if (jdkBare) {
+    return `eclipse-temurin:${jdkBare[1]}-jdk-jammy`;
+  }
+  // Rolling `alpine:edge` breaks legacy C/Python builds (GCC 15 + Python 3.14 missing distutils/wheels);
+  // `alpine:3.19` preserves musllinux Python 3.11 wheels & GCC 13 compatibility.
+  if (/^alpine:edge$/i.test(image)) {
+    return "alpine:3.19";
+  }
+  return image;
+}
+
+/**
  * Rewrites benchmark Dockerfiles for reliable, repeatable builds across mirrors & EOL base images:
+ * - Normalizes CRLF line endings so multi-stage directives match reliably
+ * - Maps deprecated/removed official images (`openjdk:11-slim` -> `eclipse-temurin:11-jre-jammy`, `alpine:edge` -> `alpine:3.19`)
  * - Prefixes official Docker Hub base images in `FROM` lines (skipping `scratch`, stage aliases, and registries)
- * - Injects resilient PyPI mirror / binary-wheel preferences in every non-scratch stage using pip
- * - Wraps every `apt`/`apt-get update` invocation (including trailing flags like `-y`) with runtime OS-adaptive
- *   EOL fallbacks (`old-releases.ubuntu.com` for EOL Ubuntu; `archive.debian.org` for EOL Debian, covering both `.list` and `.sources`)
- * - Excludes virtualenvs/site-packages from recursive `python -m compileall` steps
+ * - Injects `DEBIAN_FRONTEND=noninteractive` and resilient PyPI mirror / binary-wheel preferences per non-scratch stage
+ * - Wraps `apt`/`apt-get update` with proactive EOL Debian (`archive.debian.org`), active Debian mirror, and EOL Ubuntu fallbacks
+ * - Rewrites Alpine `apk` repositories to configured mirror origin with automatic fallback
+ * - Excludes virtualenvs/site-packages/AppleDouble files from recursive `python -m compileall` steps
  */
 export function rewriteDockerfileMirrors(
   content: string,
@@ -69,50 +139,59 @@ export function rewriteDockerfileMirrors(
   aptMirror = "",
   pipIndexUrl = "",
 ): string {
+  // Normalize CRLF first so `^...$` regexes match Windows-authored Dockerfiles cleanly
+  let out = content.replace(/\r\n/g, "\n");
+
   // Collect declared multi-stage aliases so `FROM <stage>` is never prefixed with a registry mirror
   const stageAliases = new Set<string>();
-  for (const m of content.matchAll(/^\s*FROM\s+[^\r\n]+\s+AS\s+([A-Za-z0-9_.-]+)/gim)) {
+  for (const m of out.matchAll(/^\s*FROM\s+[^\n]+\s+AS\s+([A-Za-z0-9_.-]+)/gim)) {
     if (m[1]) stageAliases.add(m[1].toLowerCase());
   }
 
-  let out = content;
-  if (mirrorPrefix) {
-    const normalizedPrefix = mirrorPrefix.endsWith("/") ? mirrorPrefix : `${mirrorPrefix}/`;
-    out = out.replace(
-      /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?:[:@][^\s]+)?)(?=\s|$)/gim,
-      (_full, lead: string, image: string) => {
-        const lower = image.toLowerCase();
-        if (lower === "scratch" || image.includes("/") || image.includes("$") || stageAliases.has(lower)) {
-          return `${lead}${image}`;
-        }
-        return `${lead}${normalizedPrefix}${image}`;
-      },
-    );
-  }
+  const normalizedPrefix = mirrorPrefix
+    ? mirrorPrefix.endsWith("/")
+      ? mirrorPrefix
+      : `${mirrorPrefix}/`
+    : "";
 
-  // Inject pip mirror & wheel preference per non-scratch stage when pip is used
+  out = out.replace(
+    /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?:[:@][^\s]+)?)(?=\s|$)/gim,
+    (_full, lead: string, rawImage: string) => {
+      const lower = rawImage.toLowerCase();
+      if (lower === "scratch" || rawImage.includes("/") || rawImage.includes("$") || stageAliases.has(lower)) {
+        return `${lead}${rawImage}`;
+      }
+      const mapped = remapDeprecatedOfficialImage(rawImage);
+      return `${lead}${normalizedPrefix}${mapped}`;
+    },
+  );
+
+  // Build per-stage ENV directives (non-interactive APT + resilient PyPI mirror/wheels)
+  const stageEnvs: string[] = [];
+  if (/\bapt(?:-get)?\b/i.test(out) && !/DEBIAN_FRONTEND=/i.test(out)) {
+    stageEnvs.push(`DEBIAN_FRONTEND=noninteractive`);
+  }
   if (/\bpip3?\s+install\b/i.test(out)) {
-    const envLines: string[] = [];
     if (pipIndexUrl && !/PIP_INDEX_URL=/i.test(out)) {
-      envLines.push(`PIP_INDEX_URL="${pipIndexUrl.trim()}"`);
+      stageEnvs.push(`PIP_INDEX_URL="${pipIndexUrl.trim()}"`);
     }
     if (!/PIP_PREFER_BINARY=/i.test(out)) {
-      envLines.push(`PIP_PREFER_BINARY=1`);
+      stageEnvs.push(`PIP_PREFER_BINARY=1`);
     }
     if (!/PIP_DEFAULT_TIMEOUT=/i.test(out)) {
-      envLines.push(`PIP_DEFAULT_TIMEOUT=60`);
+      stageEnvs.push(`PIP_DEFAULT_TIMEOUT=60`);
     }
     if (!/PIP_RETRIES=/i.test(out)) {
-      envLines.push(`PIP_RETRIES=5`);
+      stageEnvs.push(`PIP_RETRIES=5`);
     }
-    if (envLines.length > 0) {
-      const envDirective = `ENV ${envLines.join(" ")}`;
-      out = out.replace(/^(\s*FROM\s+(?:--platform=\S+\s+)?(\S+)[^\r\n]*)$/gim, (full, _line, img: string) => {
-        const lower = img.toLowerCase();
-        if (lower === "scratch" || stageAliases.has(lower)) return full;
-        return `${full}\n${envDirective}`;
-      });
-    }
+  }
+  if (stageEnvs.length > 0) {
+    const envDirective = `ENV ${stageEnvs.join(" ")}`;
+    out = out.replace(/^(\s*FROM\s+(?:--platform=\S+\s+)?(\S+)[^\n]*)$/gim, (full, _line, img: string) => {
+      const lower = img.toLowerCase();
+      if (lower === "scratch" || stageAliases.has(lower)) return full;
+      return `${full}\n${envDirective}`;
+    });
   }
 
   // Rewrite ALL apt/apt-get update calls globally, capturing optional flags (e.g. `apt-get update -y`)
@@ -124,10 +203,21 @@ export function rewriteDockerfileMirrors(
     );
   }
 
-  // Exclude virtualenv / site-packages directories from recursive `python -m compileall` commands
+  // Accelerate Alpine `apk` builds via configured mirror origin with automatic fallback to dl-cdn
+  const mirrorOrigin = extractMirrorOrigin(aptMirror);
+  if (mirrorOrigin && /\bapk\s+(?:update|add)\b/i.test(out) && !/\/etc\/apk\/repositories/.test(out)) {
+    const alpineMirror = `${mirrorOrigin}/alpine`;
+    out = out.replace(
+      /^(\s*RUN\s+)([^\n]*\bapk\s+(?:update|add)\b[^\n]*)$/gim,
+      (_full, runLead: string, cmd: string) =>
+        `${runLead}( [ -f /etc/apk/repositories ] && sed -i 's|https\\?://dl-cdn\\.alpinelinux\\.org/alpine|${alpineMirror}|g' /etc/apk/repositories 2>/dev/null || true ) && ( (${cmd}) || ( [ -f /etc/apk/repositories ] && sed -i 's|${alpineMirror}|https://dl-cdn.alpinelinux.org/alpine|g' /etc/apk/repositories 2>/dev/null || true; ${cmd} ) )`,
+    );
+  }
+
+  // Exclude virtualenv / site-packages / macOS AppleDouble files from recursive `python -m compileall`
   out = out.replace(
     /\b(python3?\s+-m\s+compileall)(\s+)(?!-x\b)/gi,
-    `$1 -x '(^|/)(\\.?venv|site-packages|dist-packages)(/|$)'$2`,
+    `$1 -x '(^|/)(\\.?venv|site-packages|dist-packages)(/|$)|(^|/)\\._'$2`,
   );
 
   return out;
@@ -216,12 +306,10 @@ export function isolateComposeYaml(
     if (typeof svc.container_name === "string" && svc.container_name.trim()) {
       aliases.add(svc.container_name.trim());
     }
-    if (idx === 0) {
+    if (idx === portPublisherIdx) {
       for (const a of extraAliases) {
         if (a && a.trim()) aliases.add(a.trim());
       }
-    }
-    if (idx === portPublisherIdx) {
       for (const h of hostGatewayAliases) {
         aliases.add(h);
       }
@@ -285,10 +373,11 @@ function hashDirectoryContents(rootDir: string, salt: string): string {
       const full = join(dir, entry.name);
       const rel = relative(rootDir, full).split("\\").join("/");
       if (entry.isDirectory()) {
-        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        if (entry.name === ".git" || entry.name === "node_modules" || entry.name === "__pycache__") continue;
         hash.update(`D:${rel}\n`);
         walk(full);
       } else if (entry.isFile()) {
+        if (entry.name.startsWith("._") || entry.name === ".DS_Store") continue;
         hash.update(`F:${rel}:`);
         try {
           hash.update(readFileSync(full));
@@ -312,7 +401,7 @@ function sanitizeSlug(raw: string): string {
 }
 
 function isTransientBuildError(msg: string): boolean {
-  return /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|timed out|Client\.Timeout exceeded)/i.test(
+  return /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
     msg,
   );
 }
@@ -429,8 +518,21 @@ async function uploadDirOverSsh(
   const ssh = buildSshBaseArgs(sandbox);
   const remoteCmd = `mkdir -p '${remoteDir}' && tar -xf - -C '${remoteDir}'`;
   await new Promise<void>((resolveDone, rejectDone) => {
-    const tarProc = spawn("tar", ["-C", localDir, "-cf", "-", "."], {
+    // Strip macOS AppleDouble (`._*`) & extended attributes so Linux GNU tar never extracts
+    // corrupt binary metadata files into Python/Java/Go/PHP Docker build contexts!
+    const tarArgs = [
+      ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
+      "--exclude=._*",
+      "--exclude=.DS_Store",
+      "-C",
+      localDir,
+      "-cf",
+      "-",
+      ".",
+    ];
+    const tarProc = spawn("tar", tarArgs, {
       stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
     });
     const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -519,6 +621,8 @@ export async function startIsolatedComposeTarget(
     cpSync(resolvedTaskDir, targetStageDir, {
       recursive: true,
       filter: (src) => {
+        const base = src.split(/[\\/]/).pop() ?? "";
+        if (base.startsWith("._") || base === ".DS_Store") return false;
         const rel = relative(resolvedTaskDir, src);
         if (!rel) return true;
         const top = rel.split(/[\\/]/)[0] ?? "";
@@ -760,7 +864,11 @@ export async function startIsolatedDockerfileTarget(
     const dockerfileName = relative(buildDir, resolve(opts.dockerfilePath)).split("\\").join("/");
     cpSync(buildDir, join(synthDir, "build_ctx"), {
       recursive: true,
-      filter: (src) => !src.includes("/.git") && !src.endsWith("metadata.json"),
+      filter: (src) => {
+        const base = src.split(/[\\/]/).pop() ?? "";
+        if (base.startsWith("._") || base === ".DS_Store") return false;
+        return !src.includes("/.git") && !src.endsWith("metadata.json");
+      },
     });
     const safeSvc = opts.serviceName.toLowerCase().replace(/[^a-z0-9_-]/g, "_") || "target";
     const aliases = new Set<string>([safeSvc]);
