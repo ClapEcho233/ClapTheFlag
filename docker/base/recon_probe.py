@@ -131,12 +131,38 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
         interp = None
         rpath = None
         lang_hint = None
+        elf_type = None
+        sectionless = False
+        custom_exec_sections: list[str] = []
+        init_array: list[str] = []
+        has_debug_info = False
+        modinfo = None
         seccomp_syms: list[str] = []
         is_static = "statically linked" in ft.lower()
         is_stripped = "stripped" in ft.lower() and "not stripped" not in ft.lower()
 
         if "ELF" in ft:
-            re_out = run_cmd(["readelf", "-l", "-d", "-S", path], timeout=5)
+            re_out = run_cmd(["readelf", "-h", "-l", "-d", "-S", "-W", path], timeout=5)
+            etm = re.search(r"Type:\s+(REL|DYN|EXEC)\b", re_out)
+            if etm:
+                elf_type = f"ET_{etm.group(1)}"
+            if re.search(r"Number of section headers:\s*0\b", re_out):
+                sectionless = True
+            if ".debug_info" in re_out:
+                has_debug_info = True
+            std_exec = {".init", ".plt", ".plt.got", ".plt.sec", ".text", ".fini"}
+            for sm in re.finditer(
+                r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([A-Za-z]+)\b",
+                re_out,
+                re.MULTILINE,
+            ):
+                sec_name, sec_size_hex, sec_flags = sm.group(1), sm.group(2), sm.group(3)
+                if "X" in sec_flags and sec_name not in std_exec and len(custom_exec_sections) < 6:
+                    try:
+                        sz = int(sec_size_hex, 16)
+                        custom_exec_sections.append(f"{sec_name}({sz}B)")
+                    except ValueError:
+                        custom_exec_sections.append(sec_name)
             im = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", re_out)
             if im:
                 interp = im.group(1).strip()
@@ -149,6 +175,49 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
                 lang_hint = "rust"
             elif "UPX0" in re_out or "UPX1" in re_out:
                 lang_hint = "upx"
+            if ".init_array" in re_out:
+                is_64 = "ELF64" in re_out or "64-bit" in ft
+                ptr_sz = 8 if is_64 else 4
+                sym_map: dict[int, str] = {}
+                syms_out = run_cmd(["readelf", "-s", "-W", path], timeout=4)
+                for sy in re.finditer(r"^\s*\d+:\s+([0-9a-fA-F]+)\s+\d+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\S+)", syms_out, re.MULTILINE):
+                    try:
+                        addr_v = int(sy.group(1), 16)
+                        if addr_v > 0 and addr_v not in sym_map:
+                            sym_map[addr_v] = sy.group(2)
+                    except ValueError:
+                        pass
+                ia_hex = run_cmd(["readelf", "-x", ".init_array", path], timeout=4)
+                raw_bytes = bytearray()
+                for hl in ia_hex.splitlines():
+                    hm = re.match(r"^\s*0x[0-9a-fA-F]+\s+([0-9a-fA-F ]{8,35})", hl)
+                    if hm:
+                        hex_chunks = "".join(hm.group(1).split())
+                        try:
+                            raw_bytes.extend(bytes.fromhex(hex_chunks))
+                        except ValueError:
+                            pass
+                endian = "big" if "MSB" in ft else "little"
+                for off in range(0, min(len(raw_bytes), ptr_sz * 16), ptr_sz):
+                    if off + ptr_sz > len(raw_bytes):
+                        break
+                    val = int.from_bytes(raw_bytes[off : off + ptr_sz], endian)
+                    if val == 0:
+                        continue
+                    sname = sym_map.get(val)
+                    if sname in ("frame_dummy", "register_tm_clones", "__do_global_dtors_aux"):
+                        continue
+                    init_array.append(f"{sname}@0x{val:x}" if sname else f"0x{val:x}")
+                    if len(init_array) >= 6:
+                        break
+            if elf_type == "ET_REL" and ".modinfo" in re_out:
+                mi_raw = run_cmd(["readelf", "-p", ".modinfo", path], timeout=4)
+                mi_vals = [
+                    m.group(1).strip()
+                    for m in re.finditer(r"\]\s+((?:vermagic|description|license|name)=[^\n]+)", mi_raw)
+                ][:3]
+                if mi_vals:
+                    modinfo = "; ".join(mi_vals)[:120]
             dyns = run_cmd(["readelf", "--dyn-syms", path], timeout=4)
             for sym in ("seccomp_init", "seccomp_load", "prctl", "ptrace", "mprotect", "system", "execve"):
                 if re.search(rf"\b{sym}(?:@|\b)", dyns):
@@ -189,6 +258,18 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             b_entry["stripped"] = True
         if lang_hint:
             b_entry["langHint"] = lang_hint
+        if elf_type:
+            b_entry["elfType"] = elf_type
+        if sectionless:
+            b_entry["sectionless"] = True
+        if custom_exec_sections:
+            b_entry["customExecSections"] = custom_exec_sections
+        if init_array:
+            b_entry["initArray"] = init_array
+        if has_debug_info:
+            b_entry["hasDebugInfo"] = True
+        if modinfo:
+            b_entry["modinfo"] = modinfo
         if seccomp_syms:
             b_entry["seccompSyms"] = seccomp_syms
         binaries.append(b_entry)

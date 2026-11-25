@@ -38,6 +38,7 @@ import {
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
+  consultMidRaceMicroOracle,
   formatOraclePlanForRacer,
   type FrontierOracleBrief,
 } from "./frontier-oracle.js";
@@ -80,6 +81,10 @@ export interface EscalatedRaceOptions {
   racerMode?: "flash_swarm" | "heterogeneous";
   /** Optional 1-shot restrained Flagship Oracle consultation brief with orthogonal blueprints */
   oracleBrief?: FrontierOracleBrief;
+  /** Optional warm L0 container transferred directly to Racer #1 (0s boot, preserves /work, /tmp, Ghidra cache) */
+  reuseSandboxForFirstRacer?: SwappableSandboxHandle;
+  /** Shared rejected flag set across L0 and all racers so peers never resubmit already-rejected flags */
+  sharedRejectedFlags?: Set<string>;
   priorWorkTar?: Buffer;
   priorCostUsd?: number;
   priorInputTokens?: number;
@@ -207,13 +212,65 @@ export class RacingSolverRunner {
       control?.signal.addEventListener("abort", onExternalCancel, { once: true });
     }
 
+    const sharedRejectedFlags = opts.sharedRejectedFlags ?? new Set<string>();
     const workerCosts = new Map<string, number>();
-    const totalCurrentCost = () => {
-      let sum = opts.priorCostUsd ?? 0;
+    let midRaceOracleCostUsd = 0;
+    let midRaceOracleInTokens = 0;
+    let midRaceOracleOutTokens = 0;
+    let midRaceOracleUsed = false;
+    let reusedSandboxClaimed = false;
+    const raceStartTraceCount = repos.toolTraces.listByJob(jobId, 500, 0).length;
+
+    const totalRacerAndMicroOracleCost = () => {
+      let sum = midRaceOracleCostUsd;
       for (const c of workerCosts.values()) sum += c;
-      return sum + memory.getCostUsd();
+      return sum;
     };
+    const totalCurrentCost = () =>
+      (opts.priorCostUsd ?? 0) + totalRacerAndMicroOracleCost() + memory.getCostUsd();
     control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: totalCurrentCost });
+
+    const maybeTriggerMidRaceOracle = async (triggerReason: string): Promise<void> => {
+      if (midRaceOracleUsed || raceAbort.signal.aborted || acceptedFlag) return;
+      const frontierSel = modelPool.getFrontierPool()[0];
+      const stdSel = modelPool.getTier("standard");
+      if (!frontierSel || frontierSel.label === stdSel.label) return;
+      const remainingSec = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
+      const remainingCostRatio =
+        budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
+      if (remainingSec < 75 || remainingCostRatio < 0.25) return;
+
+      midRaceOracleUsed = true;
+      try {
+        await memory.flushSharedGroundTruth("mid_race_oracle");
+        if (raceAbort.signal.aborted || acceptedFlag) return;
+        const res = await consultMidRaceMicroOracle({
+          jobId,
+          spec,
+          memory,
+          repos,
+          modelPool,
+          triggerReason,
+          priorDiagnosis: opts.oracleBrief?.diagnosis,
+          rejectedFlags: [...sharedRejectedFlags],
+        });
+        midRaceOracleCostUsd += res.costUsd;
+        midRaceOracleInTokens += res.inputTokens;
+        midRaceOracleOutTokens += res.outputTokens;
+        opts.onRacerCostUpdate?.(totalRacerAndMicroOracleCost());
+        if (res.correction) {
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId: "race_coordinator",
+            level: 3,
+            action: "frontier_oracle",
+            detail: `Mid-race micro-Oracle (${res.modelLabel}, $${res.costUsd.toFixed(4)}, ${Math.round(res.elapsedMs / 1000)}s) broadcast correction on: ${triggerReason.slice(0, 80)}`,
+          });
+        }
+      } catch {
+        // Non-fatal
+      }
+    };
 
     let wallTimer: NodeJS.Timeout | undefined;
     const armWallTimer = () => {
@@ -227,12 +284,23 @@ export class RacingSolverRunner {
     armWallTimer();
     const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
-    // Periodic shared_ground_truth flush checkpoint during active race (60s cadence, gated by budget & uncurated count)
+    // Periodic shared_ground_truth flush checkpoint during active race (30s cadence) + 62% midpoint micro-Oracle
     const syncInterval = setInterval(() => {
-      if (!raceAbort.signal.aborted) {
-        void memory.flushSharedGroundTruth("racing_checkpoint");
+      if (raceAbort.signal.aborted || acceptedFlag) return;
+      void memory.flushSharedGroundTruth("racing_checkpoint");
+      if (!midRaceOracleUsed) {
+        const elapsedSec = (Date.now() - startedAtMs) / 1000;
+        const remainingSec = budget.maxDurationSec - elapsedSec;
+        if (elapsedSec >= budget.maxDurationSec * 0.62 && remainingSec >= 75) {
+          const curTraceCount = repos.toolTraces.listByJob(jobId, 500, 0).length;
+          if (curTraceCount - raceStartTraceCount >= 6) {
+            void maybeTriggerMidRaceOracle(
+              `Mid-race checkpoint (${Math.round(elapsedSec)}s / ${budget.maxDurationSec}s, ${curTraceCount - raceStartTraceCount} racer traces) without accepted flag`,
+            );
+          }
+        }
       }
-    }, 60_000);
+    }, 30_000);
 
     const runSingleRacer = async (
       racerIdx: number,
@@ -242,32 +310,42 @@ export class RacingSolverRunner {
       workerCosts.set(workerId, 0);
 
       let sandbox: SandboxHandle | undefined;
+      let swappableSandbox: SwappableSandboxHandle | undefined;
+      let isWarmReusedContainer = false;
       try {
         if (raceAbort.signal.aborted) {
           return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
         }
 
-        sandbox = await sandboxProvider.create({
-          jobId,
-          workerId,
-          imageProfile,
-          networkMode,
-          targetNetworkName: targetHandle?.networkName,
-          targetEnv: targetHandle?.env,
-        });
-        if (raceAbort.signal.aborted) {
-          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
-        }
+        if (racerIdx === 0 && opts.reuseSandboxForFirstRacer && !reusedSandboxClaimed) {
+          reusedSandboxClaimed = true;
+          isWarmReusedContainer = true;
+          swappableSandbox = opts.reuseSandboxForFirstRacer;
+          sandbox = swappableSandbox;
+        } else {
+          sandbox = await sandboxProvider.create({
+            jobId,
+            workerId,
+            imageProfile,
+            networkMode,
+            targetNetworkName: targetHandle?.networkName,
+            targetEnv: targetHandle?.env,
+          });
+          if (raceAbort.signal.aborted) {
+            return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
+          }
 
-        if (prepared.attachmentsDir) {
-          await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
+          if (prepared.attachmentsDir) {
+            await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
+          }
+          if (raceAbort.signal.aborted) {
+            return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
+          }
         }
-        if (raceAbort.signal.aborted) {
-          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
-        }
-        // In flash_swarm mode, give prior scripts only to Racer #1 (plan continuation) so Racers #2/#3
+        // In flash_swarm mode, give prior scripts only to Racer #1 (plan continuation) so Racer #2+
         // start completely clean on orthogonal attack vectors without inheriting stale script bias!
         const shouldMountPriorWork =
+          !isWarmReusedContainer &&
           Boolean(opts.priorWorkTar && opts.priorWorkTar.length > 0) &&
           (racerMode !== "flash_swarm" || racerIdx === 0);
         if (shouldMountPriorWork && opts.priorWorkTar) {
@@ -308,10 +386,12 @@ export class RacingSolverRunner {
           updatedAt: nowIso(),
         });
 
-        const swappableSandbox = new SwappableSandboxHandle(sandbox);
-        sandbox = swappableSandbox;
+        if (!swappableSandbox) {
+          swappableSandbox = new SwappableSandboxHandle(sandbox);
+          sandbox = swappableSandbox;
+        }
 
-        const sharedState = createSharedExtensionState(anchorId);
+        const sharedState = createSharedExtensionState(anchorId, sharedRejectedFlags);
         const upgradeSandbox = createSandboxUpgrader({
           jobId,
           workerId,
@@ -383,6 +463,9 @@ export class RacingSolverRunner {
               memory.dispose();
               raceAbort.abort();
             }
+          },
+          onWrongFlag: ({ flag, reason }) => {
+            void maybeTriggerMidRaceOracle(`WRONG_FLAG submitted by ${workerId}: '${flag}' (${reason})`);
           },
           onTurnEnd: (turnInfo) => {
             if (turnInfo.toolCount > 0) {
@@ -474,11 +557,7 @@ export class RacingSolverRunner {
           workerId,
           onStats: (cost) => {
             workerCosts.set(workerId, cost + racerSubagentCostUsd);
-            if (opts.onRacerCostUpdate) {
-              let sum = 0;
-              for (const c of workerCosts.values()) sum += c;
-              opts.onRacerCostUpdate(sum);
-            }
+            opts.onRacerCostUpdate?.(totalRacerAndMicroOracleCost());
           },
         });
 
@@ -510,11 +589,15 @@ export class RacingSolverRunner {
             ? deterministicBrief || persistedBrief?.markdown || ""
             : persistedBrief.markdown;
 
+        // Mark pre-race ledger entries seen for this racer since they are already embedded in `initialBrief`;
+        // subsequent live peer discoveries, WRONG_FLAG alerts, and mid-race Oracle corrections will stream automatically.
+        memory.markCurrentAlertsSeen(workerId);
+
         const oracleSection = opts.oracleBrief
           ? `\n\n${formatOraclePlanForRacer(opts.oracleBrief, racerIdx)}`
           : "";
         const fallbackRoleAngles = [
-          `You are Swarm Worker #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): refine and complete the strongest verified path empirically (prior solver scripts are preserved read-only at \`/work/.prior_solver/\` if available).`,
+          `You are Swarm Worker #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): refine and complete the strongest verified path empirically.`,
           `You are Swarm Worker #2 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): start completely FRESH on an ORTHOGONAL attack surface / bug class — avoid repeating dead ends tried by the prior solver.`,
           `You are Swarm Worker #3 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): take an independent deep-analysis / automation angle (e.g., symbolic/algebraic solver, decompilation/binary trace, protocol/edge-case fuzzing, or parallel \`spawn_subagent\` fan-out).`,
         ];
@@ -525,9 +608,11 @@ export class RacingSolverRunner {
               ? ""
               : `\n\n_Note: You are Racing Worker #${racerIdx + 1} (${modelSel.label}) running in your own isolated container. Verified ground-truth discoveries from peers arrive automatically via [MEMORY AGENT UPDATE]; pursue an independent, creative angle._`;
 
-        const priorFilesNote = shouldMountPriorWork
-          ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference._`
-          : "";
+        const priorFilesNote = isWarmReusedContainer
+          ? `\n\n_Note: You inherited the prior solver's warm container — all files/scripts already created in \`/work\` and \`/tmp\` (plus Ghidra cache) are live in place._`
+          : shouldMountPriorWork
+            ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference._`
+            : "";
         let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${oracleSection}${racerDiversityNote}`;
         let rollbacks = 0;
         let watchdogRecoveries = 0;
@@ -746,9 +831,9 @@ export class RacingSolverRunner {
       const settled = await Promise.all(
         models.map((modelSel, idx) => runSingleRacer(idx, modelSel)),
       );
-      const racerCostUsd = settled.reduce((s, r) => s + r.costUsd, 0);
-      const racerInputTokens = settled.reduce((s, r) => s + r.inputTokens, 0);
-      const racerOutputTokens = settled.reduce((s, r) => s + r.outputTokens, 0);
+      const racerCostUsd = settled.reduce((s, r) => s + r.costUsd, 0) + midRaceOracleCostUsd;
+      const racerInputTokens = settled.reduce((s, r) => s + r.inputTokens, 0) + midRaceOracleInTokens;
+      const racerOutputTokens = settled.reduce((s, r) => s + r.outputTokens, 0) + midRaceOracleOutTokens;
 
       if (acceptedFlag) {
         return {
@@ -779,6 +864,9 @@ export class RacingSolverRunner {
       unsubBudget?.();
       control?.signal.removeEventListener("abort", onExternalCancel);
       clearInterval(syncInterval);
+      if (opts.reuseSandboxForFirstRacer && !reusedSandboxClaimed) {
+        await opts.reuseSandboxForFirstRacer.destroy();
+      }
     }
   }
 

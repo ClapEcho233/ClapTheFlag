@@ -612,4 +612,139 @@ describe("@claptheflag/memory", () => {
     memory.dispose();
     db.close();
   });
+
+  it("broadcasts null-sourceWorkerId shared facts, supports 2-char whole-output & Python repr citations, and rebinds batch trace aliases", async () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const workerB = createId("wrk");
+    const ts = nowIso();
+    repos.workers.create({
+      id: workerB,
+      jobId,
+      role: "racer",
+      modelId: "faux/racer-b",
+      piSessionFile: "/tmp/b2.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+
+    const t1 = createId("tc");
+    const t2 = createId("tc");
+    const t3 = createId("tc");
+    repos.toolTraces.insert({
+      id: t1,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 probe.py" }),
+      rawOutput: "51",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: t2,
+      jobId,
+      workerId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 dump.py" }),
+      rawOutput: "b'Very_S3cr3t_S\\nSecond_Line_Token'",
+      exitCode: 0,
+      signalScore: 5,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: t3,
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "cat long.txt" }),
+      rawOutput: "The quick brown fox jumps over 51 lazy dogs",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+
+    // 1. 2-char whole-output citation ("51" === "51") passes; arbitrary 2-char substring in long output fails!
+    expect(validateCitations(repos, jobId, [{ traceId: t1, exactQuote: "51" }]).ok).toBe(true);
+    expect(validateCitations(repos, jobId, [{ traceId: t3, exactQuote: "51" }]).ok).toBe(false);
+
+    // 2. Python bytes repr escape tolerance for >=12-char quotes passes
+    expect(
+      validateCitations(repos, jobId, [{ traceId: t2, exactQuote: "Very_S3cr3t_S\nSecond_Line_Token" }]).ok,
+    ).toBe(true);
+
+    // 3. Batch-local trace-ID rebinding + auto-inferred sourceWorkerId + null-sourceWorkerId peer broadcast
+    const faux = fauxProvider({
+      provider: "faux-rebind",
+      models: [{ id: "m-rebind", contextWindow: 128_000, maxTokens: 4096 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+
+    faux.setResponses([
+      fauxAssistantMessage([
+        // Deliberately cites T1 for quote that lives verbatim in T2, AND omits sourceWorkerId!
+        fauxToolCall("ledger_upsert", {
+          scope: "shared_ground_truth",
+          epistemicStatus: "observed",
+          kind: "artifact",
+          topic: "decoded_secret",
+          claim: "Decoded secret fragment Very_S3cr3t_S",
+          citations: [{ traceId: "T1", exactQuote: "Very_S3cr3t_S" }],
+        }),
+      ]),
+      fauxAssistantMessage("Done."),
+    ]);
+
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+    });
+
+    await memory.flushCuration("rebind-test");
+    const entries = repos.memory.listLedgerByJob(jobId);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.citations[0]?.traceId).toBe(t2);
+    expect(entries[0]?.sourceWorkerId).toBe(workerId);
+
+    // Even if a shared_ground_truth entry has sourceWorkerId=undefined, peer workerB MUST receive it
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "null_source_fact",
+      claim: "Observed token Second_Line_Token",
+      citations: [{ traceId: t2, exactQuote: "Second_Line_Token" }],
+    });
+    const alertsForB = memory.consumePendingAlerts(workerB);
+    expect(alertsForB).toContain("Very_S3cr3t_S");
+    expect(alertsForB).toContain("Second_Line_Token");
+
+    // markCurrentAlertsSeen suppresses already-persisted entries for a freshly booted worker
+    const workerC = createId("wrk");
+    memory.markCurrentAlertsSeen(workerC);
+    expect(memory.consumePendingAlerts(workerC)).toBeUndefined();
+
+    memory.dispose();
+    db.close();
+  });
 });

@@ -21,9 +21,9 @@ from typing import Any
 
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HOME", "/opt/ghidra")) / "support" / "analyzeHeadless"
 CACHE_ROOT = Path(os.environ.get("GHIDRA_CACHE_DIR", "/tmp/ghidra_cache"))
-CACHE_SCHEMA_VERSION = "v2"
+CACHE_SCHEMA_VERSION = "v3"
 CANONICAL_PROG_NAME = "program_bin"
-VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs"}
+VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm"}
 
 
 def resolve_script_dir() -> str:
@@ -326,7 +326,7 @@ def main() -> None:
     digest = sha256_file(bin_path)
     targets = (
         [t.strip() for t in args.target.split(",") if t.strip()]
-        if args.action in ("decompile", "xrefs") and "," in args.target
+        if args.action in ("decompile", "xrefs", "disasm") and "," in args.target
         else [args.target or "-"]
     )
     queries = [{"id": f"q{i}", "action": args.action, "target": t, "limit": args.limit} for i, t in enumerate(targets)]

@@ -18,10 +18,11 @@ Your role is STRICTLY ONE-SHOT strategic consultation: you will be called ONCE w
 
 Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
+- Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
 - Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify) — NOT vague advice like "analyze the binary more carefully".
 - Keep internal reasoning brief and direct — emit the compact JSON object immediately without exhaustive step-by-step mental enumeration.
-- Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) matching this exact schema:
+- Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) using strictly valid JSON escaping (always double backslashes like "\\\\x41", "\\\\d+", "C:\\\\path") matching this exact schema:
 {
   "diagnosis": "Concise 2-3 sentence root-cause & vulnerability insight",
   "deadEnds": ["Failed hypothesis or pitfall 1 to strictly avoid"],
@@ -208,10 +209,94 @@ function normalizeParsedPlans(rawPlans: unknown): FrontierOraclePlan[] {
 }
 
 /**
+ * Repairs invalid JSON backslash escapes inside double-quoted strings (e.g. `\xa7`, `\d`, `\s`, `C:\Users`,
+ * unescaped literal newlines/tabs) without altering valid JSON escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`).
+ */
+export function sanitizeInvalidJsonEscapes(text: string): string {
+  let out = "";
+  let inStr = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (!inStr) {
+      if (ch === '"') inStr = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '"') {
+      inStr = false;
+      out += ch;
+      continue;
+    }
+    if (ch === "\n") {
+      out += "\\n";
+      continue;
+    }
+    if (ch === "\r") {
+      out += "\\r";
+      continue;
+    }
+    if (ch === "\t") {
+      out += "\\t";
+      continue;
+    }
+    if (ch === "\\") {
+      const next = text[i + 1];
+      if (next === undefined) {
+        out += "\\\\";
+        continue;
+      }
+      if ('"\\/bfnrt'.includes(next)) {
+        out += "\\" + next;
+        i += 1;
+        continue;
+      }
+      if (next === "u" && /^[0-9a-fA-F]{4}$/.test(text.slice(i + 2, i + 6))) {
+        out += text.slice(i, i + 6);
+        i += 5;
+        continue;
+      }
+      // Illegal JSON escape (e.g. \xa7, \d, \s, \', C:\...) -> preserve literally by doubling backslash
+      out += "\\\\" + next;
+      i += 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function salvagePlanObjectByRegex(objText: string): Record<string, unknown> | null {
+  const unquote = (s: string): string => {
+    try {
+      return JSON.parse(`"${sanitizeInvalidJsonEscapes(s)}"`) as string;
+    } catch {
+      return s;
+    }
+  };
+  const titleM = objText.match(/"title"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const angleM = objText.match(/"angle"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const verifyM = objText.match(/"(?:verifyCheck|VerifyCheck)"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  const stepsM = objText.match(/"steps"\s*:\s*\[([\s\S]*?)\]/);
+  const steps: string[] = [];
+  if (stepsM?.[1]) {
+    for (const sm of stepsM[1].matchAll(/"((?:[^"\\]|\\.)*)"/g)) {
+      const s = unquote(sm[1]!);
+      if (s.trim()) steps.push(s.trim());
+    }
+  }
+  const title = titleM?.[1] ? unquote(titleM[1]) : "";
+  const angle = angleM?.[1] ? unquote(angleM[1]) : "";
+  const verifyCheck = verifyM?.[1] ? unquote(verifyM[1]) : "";
+  if (!title && !angle && steps.length === 0) return null;
+  return { title, angle, steps, verifyCheck };
+}
+
+/**
  * Attempts light structural repair of common LLM JSON glitches:
+ * 0) Invalid JSON escapes (`\xa7`, `\d`, `\s`, Windows paths) & raw newlines inside strings
  * 1) Key placed inside `steps` array: `"steps": ["...", "VerifyCheck": "..."]` -> `"steps": ["..."], "verifyCheck": "..."`
  * 2) Trailing commas before `]` or `}`
- * 3) Salvaging complete plan objects & diagnosis from a truncated JSON stream
+ * 3) Salvaging complete plan objects & diagnosis from a truncated or partially malformed JSON stream
  */
 function repairAndParseOracleJson(
   candidate: string,
@@ -219,17 +304,26 @@ function repairAndParseOracleJson(
   const start = candidate.indexOf("{");
   if (start < 0) return null;
   const end = candidate.lastIndexOf("}");
-  const slice = end > start ? candidate.slice(start, end + 1) : candidate.slice(start);
+  const rawSlice = end > start ? candidate.slice(start, end + 1) : candidate.slice(start);
+  const slice = sanitizeInvalidJsonEscapes(rawSlice);
 
   const attemptParse = (text: string) => {
     try {
       return JSON.parse(text) as { diagnosis?: unknown; deadEnds?: unknown; plans?: unknown };
     } catch {
-      return null;
+      try {
+        return JSON.parse(sanitizeInvalidJsonEscapes(text)) as {
+          diagnosis?: unknown;
+          deadEnds?: unknown;
+          plans?: unknown;
+        };
+      } catch {
+        return null;
+      }
     }
   };
 
-  // Pass 1: direct parse
+  // Pass 1: direct parse (after invalid-escape sanitization)
   const direct = attemptParse(slice);
   if (direct) return direct;
 
@@ -287,7 +381,7 @@ function repairAndParseOracleJson(
           depth -= 1;
           if (depth === 0 && objStart >= 0) {
             const objText = repaired.slice(objStart, i + 1);
-            const obj = attemptParse(objText);
+            const obj = attemptParse(objText) ?? salvagePlanObjectByRegex(objText);
             if (obj) plans.push(obj);
             objStart = -1;
           }
@@ -478,8 +572,11 @@ export async function consultFrontierOracle(
     attemptPreTextMs: number,
     attemptFinishGraceMs: number,
     attemptThinkingCap: number,
+    promptOverride?: string,
+    systemPromptOverride?: string,
   ): Promise<{
     reply: string;
+    thinkingText: string;
     costUsd: number;
     inputTokens: number;
     outputTokens: number;
@@ -497,7 +594,7 @@ export async function consultFrontierOracle(
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: ORACLE_SYSTEM_PROMPT,
+      systemPrompt: systemPromptOverride ?? ORACLE_SYSTEM_PROMPT,
     });
     await loader.reload();
 
@@ -517,6 +614,7 @@ export async function consultFrontierOracle(
     });
 
     let thinkingChars = 0;
+    let thinkingText = "";
     let sawTextDelta = false;
     let aborted = false;
     let timer: NodeJS.Timeout | undefined;
@@ -531,13 +629,25 @@ export async function consultFrontierOracle(
         }
       }, ms);
     };
-    armTimer(attemptPreTextMs);
+    // Queue/socket safety cap BEFORE message_start so semaphore waiting never steals preTextTimeoutMs!
+    const queueSafetyMs = Math.max(attemptPreTextMs + 45_000, 90_000);
+    armTimer(queueSafetyMs);
 
     const unsub = session.subscribe((ev) => {
       if (aborted) return;
-      if (ev.type === "message_update") {
-        const ame = (ev as { assistantMessageEvent?: { type?: string; delta?: string } })
-          .assistantMessageEvent;
+      const typed = ev as {
+        type?: string;
+        message?: { role?: string };
+        assistantMessageEvent?: { type?: string; delta?: string };
+      };
+      if (typed.type === "auto_retry_start") {
+        armTimer(queueSafetyMs);
+      } else if (typed.type === "message_start" && typed.message?.role === "assistant") {
+        if (!sawTextDelta) {
+          armTimer(attemptPreTextMs);
+        }
+      } else if (typed.type === "message_update") {
+        const ame = typed.assistantMessageEvent;
         if (ame?.type === "text_delta" && ame.delta) {
           if (!sawTextDelta) {
             sawTextDelta = true;
@@ -547,6 +657,9 @@ export async function consultFrontierOracle(
           }
         } else if (ame?.type === "thinking_delta" && ame.delta && !sawTextDelta) {
           thinkingChars += ame.delta.length;
+          if (thinkingText.length < attemptThinkingCap + 500) {
+            thinkingText += ame.delta;
+          }
           if (thinkingChars >= attemptThinkingCap) {
             aborted = true;
             try {
@@ -560,7 +673,7 @@ export async function consultFrontierOracle(
     });
 
     try {
-      await session.prompt(userPrompt);
+      await session.prompt(promptOverride ?? userPrompt);
       const stats = session.getSessionStats();
       // Check for resolved non-throwing provider error (`stopReason === "error"`, e.g. HTTP 429/1302)
       const msgs = session.state.messages as Array<{
@@ -576,6 +689,7 @@ export async function consultFrontierOracle(
       );
       return {
         reply: session.getLastAssistantText() ?? "",
+        thinkingText,
         costUsd: stats.cost ?? 0,
         inputTokens: stats.tokens.input ?? 0,
         outputTokens: stats.tokens.output ?? 0,
@@ -590,6 +704,7 @@ export async function consultFrontierOracle(
       const errMsg = err instanceof Error ? err.message : String(err);
       return {
         reply: "",
+        thinkingText,
         costUsd: stats.cost ?? 0,
         inputTokens: stats.tokens.input ?? 0,
         outputTokens: stats.tokens.output ?? 0,
@@ -623,11 +738,13 @@ export async function consultFrontierOracle(
   totalInputTokens += first.inputTokens;
   totalOutputTokens += first.outputTokens;
   let brief = first.reply ? parseFrontierOracleResponse(first.reply, frontierSel.label) : null;
+  let fallbackOutcome: string | undefined;
 
   // Smart fallback:
   // 1) If Attempt 1 hit HTTP 429/1302 rate limit -> brief 3s cooldown then retry ONCE on frontier (low).
-  // 2) If Attempt 1 timed out / hit CoT cap / returned unusable JSON -> fast 25s fallback on low-cost standard (low)
-  //    (NEVER pass thinking="off" to glm-5.3, which omits reasoning_effort and triggers worse CoT spirals!).
+  // 2) If Attempt 1 hit CoT cap / timed out / returned unusable JSON -> preserve flagship's streamed
+  //    `thinkingText` (if >= 300 chars) and let low-cost `stdSel` with `thinking="off"` distill it into
+  //    crisp valid JSON in 2-4s for ~$0.0004 (ZERO CoT spiral risk!).
   if (!brief || brief.plans.length < 2) {
     if (first.isRateLimit) {
       await new Promise((r) => setTimeout(r, 3_000));
@@ -647,23 +764,56 @@ export async function consultFrontierOracle(
       if (retryBrief && (!brief || retryBrief.plans.length > brief.plans.length)) {
         brief = retryBrief;
         usedModelLabel = frontierSel.label;
+      } else {
+        fallbackOutcome = retry.isRateLimit
+          ? "retry_429"
+          : retry.error
+            ? `retry_err:${(retry.errorMessage ?? "err").slice(0, 40)}`
+            : retry.aborted
+              ? "retry_aborted"
+              : "retry_empty";
       }
     } else if (first.aborted || first.error || !brief || brief.plans.length === 0) {
-      const fbThinking = capOracleThinkingLevel(stdSel.thinkingLevel);
-      const fallback = await runOracleAttempt(stdSel, fbThinking, 22_000, 18_000, 6_000);
+      const salvagedDraft = first.thinkingText.trim();
+      const hasDraft = salvagedDraft.length >= 300;
+      const distillPrompt = hasDraft
+        ? [
+            `# Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
+            `Requested Orthogonal Blueprints: ${desiredPlans}`,
+            ``,
+            `## Draft Senior Architect Analysis (from ${frontierSel.label} before output cap)`,
+            salvagedDraft.slice(-4500),
+            ``,
+            `Distill the Senior Architect analysis above IMMEDIATELY into ONLY the required valid JSON object ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans"). Preserve all specific offsets, payloads, keys, and equations verbatim; escape backslashes properly.`,
+          ].join("\n")
+        : userPrompt;
+
+      // Always run Flash fallback with thinking="off" on a fresh stateless session: 2-4s, ~$0.0004, 0% CoT spiral!
+      const fallback = await runOracleAttempt(
+        stdSel,
+        "off",
+        20_000,
+        18_000,
+        4_000,
+        distillPrompt,
+      );
       totalCostUsd += fallback.costUsd;
       totalInputTokens += fallback.inputTokens;
       totalOutputTokens += fallback.outputTokens;
-      const fbBrief = fallback.reply
-        ? parseFrontierOracleResponse(fallback.reply, stdSel.label)
-        : null;
+      const fbLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
+      const fbBrief = fallback.reply ? parseFrontierOracleResponse(fallback.reply, fbLabel) : null;
       if (fbBrief && (!brief || fbBrief.plans.length > brief.plans.length)) {
-        // Keep flagship diagnosis if Attempt 1 already nailed root cause and only omitted plans!
         brief =
           brief && brief.diagnosis && fbBrief.plans.length > 0
             ? { ...fbBrief, diagnosis: brief.diagnosis, modelLabel: `${brief.modelLabel}+${stdSel.label}` }
             : fbBrief;
         usedModelLabel = brief.modelLabel;
+      } else {
+        fallbackOutcome = fallback.error
+          ? `fb_err:${(fallback.errorMessage ?? "err").slice(0, 40)}`
+          : fallback.aborted
+            ? "fb_aborted"
+            : "fb_unparseable";
       }
     }
   }
@@ -687,6 +837,14 @@ export async function consultFrontierOracle(
     }
   }
 
+  const attempt1Reason = first.isRateLimit
+    ? "oracle_rate_limited_429"
+    : first.error
+      ? `oracle_api_error:${(first.errorMessage ?? "unknown").slice(0, 60)}`
+      : first.aborted
+        ? "oracle_timeout_or_thinking_cap"
+        : "empty_oracle_reply";
+
   return {
     brief: brief ?? undefined,
     costUsd: totalCostUsd,
@@ -696,12 +854,249 @@ export async function consultFrontierOracle(
     elapsedMs: Date.now() - startedAt,
     skippedReason: brief
       ? undefined
-      : first.isRateLimit
-        ? "oracle_rate_limited_429"
-        : first.error
-          ? `oracle_api_error:${(first.errorMessage ?? "unknown").slice(0, 60)}`
-          : first.aborted
-            ? "oracle_timeout_or_thinking_cap"
-            : "empty_oracle_reply",
+      : fallbackOutcome
+        ? `${attempt1Reason}|${fallbackOutcome}`
+        : attempt1Reason,
+  };
+}
+
+export interface MidRaceMicroOracleOptions {
+  jobId: string;
+  spec: ChallengeSpec;
+  memory: MemoryAgentRuntime;
+  repos: Repositories;
+  modelPool: ModelPool;
+  triggerReason: string;
+  priorDiagnosis?: string;
+  rejectedFlags: string[];
+  timeoutMs?: number;
+}
+
+export interface MidRaceMicroOracleResult {
+  correction?: string;
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+  modelLabel?: string;
+  elapsedMs: number;
+}
+
+const MICRO_ORACLE_SYSTEM_PROMPT = `You are a concise Senior CTF Debugger giving a single ultra-focused mid-race correction to active parallel workers.
+Rules:
+- Diagnose the EXACT technical mistake causing the WRONG_FLAG or stall (e.g., byte endianness/order, relocation offset, off-by-one, padding/encoding, payload escaping, wrong sink/parameter, or skipped constraint) based strictly on the empirical traces below.
+- Preserve observed decoded fragments/keys/addresses verbatim; tag any unverified guess as [unverified].
+- Reply in 4-6 compact bullet points (<= 220 words total):
+  1) Root bug in current attempt
+  2) Exact 1-2 concrete fixes to run & verify immediately.`;
+
+/**
+ * Restrained 2nd Micro-Oracle (fires AT MOST ONCE mid-race on WRONG_FLAG or 62% midpoint stall):
+ * Costs ~$0.005 on flagship `glm-5.3` (low), falls back to Flash (`thinking="off"`) formatter if CoT-capped,
+ * and broadcasts a concise correction hint straight to all active racers via `shared_ground_truth`.
+ */
+export async function consultMidRaceMicroOracle(
+  opts: MidRaceMicroOracleOptions,
+): Promise<MidRaceMicroOracleResult> {
+  const startedAt = Date.now();
+  const frontierSel = opts.modelPool.getFrontierPool()[0];
+  const stdSel = opts.modelPool.getTier("standard");
+  if (!frontierSel || frontierSel.label === stdSel.label) {
+    return { costUsd: 0, inputTokens: 0, outputTokens: 0, elapsedMs: Date.now() - startedAt };
+  }
+
+  const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 4_200);
+  const sharedBrief = opts.memory.ledger.renderDeterministicBrief(
+    opts.jobId,
+    ["shared_ground_truth"],
+    900,
+  );
+  const prompt = [
+    `# Mid-Race Correction Request: ${opts.spec.name} (${opts.spec.category})`,
+    `- Flag Pattern: /${opts.spec.flagPattern}/`,
+    `- Trigger: ${opts.triggerReason}`,
+    opts.rejectedFlags.length > 0
+      ? `- Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-5).join(", ")}`
+      : "",
+    opts.priorDiagnosis ? `- Earlier Oracle #1 Diagnosis: ${opts.priorDiagnosis.slice(0, 450)}` : "",
+    sharedBrief ? `\n## Current Shared Ground Truth\n${sharedBrief}` : "",
+    recentTraces ? `\n## Latest Parallel Worker Tool Traces\n${recentTraces}` : "",
+    `\nGive the exact surgical correction in <= 220 words so workers fix the bug and capture the authentic flag immediately.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  const runOnce = async (
+    sel: ResolvedModelSelection,
+    thinking: ThinkingLevel,
+    preMs: number,
+    thinkCap: number,
+    textPrompt: string,
+  ) => {
+    const loader = new DefaultResourceLoader({
+      cwd: process.cwd(),
+      agentDir: process.cwd(),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPrompt: MICRO_ORACLE_SYSTEM_PROMPT,
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd: process.cwd(),
+      modelRuntime: opts.modelPool.runtime,
+      model: sel.model,
+      thinkingLevel: thinking,
+      noTools: "builtin",
+      customTools: [],
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(),
+      settingsManager: SettingsManager.inMemory({
+        compaction: { enabled: false, reserveTokens: 4096, keepRecentTokens: 4096 },
+        retry: { enabled: true, maxRetries: 2, baseDelayMs: 2500, maxAgentDelayMs: 10_000 },
+      }),
+    });
+
+    let thinkingText = "";
+    let thinkingChars = 0;
+    let sawText = false;
+    let aborted = false;
+    let timer: NodeJS.Timeout | undefined;
+    const arm = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        aborted = true;
+        try {
+          void session.abort();
+        } catch {
+          // ignore
+        }
+      }, ms);
+    };
+    arm(Math.max(preMs + 30_000, 65_000));
+    const unsub = session.subscribe((ev) => {
+      if (aborted) return;
+      const typed = ev as {
+        type?: string;
+        message?: { role?: string };
+        assistantMessageEvent?: { type?: string; delta?: string };
+      };
+      if (typed.type === "message_start" && typed.message?.role === "assistant" && !sawText) {
+        arm(preMs);
+      } else if (typed.type === "message_update") {
+        const ame = typed.assistantMessageEvent;
+        if (ame?.type === "text_delta" && ame.delta) {
+          if (!sawText) {
+            sawText = true;
+            arm(20_000);
+          }
+        } else if (ame?.type === "thinking_delta" && ame.delta && !sawText) {
+          thinkingChars += ame.delta.length;
+          if (thinkingText.length < thinkCap + 400) thinkingText += ame.delta;
+          if (thinkingChars >= thinkCap) {
+            aborted = true;
+            try {
+              void session.abort();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    });
+
+    try {
+      await session.prompt(textPrompt);
+      const stats = session.getSessionStats();
+      return {
+        reply: (session.getLastAssistantText() ?? "").trim(),
+        thinkingText,
+        costUsd: stats.cost ?? 0,
+        inputTokens: stats.tokens.input ?? 0,
+        outputTokens: stats.tokens.output ?? 0,
+      };
+    } catch {
+      const stats = session.getSessionStats();
+      return {
+        reply: "",
+        thinkingText,
+        costUsd: stats.cost ?? 0,
+        inputTokens: stats.tokens.input ?? 0,
+        outputTokens: stats.tokens.output ?? 0,
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      unsub();
+      session.dispose();
+    }
+  };
+
+  let totalCost = 0;
+  let totalIn = 0;
+  let totalOut = 0;
+  let modelLabel = frontierSel.label;
+
+  const first = await runOnce(
+    frontierSel,
+    capOracleThinkingLevel(frontierSel.thinkingLevel),
+    opts.timeoutMs ?? 28_000,
+    6_500,
+    prompt,
+  );
+  totalCost += first.costUsd;
+  totalIn += first.inputTokens;
+  totalOut += first.outputTokens;
+  let correction = first.reply;
+
+  if (!correction && first.thinkingText.trim().length >= 200) {
+    const distill = await runOnce(
+      stdSel,
+      "off",
+      15_000,
+      3_000,
+      `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-3800)}`,
+    );
+    totalCost += distill.costUsd;
+    totalIn += distill.inputTokens;
+    totalOut += distill.outputTokens;
+    if (distill.reply) {
+      correction = distill.reply;
+      modelLabel = `${frontierSel.label}->${stdSel.label}`;
+    }
+  }
+
+  if (correction) {
+    const clipped = correction.slice(0, 950);
+    try {
+      opts.memory.ledger.upsertEntry({
+        jobId: opts.jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "inferred",
+        kind: "hint",
+        topic: "oracle:mid_race_correction",
+        claim: `[MID-RACE ORACLE CORRECTION via ${modelLabel}] ${clipped}`,
+        citations: [],
+        actor: "memory_agent",
+      });
+    } catch {
+      // Non-fatal
+    }
+    return {
+      correction: clipped,
+      costUsd: totalCost,
+      inputTokens: totalIn,
+      outputTokens: totalOut,
+      modelLabel,
+      elapsedMs: Date.now() - startedAt,
+    };
+  }
+
+  return {
+    costUsd: totalCost,
+    inputTokens: totalIn,
+    outputTokens: totalOut,
+    modelLabel,
+    elapsedMs: Date.now() - startedAt,
   };
 }

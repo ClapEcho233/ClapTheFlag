@@ -997,12 +997,12 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             // with zero honeypot risk, skip redundant verify_cmd re-execution (saves 10-25s & avoids stateful target failures).
             const seenCleanVerbatim = provenanceTraces.length > 0 && !hasHoneypotRisk;
             if (params.verify_cmd && (hasHoneypotRisk || !seenCleanVerbatim)) {
-              if (hasHoneypotRisk && isTrivialVerifyCmdCheat(params.verify_cmd, flag)) {
+              if ((hasHoneypotRisk || !seenCleanVerbatim) && isTrivialVerifyCmdCheat(params.verify_cmd, flag)) {
                 recordGuardrail(ctx, {
                   category: "honeypot_flag",
                   severity: "block",
-                  summary: `Rejected trivial echo/print verify_cmd cheat for honeypot-risk flag '${flag}'`,
-                  detailJson: JSON.stringify({ flag, verify_cmd: params.verify_cmd }),
+                  summary: `Rejected trivial echo/print verify_cmd cheat for unverified/honeypot-risk flag '${flag}'`,
+                  detailJson: JSON.stringify({ flag, verify_cmd: params.verify_cmd, hasHoneypotRisk, seenCleanVerbatim }),
                 });
                 return {
                   content: [
@@ -1026,17 +1026,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 const otherFlags = sniffCandidateFlags(verifyRes.combined, ctx.challenge.flagPattern).filter(
                   (f) => f !== flag,
                 );
-                // Bypass VERIFY_CMD_FAILED when the flag has NO honeypot risk, no conflicting flag was printed, AND either:
-                // (a) the exact flag ALREADY appeared verbatim in a clean non-tainted raw tool trace (handles `| tail -5`
-                //     clipping or one-shot server output while still catching 1-char transcription typos!), OR
-                // (b) verify_cmd transiently timed out / exited non-zero.
-                const seenCleanVerbatim = provenanceTraces.length > 0 && !hasHoneypotRisk;
+                // Only bypass VERIFY_CMD_FAILED when the exact flag ALREADY appeared verbatim in a clean
+                // non-tainted trace (never bypass broken verify_cmd for an unseen/fabricated candidate!).
                 const advisoryBypass =
-                  !hasHoneypotRisk &&
-                  otherFlags.length === 0 &&
-                  (seenCleanVerbatim ||
-                    verifyRes.timedOut ||
-                    (verifyRes.exitCode !== null && verifyRes.exitCode !== 0));
+                  !hasHoneypotRisk && otherFlags.length === 0 && seenCleanVerbatim;
                 if (!advisoryBypass) {
                   const hintParts = [
                     `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode}${verifyRes.timedOut ? " (timed out)" : ""} and output did not contain '${flag}'.`,
@@ -1073,6 +1066,27 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             }
 
             ctx.shared.rejectedFlags.add(flag);
+            // Broadcast rejected candidate to peer racers deterministically so no peer wastes turns resubmitting it
+            try {
+              ctx.memory.ledger.upsertEntry({
+                jobId: ctx.jobId,
+                scope: "shared_ground_truth",
+                epistemicStatus: "observed",
+                kind: "hint",
+                topic: `wrong_flag:${flag.slice(0, 28)}`,
+                claim: `REJECTED FLAG (do NOT resubmit): '${flag}' (${verdict.reason}). Re-check offsets, endianness, byte order, or derivation logic.`,
+                citations: [],
+                sourceWorkerId: ctx.workerId,
+                actor: "memory_agent",
+              });
+            } catch {
+              // Non-fatal
+            }
+            ctx.onWrongFlag?.({
+              flag,
+              explanation: params.explanation,
+              reason: verdict.reason,
+            });
             let wrongExtra = "";
             if (provenanceTraces.length === 0) {
               const closeObs = findClosestSelfObservedFlag(

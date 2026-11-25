@@ -163,6 +163,7 @@ export class ProgressiveSolverRunner {
 
       let latestSessionCost = 0;
       let subagentCostUsd = 0;
+      let oracleCostUsd = 0;
       let racerCostAcc = 0;
 
       // 3. Spin up dedicated Memory Agent
@@ -175,7 +176,7 @@ export class ProgressiveSolverRunner {
         modelRuntime: modelPool.runtime,
         thinkingLevel: memoryModelSel.thinkingLevel,
         maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
-        getSolverCostUsd: () => latestSessionCost + subagentCostUsd + racerCostAcc,
+        getSolverCostUsd: () => latestSessionCost + subagentCostUsd + oracleCostUsd + racerCostAcc,
       });
 
       // 4. Phase 0 deterministic Recon + automatic CVE pre-lookup
@@ -245,11 +246,11 @@ export class ProgressiveSolverRunner {
       const solveStartedAtMs = Date.now();
 
       // 5. Launch isolated Pi AgentSession with full Phase 2 extensions
-      const sharedState = createSharedExtensionState(postReconAnchorId);
+      const sharedRejectedFlags = new Set<string>();
+      const sharedState = createSharedExtensionState(postReconAnchorId, sharedRejectedFlags);
       const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
       const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
-      let oracleCostUsd = 0;
       let oracleInTokens = 0;
       let oracleOutTokens = 0;
       let oracleBrief: FrontierOracleBrief | undefined;
@@ -1265,80 +1266,97 @@ export class ProgressiveSolverRunner {
 
       session.dispose();
 
-      // Level 3 handoff to RacingSolverRunner: pack ONLY delta files (new/modified vs /work/.orig)
-      // plus small solver scripts in /tmp (under _tmp/) so huge original attachments (e.g. 14MB bzImage,
-      // 5MB ELF) are NEVER re-tarred/re-downloaded/re-uploaded over SSH while L0's /tmp/solve.py IS preserved!
+      // Level 3 handoff to RacingSolverRunner:
+      // - In `flash_swarm`, hand L0's warm `swappableSandbox` straight to Racer #1 (0s startup, preserves
+      //   /work, /tmp scripts, and /tmp/ghidra_cache in-place!), while Racer #2+ starts clean on orthogonal plans.
+      // - In `heterogeneous`, pack ONLY delta files (new/modified vs /work/.orig + /tmp scripts up to depth 2).
       if (escalatedToRacing && !sharedState.acceptedFlag && !control?.cancelled) {
         const currentProfile = sandbox.imageProfile;
+        const targetRacerMode =
+          frontierPolicy === "oracle_plus_flash_swarm" ? "flash_swarm" : "heterogeneous";
         let priorWorkTar: Buffer | undefined;
-        try {
-          const deltaPackCmd = [
-            "python3 - <<'PY'",
-            "import os, tarfile",
-            "SKIP_TOP = {'.orig', '.logs', '.prior_solver', '.sub', 'node_modules', '__pycache__', '.git'}",
-            "MAX_FILE = 2 * 1024 * 1024",
-            "MAX_TOTAL = 6 * 1024 * 1024",
-            "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
-            "added = 0",
-            "total = 0",
-            "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
-            "    for root, dirs, files in os.walk('/work'):",
-            "        rel_root = os.path.relpath(root, '/work')",
-            "        if rel_root == '.':",
-            "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
-            "        else:",
-            "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
-            "        for fn in files:",
-            "            p = os.path.join(root, fn)",
-            "            rel = os.path.relpath(p, '/work')",
-            "            orig = os.path.join('/work/.orig', rel)",
-            "            try:",
-            "                st = os.stat(p)",
-            "                if st.st_size == 0 or st.st_size > MAX_FILE or total + st.st_size > MAX_TOTAL:",
-            "                    continue",
-            "                if os.path.exists(orig):",
-            "                    ost = os.stat(orig)",
-            "                    if ost.st_size == st.st_size and open(p, 'rb').read(65536) == open(orig, 'rb').read(65536):",
-            "                        continue",
-            "                tf.add(p, arcname=rel)",
-            "                total += st.st_size",
-            "                added += 1",
-            "            except OSError:",
-            "                pass",
-            "    if os.path.isdir('/tmp'):",
-            "        for fn in sorted(os.listdir('/tmp')):",
-            "            if fn.startswith('_ctf_') or fn.startswith('tmux-') or fn.startswith('.'):",
-            "                continue",
-            "            p = os.path.join('/tmp', fn)",
-            "            if not os.path.isfile(p):",
-            "                continue",
-            "            _, ext = os.path.splitext(fn.lower())",
-            "            if ext not in TMP_EXTS:",
-            "                continue",
-            "            try:",
-            "                st = os.stat(p)",
-            "                if st.st_size == 0 or st.st_size > 512 * 1024 or total + st.st_size > MAX_TOTAL:",
-            "                    continue",
-            "                tf.add(p, arcname=os.path.join('_tmp', fn))",
-            "                total += st.st_size",
-            "                added += 1",
-            "            except OSError:",
-            "                pass",
-            "print(f'delta_files={added} bytes={total}')",
-            "PY",
-          ].join("\n");
-          const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000 });
-          if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
-            const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
-            if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
-              priorWorkTar = buf;
+        let reuseSandboxForFirstRacer: SwappableSandboxHandle | undefined;
+
+        if (targetRacerMode === "flash_swarm") {
+          // Transfer ownership of L0's live warm sandbox straight to Racer #1
+          reuseSandboxForFirstRacer = swappableSandbox;
+          sandbox = undefined;
+        } else {
+          try {
+            const deltaPackCmd = [
+              "python3 - <<'PY'",
+              "import os, tarfile",
+              "SKIP_TOP = {'.orig', '.logs', '.prior_solver', '.sub', 'node_modules', '__pycache__', '.git'}",
+              "MAX_FILE = 2 * 1024 * 1024",
+              "MAX_TOTAL = 6 * 1024 * 1024",
+              "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
+              "added = 0",
+              "total = 0",
+              "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
+              "    for root, dirs, files in os.walk('/work'):",
+              "        rel_root = os.path.relpath(root, '/work')",
+              "        if rel_root == '.':",
+              "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
+              "        else:",
+              "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
+              "        for fn in files:",
+              "            p = os.path.join(root, fn)",
+              "            rel = os.path.relpath(p, '/work')",
+              "            orig = os.path.join('/work/.orig', rel)",
+              "            try:",
+              "                st = os.stat(p)",
+              "                if st.st_size == 0 or st.st_size > MAX_FILE or total + st.st_size > MAX_TOTAL:",
+              "                    continue",
+              "                if os.path.exists(orig):",
+              "                    ost = os.stat(orig)",
+              "                    if ost.st_size == st.st_size and open(p, 'rb').read(65536) == open(orig, 'rb').read(65536):",
+              "                        continue",
+              "                tf.add(p, arcname=rel)",
+              "                total += st.st_size",
+              "                added += 1",
+              "            except OSError:",
+              "                pass",
+              "    if os.path.isdir('/tmp'):",
+              "        for root, dirs, files in os.walk('/tmp'):",
+              "            rel_tmp = os.path.relpath(root, '/tmp')",
+              "            depth = 0 if rel_tmp == '.' else rel_tmp.count(os.sep) + 1",
+              "            if depth == 0:",
+              "                dirs[:] = [d for d in sorted(dirs) if not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
+              "            else:",
+              "                dirs[:] = []",
+              "            for fn in sorted(files):",
+              "                if fn.startswith('_ctf_') or fn.startswith('tmux-') or fn.startswith('.'):",
+              "                    continue",
+              "                _, ext = os.path.splitext(fn.lower())",
+              "                if ext not in TMP_EXTS:",
+              "                    continue",
+              "                p = os.path.join(root, fn)",
+              "                arc_sub = fn if rel_tmp == '.' else os.path.join(rel_tmp, fn)",
+              "                try:",
+              "                    st = os.stat(p)",
+              "                    if st.st_size == 0 or st.st_size > 512 * 1024 or total + st.st_size > MAX_TOTAL:",
+              "                        continue",
+              "                    tf.add(p, arcname=os.path.join('_tmp', arc_sub))",
+              "                    total += st.st_size",
+              "                    added += 1",
+              "                except OSError:",
+              "                    pass",
+              "print(f'delta_files={added} bytes={total}')",
+              "PY",
+            ].join("\n");
+            const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000 });
+            if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
+              const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
+              if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+                priorWorkTar = buf;
+              }
             }
+          } catch {
+            priorWorkTar = undefined;
           }
-        } catch {
-          priorWorkTar = undefined;
+          await sandbox.destroy();
+          sandbox = undefined;
         }
-        await sandbox.destroy();
-        sandbox = undefined;
 
         const raceOutcome = await this.racer.runRace({
           jobId,
@@ -1360,9 +1378,10 @@ export class ProgressiveSolverRunner {
           startedAtMs: solveStartedAtMs,
           sessionDir,
           racingWorkers: racingWorkersOverride,
-          racerMode:
-            frontierPolicy === "oracle_plus_flash_swarm" ? "flash_swarm" : "heterogeneous",
+          racerMode: targetRacerMode,
           oracleBrief,
+          reuseSandboxForFirstRacer,
+          sharedRejectedFlags,
           priorWorkTar,
           priorCostUsd: solverCost,
           priorInputTokens: solverInTokens,

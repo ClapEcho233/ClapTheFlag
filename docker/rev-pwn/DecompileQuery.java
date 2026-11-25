@@ -1,7 +1,7 @@
 // Ghidra Headless post-script for ClapTheFlag `ghidra_decompile` ACI tool.
 // Modes:
 //   Batch : --batch <manifest_tsv> <out_dir> <display_name>
-//   Legacy: <action: overview|list_functions|decompile|xrefs> <target_or_dash> <limit> <out_file>
+//   Legacy: <action: overview|list_functions|decompile|xrefs|disasm> <target_or_dash> <limit> <out_file>
 //@category ClapTheFlag
 
 import java.io.File;
@@ -16,17 +16,29 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
+import ghidra.program.model.address.AddressSpace;
+import ghidra.program.model.listing.CodeUnitFormat;
+import ghidra.program.model.listing.Data;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
+import ghidra.program.model.listing.Instruction;
+import ghidra.program.model.listing.InstructionIterator;
+import ghidra.program.model.mem.Memory;
+import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
+import ghidra.program.model.symbol.Symbol;
+import ghidra.program.model.symbol.SymbolIterator;
 
 public class DecompileQuery extends GhidraScript {
 
@@ -38,6 +50,9 @@ public class DecompileQuery extends GhidraScript {
                       "frame_dummy", "register_tm_clones", "deregister_tm_clones",
                       "__do_global_dtors_aux")
     );
+    private static final Set<String> STD_EXEC_BLOCKS = new HashSet<>(
+        Arrays.asList(".text", ".init", ".fini", ".plt", ".plt.got", ".plt.sec", "EXTERNAL")
+    );
 
     private DecompInterface sharedIfc;
 
@@ -47,6 +62,82 @@ public class DecompileQuery extends GhidraScript {
             sharedIfc.openProgram(currentProgram);
         }
         return sharedIfc;
+    }
+
+    private String formatElfOffset(Address addr) {
+        if (addr == null) return "?";
+        long off = addr.getOffset() - currentProgram.getImageBase().getOffset();
+        if (off >= 0) {
+            return "0x" + Long.toHexString(off);
+        }
+        return "-0x" + Long.toHexString(-off);
+    }
+
+    private Address parseHexAddressWithBaseFallback(String rawTarget) {
+        if (rawTarget == null || rawTarget.isEmpty()) return null;
+        String t = rawTarget.trim();
+        if (t.startsWith("DAT_") || t.startsWith("FUN_") || t.startsWith("LAB_") || t.startsWith("PTR_")) {
+            int idx = t.lastIndexOf('_');
+            if (idx >= 0 && idx + 1 < t.length()) {
+                t = t.substring(idx + 1);
+            }
+        }
+        boolean has0x = t.startsWith("0x") || t.startsWith("0X");
+        String hex = has0x ? t.substring(2) : t;
+        if (!(has0x || hex.matches("^[0-9a-fA-F]{4,}$"))) {
+            return null;
+        }
+        try {
+            long raw = Long.parseUnsignedLong(hex, 16);
+            AddressSpace space = currentProgram.getAddressFactory().getDefaultAddressSpace();
+            Memory mem = currentProgram.getMemory();
+            Address direct = space.getAddress(raw);
+            if (direct != null && mem.contains(direct)) {
+                return direct;
+            }
+            Address base = currentProgram.getImageBase();
+            if (base != null && base.getOffset() != 0 && Long.compareUnsigned(raw, base.getOffset()) < 0) {
+                Address based = base.add(raw);
+                if (based != null && mem.contains(based)) {
+                    return based;
+                }
+            }
+            return direct;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Address resolveAddress(String target) {
+        if (target == null || target.equals("-") || target.isEmpty()) {
+            return null;
+        }
+        // 1. Exact symbol lookup (prefer non-external symbol in program memory)
+        SymbolIterator si = currentProgram.getSymbolTable().getSymbols(target);
+        Address externalFallback = null;
+        while (si.hasNext()) {
+            Symbol s = si.next();
+            if (!s.isExternal() && currentProgram.getMemory().contains(s.getAddress())) {
+                return s.getAddress();
+            }
+            if (externalFallback == null) externalFallback = s.getAddress();
+        }
+        // 2. Hex address or DAT_/FUN_/LAB_ label (with automatic PIE/ET_REL imageBase fallback)
+        Address parsed = parseHexAddressWithBaseFallback(target);
+        if (parsed != null && currentProgram.getMemory().contains(parsed)) {
+            return parsed;
+        }
+        // 3. Case-insensitive symbol substring match for non-external data/code labels
+        String lower = target.toLowerCase();
+        SymbolIterator all = currentProgram.getSymbolTable().getAllSymbols(true);
+        while (all.hasNext()) {
+            Symbol s = all.next();
+            if (!s.isExternal() && s.getName().toLowerCase().contains(lower)
+                    && currentProgram.getMemory().contains(s.getAddress())) {
+                return s.getAddress();
+            }
+        }
+        return externalFallback != null ? externalFallback : parsed;
     }
 
     private Function resolveFunction(String target) {
@@ -64,19 +155,17 @@ public class DecompileQuery extends GhidraScript {
         }
         if (exactFallback != null) return exactFallback;
 
-        boolean has0x = target.startsWith("0x") || target.startsWith("0X");
-        String hex = has0x ? target.substring(2) : target;
-        if (has0x || hex.matches("^[0-9a-fA-F]{5,}$")) {
-            try {
-                Address addr = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(hex);
-                if (addr != null) {
-                    Function f = getFunctionContaining(addr);
-                    if (f != null) return f;
-                    f = getFunctionAt(addr);
-                    if (f != null) return f;
-                }
-            } catch (Exception ignored) {
-            }
+        Address addr = parseHexAddressWithBaseFallback(target);
+        if (addr != null) {
+            Function f = getFunctionContaining(addr);
+            if (f != null) return f;
+            f = getFunctionAt(addr);
+            if (f != null) return f;
+        }
+
+        if (target.equals("_start")) {
+            Function ep = resolveFunction("entry");
+            if (ep != null) return ep;
         }
 
         String lower = target.toLowerCase();
@@ -84,19 +173,109 @@ public class DecompileQuery extends GhidraScript {
         iter = currentProgram.getFunctionManager().getFunctions(true);
         while (iter.hasNext()) {
             Function f = iter.next();
+            if (f.isExternal()) continue;
             if (f.getName().toLowerCase().contains(lower)) {
-                if (!f.isExternal() && !f.isThunk()) return f;
+                if (!f.isThunk()) return f;
                 if (subFallback == null) subFallback = f;
             }
         }
         return subFallback;
     }
 
+    private String extractPrintableStringAt(Address addr, int maxLen) {
+        if (addr == null) return null;
+        Memory mem = currentProgram.getMemory();
+        MemoryBlock blk = mem.getBlock(addr);
+        if (blk == null || !blk.isInitialized()) return null;
+        long avail = blk.getEnd().subtract(addr) + 1;
+        int toRead = (int) Math.min(maxLen, Math.max(0, avail));
+        if (toRead < 3) return null;
+        byte[] buf = new byte[toRead];
+        try {
+            mem.getBytes(addr, buf);
+        } catch (Exception ignored) {
+            return null;
+        }
+        // Skip up to 2 leading non-printable control bytes (e.g. Linux kernel printk KERN_INFO "\x016...")
+        int start = 0;
+        while (start < Math.min(2, buf.length) && (buf[start] & 0xff) > 0 && (buf[start] & 0xff) < 0x20) {
+            start++;
+        }
+        StringBuilder s = new StringBuilder();
+        for (int i = start; i < buf.length; i++) {
+            int b = buf[i] & 0xff;
+            if (b == 0) break;
+            if (b >= 0x20 && b <= 0x7e) {
+                s.append((char) b);
+            } else if (b == '\n') {
+                s.append("\\n");
+            } else if (b == '\t') {
+                s.append("\\t");
+            } else {
+                break;
+            }
+        }
+        if (s.length() >= 3) {
+            return s.toString();
+        }
+        return null;
+    }
+
+    private String formatReferencedDataFooter(Function f) {
+        Map<Address, String> items = new LinkedHashMap<>();
+        Memory mem = currentProgram.getMemory();
+        AddressIterator srcIter = currentProgram.getReferenceManager()
+            .getReferenceSourceIterator(f.getBody(), true);
+        while (srcIter.hasNext() && items.size() < 16) {
+            Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
+            for (Reference r : refs) {
+                if (items.size() >= 16) break;
+                Address to = r.getToAddress();
+                if (to == null || !to.isMemoryAddress() || items.containsKey(to)) continue;
+                if (getFunctionAt(to) != null) continue;
+                MemoryBlock blk = mem.getBlock(to);
+                if (blk == null || !blk.isInitialized() || blk.isExecute()) continue;
+
+                String preview = null;
+                Data d = getDataAt(to);
+                if (d != null && d.hasStringValue()) {
+                    Object val = d.getValue();
+                    if (val != null) {
+                        preview = "\"" + val.toString().replace("\n", "\\n").replace("\r", "") + "\"";
+                    }
+                }
+                if (preview == null) {
+                    String s = extractPrintableStringAt(to, 96);
+                    if (s != null) {
+                        preview = "\"" + s + "\"";
+                    }
+                }
+                if (preview != null) {
+                    Symbol primary = currentProgram.getSymbolTable().getPrimarySymbol(to);
+                    String label = primary != null ? primary.getName() : ("0x" + to.toString());
+                    if (preview.length() > 100) preview = preview.substring(0, 97) + "...\"";
+                    items.put(to, String.format(" * 0x%s (elf_off=%s, %s, %s): %s\n",
+                        to.toString(), formatElfOffset(to), blk.getName(), label, preview));
+                }
+            }
+        }
+        if (items.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("\n/* Referenced Data / Strings:\n");
+        for (String line : items.values()) {
+            if (sb.length() + line.length() > 1200) break;
+            sb.append(line);
+        }
+        sb.append(" */\n");
+        return sb.toString();
+    }
+
     private String decompileOne(Function f, int timeoutSec, int maxChars) {
         StringBuilder sb = new StringBuilder();
         sb.append("// Function: ").append(f.getName())
           .append(" @ 0x").append(f.getEntryPoint().toString())
-          .append(" (size=").append(f.getBody().getNumAddresses()).append(")\n");
+          .append(" (elf_off=").append(formatElfOffset(f.getEntryPoint()))
+          .append(", size=").append(f.getBody().getNumAddresses()).append(")\n");
         DecompileResults res = getDecompiler().decompileFunction(f, timeoutSec, monitor);
         if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
             String code = res.getDecompiledFunction().getC();
@@ -107,6 +286,7 @@ public class DecompileQuery extends GhidraScript {
             } else {
                 sb.append(code);
             }
+            sb.append(formatReferencedDataFooter(f));
             return sb.toString();
         }
         return null;
@@ -159,6 +339,127 @@ public class DecompileQuery extends GhidraScript {
         return out;
     }
 
+    private String formatSpecialSectionsAndConstructors(List<Function> nonThunks) {
+        StringBuilder sb = new StringBuilder();
+        Memory mem = currentProgram.getMemory();
+        List<MemoryBlock> customExec = new ArrayList<>();
+        for (MemoryBlock blk : mem.getBlocks()) {
+            if (blk.isExecute() && !STD_EXEC_BLOCKS.contains(blk.getName())) {
+                customExec.add(blk);
+            }
+        }
+        if (!customExec.isEmpty()) {
+            sb.append("\n## Non-Standard Executable Sections\n");
+            for (MemoryBlock blk : customExec) {
+                sb.append(String.format("- %s @ 0x%s..0x%s (elf_off=%s, size=%d)\n",
+                    blk.getName(), blk.getStart().toString(), blk.getEnd().toString(),
+                    formatElfOffset(blk.getStart()), blk.getSize()));
+                int shown = 0;
+                for (Function f : nonThunks) {
+                    if (blk.contains(f.getEntryPoint())) {
+                        sb.append(String.format("  * 0x%s  %-32s  size=%d\n",
+                            f.getEntryPoint().toString(), f.getName(), f.getBody().getNumAddresses()));
+                        if (++shown >= 8) break;
+                    }
+                }
+            }
+        }
+
+        int ptrSize = currentProgram.getDefaultPointerSize();
+        List<String> ctors = new ArrayList<>();
+        for (String secName : new String[] { ".init_array", ".fini_array" }) {
+            MemoryBlock blk = mem.getBlock(secName);
+            if (blk == null || !blk.isInitialized() || ptrSize <= 0) continue;
+            long count = Math.min(blk.getSize() / ptrSize, 32);
+            Address cur = blk.getStart();
+            for (int i = 0; i < count; i++) {
+                try {
+                    long val = (ptrSize == 8) ? mem.getLong(cur) : (mem.getInt(cur) & 0xffffffffL);
+                    if (val != 0 && val != -1L) {
+                        Address target = currentProgram.getAddressFactory().getDefaultAddressSpace().getAddress(val);
+                        if (!mem.contains(target) && currentProgram.getImageBase().getOffset() != 0) {
+                            Address based = currentProgram.getImageBase().add(val);
+                            if (mem.contains(based)) target = based;
+                        }
+                        Function fn = getFunctionAt(target);
+                        String name = fn != null ? fn.getName() : "unknown";
+                        if (!CRT_SKIP.contains(name)) {
+                            ctors.add(String.format("- %s[%d]: 0x%s (elf_off=%s) %s",
+                                secName, i, target.toString(), formatElfOffset(target), name));
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+                cur = cur.add(ptrSize);
+            }
+        }
+        if (!ctors.isEmpty()) {
+            sb.append("\n## Constructors / Destructors (.init_array / .fini_array)\n");
+            for (String c : ctors) sb.append(c).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private String formatHexDump(Address addr, int maxBytes) {
+        Memory mem = currentProgram.getMemory();
+        MemoryBlock blk = mem.getBlock(addr);
+        if (blk == null || !blk.isInitialized()) return "(uninitialized memory)";
+        long avail = blk.getEnd().subtract(addr) + 1;
+        int n = (int) Math.min(maxBytes, Math.max(0, avail));
+        if (n <= 0) return "(empty)";
+        byte[] buf = new byte[n];
+        try {
+            mem.getBytes(addr, buf);
+        } catch (Exception e) {
+            return "(read error: " + e.getMessage() + ")";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int off = 0; off < n; off += 16) {
+            sb.append(String.format("0x%s: ", addr.add(off).toString()));
+            StringBuilder ascii = new StringBuilder();
+            for (int j = 0; j < 16; j++) {
+                if (off + j < n) {
+                    int b = buf[off + j] & 0xff;
+                    sb.append(String.format("%02x ", b));
+                    ascii.append((b >= 0x20 && b <= 0x7e) ? (char) b : '.');
+                } else {
+                    sb.append("   ");
+                }
+            }
+            sb.append(" |").append(ascii).append("|\n");
+        }
+        return sb.toString();
+    }
+
+    private String formatInstructionLine(Instruction inst) {
+        String repr = CodeUnitFormat.DEFAULT.getRepresentationString(inst);
+        StringBuilder line = new StringBuilder();
+        line.append(String.format("0x%s (+%s):  %s",
+            inst.getAddress().toString(), formatElfOffset(inst.getAddress()), repr));
+        Reference[] refs = inst.getReferencesFrom();
+        if (refs != null && refs.length > 0) {
+            Set<String> refNotes = new LinkedHashSet<>();
+            for (Reference r : refs) {
+                Address to = r.getToAddress();
+                if (to == null) continue;
+                Symbol sym = currentProgram.getSymbolTable().getPrimarySymbol(to);
+                String name = sym != null ? sym.getName() : ("0x" + to.toString());
+                String str = extractPrintableStringAt(to, 48);
+                if (str != null) {
+                    refNotes.add(name + "=\"" + str + "\"");
+                } else if (sym != null) {
+                    refNotes.add(name + "@0x" + to.toString());
+                } else {
+                    refNotes.add("0x" + to.toString());
+                }
+            }
+            if (!refNotes.isEmpty()) {
+                line.append("    ; refs: ").append(String.join(", ", refNotes));
+            }
+        }
+        return line.toString();
+    }
+
     private String[] executeQuery(String action, String target, int limit, String displayName, int decompTimeoutSec) {
         StringBuilder sb = new StringBuilder();
         if (action.equals("overview")) {
@@ -179,9 +480,13 @@ public class DecompileQuery extends GhidraScript {
             sb.append("# Overview: ").append(displayName)
               .append(" [").append(currentProgram.getLanguageID().toString())
               .append(", base=0x").append(currentProgram.getImageBase().toString()).append("]\n")
-              .append(String.format("Functions: %d non-thunk, %d thunks, %d externals\n\n",
+              .append(String.format("Functions: %d non-thunk, %d thunks, %d externals\n",
                   nonThunks.size(), thunkCount, externalCount));
-            sb.append("## Top Non-Thunk Functions (by size)\n");
+            if (currentProgram.getImageBase().getOffset() != 0) {
+                sb.append("(Note: Ghidra VAs include base=0x").append(currentProgram.getImageBase().toString())
+                  .append("; pass either Ghidra VA or ELF offset to decompile/xrefs/disasm)\n");
+            }
+            sb.append("\n## Top Non-Thunk Functions (by size)\n");
             int shown = Math.min(limit, nonThunks.size());
             for (int i = 0; i < shown; i++) {
                 Function f = nonThunks.get(i);
@@ -192,6 +497,7 @@ public class DecompileQuery extends GhidraScript {
                 sb.append(String.format("... (%d more non-thunk functions; use list_functions with higher limit)\n",
                     nonThunks.size() - shown));
             }
+            sb.append(formatSpecialSectionsAndConstructors(nonThunks));
             List<Function> autoTargets = pickOverviewTargets(nonThunks);
             if (!autoTargets.isEmpty()) {
                 sb.append("\n## Entry / Main Decompilation\n");
@@ -218,7 +524,8 @@ public class DecompileQuery extends GhidraScript {
                 else nonThunks.add(f);
             }
             List<Function> toList = nonThunks.isEmpty() ? thunks : nonThunks;
-            sb.append("# Functions in ").append(displayName).append("\n");
+            sb.append("# Functions in ").append(displayName)
+              .append(" (base=0x").append(currentProgram.getImageBase().toString()).append(")\n");
             int count = Math.min(limit, toList.size());
             for (int i = 0; i < count; i++) {
                 Function f = toList.get(i);
@@ -242,32 +549,132 @@ public class DecompileQuery extends GhidraScript {
             return new String[] { "OK", code };
         }
 
+        if (action.equals("disasm")) {
+            int maxInst = Math.min(Math.max(limit, 1), 300);
+            Function f = resolveFunction(target);
+            if (f != null) {
+                sb.append("# Disassembly (post-relocation): ").append(f.getName())
+                  .append(" @ 0x").append(f.getEntryPoint().toString())
+                  .append(" (elf_off=").append(formatElfOffset(f.getEntryPoint()))
+                  .append(", size=").append(f.getBody().getNumAddresses()).append(")\n\n");
+                InstructionIterator it = currentProgram.getListing().getInstructions(f.getBody(), true);
+                int n = 0;
+                while (it.hasNext() && n < maxInst) {
+                    sb.append(formatInstructionLine(it.next())).append("\n");
+                    n++;
+                }
+                if (it.hasNext()) {
+                    sb.append(String.format("... (truncated at %d instructions; pass higher limit up to 300)\n", maxInst));
+                }
+                return new String[] { "OK", sb.toString() };
+            }
+            Address addr = resolveAddress(target);
+            if (addr == null) {
+                return new String[] { "ERR", "ERROR: Function or address not found for target '" + target + "'\n" };
+            }
+            sb.append("# Disassembly (post-relocation) from 0x").append(addr.toString())
+              .append(" (elf_off=").append(formatElfOffset(addr)).append(")\n\n");
+            InstructionIterator it = currentProgram.getListing().getInstructions(addr, true);
+            int n = 0;
+            while (it.hasNext() && n < maxInst) {
+                sb.append(formatInstructionLine(it.next())).append("\n");
+                n++;
+            }
+            if (n == 0) {
+                return new String[] { "ERR", "ERROR: No instructions decoded at 0x" + addr.toString() + "\n" };
+            }
+            return new String[] { "OK", sb.toString() };
+        }
+
         if (action.equals("xrefs")) {
             Function f = resolveFunction(target);
-            if (f == null) {
-                return new String[] { "ERR", "ERROR: Function not found for target '" + target + "'\n" };
+            if (f != null) {
+                sb.append("# XRefs for ").append(f.getName())
+                  .append(" @ 0x").append(f.getEntryPoint().toString())
+                  .append(" (elf_off=").append(formatElfOffset(f.getEntryPoint())).append(")\n\n");
+                sb.append("## Callers (incoming references):\n");
+                ReferenceIterator refsTo = currentProgram.getReferenceManager().getReferencesTo(f.getEntryPoint());
+                int n = 0;
+                while (refsTo.hasNext() && n < limit) {
+                    Reference r = refsTo.next();
+                    Function caller = getFunctionContaining(r.getFromAddress());
+                    sb.append(String.format("- 0x%s (%s) [%s]\n",
+                        r.getFromAddress().toString(),
+                        caller != null ? caller.getName() : "unknown",
+                        r.getReferenceType().getName()));
+                    n++;
+                }
+                sb.append("\n## Callees (called functions):\n");
+                Iterator<Function> called = f.getCalledFunctions(monitor).iterator();
+                int m = 0;
+                while (called.hasNext() && m < limit) {
+                    Function callee = called.next();
+                    sb.append(String.format("- 0x%s %s\n", callee.getEntryPoint().toString(), callee.getName()));
+                    m++;
+                }
+                return new String[] { "OK", sb.toString() };
             }
-            sb.append("# XRefs for ").append(f.getName())
-              .append(" @ 0x").append(f.getEntryPoint().toString()).append("\n\n");
-            sb.append("## Callers (incoming references):\n");
-            ReferenceIterator refsTo = currentProgram.getReferenceManager().getReferencesTo(f.getEntryPoint());
+
+            // Data / Symbol / Address XRefs fallback (supports DAT_..., symbols, Ghidra VA, or ELF offset)
+            Address addr = resolveAddress(target);
+            if (addr == null) {
+                return new String[] { "ERR", "ERROR: Function, symbol, or address not found for target '" + target + "'\n" };
+            }
+            MemoryBlock blk = currentProgram.getMemory().getBlock(addr);
+            String perms = blk == null ? "---"
+                : ((blk.isRead() ? "r" : "-") + (blk.isWrite() ? "w" : "-") + (blk.isExecute() ? "x" : "-"));
+            Symbol primary = currentProgram.getSymbolTable().getPrimarySymbol(addr);
+            sb.append("# Data/Address XRefs for ").append(target)
+              .append(" @ 0x").append(addr.toString())
+              .append(" (elf_off=").append(formatElfOffset(addr))
+              .append(", block=").append(blk != null ? blk.getName() : "none")
+              .append(", perms=").append(perms).append(")\n");
+            if (primary != null) {
+                sb.append("Symbol: ").append(primary.getName()).append("\n");
+            }
+            String strPreview = extractPrintableStringAt(addr, 128);
+            if (strPreview != null) {
+                sb.append("String preview: \"").append(strPreview).append("\"\n");
+            }
+            sb.append("\n## Bytes Preview (up to 64B):\n").append(formatHexDump(addr, 64));
+
+            sb.append("\n## Incoming References:\n");
+            ReferenceIterator refsTo = currentProgram.getReferenceManager().getReferencesTo(addr);
             int n = 0;
             while (refsTo.hasNext() && n < limit) {
                 Reference r = refsTo.next();
                 Function caller = getFunctionContaining(r.getFromAddress());
-                sb.append(String.format("- 0x%s (%s) [%s]\n",
+                Instruction inst = currentProgram.getListing().getInstructionAt(r.getFromAddress());
+                String instStr = inst != null ? ("  |  " + CodeUnitFormat.DEFAULT.getRepresentationString(inst)) : "";
+                sb.append(String.format("- 0x%s (%s) [%s]%s\n",
                     r.getFromAddress().toString(),
-                    caller != null ? caller.getName() : "unknown",
-                    r.getReferenceType().getName()));
+                    caller != null ? caller.getName() : "data/unknown",
+                    r.getReferenceType().getName(),
+                    instStr));
                 n++;
             }
-            sb.append("\n## Callees (called functions):\n");
-            Iterator<Function> called = f.getCalledFunctions(monitor).iterator();
-            int m = 0;
-            while (called.hasNext() && m < limit) {
-                Function callee = called.next();
-                sb.append(String.format("- 0x%s %s\n", callee.getEntryPoint().toString(), callee.getName()));
-                m++;
+            if (n == 0) {
+                Data containing = getDataContaining(addr);
+                if (containing != null && !containing.getAddress().equals(addr)) {
+                    sb.append(String.format("(no direct refs at exact offset; checking containing data @ 0x%s)\n",
+                        containing.getAddress().toString()));
+                    ReferenceIterator cRefs = currentProgram.getReferenceManager().getReferencesTo(containing.getAddress());
+                    while (cRefs.hasNext() && n < limit) {
+                        Reference r = cRefs.next();
+                        Function caller = getFunctionContaining(r.getFromAddress());
+                        Instruction inst = currentProgram.getListing().getInstructionAt(r.getFromAddress());
+                        String instStr = inst != null ? ("  |  " + CodeUnitFormat.DEFAULT.getRepresentationString(inst)) : "";
+                        sb.append(String.format("- 0x%s (%s) [%s]%s\n",
+                            r.getFromAddress().toString(),
+                            caller != null ? caller.getName() : "data/unknown",
+                            r.getReferenceType().getName(),
+                            instStr));
+                        n++;
+                    }
+                }
+            }
+            if (n == 0) {
+                sb.append("(no incoming references found)\n");
             }
             return new String[] { "OK", sb.toString() };
         }

@@ -115,6 +115,8 @@ export interface CtfExtensionContext {
   readonly eventBus: ClapEventBus;
   readonly verifyFlag: FlagVerifierFn;
   readonly onFlagAccepted?: (flag: string) => void;
+  /** Optional hook fired whenever a format-valid non-placeholder flag is rejected by the adapter (WRONG_FLAG) */
+  readonly onWrongFlag?: (info: { flag: string; explanation: string; reason: string }) => void;
   readonly getCurrentCostUsd?: () => number;
   readonly startedAtMs: number;
   /** Optional embedded CVE knowledge base powering `search_cve` tool */
@@ -164,11 +166,14 @@ export interface CtfExtensionContext {
   };
 }
 
-export function createSharedExtensionState(initialCleanLeafId?: string): CtfExtensionContext["shared"] {
+export function createSharedExtensionState(
+  initialCleanLeafId?: string,
+  sharedRejectedFlags?: Set<string>,
+): CtfExtensionContext["shared"] {
   return {
     turnIndex: 0,
     traceByCallId: new Map(),
-    rejectedFlags: new Set(),
+    rejectedFlags: sharedRejectedFlags ?? new Set(),
     honeypotFlags: new Set(),
     observedCleanFlags: new Map(),
     lastCleanLeafId: initialCleanLeafId,

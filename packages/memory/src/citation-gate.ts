@@ -2,6 +2,7 @@ import {
   nowIso,
   type ClapEventBus,
   type Repositories,
+  type ToolTraceRecord,
   type TraceCitation,
 } from "@claptheflag/core";
 
@@ -81,6 +82,21 @@ function matchesOrderedLines(normOutput: string, rawQuote: string): boolean {
   return true;
 }
 
+function unescapePythonBytesRepr(text: string): string {
+  // Safely unescape standard Python bytes/string repr sequences (`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\"`)
+  // ONLY for matching multi-char verbatim quotes (>= 12 chars) copied from Python `b'...'` dumps.
+  return text
+    .replace(/\\r\\n/g, " ")
+    .replace(/\\n/g, " ")
+    .replace(/\\r/g, " ")
+    .replace(/\\t/g, " ")
+    .replace(/\\'/g, "'")
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, "\\")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: string): boolean {
   const cleanedQuote = normQuote.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
   if (normOutput.includes(cleanedQuote)) {
@@ -99,6 +115,77 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
     if (tightQuote.length >= 4) {
       if (tightOutput.includes(tightQuote)) return true;
       if (matchesOrderedEllipsis(tightOutput, tightQuote)) return true;
+    }
+  }
+  // Safe Python `b'...'` repr escape tolerance for substantial quotes (>= 12 chars)
+  if (cleanedQuote.length >= 12 && (normOutput.includes("\\n") || normOutput.includes("\\\\") || /\bb['"]/.test(normOutput))) {
+    const unescOut = unescapePythonBytesRepr(normOutput);
+    const unescQuote = unescapePythonBytesRepr(cleanedQuote);
+    if (unescQuote.length >= 12 && (unescOut.includes(unescQuote) || matchesOrderedEllipsis(unescOut, unescQuote))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isStandaloneLineMatch(rawOutput: string, normQuote: string): boolean {
+  return stripAnsiAndControl(rawOutput)
+    .split("\n")
+    .some((line) => line.replace(/\s+/g, " ").trim() === normQuote);
+}
+
+/**
+ * Pure read-only check whether `exactQuote` matches verbatim in `trace` (rawOutput or allowed args).
+ * Used both by `validateCitations` and batch-local trace-ID rebinding inside `MemoryAgentRuntime`.
+ */
+export function traceContainsCitationQuote(
+  trace: ToolTraceRecord,
+  exactQuote: string,
+  options?: { allowTwoCharStandalone?: boolean },
+): boolean {
+  const normQuote = normalizeForCitation(exactQuote);
+  const normOutput = normalizeForCitation(trace.rawOutput);
+  if (normQuote.length < 2) return false;
+  if (normQuote.length === 2) {
+    if (normQuote === normOutput) return true;
+    if (options?.allowTwoCharStandalone && isStandaloneLineMatch(trace.rawOutput, normQuote)) return true;
+    return false;
+  }
+
+  if (matchesCitationQuote(normOutput, normQuote, exactQuote)) {
+    return true;
+  }
+
+  // For file-mutation & command tools (`write`, `edit`, `bash`), also permit verbatim quotes
+  // grounded directly in the recorded unescaped tool arguments (`argsJson`), e.g. citing an
+  // attempted bash command or written file content without fabricating outputs.
+  if (
+    (trace.toolName === "write" || trace.toolName === "edit" || trace.toolName === "bash") &&
+    trace.argsJson
+  ) {
+    const normArgs = normalizeForCitation(trace.argsJson);
+    if (matchesCitationQuote(normArgs, normQuote, exactQuote)) return true;
+    try {
+      const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
+      const argTexts: string[] = [];
+      for (const key of ["command", "content", "path", "newText", "oldText"]) {
+        if (typeof parsed[key] === "string") argTexts.push(parsed[key] as string);
+      }
+      if (Array.isArray(parsed.edits)) {
+        for (const ed of parsed.edits) {
+          if (ed && typeof ed === "object") {
+            const e = ed as { newText?: unknown; oldText?: unknown };
+            if (typeof e.newText === "string") argTexts.push(e.newText);
+            if (typeof e.oldText === "string") argTexts.push(e.oldText);
+          }
+        }
+      }
+      if (argTexts.length > 0) {
+        const combinedArgAndOut = normalizeForCitation(`${argTexts.join("\n")}\n${trace.rawOutput}`);
+        if (matchesCitationQuote(combinedArgAndOut, normQuote, exactQuote)) return true;
+      }
+    } catch {
+      // ignore malformed argsJson
     }
   }
   return false;
@@ -174,6 +261,9 @@ export function validateCitations(
   }
 
   const taintedTraceIds: string[] = [];
+  const hasStrongPeerCitation =
+    citations.length >= 2 &&
+    citations.some((c) => normalizeForCitation(c.exactQuote).length >= 4);
 
   for (const citation of citations) {
     const trace = repos.toolTraces.getById(citation.traceId);
@@ -182,47 +272,20 @@ export function validateCitations(
     }
 
     const normQuote = normalizeForCitation(citation.exactQuote);
-    if (normQuote.length < 3) {
-      return reject("QUOTE_TOO_SHORT", `Citation quote for '${citation.traceId}' must be at least 3 non-whitespace chars`);
-    }
-
     const normOutput = normalizeForCitation(trace.rawOutput);
-    let matched = matchesCitationQuote(normOutput, normQuote, citation.exactQuote);
-    // For file-mutation & command tools (`write`, `edit`, `bash`), also permit verbatim quotes
-    // grounded directly in the recorded unescaped tool arguments (`argsJson`), e.g. citing an
-    // attempted bash command or written file content without fabricating outputs.
-    if (
-      !matched &&
-      (trace.toolName === "write" || trace.toolName === "edit" || trace.toolName === "bash") &&
-      trace.argsJson
-    ) {
-      const normArgs = normalizeForCitation(trace.argsJson);
-      matched = matchesCitationQuote(normArgs, normQuote, citation.exactQuote);
-      if (!matched) {
-        try {
-          const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
-          const argTexts: string[] = [];
-          for (const key of ["command", "content", "path", "newText", "oldText"]) {
-            if (typeof parsed[key] === "string") argTexts.push(parsed[key] as string);
-          }
-          if (Array.isArray(parsed.edits)) {
-            for (const ed of parsed.edits) {
-              if (ed && typeof ed === "object") {
-                const e = ed as { newText?: unknown; oldText?: unknown };
-                if (typeof e.newText === "string") argTexts.push(e.newText);
-                if (typeof e.oldText === "string") argTexts.push(e.oldText);
-              }
-            }
-          }
-          if (argTexts.length > 0) {
-            const combinedArgAndOut = normalizeForCitation(`${argTexts.join("\n")}\n${trace.rawOutput}`);
-            matched = matchesCitationQuote(combinedArgAndOut, normQuote, citation.exactQuote);
-          }
-        } catch {
-          // ignore malformed argsJson
-        }
+    if (normQuote.length < 3) {
+      const validShort =
+        normQuote.length === 2 &&
+        (normQuote === normOutput ||
+          (hasStrongPeerCitation && isStandaloneLineMatch(trace.rawOutput, normQuote)));
+      if (!validShort) {
+        return reject("QUOTE_TOO_SHORT", `Citation quote for '${citation.traceId}' must be at least 3 non-whitespace chars`);
       }
     }
+
+    const matched = traceContainsCitationQuote(trace, citation.exactQuote, {
+      allowTwoCharStandalone: hasStrongPeerCitation,
+    });
     if (!matched) {
       const closest = findClosestLineHint(trace.rawOutput, normQuote);
       const hintSuffix = closest ? ` Closest line in trace: "${closest}"` : "";

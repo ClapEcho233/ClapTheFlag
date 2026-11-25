@@ -695,7 +695,9 @@ export function createRepositories(db: SqliteDatabase): Repositories {
         const rows = db
           .prepare(`
             SELECT * FROM tool_traces
-            WHERE job_id = ? AND instr(raw_output, ?) > 0
+            WHERE job_id = ?
+              AND tool_name NOT IN ('submit_flag', 'propose_note', 'ask_memory')
+              AND instr(raw_output, ?) > 0
             ORDER BY rowid ASC
             LIMIT ?
           `)

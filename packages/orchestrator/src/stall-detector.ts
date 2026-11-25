@@ -142,8 +142,8 @@ export class StallDetector {
     const hitHardBranch0Cap =
       this.branchIndex === 0 &&
       hardBranch0Ratio > 0 &&
-      branchTurns >= 3 &&
-      branchElapsed >= maxDurationSec * hardBranch0Ratio;
+      ((branchTurns >= 3 && branchElapsed >= maxDurationSec * hardBranch0Ratio) ||
+        (branchTurns >= 2 && branchElapsed >= maxDurationSec * Math.max(hardBranch0Ratio, 0.42)));
 
     if ((branchTurns >= effectiveMinTurns && branchElapsed >= maxDurationSec * effectiveRatio) || hitHardBranch0Cap) {
       const capPct = ((hitHardBranch0Cap ? hardBranch0Ratio : effectiveRatio) * 100).toFixed(0);

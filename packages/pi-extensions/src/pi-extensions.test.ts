@@ -681,5 +681,108 @@ describe("@claptheflag/pi-extensions", () => {
       raceOps.bash.exec("python3 /work/gen.py", "/work", { onData: () => {} }),
     ]);
     expect(barrierOrder).toEqual(["write_done", "bash_exec"]);
+
+    // Verify cross-container host-side SHA-256 Ghidra cache shares results across separate containers in same job
+    let hostGhidraExecs = 0;
+    const sharedJobId = createId("job");
+    const makeJobGhidraSb = () =>
+      new MockSandboxHandle("ctf-rev-pwn", async (cmd) => {
+        if (cmd.startsWith("sha256sum ")) {
+          return { stdout: "deadbeef0123456789abcdef01234567\n", exitCode: 0 };
+        }
+        hostGhidraExecs += 1;
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            binary_sha256: "deadbeef0123456789abcdef01234567",
+            results: { q0: { ok: true, cached: false, text: "int main() { return 42; }" } },
+          }),
+          exitCode: 0,
+        };
+      });
+    const sbA = makeJobGhidraSb();
+    const sbB = makeJobGhidraSb();
+    let toolA: { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> } | undefined;
+    let toolB: { execute: (id: string, params: Record<string, unknown>) => Promise<unknown> } | undefined;
+    createCtfAciExtension({ jobId: sharedJobId, sandbox: sbA } as unknown as CtfExtensionContext)({
+      registerTool(d: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }) {
+        if (d.name === "ghidra_decompile") toolA = d;
+      },
+    } as never);
+    createCtfAciExtension({ jobId: sharedJobId, sandbox: sbB } as unknown as CtfExtensionContext)({
+      registerTool(d: { name: string; execute: (id: string, params: Record<string, unknown>) => Promise<unknown> }) {
+        if (d.name === "ghidra_decompile") toolB = d;
+      },
+    } as never);
+    const firstCall = (await toolA!.execute("h1", {
+      binary_path: "/work/target.ko",
+      action: "disasm",
+      target: "device_ioctl",
+    })) as { content: Array<{ text: string }>; details?: { cached?: boolean } };
+    const secondContainerCall = (await toolB!.execute("h2", {
+      binary_path: "/work/target.ko",
+      action: "disasm",
+      target: "device_ioctl",
+    })) as { content: Array<{ text: string }>; details?: { cached?: boolean; hostCached?: boolean } };
+    expect(hostGhidraExecs).toBe(1);
+    expect(firstCall.content[0]?.text).toContain("return 42");
+    expect(secondContainerCall.content[0]?.text).toContain("return 42");
+    expect(secondContainerCall.details?.hostCached).toBe(true);
+
+    // Verify findContainingText excludes submit_flag self-provenance traces
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const ts = nowIso();
+    const jid = createId("job");
+    const wid = createId("wrk");
+    repos.jobs.create({
+      id: jid,
+      challengeId: "local:prov-test",
+      challenge: {
+        id: "local:prov-test",
+        source: "local",
+        name: "prov-test",
+        category: "misc",
+        description: "test",
+        flagPattern: "flag\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wid,
+      jobId: jid,
+      role: "solver",
+      modelId: "m",
+      piSessionFile: "/tmp/p.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: createId("tc"),
+      jobId: jid,
+      workerId: wid,
+      turnIndex: 1,
+      toolName: "submit_flag",
+      argsJson: JSON.stringify({ flag: "flag{wrong_guess_1}" }),
+      rawOutput: "REJECTED [WRONG_FLAG]: flag{wrong_guess_1} did not match",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(repos.toolTraces.findContainingText(jid, "flag{wrong_guess_1}")).toHaveLength(0);
+    db.close();
   });
 });

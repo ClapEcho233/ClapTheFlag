@@ -117,6 +117,12 @@ export interface ReconProbeResult {
     static?: boolean;
     stripped?: boolean;
     langHint?: string;
+    elfType?: string;
+    sectionless?: boolean;
+    customExecSections?: string[];
+    initArray?: string[];
+    hasDebugInfo?: boolean;
+    modinfo?: string;
     seccompSyms?: string[];
     linkedLibs?: string[];
   }>;

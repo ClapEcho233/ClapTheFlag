@@ -415,21 +415,31 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
   for (const bin of probe.binaries) {
     const metaTags: string[] = [`arch=${bin.arch ?? "?"}`];
+    if (bin.elfType) metaTags.push(bin.elfType);
     if (bin.langHint) metaTags.push(`lang=${bin.langHint}`);
     if (bin.static) metaTags.push("static");
     if (bin.stripped) metaTags.push("stripped");
+    if (bin.hasDebugInfo) metaTags.push("debug_info");
+    if (bin.sectionless) metaTags.push("sectionless");
+    if (bin.customExecSections && bin.customExecSections.length > 0) {
+      metaTags.push(`custom_exec=${bin.customExecSections.join(",")}`);
+    }
+    if (bin.initArray && bin.initArray.length > 0) {
+      metaTags.push(`init_array=${bin.initArray.join(",")}`);
+    }
+    if (bin.modinfo) metaTags.push(`modinfo=${bin.modinfo}`);
     if (bin.interp) metaTags.push(`interp=${bin.interp}`);
     if (bin.rpath) metaTags.push(`rpath=${bin.rpath}`);
     if (bin.seccompSyms && bin.seccompSyms.length > 0) metaTags.push(`syms=${bin.seccompSyms.join(",")}`);
     const desc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
-    keyObservations.push(`Binary: ${desc.slice(0, 200)}`);
+    keyObservations.push(`Binary: ${desc.slice(0, 240)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: `binary:${bin.path}`,
-      claim: desc.slice(0, 420),
+      claim: desc.slice(0, 480),
       citations: [{ traceId, exactQuote: bin.path }],
       sourceWorkerId: workerId,
       actor: "recon",

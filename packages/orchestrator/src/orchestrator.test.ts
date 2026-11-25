@@ -1030,9 +1030,19 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       const oracleEntries = repos.memory.listLedgerByJob(res.job.id).filter((e) => e.topic === "oracle:diagnosis");
       expect(oracleEntries.length).toBe(1);
       expect(oracleEntries[0]?.epistemicStatus).toBe("inferred");
+      // Verify warm L0 container reuse in flash_swarm: only 2 sandboxes created total (L0 reused by Racer #1 + 1 clean for Racer #2)!
+      expect(sandboxProvider.handles.length).toBe(2);
       expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
 
-      // Verify resilient Oracle JSON repair (key-inside-steps typo + truncated stream salvage)
+      // Verify resilient Oracle JSON repair (invalid hex/regex escapes like \xa7, \d, C:\Users + key-inside-steps typo + truncated stream salvage)
+      const repairedEscapes = parseFrontierOracleResponse(
+        '{"diagnosis":"Key prefix uses \\xa7 byte and regex \\d+ at C:\\Users\\admin","deadEnds":["Bad \\s filter"],"plans":[{"title":"Decrypt","angle":"Raw bytes \\xa7\\x01","steps":["Strip \\xa7 header","Run solver"],"verifyCheck":"HTB{...}"}]}',
+        "bigmodel/glm-5.3",
+      );
+      expect(repairedEscapes?.diagnosis).toContain("xa7");
+      expect(repairedEscapes?.plans).toHaveLength(1);
+      expect(repairedEscapes?.plans[0]?.title).toBe("Decrypt");
+
       const repairedKey = parseFrontierOracleResponse(
         '{"diagnosis":"PBKDF2 key derivation","deadEnds":["MD5"],"plans":[{"title":"IL disasm","angle":"monodis","steps":["Run monodis", "VerifyCheck": "Find salt"]}]}',
         "bigmodel/glm-5.3",
