@@ -5,6 +5,7 @@ export * from "./factories.js";
 export * from "./recon.js";
 export * from "./injection-classifier.js";
 export * from "./stall-detector.js";
+export * from "./frontier-oracle.js";
 export * from "./subagent-runner.js";
 export * from "./solver-common.js";
 export * from "./racing-runner.js";

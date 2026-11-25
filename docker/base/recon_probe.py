@@ -380,11 +380,17 @@ def extract_components(files: list[dict]) -> list[dict]:
                 line = line.strip()
                 if not line or line.startswith("#"):
                     continue
-                m = re.match(r"^([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([0-9][A-Za-z0-9._-]*)", line)
+                m = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", line)
                 if m:
                     add(m.group(1), m.group(2), f["path"])
         elif name == "dockerfile" or name.startswith("dockerfile."):
-            for m in re.finditer(r"^FROM\s+([^\s:@/]+(?:/[^\s:@]+)?):([^\s@]+)", text, re.MULTILINE | re.IGNORECASE):
+            for m in re.finditer(r"^FROM\s+(?:--[a-z0-9_-]+=\S+\s+)*([^\s:@]+):([^\s@]+)", text, re.MULTILINE | re.IGNORECASE):
+                add(m.group(1), m.group(2), f["path"])
+            for m in re.finditer(r"pip3?\s+install\b[^\n]*", text):
+                for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:===|==|>=|<=|~=)([0-9][A-Za-z0-9._-]*)", m.group(0)):
+                    add(pm.group(1), pm.group(2), f["path"])
+        elif name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+            for m in re.finditer(r"^\s*image\s*:\s*['\"]?([^\s:@'\"]+):([^\s@'\"]+)['\"]?", text, re.MULTILINE):
                 add(m.group(1), m.group(2), f["path"])
         elif name == "go.mod":
             for m in re.finditer(r"^\s*([a-zA-Z0-9._/-]+)\s+v([0-9][^\s]+)", text, re.MULTILINE):
@@ -418,7 +424,7 @@ def extract_components(files: list[dict]) -> list[dict]:
             for m in re.finditer(r"['\"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([0-9][A-Za-z0-9._-]*)['\"]", text):
                 add(m.group(2), m.group(3), f["path"])
         elif name == "pyproject.toml":
-            for m in re.finditer(r"['\"]([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([0-9][A-Za-z0-9._-]*)['\"]", text):
+            for m in re.finditer(r"['\"]([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)['\"]", text):
                 add(m.group(1), m.group(2), f["path"])
         elif name == "cargo.toml":
             for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=\s*(?:\{\s*version\s*=\s*)?\"([0-9][^\"]*)\"", text, re.MULTILINE):

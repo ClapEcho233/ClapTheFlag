@@ -32,7 +32,7 @@ ENVIRONMENT & TOOLS:
 - Use browser_eval (if available) for JS-rendered web targets, DOM/storage/network/cookie inspection.
 - Use ghidra_decompile (if available) FIRST for compiled C/C++ binaries and especially relocatable ELF objects/kernel modules (\`.o\`/\`.ko\`) where raw AT&T \`objdump\` shows unresolved \`0x0(%rip)\` relocations — start with \`action='overview'\` (top functions + main in 1 JVM run) and pass \`targets=['fn1','fn2',...]\` to batch-decompile multiple functions in ONE call (for huge static Go/Rust binaries, use \`objdump -M intel\` / \`readelf\` / \`nm\` / \`strings\` / \`radare2\` / \`gdb -nx -batch\`).
 - Use upgrade_sandbox(target_profile, reason) whenever your current container lacks a needed tool (preserving /work; note /tmp is not migrated across container swaps): \`ctf-rev-pwn\` has Ghidra/gdb(GEF)/pwntools/angr/radare2/monodis(.NET)/upx/pycdc/pefile/dnfile; \`ctf-crypto\` has \`python3\` (\`/opt/ctf-venv\`: pwntools/pycryptodome/z3/gmpy2/sympy) and \`sage\` (\`/opt/sage-env\`: SageMath/fpylll/FLINT — separate conda env, so keep pwntools I/O in \`python3\` and invoke \`sage\` for lattice/algebra or use stdlib \`socket\` inside \`sage\`); \`ctf-web\` has Playwright (\`browser_eval\`)/node/jwt_tool/mitmdump.
-- Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks (binary analysis, crypto scripts, large file parsing) into an isolated context under /work/.sub/.
+- Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks or test orthogonal hypotheses in parallel (cheap, fast, isolated context under /work/.sub/).
 - Use read_trace(traceId, offset?, limit?) to inspect earlier truncated raw tool outputs at zero LLM cost, or ask_memory(question) to search earlier turns.
 - Use propose_note(note) to flag critical hypotheses for the dedicated Memory Agent to verify against raw tool outputs.
 - Call submit_flag(flag, explanation, verify_cmd?) once you have legitimately recovered and verified the real flag (only pass \`verify_cmd\` for tainted/comment-derived flags or independent script checks).
@@ -336,6 +336,10 @@ export interface LlmTurnWatchdogHandle {
     maxSingleTurnNoToolMs?: number;
     maxThinkingCharsNoTool?: number;
   }) => { stopTimer: () => void };
+  updateLimits: (limits: {
+    maxSingleTurnNoToolMs?: number;
+    maxThinkingCharsNoTool?: number;
+  }) => void;
   didFire: () => boolean;
   getReason: () => "no_tool_timeout" | "thinking_spiral" | undefined;
   getActiveLimits: () => { maxSingleTurnNoToolMs: number; maxThinkingCharsNoTool: number };
@@ -490,6 +494,14 @@ export function attachLlmTurnWatchdog(params: {
           if (timer) clearInterval(timer);
         },
       };
+    },
+    updateLimits(limits) {
+      if (limits.maxSingleTurnNoToolMs !== undefined) {
+        activeMaxNoToolMs = limits.maxSingleTurnNoToolMs;
+      }
+      if (limits.maxThinkingCharsNoTool !== undefined) {
+        activeMaxThinkingChars = limits.maxThinkingCharsNoTool;
+      }
     },
     didFire: () => turnWatchdogFired,
     getReason: () => turnWatchdogReason,

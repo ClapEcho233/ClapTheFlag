@@ -52,7 +52,7 @@ export interface ClapEventMap {
     jobId: string;
     workerId: string;
     level: 1 | 2 | 3;
-    action: "clean_room_rollback" | "model_upgrade" | "escalate_racing";
+    action: "clean_room_rollback" | "model_upgrade" | "frontier_oracle" | "escalate_racing";
     detail: string;
   };
   "worker.subagent_started": {

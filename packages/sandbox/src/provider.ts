@@ -1,5 +1,8 @@
+import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, posix } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, posix } from "node:path";
 import { PassThrough, type Readable } from "node:stream";
 import { gzipSync } from "node:zlib";
 import type Docker from "dockerode";
@@ -163,6 +166,70 @@ function capLinesHeadTail(buf: Buffer, maxLines = 1200): { buffer: Buffer; trunc
   return { buffer: Buffer.from(compact, "utf8"), truncated: true };
 }
 
+function expandHomePath(p: string): string {
+  return p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
+}
+
+function runSshCommand(
+  ssh: SandboxConfig["remoteSsh"],
+  remoteCmd: string,
+  stdinBuf?: Buffer,
+  timeoutMs = 120_000,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const args: string[] = [
+      "-p",
+      String(ssh.port || 22),
+      "-o",
+      "BatchMode=yes",
+      "-o",
+      "ConnectTimeout=15",
+      "-o",
+      "ServerAliveInterval=20",
+      "-o",
+      "ServerAliveCountMax=3",
+    ];
+    if (ssh.privateKeyPath) {
+      args.push("-i", expandHomePath(ssh.privateKeyPath));
+    }
+    args.push(`${ssh.username}@${ssh.host}`, remoteCmd);
+
+    const proc = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
+    let stderr = "";
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve();
+    };
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      done(new Error(`SSH cache command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    proc.stderr?.on("data", (d: Buffer) => {
+      if (stderr.length < 2000) stderr += d.toString("utf8");
+    });
+    proc.stdin?.on("error", () => {});
+    proc.on("error", (err) => done(err));
+    proc.on("close", (code) => {
+      if (code === 0) done();
+      else done(new Error(`SSH exited with code ${code}: ${stderr.trim().slice(0, 300)}`));
+    });
+    if (stdinBuf) {
+      proc.stdin?.end(stdinBuf);
+    } else {
+      proc.stdin?.end();
+    }
+  });
+}
+
 export class DockerSandboxHandle implements SandboxHandle {
   readonly id: string;
   readonly containerId: string;
@@ -176,6 +243,8 @@ export class DockerSandboxHandle implements SandboxHandle {
     imageProfile: SandboxImageProfile,
     private readonly defaultTimeoutMs: number,
     private readonly defaultMaxOutputBytes: number,
+    private readonly remoteSsh?: SandboxConfig["remoteSsh"],
+    private readonly remoteAttachCache?: Map<string, Promise<string>>,
   ) {
     this.id = id;
     this.containerId = container.id;
@@ -349,7 +418,69 @@ export class DockerSandboxHandle implements SandboxHandle {
     const tarBuf = await packDirectoryToTar(localDir);
     // Docker Engine putArchive auto-detects gzip streams; fast level-1 gzip cuts multi-MB upload latency 2-4x over SSH!
     const payload = tarBuf.length >= 64 * 1024 ? gzipSync(tarBuf, { level: 1 }) : tarBuf;
-    await this.container.putArchive(payload, { path: abs });
+
+    // On remote_ssh, content-cache multi-hundred-KB attachment tarballs on the remote host ONCE
+    // so parallel Swarm Racers & upgrade_sandbox unpack locally in ~0.3s instead of congesting
+    // the single multiplexed SshDockerAgent TCP tunnel with redundant multi-MB putArchive streams!
+    let uploadedViaRemoteCache = false;
+    if (
+      this.remoteSsh?.host &&
+      this.remoteSsh?.username &&
+      this.remoteAttachCache &&
+      payload.length >= 128 * 1024
+    ) {
+      const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
+      const remoteCachePath = `/tmp/claptheflag-attach-cache/${hash}.tar.gz`;
+      try {
+        let stagePromise = this.remoteAttachCache.get(hash);
+        if (!stagePromise) {
+          stagePromise = (async () => {
+            // Check remote cache first (0-byte hit across restarts/reruns!)
+            try {
+              await runSshCommand(
+                this.remoteSsh!,
+                `test -s '${remoteCachePath}'`,
+                undefined,
+                15_000,
+              );
+              return remoteCachePath;
+            } catch {
+              // Cache miss: upload once atomically
+            }
+            const tmpPath = `${remoteCachePath}.${process.pid}.${Date.now()}.tmp`;
+            await runSshCommand(
+              this.remoteSsh!,
+              `mkdir -p /tmp/claptheflag-attach-cache && cat > '${tmpPath}' && mv -f '${tmpPath}' '${remoteCachePath}'`,
+              payload,
+              150_000,
+            );
+            return remoteCachePath;
+          })();
+          this.remoteAttachCache.set(hash, stagePromise);
+          stagePromise.catch(() => {
+            if (this.remoteAttachCache?.get(hash) === stagePromise) {
+              this.remoteAttachCache?.delete(hash);
+            }
+          });
+        }
+        const cachedPath = await stagePromise;
+        // Unpack locally on remote host directly into container (0 SSH bytes transferred!)
+        await runSshCommand(
+          this.remoteSsh,
+          `docker exec -i '${this.containerId}' tar -C ${shellQuote(abs)} -xzf - < '${cachedPath}'`,
+          undefined,
+          45_000,
+        );
+        uploadedViaRemoteCache = true;
+      } catch {
+        // Graceful fallback to standard putArchive below
+        uploadedViaRemoteCache = false;
+      }
+    }
+
+    if (!uploadedViaRemoteCache) {
+      await this.container.putArchive(payload, { path: abs });
+    }
 
     // Preserve immutable read-only backup of original challenge attachments at /work/.orig
     if (abs === "/work") {
@@ -397,6 +528,7 @@ export class DockerSandboxHandle implements SandboxHandle {
 
 export class DockerSandboxProvider implements SandboxProvider {
   private readonly docker: Docker;
+  private readonly remoteAttachCache = new Map<string, Promise<string>>();
 
   constructor(private readonly config: SandboxConfig) {
     this.docker = createDockerClient(config);
@@ -498,6 +630,8 @@ export class DockerSandboxProvider implements SandboxProvider {
       options.imageProfile,
       this.config.limits.defaultExecTimeoutMs,
       this.config.limits.maxOutputBytes,
+      this.config.backend === "remote_ssh" ? this.config.remoteSsh : undefined,
+      this.config.backend === "remote_ssh" ? this.remoteAttachCache : undefined,
     );
   }
 }

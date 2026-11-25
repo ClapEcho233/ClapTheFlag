@@ -76,6 +76,17 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
   for (const key of headerKeys) {
     const val = headers[key];
     if (!val) continue;
+    if (key === "x-aspnet-version") {
+      const m = val.trim().match(/^([0-9][0-9A-Za-z._-]*)$/);
+      if (m) {
+        const k = `asp.net@${m[1]!}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push({ product: "asp.net", version: m[1]!, sourceFile: `http_header:${key}` });
+        }
+      }
+      continue;
+    }
     for (const m of val.matchAll(/([A-Za-z][A-Za-z0-9._-]{1,30})\/([0-9][0-9A-Za-z._-]*)/g)) {
       const product = m[1]!.toLowerCase();
       const version = m[2]!;
@@ -83,6 +94,34 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
       if (seen.has(k)) continue;
       seen.add(k);
       out.push({ product, version, sourceFile: `http_header:${key}` });
+    }
+  }
+  return out;
+}
+
+function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedComponent[] {
+  const out: DetectedComponent[] = [];
+  const seen = new Set<string>();
+  const add = (product: string, version: string, sourceFile: string) => {
+    const p = product.trim().toLowerCase();
+    const v = version.trim();
+    const k = `${p}@${v}`;
+    if (!p || !v || seen.has(k)) return;
+    seen.add(k);
+    out.push({ product: p, version: v, sourceFile });
+  };
+  const banner = probe.targetProbe?.banner ?? "";
+  if (banner) {
+    // e.g. "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6" or "220 vsFTPd 3.0.3"
+    for (const m of banner.matchAll(/([A-Za-z][A-Za-z0-9.-]{1,24})[/_ ]([0-9]+\.[0-9]+(?:[._-][0-9A-Za-z]+|p[0-9]+)*)/g)) {
+      const prod = m[1]!.toLowerCase();
+      if (prod === "ssh" || prod === "http") continue;
+      add(prod, m[2]!, "tcp_banner");
+    }
+  }
+  for (const lib of probe.bundledLibs ?? []) {
+    if (lib.glibcVersion) {
+      add("glibc", lib.glibcVersion, lib.path);
     }
   }
   return out;
@@ -160,7 +199,9 @@ async function extractSupplementalManifestComponents(
         add(m[2]!, m[3]!, f.path);
       }
     } else if (base === "pyproject.toml") {
-      for (const m of text.matchAll(/['"]([A-Za-z0-9_.-]+)\s*(?:==|>=|~=)\s*([0-9][A-Za-z0-9._-]*)['"]/g)) {
+      for (const m of text.matchAll(
+        /['"]([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)['"]/g,
+      )) {
         add(m[1]!, m[2]!, f.path);
       }
     }
@@ -488,6 +529,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   }
 
   const headerComponents = extractComponentsFromHttpHeaders(probe.targetProbe?.headers);
+  const bannerLibComponents = extractComponentsFromBannerAndLibs(probe);
   const supplementalComponents = await extractSupplementalManifestComponents(sandbox, probe.files);
   let manifestTraceId: string | undefined;
   if (supplementalComponents.length > 0) {
@@ -521,6 +563,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   };
   for (const c of probe.components) registerComp(c, traceId);
   for (const hc of headerComponents) registerComp(hc, traceId);
+  for (const blc of bannerLibComponents) registerComp(blc, traceId);
   for (const sc of supplementalComponents) registerComp(sc, manifestTraceId ?? traceId);
 
   if (allComponents.length <= 5) {

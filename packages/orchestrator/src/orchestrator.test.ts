@@ -23,6 +23,7 @@ import {
   formatEvalDiffMarkdown,
   formatEvalSummaryMarkdown,
   ModelPool,
+  parseFrontierOracleResponse,
   ProgressiveSolverRunner,
   ProviderConcurrencyLimiter,
   RacingSolverRunner,
@@ -315,6 +316,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     const repos = createRepositories(db);
     const eventBus = new ClapEventBus();
     const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.defaults.frontierPolicy = "full_upgrade";
     const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-escalate-"));
 
     try {
@@ -886,5 +888,169 @@ describe("@claptheflag/orchestrator end-to-end", () => {
         maxDurationSec: 360,
       }).stalled,
     ).toBe(false);
+  });
+
+  it("uses default oracle_plus_flash_swarm policy: restrained 1-shot Oracle + parallel low-cost Flash Swarm", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.defaults.frontierPolicy = "oracle_plus_flash_swarm";
+    appConfig.models.defaults.racingWorkers = 2;
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-swarm-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+
+      const stdFaux = fauxProvider({
+        provider: "faux-flash",
+        models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const oracleFaux = fauxProvider({
+        provider: "faux-oracle",
+        models: [{ id: "flagship-1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-mem-sw",
+        models: [{ id: "mem", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses([
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+      ]);
+
+      // L0 Flash (2 failing turns) -> L1 Flash Clean-Room (2 failing turns) ->
+      // L2 1-shot Frontier Oracle -> L3 2x Parallel Flash Swarm (both on stdFaux, NEVER calling oracleFaux again!)
+      stdFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        // Flash Swarm Worker #1 probes
+        fauxAssistantMessage("Exploring Plan A."),
+        // Flash Swarm Worker #2 executes Plan B and submits the real flag!
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Executed Oracle Plan B via parallel low-cost Flash Swarm",
+          }),
+        ]),
+      ]);
+
+      // Frontier Oracle gets EXACTLY ONE restrained single-shot response!
+      oracleFaux.setResponses([
+        fauxAssistantMessage(
+          JSON.stringify({
+            diagnosis: "Encoding chain is hex -> reverse -> base64.",
+            deadEnds: ["Running false repeatedly"],
+            plans: [
+              {
+                title: "Direct decode",
+                angle: "Reverse hex then base64",
+                steps: ["Decode /work/secret.txt"],
+                verifyCheck: "flag{...}",
+              },
+              {
+                title: "Independent script verification",
+                angle: "Python pipeline validation",
+                steps: ["Verify flag and submit"],
+                verifyCheck: "submit_flag accepted",
+              },
+            ],
+          }),
+        ),
+      ]);
+
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtime.registerNativeProvider(stdFaux.provider);
+      runtime.registerNativeProvider(oracleFaux.provider);
+      runtime.registerNativeProvider(memFaux.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sw/mem" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sw/mem" },
+        standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash/flash-1" },
+        frontier: [{ model: oracleFaux.getModel(), thinkingLevel: "medium", label: "faux-oracle/flagship-1" }],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [{ path: "/work/secret.txt", sizeBytes: 72, fileType: "ASCII text" }],
+              binaries: [],
+              components: [],
+              rawSummary: "files=1",
+            }),
+            exitCode: 0,
+          };
+        }
+        if (cmd === "false") {
+          return { stdout: "", stderr: "Error: command failed", exitCode: 1 };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const escalations: Array<{ level: number; action: string }> = [];
+      eventBus.on("worker.escalated", (e) => escalations.push({ level: e.level, action: e.action }));
+
+      const runner = new ProgressiveSolverRunner();
+      const res = await runner.solve({
+        challengeId: "01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        stallConfig: { noProgressTurns: 2, repetitionOrErrorRatio: 0.4 },
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(res.solved).toBe(true);
+      expect(res.flag).toBe("flag{clap_misc_base64_ok}");
+      expect(escalations).toEqual([
+        { level: 1, action: "clean_room_rollback" },
+        { level: 2, action: "frontier_oracle" },
+        { level: 3, action: "escalate_racing" },
+      ]);
+      // Verify ALL parallel racers ran on the low-cost standard Flash model (zero full-loop flagship takeover!)
+      const racers = repos.workers.listByJob(res.job.id).filter((w) => w.role === "racer");
+      expect(racers.length).toBe(2);
+      expect(racers.every((w) => w.modelId === "faux-flash/flash-1")).toBe(true);
+      // Verify Oracle diagnosis persisted as an unverified inferred lead (respecting Citation Gate)
+      const oracleEntries = repos.memory.listLedgerByJob(res.job.id).filter((e) => e.topic === "oracle:diagnosis");
+      expect(oracleEntries.length).toBe(1);
+      expect(oracleEntries[0]?.epistemicStatus).toBe("inferred");
+      expect(sandboxProvider.handles.every((h) => h.destroyed)).toBe(true);
+
+      // Verify resilient Oracle JSON repair (key-inside-steps typo + truncated stream salvage)
+      const repairedKey = parseFrontierOracleResponse(
+        '{"diagnosis":"PBKDF2 key derivation","deadEnds":["MD5"],"plans":[{"title":"IL disasm","angle":"monodis","steps":["Run monodis", "VerifyCheck": "Find salt"]}]}',
+        "bigmodel/glm-5.3",
+      );
+      expect(repairedKey?.diagnosis).toBe("PBKDF2 key derivation");
+      expect(repairedKey?.plans).toHaveLength(1);
+      expect(repairedKey?.plans[0]?.verifyCheck).toBe("Find salt");
+
+      const salvaged = parseFrontierOracleResponse(
+        '{"diagnosis":"Heap UAF","deadEnds":["ROP"],"plans":[{"title":"P1","angle":"tcache","steps":["s1"],"verifyCheck":"v1"},{"title":"P2","angle":"unsorted","steps":["s2"],"verifyCheck":"v2"},{"title":"P3","angle":"trunc',
+        "bigmodel/glm-5.3",
+      );
+      expect(salvaged?.diagnosis).toBe("Heap UAF");
+      expect(salvaged?.plans).toHaveLength(2);
+      expect(salvaged?.rawFallback).toBeUndefined();
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
   });
 });

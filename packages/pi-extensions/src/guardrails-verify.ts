@@ -173,6 +173,54 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
   const isSubagent = (ctx.depth ?? 0) >= 1;
 
   return (pi) => {
+    // Strip empty watchdog-aborted assistant messages (no tool calls, partial thinking only)
+    // from LLM context so repeated thinking-only aborts never poison subsequent turns.
+    // Also, when `ctx.shared.stripThinkingNextTurn` is armed (after consecutive watchdog aborts),
+    // strip prior assistant `thinking` blocks so providers like BigModel (`thinkingFormat: zai`)
+    // actually obey `thinking: { type: "disabled" }` instead of ignoring it due to history `reasoning_content`!
+    // Zero-cost no-op (preserves KV cache 100%) on all normal turns.
+    pi.on("context", async (event) => {
+      const messages = event.messages as Array<{
+        role?: string;
+        stopReason?: string;
+        content?: unknown;
+      }>;
+      const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
+      const hasEmptyAbort = messages.some((m) => {
+        if (m?.role !== "assistant" || m.stopReason !== "aborted") return false;
+        if (!Array.isArray(m.content)) return true;
+        return !m.content.some(
+          (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
+        );
+      });
+      if (!hasEmptyAbort && !stripThinking) return undefined;
+
+      let filtered = hasEmptyAbort
+        ? messages.filter((m) => {
+            if (m?.role !== "assistant" || m.stopReason !== "aborted") return true;
+            if (!Array.isArray(m.content)) return false;
+            return m.content.some(
+              (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
+            );
+          })
+        : messages;
+
+      if (stripThinking) {
+        filtered = filtered.map((m) => {
+          if (m?.role !== "assistant" || !Array.isArray(m.content)) return m;
+          const cleaned = m.content.filter(
+            (b) => !(b && typeof b === "object" && (b as { type?: string }).type === "thinking"),
+          );
+          if (cleaned.length === m.content.length) return m;
+          return {
+            ...m,
+            content: cleaned.length > 0 ? cleaned : [{ type: "text", text: "(continued)" }],
+          };
+        });
+      }
+      return { messages: filtered as typeof event.messages };
+    });
+
     pi.on("before_agent_start", async () => {
       const alertText = ctx.memory.consumePendingAlerts(ctx.workerId, {
         skipExternalSharedFacts: isSubagent,

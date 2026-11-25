@@ -37,8 +37,12 @@ import {
   type SandboxProvider,
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
+import {
+  formatOraclePlanForRacer,
+  type FrontierOracleBrief,
+} from "./frontier-oracle.js";
 import { attachSessionStreamEvents, type LiveJobControl } from "./job-control.js";
-import type { ModelPool, ResolvedModelSelection } from "./model-factory.js";
+import type { ModelPool, ResolvedModelSelection, ThinkingLevel } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
   attachLlmTurnWatchdog,
@@ -72,10 +76,16 @@ export interface EscalatedRaceOptions {
   startedAtMs: number;
   sessionDir: string;
   racingWorkers?: number;
+  /** "flash_swarm": scale low-cost standard workers in parallel with diverse thinking/plans; "heterogeneous": mix frontier pool */
+  racerMode?: "flash_swarm" | "heterogeneous";
+  /** Optional 1-shot restrained Flagship Oracle consultation brief with orthogonal blueprints */
+  oracleBrief?: FrontierOracleBrief;
   priorWorkTar?: Buffer;
   priorCostUsd?: number;
   priorInputTokens?: number;
   priorOutputTokens?: number;
+  /** Live callback reporting total racer spend delta so MemoryAgent proportional budget stays accurate */
+  onRacerCostUpdate?: (totalRacerCostUsd: number) => void;
 }
 
 export interface RaceExecutionOutcome {
@@ -86,6 +96,30 @@ export interface RaceExecutionOutcome {
   racerInputTokens: number;
   racerOutputTokens: number;
   failureReason?: string;
+}
+
+function selectFlashSwarmModels(
+  modelPool: ModelPool,
+  desiredCount: number,
+): ResolvedModelSelection[] {
+  const std = modelPool.getTier("standard");
+  // Scale low-cost model in parallel with high-throughput thinking depths (low / medium / low / medium)
+  // so every worker gets 12-20+ empirical tool turns while orthogonal Oracle plans + clean/prior containers
+  // provide true strategy diversity (avoiding slow `high` thinking that stalls Flash at ~6 turns).
+  const diversityLevels: ThinkingLevel[] =
+    std.thinkingLevel === "off"
+      ? ["off", "off", "off", "off"]
+      : ["low", "medium", "low", "medium"];
+  const chosen: ResolvedModelSelection[] = [];
+  for (let i = 0; i < desiredCount; i++) {
+    const level = diversityLevels[i % diversityLevels.length] ?? std.thinkingLevel;
+    chosen.push({
+      model: std.model,
+      thinkingLevel: level,
+      label: std.label,
+    });
+  }
+  return chosen;
 }
 
 function selectHeterogeneousModels(
@@ -152,7 +186,11 @@ export class RacingSolverRunner {
     const spec: ChallengeSpec = prepared.spec;
     const requestedK = opts.racingWorkers ?? appConfig.models.defaults.racingWorkers ?? 2;
     const workerCount = Math.max(2, Math.min(requestedK, appConfig.maxConcurrentSandboxes));
-    const models = selectHeterogeneousModels(modelPool, workerCount);
+    const racerMode = opts.racerMode ?? "heterogeneous";
+    const models =
+      racerMode === "flash_swarm"
+        ? selectFlashSwarmModels(modelPool, workerCount)
+        : selectHeterogeneousModels(modelPool, workerCount);
     const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
     const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
@@ -189,12 +227,12 @@ export class RacingSolverRunner {
     armWallTimer();
     const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
-    // Periodic shared_ground_truth flush checkpoint during active race
+    // Periodic shared_ground_truth flush checkpoint during active race (60s cadence, gated by budget & uncurated count)
     const syncInterval = setInterval(() => {
       if (!raceAbort.signal.aborted) {
         void memory.flushSharedGroundTruth("racing_checkpoint");
       }
-    }, 30_000);
+    }, 60_000);
 
     const runSingleRacer = async (
       racerIdx: number,
@@ -217,11 +255,22 @@ export class RacingSolverRunner {
           targetNetworkName: targetHandle?.networkName,
           targetEnv: targetHandle?.env,
         });
+        if (raceAbort.signal.aborted) {
+          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
+        }
 
         if (prepared.attachmentsDir) {
           await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
         }
-        if (opts.priorWorkTar && opts.priorWorkTar.length > 0) {
+        if (raceAbort.signal.aborted) {
+          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
+        }
+        // In flash_swarm mode, give prior scripts only to Racer #1 (plan continuation) so Racers #2/#3
+        // start completely clean on orthogonal attack vectors without inheriting stale script bias!
+        const shouldMountPriorWork =
+          Boolean(opts.priorWorkTar && opts.priorWorkTar.length > 0) &&
+          (racerMode !== "flash_swarm" || racerIdx === 0);
+        if (shouldMountPriorWork && opts.priorWorkTar) {
           try {
             await sandbox.writeFile("/tmp/_ctf_work_l3.tar.gz", opts.priorWorkTar);
             await sandbox.exec(
@@ -231,6 +280,9 @@ export class RacingSolverRunner {
           } catch {
             // Non-fatal on mock sandboxes
           }
+        }
+        if (raceAbort.signal.aborted) {
+          return { costUsd: 0, inputTokens: 0, outputTokens: 0 };
         }
 
         const racerSessionDir = join(sessionDir, workerId);
@@ -270,6 +322,7 @@ export class RacingSolverRunner {
           targetHandle,
           repos,
         });
+        let racerSubagentCostUsd = 0;
         const spawnSubagent = createSubagentSpawner({
           jobId,
           parentWorkerId: workerId,
@@ -287,12 +340,19 @@ export class RacingSolverRunner {
           classifyInjection,
           allowedTargetHosts: allowedHosts,
           onSubagentCost: (delta) => {
+            racerSubagentCostUsd += delta;
             workerCosts.set(workerId, (workerCosts.get(workerId) ?? 0) + delta);
           },
         });
 
         let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
         let racerSessionRef: { setThinkingLevel: (level: typeof modelSel.thinkingLevel) => void } | undefined;
+        let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
+        let consecutiveRacerWatchdogs = 0;
+        const racerWatchdogMs = racerMode === "flash_swarm" ? 55_000 : 70_000;
+        const racerWatchdogChars = racerMode === "flash_swarm" ? 9_000 : 13_000;
+        const racerRecoveryMs = racerMode === "flash_swarm" ? 75_000 : 95_000;
+        const racerRecoveryChars = racerMode === "flash_swarm" ? 13_000 : 20_000;
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -325,13 +385,22 @@ export class RacingSolverRunner {
             }
           },
           onTurnEnd: (turnInfo) => {
-            if (turnInfo.toolCount > 0 && restoreRacerThinking && racerSessionRef) {
-              try {
-                racerSessionRef.setThinkingLevel(restoreRacerThinking);
-              } catch {
-                // ignore
+            if (turnInfo.toolCount > 0) {
+              // Any turn executing a real tool immediately clears consecutive watchdog streaks & unlock caps!
+              consecutiveRacerWatchdogs = 0;
+              sharedState.stripThinkingNextTurn = false;
+              racerWatchdogRef?.updateLimits({
+                maxSingleTurnNoToolMs: racerWatchdogMs,
+                maxThinkingCharsNoTool: racerWatchdogChars,
+              });
+              if (restoreRacerThinking && racerSessionRef) {
+                try {
+                  racerSessionRef.setThinkingLevel(restoreRacerThinking);
+                } catch {
+                  // ignore
+                }
+                restoreRacerThinking = undefined;
               }
-              restoreRacerThinking = undefined;
             }
           },
         };
@@ -404,20 +473,25 @@ export class RacingSolverRunner {
           jobId,
           workerId,
           onStats: (cost) => {
-            workerCosts.set(workerId, cost);
+            workerCosts.set(workerId, cost + racerSubagentCostUsd);
+            if (opts.onRacerCostUpdate) {
+              let sum = 0;
+              for (const c of workerCosts.values()) sum += c;
+              opts.onRacerCostUpdate(sum);
+            }
           },
         });
 
-        // Attach the shared LLM-only Turn Watchdog to EVERY racer with adaptive recovery headroom
-        // so racers never spiral 140s+ in pure thinking OR loop infinitely on tight char caps!
-        const racerWatchdogMs = 70_000;
-        const racerWatchdogChars = 13_000;
+        // Attach the shared LLM-only Turn Watchdog to EVERY racer:
+        // - flash_swarm: tight fast-iteration ceilings (55s / 9k -> 75s / 13k on recovery)
+        // - heterogeneous (frontier): generous 70s / 13k -> 95s / 20k ceilings
         const watchdog = attachLlmTurnWatchdog({
           session,
           maxSingleTurnNoToolMs: racerWatchdogMs,
           maxThinkingCharsNoTool: racerWatchdogChars,
           shouldSuppress: () => Boolean(raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag || control?.paused),
         });
+        racerWatchdogRef = watchdog;
 
         // Synthesize a live deterministic handoff brief across shared_ground_truth AND any prior solver worker scopes
         // so L3 Racing workers inherit verified facts & failed attempts instead of starting blind from rev=1 recon!
@@ -436,18 +510,28 @@ export class RacingSolverRunner {
             ? deterministicBrief || persistedBrief?.markdown || ""
             : persistedBrief.markdown;
 
+        const oracleSection = opts.oracleBrief
+          ? `\n\n${formatOraclePlanForRacer(opts.oracleBrief, racerIdx)}`
+          : "";
+        const fallbackRoleAngles = [
+          `You are Swarm Worker #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): refine and complete the strongest verified path empirically (prior solver scripts are preserved read-only at \`/work/.prior_solver/\` if available).`,
+          `You are Swarm Worker #2 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): start completely FRESH on an ORTHOGONAL attack surface / bug class — avoid repeating dead ends tried by the prior solver.`,
+          `You are Swarm Worker #3 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): take an independent deep-analysis / automation angle (e.g., symbolic/algebraic solver, decompilation/binary trace, protocol/edge-case fuzzing, or parallel \`spawn_subagent\` fan-out).`,
+        ];
         const racerDiversityNote =
-          racerIdx === 0
-            ? ""
-            : `\n\n_Note: You are Racing Worker #${racerIdx + 1} (${modelSel.label}) running in your own isolated container. Verified ground-truth discoveries from peers arrive automatically via [MEMORY AGENT UPDATE]; pursue an independent, creative angle._`;
+          racerMode === "flash_swarm"
+            ? `\n\n_Swarm Assignment: ${fallbackRoleAngles[racerIdx % fallbackRoleAngles.length]} Verified ground-truth facts from peers arrive automatically via [MEMORY AGENT UPDATE]._`
+            : racerIdx === 0
+              ? ""
+              : `\n\n_Note: You are Racing Worker #${racerIdx + 1} (${modelSel.label}) running in your own isolated container. Verified ground-truth discoveries from peers arrive automatically via [MEMORY AGENT UPDATE]; pursue an independent, creative angle._`;
 
-        const priorFilesNote = opts.priorWorkTar
+        const priorFilesNote = shouldMountPriorWork
           ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference._`
           : "";
-        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${racerDiversityNote}`;
+        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${oracleSection}${racerDiversityNote}`;
         let rollbacks = 0;
         let watchdogRecoveries = 0;
-        let consecutiveRacerWatchdogs = 0;
+        let racerEarlyGiveupNudges = 0;
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
@@ -458,9 +542,11 @@ export class RacingSolverRunner {
               repos.workers.update(workerId, { status: "running" });
             }
             const promptGuard = watchdog.beginPrompt(
-              consecutiveRacerWatchdogs >= 1
-                ? { maxSingleTurnNoToolMs: 95_000, maxThinkingCharsNoTool: 20_000 }
-                : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
+              sharedState.stripThinkingNextTurn
+                ? { maxSingleTurnNoToolMs: 35_000, maxThinkingCharsNoTool: 6_500 }
+                : consecutiveRacerWatchdogs >= 1
+                  ? { maxSingleTurnNoToolMs: racerRecoveryMs, maxThinkingCharsNoTool: racerRecoveryChars }
+                  : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
             );
             try {
               await session.prompt(nextPrompt);
@@ -493,6 +579,8 @@ export class RacingSolverRunner {
               if (watchdogRecoveries >= 5) break;
               if (consecutiveRacerWatchdogs >= 2) {
                 if (!restoreRacerThinking) restoreRacerThinking = modelSel.thinkingLevel;
+                // Strip prior assistant thinking blocks on next turn so BigModel obeys thinking=disabled!
+                sharedState.stripThinkingNextTurn = true;
                 try {
                   session.setThinkingLevel("off");
                 } catch {
@@ -510,6 +598,7 @@ export class RacingSolverRunner {
               continue;
             }
             consecutiveRacerWatchdogs = 0;
+            sharedState.stripThinkingNextTurn = false;
             if (restoreRacerThinking) {
               try {
                 session.setThinkingLevel(restoreRacerThinking);
@@ -593,6 +682,27 @@ export class RacingSolverRunner {
               continue;
             }
 
+            // Early-giveup continuation nudge for racers that already made tool progress
+            const remCostRatio =
+              budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
+            const remTimeRatio =
+              budget.maxDurationSec > 0
+                ? (budget.maxDurationSec - (Date.now() - startedAtMs) / 1000) / budget.maxDurationSec
+                : 0;
+            if (
+              sharedState.turnIndex >= 1 &&
+              racerEarlyGiveupNudges < 2 &&
+              remCostRatio > 0.15 &&
+              remTimeRatio > 0.15 &&
+              sharedState.turnIndex < budget.maxTurnsPerWorker
+            ) {
+              racerEarlyGiveupNudges += 1;
+              nextPrompt =
+                `You stopped without calling \`submit_flag\` while ${(remTimeRatio * 100).toFixed(0)}% of wall-clock budget remains. ` +
+                `Keep testing your assigned exploit plan empirically via tools and submit the verified flag once recovered.`;
+              continue;
+            }
+
             break;
           }
         } finally {
@@ -603,7 +713,7 @@ export class RacingSolverRunner {
         }
 
         const stats = session.getSessionStats();
-        const costUsd = stats.cost ?? 0;
+        const costUsd = (stats.cost ?? 0) + racerSubagentCostUsd;
         const status =
           winningWorkerId === workerId
             ? "completed"

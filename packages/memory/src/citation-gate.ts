@@ -64,12 +64,32 @@ function matchesOrderedEllipsis(haystack: string, quote: string): boolean {
   return true;
 }
 
-function matchesCitationQuote(normOutput: string, normQuote: string): boolean {
+function matchesOrderedLines(normOutput: string, rawQuote: string): boolean {
+  if (!rawQuote.includes("\n")) return false;
+  const lines = stripAnsiAndControl(rawQuote)
+    .split("\n")
+    .map((l) => l.replace(/\s+/g, " ").trim())
+    .filter((l) => l.length > 0);
+  if (lines.length < 2 || lines.length > 10) return false;
+  if (!lines.every((l) => l.length >= 4)) return false;
+  let cursor = 0;
+  for (const line of lines) {
+    const idx = normOutput.indexOf(line, cursor);
+    if (idx === -1) return false;
+    cursor = idx + line.length;
+  }
+  return true;
+}
+
+function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: string): boolean {
   const cleanedQuote = normQuote.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
   if (normOutput.includes(cleanedQuote)) {
     return true;
   }
   if (matchesOrderedEllipsis(normOutput, cleanedQuote)) {
+    return true;
+  }
+  if (rawQuote && matchesOrderedLines(normOutput, rawQuote)) {
     return true;
   }
   // Optional JSON punctuation spacing tolerance (e.g., `"a": 1` vs `"a":1`)
@@ -167,7 +187,7 @@ export function validateCitations(
     }
 
     const normOutput = normalizeForCitation(trace.rawOutput);
-    let matched = matchesCitationQuote(normOutput, normQuote);
+    let matched = matchesCitationQuote(normOutput, normQuote, citation.exactQuote);
     // For file-mutation & command tools (`write`, `edit`, `bash`), also permit verbatim quotes
     // grounded directly in the recorded unescaped tool arguments (`argsJson`), e.g. citing an
     // attempted bash command or written file content without fabricating outputs.
@@ -177,7 +197,7 @@ export function validateCitations(
       trace.argsJson
     ) {
       const normArgs = normalizeForCitation(trace.argsJson);
-      matched = matchesCitationQuote(normArgs, normQuote);
+      matched = matchesCitationQuote(normArgs, normQuote, citation.exactQuote);
       if (!matched) {
         try {
           const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
@@ -195,7 +215,8 @@ export function validateCitations(
             }
           }
           if (argTexts.length > 0) {
-            matched = matchesCitationQuote(normalizeForCitation(argTexts.join("\n")), normQuote);
+            const combinedArgAndOut = normalizeForCitation(`${argTexts.join("\n")}\n${trace.rawOutput}`);
+            matched = matchesCitationQuote(combinedArgAndOut, normQuote, citation.exactQuote);
           }
         } catch {
           // ignore malformed argsJson

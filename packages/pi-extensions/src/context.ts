@@ -146,6 +146,8 @@ export interface CtfExtensionContext {
     acceptedFlag?: string;
     lastCleanLeafId?: string;
     hadTaintThisTurn: boolean;
+    /** When true, context hook strips prior assistant thinking blocks for 1 turn so providers obey thinking=off unlock */
+    stripThinkingNextTurn?: boolean;
     taintWindow?: TaintWindowState;
     pendingRollback?: PendingRollbackRequest;
     nextBranchSummary?: string;

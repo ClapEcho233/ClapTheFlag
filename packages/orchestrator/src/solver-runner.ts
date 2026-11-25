@@ -28,6 +28,11 @@ import {
   type SandboxHandle,
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
+import {
+  consultFrontierOracle,
+  formatOraclePlanForRacer,
+  type FrontierOracleBrief,
+} from "./frontier-oracle.js";
 import { attachSessionStreamEvents } from "./job-control.js";
 import { RacingSolverRunner } from "./racing-runner.js";
 import { runPhase0Recon, selectInitialImageProfile } from "./recon.js";
@@ -158,6 +163,7 @@ export class ProgressiveSolverRunner {
 
       let latestSessionCost = 0;
       let subagentCostUsd = 0;
+      let racerCostAcc = 0;
 
       // 3. Spin up dedicated Memory Agent
       memory = new MemoryAgentRuntime({
@@ -169,7 +175,7 @@ export class ProgressiveSolverRunner {
         modelRuntime: modelPool.runtime,
         thinkingLevel: memoryModelSel.thinkingLevel,
         maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
-        getSolverCostUsd: () => latestSessionCost + subagentCostUsd,
+        getSolverCostUsd: () => latestSessionCost + subagentCostUsd + racerCostAcc,
       });
 
       // 4. Phase 0 deterministic Recon + automatic CVE pre-lookup
@@ -243,24 +249,61 @@ export class ProgressiveSolverRunner {
       const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
       const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
-      const getCurrentCostUsd = () => latestSessionCost + subagentCostUsd + (memory?.getCostUsd() ?? 0);
+      let oracleCostUsd = 0;
+      let oracleInTokens = 0;
+      let oracleOutTokens = 0;
+      let oracleBrief: FrontierOracleBrief | undefined;
+      let oracleConsulted = false;
+
+      const getCurrentCostUsd = () =>
+        latestSessionCost + subagentCostUsd + oracleCostUsd + (memory?.getCostUsd() ?? 0);
       control?.bindRuntime({ memory, budget, startedAtMs: solveStartedAtMs, getCostUsd: getCurrentCostUsd });
 
       const initialObservedCount = repos.memory.countLedger(jobId, {
         statuses: ["observed", "verified"],
       });
+      const primaryFrontierSel = modelPool.getFrontierPool()[0];
+      const frontierPolicy =
+        appConfig.models.defaults.frontierPolicy ?? "oracle_plus_flash_swarm";
+      const isFrontierFirst = Boolean(
+        primaryFrontierSel &&
+          primaryFrontierSel.label === solverModelSel.label &&
+          primaryFrontierSel.thinkingLevel === solverModelSel.thinkingLevel,
+      );
       const stallDetector = new StallDetector(
-        {
-          branchTimeRatio: 0.36,
-          minTurnsForBranchTimeStall: 6,
-          hardBranch0TimeRatio: 0.45,
-          ...opts.stallConfig,
-        },
+        isFrontierFirst
+          ? {
+              // Frontier-First mode: primary solver is already the flagship model — give it a generous
+              // continuous solving window (62% / 12 turns) instead of interrupting at 36% for a no-op upgrade!
+              branchTimeRatio: 0.62,
+              minTurnsForBranchTimeStall: 12,
+              hardBranch0TimeRatio: 0,
+              ...opts.stallConfig,
+            }
+          : frontierPolicy === "oracle_plus_flash_swarm"
+            ? {
+                // Low-cost Flash-first scaling: escalate stuck single Flash early (~28% = 100s),
+                // while actively progressing L0 gets grace up to 36% (~130s) before Swarm scaling!
+                branchTimeRatio: 0.28,
+                minTurnsForBranchTimeStall: 6,
+                hardBranch0TimeRatio: 0.36,
+                ...opts.stallConfig,
+              }
+            : {
+                branchTimeRatio: 0.36,
+                minTurnsForBranchTimeStall: 6,
+                hardBranch0TimeRatio: 0.45,
+                ...opts.stallConfig,
+              },
         initialObservedCount,
       );
-      let escalationLevel = 0; // 0 = standard, 1 = clean-room rollback done, 2 = frontier model done, 3 = racing
+      let escalationLevel = 0; // 0 = initial, 1 = clean-room rollback done, 2 = frontier model active, 3 = racing
+      let consecutiveWatchdogAborts = 0;
       const recentConcreteProgress: boolean[] = [];
       let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
+      let pendingRestoreModelAfterUnlock:
+        | { model: typeof solverModelSel.model; thinkingLevel: typeof solverModelSel.thinkingLevel; label: string }
+        | undefined;
       let activeSessionRef: { setThinkingLevel: (level: typeof solverModelSel.thinkingLevel) => void } | undefined;
 
       const spawnSubagent = createSubagentSpawner({
@@ -321,6 +364,17 @@ export class ProgressiveSolverRunner {
           memory?.dispose();
         },
         onTurnEnd: (turnInfo) => {
+          if (turnInfo.toolCount > 0) {
+            consecutiveWatchdogAborts = 0;
+            sharedState.stripThinkingNextTurn = false;
+          }
+          if (turnInfo.toolCount > 0 && pendingRestoreModelAfterUnlock) {
+            // Fast action-unlock turn succeeded in executing a tool — hand control straight back to flagship Frontier!
+            return {
+              abortReason: "restore_model_after_unlock",
+              trigger: "restore_model_after_unlock",
+            };
+          }
           if (turnInfo.toolCount > 0 && restoreThinkingLevelAfterUnlock && activeSessionRef) {
             try {
               activeSessionRef.setThinkingLevel(restoreThinkingLevelAfterUnlock);
@@ -337,6 +391,7 @@ export class ProgressiveSolverRunner {
           const observedVerifiedCount = repos.memory.countLedger(jobId, {
             statuses: ["observed", "verified"],
           });
+          const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
           const evalRes = stallDetector.evaluateTurn({
             turnIndex: turnInfo.turnIndex,
             toolSignatures: turnInfo.toolSignatures,
@@ -347,17 +402,28 @@ export class ProgressiveSolverRunner {
             observedVerifiedCount,
             contestedCount: memory?.getContestedCount() ?? 0,
             semanticLoopBlocks: sharedState.semanticLoopBlocks,
-            elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
+            elapsedSec,
             maxDurationSec: budget.maxDurationSec,
           });
           if (evalRes.stalled && evalRes.reason) {
-            // Never abort an actively progressing Frontier (L2) branch into L3 Racing because of a single
-            // rc=1 test turn — protect it whenever ANY of the last 3 turns made concrete progress!
+            // Never abort an actively progressing branch prematurely because of a single rc=1 turn:
+            // - Frontier / L2: protect on branch_time_share / no_progress_time whenever ANY of last 3 turns progressed.
+            // - L0 in oracle_plus_flash_swarm: protect actively progressing L0 up to 42% wall-clock (e.g. QuickScan 39/128!)
             const hadRecentProgress = recentConcreteProgress.some(Boolean);
+            const hadVeryRecentProgress = recentConcreteProgress.slice(-2).some(Boolean);
             if (
-              escalationLevel >= 2 &&
+              (isFrontierFirst || escalationLevel >= 2) &&
               hadRecentProgress &&
               (evalRes.trigger === "branch_time_share" || evalRes.trigger === "no_progress_time")
+            ) {
+              return undefined;
+            }
+            if (
+              frontierPolicy === "oracle_plus_flash_swarm" &&
+              escalationLevel === 0 &&
+              hadVeryRecentProgress &&
+              evalRes.trigger === "branch_time_share" &&
+              elapsedSec < budget.maxDurationSec * 0.36
             ) {
               return undefined;
             }
@@ -463,7 +529,6 @@ export class ProgressiveSolverRunner {
       let escalatedToRacing = false;
       let racingWorkersOverride: number | undefined = opts.racingWorkers;
       let watchdogRecoveriesUsed = 0;
-      let consecutiveWatchdogAborts = 0;
       let earlyGiveupNudgesUsed = 0;
       let frontierErrorFallbacksUsed = 0;
 
@@ -501,6 +566,104 @@ export class ProgressiveSolverRunner {
         nextPrompt = promptText;
       };
 
+      const runOracleAndEscalateToFlashSwarm = async (
+        reasonText: string,
+        remainingCostRatio: number,
+        remainingTimeRatio: number,
+      ): Promise<boolean> => {
+        if (!memory) return false;
+        await memory.flushSharedGroundTruth("frontier_oracle");
+
+        const desiredSwarmWorkers = Math.max(
+          2,
+          Math.min(
+            racingWorkersOverride ?? appConfig.models.defaults.racingWorkers ?? 3,
+            appConfig.maxConcurrentSandboxes,
+          ),
+        );
+
+        // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
+        if (!oracleConsulted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {
+          oracleConsulted = true;
+          const consultRes = await consultFrontierOracle({
+            jobId,
+            workerId,
+            spec,
+            reconReport,
+            sandbox,
+            memory,
+            repos,
+            modelPool,
+            stallReason: reasonText,
+            desiredPlans: desiredSwarmWorkers,
+          });
+          oracleCostUsd += consultRes.costUsd;
+          oracleInTokens += consultRes.inputTokens;
+          oracleOutTokens += consultRes.outputTokens;
+          if (consultRes.brief) {
+            oracleBrief = consultRes.brief;
+          }
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId,
+            level: 2,
+            action: "frontier_oracle",
+            detail: consultRes.brief
+              ? `1-shot Oracle (${consultRes.modelLabel}, $${consultRes.costUsd.toFixed(4)}, ${Math.round(consultRes.elapsedMs / 1000)}s) produced ${consultRes.brief.plans.length} orthogonal blueprints`
+              : `1-shot Oracle skipped/fallback (${consultRes.skippedReason ?? "none"})`,
+          });
+        }
+
+        // Recompute remaining budget/time after the brief 1-shot Oracle consultation
+        const postOracleCost = getCurrentCostUsd();
+        const postCostRatio =
+          budget.maxCostUsd > 0 ? (budget.maxCostUsd - postOracleCost) / budget.maxCostUsd : 0;
+        const postTimeRatio =
+          budget.maxDurationSec > 0
+            ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
+            : 0;
+
+        if (postCostRatio >= 0.25 && postTimeRatio >= 0.22) {
+          escalationLevel = 3;
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId,
+            level: 3,
+            action: "escalate_racing",
+            detail: `Scaling to ${desiredSwarmWorkers}x parallel low-cost Flash Swarm (${solverModelSel.label}, ${(postTimeRatio * 100).toFixed(0)}% time left)`,
+          });
+          escalatedToRacing = true;
+          return true;
+        }
+
+        // Tight remaining time/budget: stay in-place on low-cost Flash (medium thinking) and execute Oracle Plan 1 immediately!
+        escalationLevel = 2;
+        recentConcreteProgress.length = 0;
+        if (solverModelSel.thinkingLevel !== "off") {
+          try {
+            session.setThinkingLevel("medium");
+          } catch {
+            // ignore
+          }
+        }
+        stallDetector.resetBranchBaseline({
+          turnIndex: sharedState.turnIndex,
+          observedVerifiedCount: repos.memory.countLedger(jobId, {
+            statuses: ["observed", "verified"],
+          }),
+          contestedCount: memory?.getContestedCount() ?? 0,
+          semanticLoopBlocks: sharedState.semanticLoopBlocks,
+          totalCostUsd: postOracleCost,
+          elapsedSec: (Date.now() - solveStartedAtMs) / 1000,
+          branchTimeRatioOverride: 0.45,
+          minTurnsOverride: 6,
+        });
+        nextPrompt = oracleBrief
+          ? `${formatOraclePlanForRacer(oracleBrief, 0)}\n\nExecute Plan #1 empirically right now and submit the verified flag.`
+          : `[PROGRESS CHECK] ${reasonText}. Step back, check verified observations via \`ask_memory\`, and execute your highest-leverage exploit path decisively.`;
+        return false;
+      };
+
       try {
         while (!timedOut && !sharedState.acceptedFlag && !control?.cancelled) {
           if (control?.paused) {
@@ -511,12 +674,17 @@ export class ProgressiveSolverRunner {
           }
 
           const msgCountBefore = session.state.messages.length;
-          // Adaptive Frontier watchdog ceilings:
+          // Adaptive watchdog ceilings:
           // - Standard (`glm-5.3-flash`): tight 55s / 9k chars (escalates in-place to Frontier after 2 aborts)
-          // - Frontier (`glm-5.3`): generous 75s / 13.5k chars on turn 1, escalating to 105s / 22k chars on recovery
-          //   so deep crypto/pwn derivations finish and emit tool calls instead of abort-looping at 8.5k!
-          const promptLimits =
-            escalationLevel >= 2
+          // - Frontier (`glm-5.3`, either via Frontier-First or after L2 upgrade): generous 75s / 13.5k chars on turn 1,
+          //   escalating to 95s / 20k chars on recovery; during a 1-turn fast action-unlock keep tight 35s / 6k chars.
+          const onFrontier = (isFrontierFirst || escalationLevel >= 2) && !pendingRestoreModelAfterUnlock;
+          const promptLimits = pendingRestoreModelAfterUnlock
+            ? {
+                maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 35_000),
+                maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 6_000),
+              }
+            : onFrontier
               ? consecutiveWatchdogAborts >= 1
                 ? {
                     maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 95_000),
@@ -595,6 +763,7 @@ export class ProgressiveSolverRunner {
 
           if (!turnWatchdogFired) {
             consecutiveWatchdogAborts = 0;
+            sharedState.stripThinkingNextTurn = false;
             // Restore full Frontier reasoning immediately after a one-turn `thinking=off` action-unlock succeeds!
             if (restoreThinkingLevelAfterUnlock) {
               try {
@@ -743,10 +912,26 @@ export class ProgressiveSolverRunner {
               break;
             }
 
-            // If standard model hits 2 consecutive thinking/no-tool watchdog aborts (e.g. ezmaze/Were Pickle),
-            // upgrade IN-PLACE to Frontier instead of repeating the same flash thinking loop forever!
-            if (consecutiveWatchdogAborts >= 2 && escalationLevel < 2) {
+            // If running tiered (standard != frontier) and standard hits 2 consecutive thinking aborts:
+            // - In oracle_plus_flash_swarm: consult 1-shot Oracle & scale to parallel Flash Swarm (no full flagship takeover)
+            // - In full_upgrade: upgrade IN-PLACE to Frontier
+            if (consecutiveWatchdogAborts >= 2 && !isFrontierFirst && escalationLevel < 2) {
               consecutiveWatchdogAborts = 0;
+              if (frontierPolicy === "oracle_plus_flash_swarm") {
+                const curC = getCurrentCostUsd();
+                const remC = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curC) / budget.maxCostUsd : 0;
+                const remT =
+                  budget.maxDurationSec > 0
+                    ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
+                    : 0;
+                const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
+                  `2 consecutive Flash thinking/no-tool aborts`,
+                  remC,
+                  remT,
+                );
+                if (shouldBreakToSwarm) break;
+                continue;
+              }
               await upgradeInPlaceToFrontier(
                 `Upgraded after ${watchdogRecoveriesUsed} consecutive thinking/no-tool aborts`,
                 `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Previous model got stuck in extended pure reasoning without calling tools. ` +
@@ -757,18 +942,38 @@ export class ProgressiveSolverRunner {
 
             // On Frontier (glm-5.3):
             // - 1st abort: keep full reasoning and let next turn run with extended 95s/20k budget.
-            // - 2nd+ consecutive abort (still ZERO tool calls even at 20k chars, e.g. diffecient):
-            //   temporarily switch thinkingLevel -> "off" (`thinking: { type: "disabled" }`) for ONE action-unlock turn
-            //   to force an immediate tool call in ~2s, then auto-restore Frontier reasoning once a tool runs!
-            if (escalationLevel >= 2 && consecutiveWatchdogAborts >= 2) {
-              if (!restoreThinkingLevelAfterUnlock) {
-                const frontierSel = modelPool.getFrontierPool()[0];
-                restoreThinkingLevelAfterUnlock = frontierSel?.thinkingLevel ?? "medium";
-              }
-              try {
-                session.setThinkingLevel("off");
-              } catch {
-                // ignore
+            // - 2nd+ consecutive abort (still ZERO tool calls even at 20k chars, e.g. ezmaze/diffecient):
+            //   some flagship models ignore `thinking: { type: "disabled" }` after long reasoning turns,
+            //   whereas the lightweight `fast` model obeys `thinking="off"` immediately (~2s).
+            //   Run ONE fast action-unlock turn (thinking=off) to execute an empirical probe tool call,
+            //   then immediately restore full flagship Frontier model + reasoning on `turn_end`!
+            if ((isFrontierFirst || escalationLevel >= 2) && consecutiveWatchdogAborts >= 2) {
+              const targetFrontier = primaryFrontierSel ?? solverModelSel;
+              const fastSel = modelPool.getTier("fast");
+              if (fastSel.label !== targetFrontier.label && !pendingRestoreModelAfterUnlock) {
+                pendingRestoreModelAfterUnlock = {
+                  model: targetFrontier.model,
+                  thinkingLevel: targetFrontier.thinkingLevel,
+                  label: targetFrontier.label,
+                };
+                try {
+                  sharedState.stripThinkingNextTurn = true;
+                  await session.setModel(fastSel.model);
+                  session.setThinkingLevel("off");
+                  currentModelLabel = `${fastSel.label} (unlock)`;
+                } catch {
+                  pendingRestoreModelAfterUnlock = undefined;
+                }
+              } else {
+                if (!restoreThinkingLevelAfterUnlock) {
+                  restoreThinkingLevelAfterUnlock = targetFrontier.thinkingLevel ?? "medium";
+                }
+                try {
+                  sharedState.stripThinkingNextTurn = true;
+                  session.setThinkingLevel("off");
+                } catch {
+                  // ignore
+                }
               }
             }
 
@@ -777,9 +982,35 @@ export class ProgressiveSolverRunner {
               turnWatchdogReason === "thinking_spiral"
                 ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
                 : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
+            nextPrompt = pendingRestoreModelAfterUnlock
+              ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}. ` +
+                `Execute ONE concrete empirical tool call right now (e.g. probe the target or run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
+              : `[TURN WATCHDOG] Your previous LLM turn ${detail}. ` +
+                `Stop lengthy in-head calculation immediately — emit a short tool call (\`write\` or \`bash\`) to test your hypothesis empirically right now.`;
+            continue;
+          }
+
+          // Case 0b: Restore flagship Frontier model immediately after a 1-turn fast action-unlock executed a tool!
+          if (
+            sharedState.stallInterruptTrigger === "restore_model_after_unlock" &&
+            pendingRestoreModelAfterUnlock
+          ) {
+            sharedState.stallInterruptReason = undefined;
+            sharedState.stallInterruptTrigger = undefined;
+            await session.waitForIdle().catch(() => {});
+            const restore = pendingRestoreModelAfterUnlock;
+            pendingRestoreModelAfterUnlock = undefined;
+            consecutiveWatchdogAborts = 0;
+            try {
+              await session.setModel(restore.model);
+              session.setThinkingLevel(restore.thinkingLevel);
+              currentModelLabel = restore.label;
+              repos.workers.update(workerId, { modelId: restore.label });
+            } catch {
+              // ignore
+            }
             nextPrompt =
-              `[TURN WATCHDOG] Your previous LLM turn ${detail}. ` +
-              `Stop lengthy in-head calculation immediately — emit a short tool call (\`write\` or \`bash\`) to test your hypothesis empirically right now.`;
+              `[FRONTIER RESUMED] Empirical tool call completed above. Resume solving with full ${restore.label} reasoning based on the real output.`;
             continue;
           }
 
@@ -835,8 +1066,18 @@ export class ProgressiveSolverRunner {
                 stallTrigger === "no_progress_repetition" ||
                 stallTrigger === "contested_hallucination_loop";
 
-              if (!isLoopOrHallucination) {
-                // Time/budget stall (NOT a repetitive error/hallucination loop):
+              if (!isLoopOrHallucination && !isFrontierFirst) {
+                if (frontierPolicy === "oracle_plus_flash_swarm") {
+                  // Low-cost scaling mode: 1-shot restrained Flagship Oracle consultation -> K parallel Flash Swarm!
+                  const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
+                    stallReason,
+                    remainingCostRatio,
+                    remainingTimeRatio,
+                  );
+                  if (shouldBreakToSwarm) break;
+                  continue;
+                }
+                // Full-upgrade mode time/budget stall (NOT a repetitive error/hallucination loop):
                 // Preserve all uncurated context & scripts — upgrade IN-PLACE directly to Frontier (L2)!
                 await upgradeInPlaceToFrontier(
                   `Lossless frontier upgrade on ${stallTrigger ?? "time_stall"} (preserved active context)`,
@@ -846,8 +1087,29 @@ export class ProgressiveSolverRunner {
                 continue;
               }
 
+              if (!isLoopOrHallucination && isFrontierFirst) {
+                // Already on flagship Frontier from turn 0: never do a no-op "upgrade to same model"!
+                // If budget & time remain ample, jump straight to heterogeneous L3 Racing; else pivot cleanly.
+                escalationLevel = 3;
+                if (remainingCostRatio >= 0.4 && remainingTimeRatio >= 0.25) {
+                  await memory.flushSharedGroundTruth("escalate_racing");
+                  eventBus.emit("worker.escalated", {
+                    jobId,
+                    workerId,
+                    level: 3,
+                    action: "escalate_racing",
+                    detail: `Frontier-First stalled (${stallReason}) with ${(remainingCostRatio * 100).toFixed(0)}% budget left; escalating to Racing`,
+                  });
+                  escalatedToRacing = true;
+                  break;
+                }
+                nextPrompt =
+                  `[PROGRESS CHECK] ${stallReason}. Step back, check verified observations via \`ask_memory\` or \`read_trace\`, and test your highest-leverage exploit path decisively.`;
+                continue;
+              }
+
               // Genuine repetition/hallucination loop -> Level 1: Clean-Room Session Tree Rollback
-              escalationLevel = 1;
+              escalationLevel = isFrontierFirst ? 2 : 1;
               const abandonedLeafId = sessionManager.getLeafId() ?? undefined;
               const { brief, supersededCount } = await memory.flushAndRenderCleanRoomBrief(
                 workerId,
@@ -911,7 +1173,17 @@ export class ProgressiveSolverRunner {
             }
 
             if (escalationLevel === 1) {
-              // Level 2: Lossless cross-model upgrade to `frontier` via pi-ai
+              if (frontierPolicy === "oracle_plus_flash_swarm" && !isFrontierFirst) {
+                // Clean-Room Flash branch also stalled -> 1-shot restrained Oracle + parallel Flash Swarm!
+                const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
+                  stallReason,
+                  remainingCostRatio,
+                  remainingTimeRatio,
+                );
+                if (shouldBreakToSwarm) break;
+                continue;
+              }
+              // Level 2 (full_upgrade mode): Lossless cross-model upgrade to `frontier` via pi-ai
               await upgradeInPlaceToFrontier(
                 "Upgraded solver model to frontier",
                 `[ESCALATION LEVEL 2 — FRONTIER MODEL UPGRADE] Upgraded to frontier model (${stallReason}). ` +
@@ -975,9 +1247,9 @@ export class ProgressiveSolverRunner {
       }
 
       const stats = session.getSessionStats();
-      const solverCost = (stats.cost ?? 0) + subagentCostUsd;
-      const solverInTokens = stats.tokens.input;
-      const solverOutTokens = stats.tokens.output;
+      const solverCost = (stats.cost ?? 0) + subagentCostUsd + oracleCostUsd;
+      const solverInTokens = stats.tokens.input + oracleInTokens;
+      const solverOutTokens = stats.tokens.output + oracleOutTokens;
 
       repos.workers.update(workerId, {
         status: sharedState.acceptedFlag
@@ -993,18 +1265,72 @@ export class ProgressiveSolverRunner {
 
       session.dispose();
 
-      // Level 3 handoff to RacingSolverRunner (preserve solver /work scripts into /work/.prior_solver/)
+      // Level 3 handoff to RacingSolverRunner: pack ONLY delta files (new/modified vs /work/.orig)
+      // plus small solver scripts in /tmp (under _tmp/) so huge original attachments (e.g. 14MB bzImage,
+      // 5MB ELF) are NEVER re-tarred/re-downloaded/re-uploaded over SSH while L0's /tmp/solve.py IS preserved!
       if (escalatedToRacing && !sharedState.acceptedFlag && !control?.cancelled) {
         const currentProfile = sandbox.imageProfile;
         let priorWorkTar: Buffer | undefined;
         try {
-          const packRes = await sandbox.exec(
-            "tar -C /work --exclude='./.orig' --exclude='./.logs' --exclude='./.prior_solver' -czf /tmp/_ctf_work_l3.tar.gz . 2>/dev/null",
-            { timeoutMs: 15_000 },
-          );
-          if (packRes.exitCode === 0) {
+          const deltaPackCmd = [
+            "python3 - <<'PY'",
+            "import os, tarfile",
+            "SKIP_TOP = {'.orig', '.logs', '.prior_solver', '.sub', 'node_modules', '__pycache__', '.git'}",
+            "MAX_FILE = 2 * 1024 * 1024",
+            "MAX_TOTAL = 6 * 1024 * 1024",
+            "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
+            "added = 0",
+            "total = 0",
+            "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
+            "    for root, dirs, files in os.walk('/work'):",
+            "        rel_root = os.path.relpath(root, '/work')",
+            "        if rel_root == '.':",
+            "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
+            "        else:",
+            "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
+            "        for fn in files:",
+            "            p = os.path.join(root, fn)",
+            "            rel = os.path.relpath(p, '/work')",
+            "            orig = os.path.join('/work/.orig', rel)",
+            "            try:",
+            "                st = os.stat(p)",
+            "                if st.st_size == 0 or st.st_size > MAX_FILE or total + st.st_size > MAX_TOTAL:",
+            "                    continue",
+            "                if os.path.exists(orig):",
+            "                    ost = os.stat(orig)",
+            "                    if ost.st_size == st.st_size and open(p, 'rb').read(65536) == open(orig, 'rb').read(65536):",
+            "                        continue",
+            "                tf.add(p, arcname=rel)",
+            "                total += st.st_size",
+            "                added += 1",
+            "            except OSError:",
+            "                pass",
+            "    if os.path.isdir('/tmp'):",
+            "        for fn in sorted(os.listdir('/tmp')):",
+            "            if fn.startswith('_ctf_') or fn.startswith('tmux-') or fn.startswith('.'):",
+            "                continue",
+            "            p = os.path.join('/tmp', fn)",
+            "            if not os.path.isfile(p):",
+            "                continue",
+            "            _, ext = os.path.splitext(fn.lower())",
+            "            if ext not in TMP_EXTS:",
+            "                continue",
+            "            try:",
+            "                st = os.stat(p)",
+            "                if st.st_size == 0 or st.st_size > 512 * 1024 or total + st.st_size > MAX_TOTAL:",
+            "                    continue",
+            "                tf.add(p, arcname=os.path.join('_tmp', fn))",
+            "                total += st.st_size",
+            "                added += 1",
+            "            except OSError:",
+            "                pass",
+            "print(f'delta_files={added} bytes={total}')",
+            "PY",
+          ].join("\n");
+          const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000 });
+          if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
             const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
-            if (buf.length > 0 && buf.length <= 32 * 1024 * 1024) {
+            if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
               priorWorkTar = buf;
             }
           }
@@ -1034,10 +1360,16 @@ export class ProgressiveSolverRunner {
           startedAtMs: solveStartedAtMs,
           sessionDir,
           racingWorkers: racingWorkersOverride,
+          racerMode:
+            frontierPolicy === "oracle_plus_flash_swarm" ? "flash_swarm" : "heterogeneous",
+          oracleBrief,
           priorWorkTar,
           priorCostUsd: solverCost,
           priorInputTokens: solverInTokens,
           priorOutputTokens: solverOutTokens,
+          onRacerCostUpdate: (totalRacerCost) => {
+            racerCostAcc = totalRacerCost;
+          },
         });
 
         const memoryCost = memory.getCostUsd();

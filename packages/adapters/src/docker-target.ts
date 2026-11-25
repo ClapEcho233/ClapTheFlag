@@ -48,30 +48,55 @@ function buildUniversalAptUpdateWrapper(aptMirror: string): string {
   // DEB822-safe stripping of -updates and -backports:
   // - On .list files: delete lines targeting `<suite>-updates` or `<suite>-backports` (preserving `<suite>/updates` security repos!)
   // - On .sources files: remove only `-updates`/`-backports` tokens from Suites lines (never delete the entire Suites line!)
-  const debianArchiveRewrite =
+  // - Also rewrites `${mirrorOrigin}/debian(-security)?` back to `archive.debian.org` if an active mirror rewrite already ran.
+  const mirrorArchiveSub = mirrorOrigin
+    ? `s|${mirrorOrigin.replace(/\|/g, "\\|")}/debian-security|http://archive.debian.org/debian-security|g; s|${mirrorOrigin.replace(/\|/g, "\\|")}/debian|http://archive.debian.org/debian|g; `
+    : "";
+
+  const isChinaMirror = Boolean(mirrorOrigin && /\.(cn|edu\.cn)\b/i.test(mirrorOrigin));
+  const buildDebianArchiveStep = (archiveBase: string) =>
     `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do ` +
-    `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org|http://archive.debian.org/debian-security|g; s|https\\?://[^/ ]*debian\\.org/debian|http://archive.debian.org/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d' "$f" 2>/dev/null || true; ` +
+    `[ -f "$f" ] && sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian[^/ ]*/debian-security|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian-security|${archiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*debian[^/ ]*/debian|${archiveBase}/debian|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian|${archiveBase}/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d' "$f" 2>/dev/null || true; ` +
     `done; ` +
     `for f in /etc/apt/sources.list.d/*.sources; do ` +
-    `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*debian\\.org/debian-security|http://archive.debian.org/debian-security|g; s|https\\?://security\\.debian\\.org|http://archive.debian.org/debian-security|g; s|https\\?://[^/ ]*debian\\.org/debian|http://archive.debian.org/debian|g; s|[a-z0-9_-]*-updates||g; s|[a-z0-9_-]*-backports||g' "$f" 2>/dev/null || true; ` +
+    `[ -f "$f" ] && sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian[^/ ]*/debian-security|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian-security|${archiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*debian[^/ ]*/debian|${archiveBase}/debian|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian|${archiveBase}/debian|g; s|[a-z0-9_-]*-updates||g; s|[a-z0-9_-]*-backports||g' "$f" 2>/dev/null || true; ` +
     `done; ` +
     `apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false`;
 
+  const debianArchiveUpstream = buildDebianArchiveStep("http://archive.debian.org");
+  const debianArchiveRewrite = isChinaMirror
+    ? `(${buildDebianArchiveStep("http://mirrors.huaweicloud.com/debian-archive")}) || (${debianArchiveUpstream})`
+    : debianArchiveUpstream;
+
+  // Per-file EOL-suite guard for active Debian (bookworm/trixie+) containers that manually add an EOL suite
+  // (e.g. `deb [arch=amd64] http://deb.debian.org/debian buster main` in `/etc/apt/sources.list.d/amd64.list`):
+  // rewrites ONLY the EOL `.list` file to `archive.debian.org` (or fast China archive mirror) with `trusted=yes`
+  // while preserving active bookworm/trixie `.sources` on the fast configured mirror!
+  const mixedArchiveBase = isChinaMirror
+    ? "http://mirrors.huaweicloud.com/debian-archive"
+    : "http://archive.debian.org";
+  const mixedEolListRewrite =
+    `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do ` +
+    `[ -f "$f" ] && grep -qE '[[:space:]](jessie|stretch|buster|bullseye)([[:space:]/]|-|$)' "$f" 2>/dev/null && ` +
+    `sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian\\.org/debian-security|${mixedArchiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${mixedArchiveBase}/debian-security|g; s|https\\?://[^/ ]*debian\\.org/debian|${mixedArchiveBase}/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d; s|^deb \\[\\([^]]*\\)\\]|deb [\\1 trusted=yes]|; s|^deb http|deb [trusted=yes] http|' "$f" 2>/dev/null || true; ` +
+    `done; `;
+
   const activeDebianMirrorStep = mirrorOrigin
     ? `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
-      `[ -f "$f" ] && sed -i 's|https\\?://deb\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://security\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://deb\\.debian\\.org/debian|${mirrorOrigin}/debian|g' "$f" 2>/dev/null || true; ` +
+      `[ -f "$f" ] && ! grep -qE '[[:space:]](jessie|stretch|buster|bullseye)([[:space:]/]|-|$)' "$f" 2>/dev/null && ` +
+      `sed -i 's|https\\?://deb\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://security\\.debian\\.org/debian-security|${mirrorOrigin}/debian-security|g; s|https\\?://deb\\.debian\\.org/debian|${mirrorOrigin}/debian|g' "$f" 2>/dev/null || true; ` +
       `done; `
     : "";
 
   // Self-contained POSIX sh helper that inspects /etc/os-release inside the build container:
-  // 1. Persists Check-Valid-Until=false & Retries=3 in /etc/apt/apt.conf.d/
+  // 1. Persists Check-Valid-Until=false, Retries=3, ForceIPv4=true, and disables Recommends/Suggests (cuts 150MB bloat to ~2MB)
   // 2. For Ubuntu: tries configured mirror / default -> falls back to old-releases.ubuntu.com on EOL 404
-  // 3. For EOL Debian (jessie/stretch/buster/bullseye): proactively routes to archive.debian.org BEFORE update
-  //    so stale security.debian.org indices cannot succeed on `update` and then 404 on `install`
-  // 4. For active Debian (bookworm/trixie+): uses configured mirror origin if present, falling back to archive.debian.org
+  // 3. For EOL Debian (jessie/stretch/buster/bullseye): proactively routes to fast archive mirror -> archive.debian.org
+  // 4. For active Debian (bookworm/trixie+): fixes any manually added EOL `.list` files with archive mirror + trusted=yes,
+  //    routes active repos to configured mirror origin if present, falling back to archive.debian.org
   return (
     `(` +
-    `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
+    `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\nAcquire::ForceIPv4 "true";\\nAPT::Install-Recommends "false";\\nAPT::Install-Suggests "false";\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
     `if grep -qi 'ubuntu' /etc/os-release 2>/dev/null; then ` +
     `${ubuntuMirrorStep}` +
     `apt-get update -o Acquire::Check-Valid-Until=false || (` +
@@ -82,6 +107,7 @@ function buildUniversalAptUpdateWrapper(aptMirror: string): string {
     `elif grep -qiE 'VERSION_CODENAME=(jessie|stretch|buster|bullseye)\\b' /etc/os-release 2>/dev/null || grep -qE '^(8|9|10|11)(\\.|$)' /etc/debian_version 2>/dev/null; then ` +
     `${debianArchiveRewrite}; ` +
     `else ` +
+    `${mixedEolListRewrite}` +
     `${activeDebianMirrorStep}` +
     `apt-get update -o Acquire::Check-Valid-Until=false || (${debianArchiveRewrite}); ` +
     `fi` +
@@ -232,7 +258,7 @@ export function rewriteDockerfileMirrors(
   }
 
   // Accelerate Gradle builds (e.g. Spring Boot targets) via Aliyun Maven mirror with Maven Central fallback
-  // ONLY when a China mirror host is configured (zero hash impact on non-Gradle targets).
+  // ONLY when a China mirror host is configured.
   if (
     mirrorOrigin &&
     /\.(cn|edu\.cn)\b/i.test(mirrorOrigin) &&
@@ -243,6 +269,20 @@ export function rewriteDockerfileMirrors(
       /^(\s*RUN\s+)([^\n]*\b(?:\.\/gradlew|gradle)\s+[^\n]*)$/gim,
       (_full, runLead: string, cmd: string) =>
         `${runLead}( mkdir -p ~/.gradle/init.d && printf 'allprojects { repositories { all { ArtifactRepository repo -> if (repo instanceof MavenArtifactRepository && repo.url.toString().startsWith("https://repo.maven.apache.org/maven2")) { remove repo } }; maven { url "https://maven.aliyun.com/repository/public" }; mavenCentral() } }\\n' > ~/.gradle/init.d/mirror.gradle ) && ${cmd}`,
+    );
+  }
+
+  // Accelerate Maven builds (`mvn ...`) via Aliyun Maven mirror when a China mirror host is configured.
+  if (
+    mirrorOrigin &&
+    /\.(cn|edu\.cn)\b/i.test(mirrorOrigin) &&
+    /\bmvn\s+/i.test(out) &&
+    !/\.m2\/settings\.xml/.test(out)
+  ) {
+    out = out.replace(
+      /^(\s*RUN\s+)([^\n]*\bmvn\s+[^\n]*)$/gim,
+      (_full, runLead: string, cmd: string) =>
+        `${runLead}( mkdir -p ~/.m2 && printf '<settings><mirrors><mirror><id>aliyun</id><mirrorOf>central</mirrorOf><url>https://maven.aliyun.com/repository/public</url></mirror></mirrors></settings>\\n' > ~/.m2/settings.xml ) && ${cmd}`,
     );
   }
 
@@ -439,7 +479,7 @@ function sanitizeSlug(raw: string): string {
 
 function isTransientBuildError(msg: string): boolean {
   if (
-    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
+    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|Connection closed by|Broken pipe|kex_exchange_identification|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
       msg,
     )
   ) {
@@ -452,7 +492,28 @@ function isTransientBuildError(msg: string): boolean {
   if (/\bapk\s+(?:update|add)\b/i.test(msg) && /exit code:\s*(?:1|2|99)\b/i.test(msg)) {
     return true;
   }
+  // Killed SSH / remote timeout wrapper during cold docker compose build
+  if (/docker compose\b.*\bbuild\b/i.test(msg) && /(killed|SIGTERM|exit code:\s*124|Command failed: ssh)/i.test(msg)) {
+    return true;
+  }
   return false;
+}
+
+// Cap simultaneous remote cold Docker builds to 2 so 4-5 concurrent challenges never saturate a single host's downlink
+let activeRemoteBuilds = 0;
+const remoteBuildQueue: Array<() => void> = [];
+async function withRemoteBuildSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeRemoteBuilds >= 2) {
+    await new Promise<void>((resolve) => remoteBuildQueue.push(resolve));
+  }
+  activeRemoteBuilds += 1;
+  try {
+    return await fn();
+  } finally {
+    activeRemoteBuilds = Math.max(0, activeRemoteBuilds - 1);
+    const next = remoteBuildQueue.shift();
+    if (next) next();
+  }
 }
 
 export function rewriteDockerfilesRecursively(
@@ -726,14 +787,15 @@ export async function startIsolatedComposeTarget(
     const mirrorPrefix = opts.sandboxConfig?.targetImageMirrorPrefix ?? "";
     const aptMirror = opts.sandboxConfig?.targetAptMirror ?? "";
     const pipIndexUrl = opts.sandboxConfig?.targetPipIndexUrl ?? "";
-    rewriteDockerfilesRecursively(targetStageDir, mirrorPrefix, aptMirror, pipIndexUrl);
-
     const slug = sanitizeSlug(opts.challengeSlug ?? resolvedTaskDir.split(/[\\/]/).pop() ?? safeJob);
     const cacheImagePrefix = `ctf-target/${slug}`;
+    // Hash original untouched challenge build files + target platform BEFORE injecting mirror/APT wrappers
+    // so improving mirror/APT resilience scripts never invalidates already-built target images!
     const contentHash = hashDirectoryContents(
       targetStageDir,
-      `${mirrorPrefix}|${aptMirror}|${pipIndexUrl}|${opts.sandboxConfig?.platform ?? "linux/amd64"}`,
+      `${opts.sandboxConfig?.platform ?? "linux/amd64"}`,
     );
+    rewriteDockerfilesRecursively(targetStageDir, mirrorPrefix, aptMirror, pipIndexUrl);
 
     const isolatedYaml = isolateComposeYaml(
       readFileSync(stagedComposePath, "utf8"),
@@ -803,12 +865,16 @@ export async function startIsolatedComposeTarget(
         rmSync(targetStageDir, { recursive: true, force: true });
 
         try {
-          await runRemoteSsh(
-            sandboxCfg,
-            `docker network create --internal '${networkName}' >/dev/null && ` +
-              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
-              tcpWaitCmd,
-            90_000,
+          await runWithTransientRetry(
+            () =>
+              runRemoteSsh(
+                sandboxCfg,
+                `(docker network inspect '${networkName}' >/dev/null 2>&1 || docker network create --internal '${networkName}' >/dev/null) && ` +
+                  `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
+                  tcpWaitCmd,
+                90_000,
+              ),
+            3,
           );
         } catch (err) {
           await cleanupRemote();
@@ -825,21 +891,27 @@ export async function startIsolatedComposeTarget(
             : "";
 
         try {
+          await withRemoteBuildSlot(() =>
+            runWithTransientRetry(
+              () =>
+                runRemoteSsh(
+                  sandboxCfg,
+                  `flock -w 660 '${lockFile}' sh -c "${inspectCheck}timeout -k 15 660 env DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build --progress=plain"`,
+                  720_000,
+                ),
+              3,
+            ),
+          );
           await runWithTransientRetry(
             () =>
               runRemoteSsh(
                 sandboxCfg,
-                `flock -w 660 '${lockFile}' sh -c "${inspectCheck}DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
-                720_000,
+                `(docker network inspect '${networkName}' >/dev/null 2>&1 || docker network create --internal '${networkName}' >/dev/null) && ` +
+                  `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
+                  tcpWaitCmd,
+                90_000,
               ),
             3,
-          );
-          await runRemoteSsh(
-            sandboxCfg,
-            `docker network create --internal '${networkName}' >/dev/null && ` +
-              `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' up -d --no-build --force-recreate && ` +
-              tcpWaitCmd,
-            90_000,
           );
         } catch (err) {
           await cleanupRemote();

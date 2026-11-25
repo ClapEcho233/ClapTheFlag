@@ -227,6 +227,15 @@ export class ProviderConcurrencyLimiter {
     };
   }
 
+  notifyRateLimit(key: string, cooldownMs = 1800): void {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return;
+    const until = Date.now() + Math.max(250, cooldownMs);
+    if (until > bucket.lastLaunchAt) {
+      bucket.lastLaunchAt = until;
+    }
+  }
+
   getStats(): Record<
     string,
     { maxConcurrent: number; active: number; queued: number; peakActive: number; totalAcquired: number }
@@ -253,9 +262,12 @@ function inferRequestPriority(context: unknown): number {
     context && typeof context === "object" && typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
       ? ((context as { systemPrompt: string }).systemPrompt)
       : "";
-  // Give tiny 1-2s Memory Agent curation calls priority 2 (ahead of long solver turns at 1)
-  // so 4 concurrent solvers cannot starve Memory Agent for 200s+ before mid-run checkpoints.
-  if (sys.startsWith("You are the dedicated Memory Agent")) {
+  // Give tiny 1-2s Memory Agent curation calls and restrained 1-shot Frontier Oracle consultations
+  // priority 2 (ahead of long solver turns at 1) so concurrent workers cannot starve checkpoints or blueprints.
+  if (
+    sys.startsWith("You are the dedicated Memory Agent") ||
+    sys.startsWith("You are the Senior CTF Architect Oracle")
+  ) {
     return 2;
   }
   return 1;
@@ -274,6 +286,19 @@ function attachProviderConcurrencyLimiter(
   const origStream = runtime.stream.bind(runtime);
   const origStreamSimple = runtime.streamSimple.bind(runtime);
 
+  const checkRateLimitResult = (provider: string, modelKey: string, result: unknown) => {
+    if (!result || typeof result !== "object") return;
+    const msg = result as { stopReason?: string; errorMessage?: string };
+    if (
+      msg.stopReason === "error" &&
+      typeof msg.errorMessage === "string" &&
+      /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(msg.errorMessage)
+    ) {
+      limiter.notifyRateLimit(provider, 1800);
+      limiter.notifyRateLimit(modelKey, 1800);
+    }
+  };
+
   runtime.stream = ((model, context, options) => {
     const modelKey = `${model.provider}/${model.id}`;
     if (!limiter.hasPolicy(model.provider) && !limiter.hasExplicitPolicy(modelKey)) {
@@ -290,7 +315,8 @@ function attachProviderConcurrencyLimiter(
         return origStream(model, context, options);
       },
       {
-        onResult: () => {
+        onResult: (result) => {
+          checkRateLimitResult(model.provider, modelKey, result);
           releaseFn?.();
           releaseFn = undefined;
         },
@@ -315,7 +341,8 @@ function attachProviderConcurrencyLimiter(
         return origStreamSimple(model, context, options);
       },
       {
-        onResult: () => {
+        onResult: (result) => {
+          checkRateLimitResult(model.provider, modelKey, result);
           releaseFn?.();
           releaseFn = undefined;
         },

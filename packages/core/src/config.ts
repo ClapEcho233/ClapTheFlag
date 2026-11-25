@@ -89,6 +89,9 @@ export const ModelsConfigSchema = z.object({
   defaults: z
     .object({
       strategyMode: z.enum(["progressive", "racing"]).default("progressive"),
+      frontierPolicy: z
+        .enum(["oracle_plus_flash_swarm", "full_upgrade"])
+        .default("oracle_plus_flash_swarm"),
       racingWorkers: z.number().int().min(2).max(4).default(2),
       budget: SolveBudgetSchema.default({}),
     })
