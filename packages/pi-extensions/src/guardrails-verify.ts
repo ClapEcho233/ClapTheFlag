@@ -175,9 +175,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
   return (pi) => {
     // Strip empty watchdog-aborted assistant messages (no tool calls, partial thinking only)
     // from LLM context so repeated thinking-only aborts never poison subsequent turns.
-    // Also, when `ctx.shared.stripThinkingNextTurn` is armed (after consecutive watchdog aborts),
-    // strip prior assistant `thinking` blocks so providers like BigModel (`thinkingFormat: zai`)
-    // actually obey `thinking: { type: "disabled" }` instead of ignoring it due to history `reasoning_content`!
+    // Also collapse superseded consecutive `[TURN WATCHDOG]` / `[ACTION-UNLOCK TURN]` user messages
+    // (left adjacent after stripping empty aborts) so only the latest watchdog prompt remains.
+    // When `ctx.shared.stripThinkingNextTurn` is armed (after consecutive watchdog aborts),
+    // strip prior assistant `thinking` blocks so providers obey low/minimal thinking recovery cleanly.
     // Zero-cost no-op (preserves KV cache 100%) on all normal turns.
     pi.on("context", async (event) => {
       const messages = event.messages as Array<{
@@ -185,6 +186,11 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         stopReason?: string;
         content?: unknown;
       }>;
+      const isWatchdogUserPrompt = (m: { role?: string; content?: unknown } | undefined): boolean => {
+        if (m?.role !== "user") return false;
+        const txt = extractMessageText(m).trimStart();
+        return txt.startsWith("[TURN WATCHDOG]") || txt.startsWith("[ACTION-UNLOCK TURN]");
+      };
       const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
       const hasEmptyAbort = messages.some((m) => {
         if (m?.role !== "assistant" || m.stopReason !== "aborted") return false;
@@ -193,7 +199,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
         );
       });
-      if (!hasEmptyAbort && !stripThinking) return undefined;
+      const hasAdjacentWatchdog = messages.some(
+        (m, idx) => isWatchdogUserPrompt(m) && messages[idx + 1]?.role === "user",
+      );
+      if (!hasEmptyAbort && !hasAdjacentWatchdog && !stripThinking) return undefined;
 
       let filtered = hasEmptyAbort
         ? messages.filter((m) => {
@@ -204,6 +213,14 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
             );
           })
         : messages;
+
+      // Drop any superseded watchdog user turn immediately followed by another user turn
+      // (e.g. stacked `[TURN WATCHDOG]` messages left adjacent after filtering empty aborts).
+      if (filtered.some((m, idx) => isWatchdogUserPrompt(m) && filtered[idx + 1]?.role === "user")) {
+        filtered = filtered.filter(
+          (m, idx) => !(isWatchdogUserPrompt(m) && filtered[idx + 1]?.role === "user"),
+        );
+      }
 
       if (stripThinking) {
         filtered = filtered.map((m) => {

@@ -10,13 +10,17 @@ import {
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
   ClapEventBus,
+  createId,
   createRepositories,
   loadAppConfig,
+  nowIso,
   openDatabase,
 } from "@claptheflag/core";
 import { LocalManifestAdapter } from "@claptheflag/adapters";
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
+import { harvestRecentTraces } from "./frontier-oracle.js";
+import { inferRequestPriority } from "./model-factory.js";
 import {
   diffEvalRuns,
   EvalRunner,
@@ -1058,6 +1062,89 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(salvaged?.diagnosis).toBe("Heap UAF");
       expect(salvaged?.plans).toHaveLength(2);
       expect(salvaged?.rawFallback).toBeUndefined();
+
+      // R16: Verify 4-tier LLM priority ordering (Oracle/SyncMemory=3 > Solver=2 > SubAgent=1 > AsyncMemory=0)
+      expect(inferRequestPriority({ systemPrompt: "You are the Senior CTF Architect Oracle..." })).toBe(3);
+      expect(inferRequestPriority({ systemPrompt: "You are a concise Senior CTF Debugger..." })).toBe(3);
+      expect(inferRequestPriority({ systemPrompt: "[PRIORITY:SYNC_MEMORY]\nYou are the dedicated Memory Agent..." })).toBe(3);
+      expect(inferRequestPriority({ systemPrompt: "You are an expert prompt injection classifier..." })).toBe(3);
+      expect(inferRequestPriority({ systemPrompt: "You are an autonomous CTF solver..." })).toBe(2);
+      expect(inferRequestPriority({ systemPrompt: "You are a focused, context-isolated CTF Sub-Agent..." })).toBe(1);
+      expect(inferRequestPriority({ systemPrompt: "[PRIORITY:ASYNC_MEMORY]\nYou are the dedicated Memory Agent..." })).toBe(0);
+      expect(inferRequestPriority({ systemPrompt: "You are the dedicated Memory Agent..." })).toBe(0);
+
+      // R16: Verify listRecentByJob + harvestRecentTraces surface traces beyond #40 and prioritize focusWorkerId
+      const jid = createId("job");
+      const ts = nowIso();
+      repos.jobs.create({
+        id: jid,
+        challengeId: "local:recent-trace-test",
+        challenge: {
+          id: "local:recent-trace-test",
+          source: "local",
+          name: "recent-trace-test",
+          category: "pwn",
+          description: "test",
+          flagPattern: "flag\\{[^}]+\\}",
+          metadata: {},
+        },
+        strategyMode: "progressive",
+        status: "solving",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.workers.create({
+        id: "w_old",
+        jobId: jid,
+        role: "solver",
+        modelId: "m",
+        piSessionFile: "/tmp/o.jsonl",
+        status: "paused",
+        costUsd: 0,
+        turns: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.workers.create({
+        id: "w_racer2",
+        jobId: jid,
+        role: "racer",
+        modelId: "m",
+        piSessionFile: "/tmp/r2.jsonl",
+        status: "running",
+        costUsd: 0,
+        turns: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      for (let i = 1; i <= 55; i++) {
+        repos.toolTraces.insert({
+          id: `tc_${String(i).padStart(3, "0")}`,
+          jobId: jid,
+          workerId: i >= 50 ? "w_racer2" : "w_old",
+          turnIndex: i,
+          toolName: i === 54 ? "write" : "bash",
+          argsJson: JSON.stringify({ command: `cmd_${i}` }),
+          rawOutput: i === 54 ? "Wrote 20 bytes" : `output_marker_${i} details`,
+          exitCode: 0,
+          signalScore: i === 25 ? 8 : 1,
+          injectionRisk: "none",
+          createdAt: ts,
+        });
+      }
+      const recent10 = repos.toolTraces.listRecentByJob(jid, 10);
+      expect(recent10).toHaveLength(10);
+      expect(recent10[0]?.id).toBe("tc_046");
+      expect(recent10[9]?.id).toBe("tc_055");
+      const harvested = harvestRecentTraces(repos, jid, 7_000, "w_racer2");
+      expect(harvested).toContain("output_marker_55");
+      expect(harvested).toContain("output_marker_25");
+      expect(harvested).not.toContain("Wrote 20 bytes");
     } finally {
       rmSync(sessionsDir, { recursive: true, force: true });
       db.close();

@@ -12,9 +12,11 @@ import {
   type AppConfig,
   type ChallengeSpec,
   type ClapEventBus,
+  type NetworkMode,
   type Repositories,
   type SolveBudget,
 } from "@claptheflag/core";
+import type { RunningTargetHandle } from "@claptheflag/adapters";
 import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import {
@@ -54,6 +56,9 @@ export interface SubagentSpawnerFactoryOptions {
   cveKb?: CveKnowledgeBase;
   classifyInjection?: InjectionClassifierFn;
   allowedTargetHosts?: string[];
+  networkMode?: NetworkMode;
+  targetHandle?: RunningTargetHandle;
+  parentSignal?: AbortSignal;
   onSubagentCost?: (costUsd: number) => void;
 }
 
@@ -71,12 +76,14 @@ function sanitizeSubdirName(raw: string | undefined, fallbackId: string): string
 export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): SubagentSpawnerFn {
   return async (req) => {
     const parentRemainingMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
-    if (parentRemainingMs <= 18_000) {
+    if (opts.parentSignal?.aborted || req.signal?.aborted || parentRemainingMs <= 18_000) {
       return {
         subWorkerId: createId("sub"),
         status: "aborted",
         summary:
-          "Skipped sub-agent spawn because fewer than 18s of parent challenge wall-clock budget remain; finish directly in the primary solver.",
+          opts.parentSignal?.aborted || req.signal?.aborted
+            ? "Skipped sub-agent spawn because parent session was aborted."
+            : "Skipped sub-agent spawn because fewer than 18s of parent challenge wall-clock budget remain; finish directly in the primary solver.",
         artifacts: [],
         costUsd: 0,
         turns: 0,
@@ -158,7 +165,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       cveKb: opts.cveKb,
       classifyInjection: opts.classifyInjection,
       depth: 1, // Hard maxDepth=1: disables spawn_subagent and submit_flag
-      networkMode: opts.appConfig.sandbox.networkMode,
+      networkMode: opts.networkMode ?? opts.appConfig.sandbox.networkMode,
       allowedTargetHosts: opts.allowedTargetHosts,
       enableTaintedRollback: false,
       startedAtMs: opts.startedAtMs,
@@ -231,11 +238,23 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     });
 
     let timedOut = false;
+    let parentAborted = false;
+    const onParentAbort = () => {
+      parentAborted = true;
+      try {
+        void session.abort();
+      } catch {
+        // ignore
+      }
+    };
+    opts.parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+    req.signal?.addEventListener("abort", onParentAbort, { once: true });
+
     const watchdog = attachLlmTurnWatchdog({
       session,
       maxSingleTurnNoToolMs: Math.min(35_000, Math.floor(subWallCapMs * 0.6)),
       maxThinkingCharsNoTool: 6_500,
-      shouldSuppress: () => inWrapUp || timedOut,
+      shouldSuppress: () => inWrapUp || timedOut || parentAborted,
     });
     const timer = setTimeout(() => {
       timedOut = true;
@@ -249,50 +268,101 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     const contextSection = req.context?.trim()
       ? `\n## Parent Handoff Context (re-verify critical values empirically)\n${req.context.trim().slice(0, 2000)}\n`
       : "";
+    const targetUrl = opts.targetHandle?.url ?? opts.challenge.target?.url;
+    const targetHost = opts.targetHandle?.host ?? opts.challenge.target?.host;
+    const targetPort = opts.targetHandle?.port ?? opts.challenge.target?.port;
     const envMeta = `- **Container Profile**: \`${opts.sandbox.imageProfile}\` (air-gapped)` +
-      (opts.challenge.target?.url
-        ? ` | **Target URL**: ${opts.challenge.target.url}`
-        : opts.challenge.target?.host && opts.challenge.target?.port
-          ? ` | **Target**: ${opts.challenge.target.host}:${opts.challenge.target.port}`
+      (targetUrl
+        ? ` | **Target URL**: ${targetUrl}`
+        : targetHost && targetPort
+          ? ` | **Target**: ${targetHost}:${targetPort}`
           : "");
 
     let status: "completed" | "failed" | "aborted" = "completed";
     let summary = "";
 
-    const wdGuard = watchdog.beginPrompt();
+    let subPrompt =
+      `# Sub-Task Assignment\n` +
+      `- **Working Subdirectory**: \`${subWorkDir}\` (write any new scripts here)\n` +
+      `${envMeta}\n` +
+      `- **Wall-Clock Budget**: ${Math.round(subWallCapMs / 1000)}s (max ${subMaxTurns} turns)\n` +
+      `- **Goal**: ${req.goal}\n` +
+      filesSection +
+      contextSection +
+      `\n${verifiedSlice}\n\n` +
+      `Execute focused analysis, save reusable scripts under \`${subWorkDir}\`, and finish with a crisp factual summary of verified results and artifact paths.`;
+
+    let subWatchdogRecoveries = 0;
     try {
-      await session.prompt(
-        `# Sub-Task Assignment\n` +
-          `- **Working Subdirectory**: \`${subWorkDir}\` (write any new scripts here)\n` +
-          `${envMeta}\n` +
-          `- **Wall-Clock Budget**: ${Math.round(subWallCapMs / 1000)}s (max ${subMaxTurns} turns)\n` +
-          `- **Goal**: ${req.goal}\n` +
-          filesSection +
-          contextSection +
-          `\n${verifiedSlice}\n\n` +
-          `Execute focused analysis, save reusable scripts under \`${subWorkDir}\`, and finish with a crisp factual summary of verified results and artifact paths.`,
-      );
-      summary = session.getLastAssistantText()?.trim() || "";
-      if (timedOut || watchdog.didFire()) status = "aborted";
-    } catch (err) {
-      if (!wrapUpTriggered && !watchdog.didFire()) {
-        status = timedOut ? "aborted" : "failed";
-        summary = `Sub-agent ${status}: ${err instanceof Error ? err.message : String(err)}`;
+      while (!timedOut && !parentAborted) {
+        const wdGuard = watchdog.beginPrompt();
+        try {
+          await session.prompt(subPrompt);
+        } catch (err) {
+          if (!wrapUpTriggered && !watchdog.didFire() && !parentAborted) {
+            status = timedOut ? "aborted" : "failed";
+            summary = `Sub-agent ${status}: ${err instanceof Error ? err.message : String(err)}`;
+            break;
+          }
+        } finally {
+          wdGuard.stopTimer();
+        }
+        if (timedOut || parentAborted || wrapUpTriggered) break;
+        const subLeftMs = subWallCapMs - (Date.now() - subStartedAtMs);
+        if (watchdog.didFire() && subWatchdogRecoveries < 1 && subLeftMs >= 20_000) {
+          subWatchdogRecoveries += 1;
+          await session.waitForIdle().catch(() => {});
+          sharedState.stripThinkingNextTurn = true;
+          try {
+            session.setThinkingLevel("off");
+          } catch {
+            // ignore
+          }
+          subPrompt =
+            "[TURN WATCHDOG] Previous turn reasoned too long without a tool call. Immediately emit ONE concrete tool call (`bash`/`read`/`write`) to advance the sub-task.";
+          continue;
+        }
+        break;
       }
+      summary = session.getLastAssistantText()?.trim() || summary;
+      if (parentAborted || timedOut || watchdog.didFire()) status = "aborted";
     } finally {
-      wdGuard.stopTimer();
       clearTimeout(timer);
     }
 
     // Final synthesis wrap-up if sub-agent hit turn cap, watchdog, or timeout without emitting a summary
+    let wrapUpProducedText = false;
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
-    if ((wrapUpTriggered || timedOut || watchdog.didFire() || !summary) && parentLeftAfterMs > 15_000) {
+    if (!parentAborted && (wrapUpTriggered || timedOut || watchdog.didFire() || !summary) && parentLeftAfterMs > 15_000) {
       await session.waitForIdle().catch(() => {});
       sharedState.stallInterruptReason = undefined;
       sharedState.stallInterruptTrigger = undefined;
+      sharedState.stripThinkingNextTurn = true;
+      try {
+        session.setThinkingLevel("off");
+      } catch {
+        // ignore
+      }
       inWrapUp = true;
       sharedState.blockAllToolsForWrapUp = true;
-      const wrapTimer = setTimeout(() => session.abort(), 12_000);
+      let wrapTimer: NodeJS.Timeout | undefined;
+      const armWrap = (ms: number) => {
+        if (wrapTimer) clearTimeout(wrapTimer);
+        wrapTimer = setTimeout(() => {
+          try {
+            void session.abort();
+          } catch {
+            // ignore
+          }
+        }, ms);
+      };
+      armWrap(35_000);
+      const unsubWrap = session.subscribe((ev) => {
+        const t = ev as { type?: string; message?: { role?: string } };
+        if (t.type === "message_start" && t.message?.role === "assistant") {
+          armWrap(20_000);
+        }
+      });
       try {
         await session.prompt(
           "Sub-task budget reached. Do NOT call any tools. Output ONLY a concise structured summary with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS] grounded strictly in the tool outputs above.",
@@ -300,32 +370,37 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         const wrapText = session.getLastAssistantText()?.trim();
         if (wrapText) {
           summary = wrapText;
+          wrapUpProducedText = true;
           if (wrapUpTriggered && !timedOut) status = "completed";
         }
       } catch {
         // Fallback below extracts deterministic trace tail
       } finally {
-        clearTimeout(wrapTimer);
+        if (wrapTimer) clearTimeout(wrapTimer);
+        unsubWrap();
         sharedState.blockAllToolsForWrapUp = false;
         inWrapUp = false;
       }
     }
 
+    opts.parentSignal?.removeEventListener("abort", onParentAbort);
+    req.signal?.removeEventListener("abort", onParentAbort);
     watchdog.dispose();
     unsub();
 
-    // Deterministic trace fallback so parent solver never gets an empty summary
-    if (!summary) {
+    // Deterministic trace digest fallback whenever no clean wrap-up text was emitted
+    if (!summary || ((wrapUpTriggered || timedOut || watchdog.didFire()) && !wrapUpProducedText)) {
       const recentTraces = opts.repos.toolTraces
         .listByWorker(subWorkerId, 10)
         .slice(-3);
       if (recentTraces.length > 0) {
-        summary =
-          `Sub-agent (${status}) executed ${recentTraces.length} recent step(s):\n` +
+        const digest =
+          `Recent sub-agent trace digest (${recentTraces.length} step(s)):\n` +
           recentTraces
             .map((t) => `- [#${t.id}] ${t.toolName}: ${t.rawOutput.replace(/\s+/g, " ").trim().slice(0, 300)}`)
             .join("\n");
-      } else {
+        summary = summary ? `${summary}\n\n${digest}` : digest;
+      } else if (!summary) {
         summary = "Sub-agent finished without text summary.";
       }
     }

@@ -133,8 +133,10 @@ export class ProviderConcurrencyLimiter {
     let bestEffectivePriority = -Infinity;
     for (let i = 0; i < queue.length; i++) {
       const w = queue[i]!;
-      // Prevent starvation: background tasks waiting > 5s get promoted to foreground priority
-      const agedPriority = w.priority + (now - w.enqueuedAt >= 5_000 ? 1 : 0);
+      // Graduated aging (+1 per 15s, max +2): prevents starvation for background async Memory
+      // while ensuring it never preempts active foreground Solver/Racer/Oracle turns on short queues.
+      const agingBoost = Math.min(2, Math.floor(Math.max(0, now - w.enqueuedAt) / 15_000));
+      const agedPriority = w.priority + agingBoost;
       if (agedPriority > bestEffectivePriority) {
         bestEffectivePriority = agedPriority;
         bestIdx = i;
@@ -257,20 +259,34 @@ export class ProviderConcurrencyLimiter {
   }
 }
 
-function inferRequestPriority(context: unknown): number {
+export function inferRequestPriority(context: unknown): number {
   const sys =
     context && typeof context === "object" && typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
-      ? ((context as { systemPrompt: string }).systemPrompt)
+      ? (context as { systemPrompt: string }).systemPrompt
       : "";
-  // Give tiny 1-2s Memory Agent curation calls and restrained 1-shot Frontier Oracle consultations
-  // priority 2 (ahead of long solver turns at 1) so concurrent workers cannot starve checkpoints or blueprints.
+  // 4-tier priority hierarchy preventing priority inversion on constrained Flash concurrency caps:
+  //   3 = Urgent blocking single-shot calls (Oracle, Mid-Race Micro-Oracle, Stage-2 Classifier, Sync Memory gates)
+  //   2 = Foreground interactive workers (Primary L0 Solver & Swarm Racers)
+  //   1 = Delegated Sub-Agents
+  //   0 = Background async Memory Agent curation (fills idle slots during bash/ghidra, never delays foreground turns)
   if (
-    sys.startsWith("You are the dedicated Memory Agent") ||
-    sys.startsWith("You are the Senior CTF Architect Oracle")
+    sys.startsWith("You are the Senior CTF Architect Oracle") ||
+    sys.startsWith("You are a concise Senior CTF Debugger") ||
+    sys.startsWith("[PRIORITY:SYNC_MEMORY]") ||
+    sys.slice(0, 140).toLowerCase().includes("prompt injection")
   ) {
-    return 2;
+    return 3;
   }
-  return 1;
+  if (sys.startsWith("[PRIORITY:ASYNC_MEMORY]")) {
+    return 0;
+  }
+  if (sys.startsWith("You are a focused, context-isolated CTF Sub-Agent")) {
+    return 1;
+  }
+  if (sys.startsWith("You are the dedicated Memory Agent")) {
+    return 0;
+  }
+  return 2;
 }
 
 const CONCURRENCY_WRAPPED = Symbol("claptheflag.concurrencyWrapped");

@@ -23,6 +23,7 @@ import {
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxHandle } from "@claptheflag/sandbox";
+import { createMemoryBridgeExtension } from "./guardrails-verify.js";
 import {
   checkBashPreflight,
   classifyErrorFingerprint,
@@ -815,5 +816,32 @@ describe("@claptheflag/pi-extensions", () => {
     expect(
       classifyErrorFingerprint("Program received signal SIGSEGV, Segmentation fault.", false, "bash", "gdb -nx -batch -ex run ./a"),
     ).toBeNull();
+
+    // R16: Verify context hook strips empty aborted turns AND collapses stacked [TURN WATCHDOG] user prompts
+    let contextHandler: ((ev: { messages: unknown[] }) => Promise<{ messages: unknown[] } | undefined>) | undefined;
+    createMemoryBridgeExtension({
+      shared: createSharedExtensionState(),
+      depth: 0,
+    } as unknown as CtfExtensionContext)({
+      on(ev: string, fn: (ev: { messages: unknown[] }) => Promise<{ messages: unknown[] } | undefined>) {
+        if (ev === "context") contextHandler = fn;
+      },
+      registerTool() {},
+    } as never);
+    const stacked = [
+      { role: "user", content: "Solve the challenge" },
+      { role: "assistant", content: [{ type: "toolCall", name: "bash" }] },
+      { role: "toolResult", content: [{ type: "text", text: "ok" }] },
+      { role: "assistant", stopReason: "aborted", content: [{ type: "thinking", thinking: "..." }] },
+      { role: "user", content: "[TURN WATCHDOG] aborts #1" },
+      { role: "assistant", stopReason: "aborted", content: [{ type: "thinking", thinking: "..." }] },
+      { role: "user", content: "[TURN WATCHDOG] aborts #2" },
+      { role: "assistant", stopReason: "aborted", content: [{ type: "thinking", thinking: "..." }] },
+      { role: "user", content: "[TURN WATCHDOG] aborts #3" },
+    ];
+    const deduped = await contextHandler!({ messages: stacked });
+    const msgsOut = deduped!.messages as Array<{ role: string; content: unknown }>;
+    expect(msgsOut.map((m) => m.role)).toEqual(["user", "assistant", "toolResult", "user"]);
+    expect(msgsOut[3]?.content).toBe("[TURN WATCHDOG] aborts #3");
   });
 });

@@ -67,7 +67,7 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
             }),
           ),
         }),
-        execute: async (_id, params) => {
+        execute: async (_id, params, signal) => {
           if (!ctx.spawnSubagent) {
             return {
               content: [
@@ -112,19 +112,28 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
             remainingBudget,
           );
 
-          const result = await ctx.spawnSubagent({
-            goal: params.goal,
-            context: params.context,
-            workingSubdir: params.working_subdir,
-            files: params.files,
-            modelTier: params.model_tier,
-            timeoutSec: params.timeout_sec,
-            maxCostUsd: cappedCost,
-          });
+          // Atomically reserve slot BEFORE awaiting so parallel tool calls in one turn cannot bypass maxSubagentCalls
+          ctx.shared.subagentCallsUsed += 1;
+          let result;
+          try {
+            result = await ctx.spawnSubagent({
+              goal: params.goal,
+              context: params.context,
+              workingSubdir: params.working_subdir,
+              files: params.files,
+              modelTier: params.model_tier,
+              timeoutSec: params.timeout_sec,
+              maxCostUsd: cappedCost,
+              signal,
+            });
+          } catch (err) {
+            ctx.shared.subagentCallsUsed = Math.max(0, ctx.shared.subagentCallsUsed - 1);
+            throw err;
+          }
 
-          // Only consume a sub-agent slot if the sub-agent actually executed (not skipped for low parent time)
-          if (result.turns > 0 || result.costUsd > 0 || result.status !== "aborted") {
-            ctx.shared.subagentCallsUsed += 1;
+          // Refund slot if pre-flight skipped execution without running any turn/cost
+          if (result.turns === 0 && result.costUsd === 0 && result.status === "aborted") {
+            ctx.shared.subagentCallsUsed = Math.max(0, ctx.shared.subagentCallsUsed - 1);
           }
 
           const artifactLines =

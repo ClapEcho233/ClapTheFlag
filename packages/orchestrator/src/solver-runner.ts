@@ -300,6 +300,8 @@ export class ProgressiveSolverRunner {
       );
       let escalationLevel = 0; // 0 = initial, 1 = clean-room rollback done, 2 = frontier model active, 3 = racing
       let consecutiveWatchdogAborts = 0;
+      let l0WrongFlags = 0;
+      let pendingL0WrongFlagReason: string | undefined;
       const recentConcreteProgress: boolean[] = [];
       let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
       let pendingRestoreModelAfterUnlock:
@@ -323,6 +325,9 @@ export class ProgressiveSolverRunner {
         cveKb,
         classifyInjection,
         allowedTargetHosts: allowedHosts,
+        networkMode,
+        targetHandle,
+        parentSignal: control?.signal,
         onSubagentCost: (delta) => {
           subagentCostUsd += delta;
         },
@@ -364,6 +369,18 @@ export class ProgressiveSolverRunner {
           repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
           memory?.dispose();
         },
+        onWrongFlag: ({ flag, reason }) => {
+          l0WrongFlags += 1;
+          const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
+          if (
+            !isFrontierFirst &&
+            frontierPolicy === "oracle_plus_flash_swarm" &&
+            escalationLevel < 3 &&
+            (l0WrongFlags >= 2 || (l0WrongFlags >= 1 && elapsedSec >= budget.maxDurationSec * 0.2))
+          ) {
+            pendingL0WrongFlagReason = `L0 submitted ${l0WrongFlags} WRONG_FLAG(s) (latest '${flag}': ${reason})`;
+          }
+        },
         onTurnEnd: (turnInfo) => {
           if (turnInfo.toolCount > 0) {
             consecutiveWatchdogAborts = 0;
@@ -385,6 +402,11 @@ export class ProgressiveSolverRunner {
             restoreThinkingLevelAfterUnlock = undefined;
           }
           if (sharedState.acceptedFlag || sharedState.pendingRollback) return;
+          if (pendingL0WrongFlagReason && escalationLevel < 3) {
+            const wfReason = pendingL0WrongFlagReason;
+            pendingL0WrongFlagReason = undefined;
+            return { abortReason: wfReason, trigger: "l0_wrong_flag" };
+          }
           // Stop triggering stalls once we've already used Level 1 & Level 2 (and Level 3 if eligible)
           if (escalationLevel >= 3) return;
           recentConcreteProgress.push(turnInfo.hadConcreteProgress);
@@ -533,6 +555,7 @@ export class ProgressiveSolverRunner {
       let watchdogRecoveriesUsed = 0;
       let earlyGiveupNudgesUsed = 0;
       let frontierErrorFallbacksUsed = 0;
+      let l0ProviderRetries = 0;
 
       const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
         escalationLevel = 2;
@@ -638,12 +661,12 @@ export class ProgressiveSolverRunner {
           return true;
         }
 
-        // Tight remaining time/budget: stay in-place on low-cost Flash (medium thinking) and execute Oracle Plan 1 immediately!
+        // Tight remaining time/budget: stay in-place on low-cost Flash (low thinking) and execute Oracle Plan 1 immediately!
         escalationLevel = 2;
         recentConcreteProgress.length = 0;
         if (solverModelSel.thinkingLevel !== "off") {
           try {
-            session.setThinkingLevel("medium");
+            session.setThinkingLevel("low");
           } catch {
             // ignore
           }
@@ -747,20 +770,51 @@ export class ProgressiveSolverRunner {
             !turnWatchdogFired &&
             !sharedState.pendingRollback &&
             !sharedState.stallInterruptReason &&
-            !control?.hasPendingAction(workerId) &&
-            escalationLevel >= 2 &&
-            frontierErrorFallbacksUsed < 2
+            !control?.hasPendingAction(workerId)
           ) {
-            frontierErrorFallbacksUsed += 1;
-            await session.waitForIdle().catch(() => {});
-            await session.setModel(solverModelSel.model);
-            session.setThinkingLevel(solverModelSel.thinkingLevel);
-            currentModelLabel = solverModelSel.label;
-            repos.workers.update(workerId, { modelId: solverModelSel.label });
-            nextPrompt =
-              `Frontier model returned a provider error (${resolvedProviderErr.slice(0, 140)}); ` +
-              `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically from your current progress.`;
-            continue;
+            if (escalationLevel >= 2 && frontierErrorFallbacksUsed < 2) {
+              frontierErrorFallbacksUsed += 1;
+              await session.waitForIdle().catch(() => {});
+              await session.setModel(solverModelSel.model);
+              session.setThinkingLevel(solverModelSel.thinkingLevel);
+              currentModelLabel = solverModelSel.label;
+              repos.workers.update(workerId, { modelId: solverModelSel.label });
+              nextPrompt =
+                `Frontier model returned a provider error (${resolvedProviderErr.slice(0, 140)}); ` +
+                `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically from your current progress.`;
+              continue;
+            }
+            if (
+              escalationLevel < 2 &&
+              l0ProviderRetries < 2 &&
+              /(?:429|\b1302\b|rate.?limit|速率限制|\b50[0234]\b|timeout|timed out|overloaded|econn|socket|fetch failed|network|temporarily unavailable)/i.test(
+                resolvedProviderErr,
+              )
+            ) {
+              l0ProviderRetries += 1;
+              await session.waitForIdle().catch(() => {});
+              await new Promise<void>((resolve) => {
+                const sig = control?.signal;
+                if (sig?.aborted || timedOut) {
+                  resolve();
+                  return;
+                }
+                const t = setTimeout(() => {
+                  sig?.removeEventListener("abort", onAbort);
+                  resolve();
+                }, 3_000);
+                const onAbort = () => {
+                  clearTimeout(t);
+                  resolve();
+                };
+                sig?.addEventListener("abort", onAbort, { once: true });
+              });
+              if (sharedState.acceptedFlag || timedOut || control?.cancelled) break;
+              if (sharedState.turnIndex > 0) {
+                nextPrompt = `[API RETRY] Previous API call hit a transient error (${resolvedProviderErr.slice(0, 120)}). Continue solving empirically from your current progress.`;
+              }
+              continue;
+            }
           }
 
           if (!turnWatchdogFired) {
@@ -911,6 +965,21 @@ export class ProgressiveSolverRunner {
             watchdogRecoveriesUsed += 1;
             consecutiveWatchdogAborts += 1;
             if (watchdogRecoveriesUsed >= 6) {
+              if (!isFrontierFirst && frontierPolicy === "oracle_plus_flash_swarm" && escalationLevel < 3) {
+                const curC = getCurrentCostUsd();
+                const remC = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curC) / budget.maxCostUsd : 0;
+                const remT =
+                  budget.maxDurationSec > 0
+                    ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
+                    : 0;
+                if (remC >= 0.25 && remT >= 0.22) {
+                  await runOracleAndEscalateToFlashSwarm(
+                    `L0 reached ${watchdogRecoveriesUsed} watchdog aborts`,
+                    remC,
+                    remT,
+                  );
+                }
+              }
               break;
             }
 
@@ -961,7 +1030,7 @@ export class ProgressiveSolverRunner {
                 try {
                   sharedState.stripThinkingNextTurn = true;
                   await session.setModel(fastSel.model);
-                  session.setThinkingLevel("off");
+                  session.setThinkingLevel(fastSel.thinkingLevel === "off" ? "off" : "minimal");
                   currentModelLabel = `${fastSel.label} (unlock)`;
                 } catch {
                   pendingRestoreModelAfterUnlock = undefined;
@@ -972,7 +1041,7 @@ export class ProgressiveSolverRunner {
                 }
                 try {
                   sharedState.stripThinkingNextTurn = true;
-                  session.setThinkingLevel("off");
+                  session.setThinkingLevel(targetFrontier.thinkingLevel === "off" ? "off" : "minimal");
                 } catch {
                   // ignore
                 }
@@ -1067,18 +1136,28 @@ export class ProgressiveSolverRunner {
               const isLoopOrHallucination =
                 stallTrigger === "no_progress_repetition" ||
                 stallTrigger === "contested_hallucination_loop";
+              const elapsedSecNow = (Date.now() - solveStartedAtMs) / 1000;
+              // Under oracle_plus_flash_swarm, skip wasteful solo L1 Clean-Room Rollback once L0 has
+              // already spent >= 6 turns or >= 15% wall-clock (Racer #2 already starts clean-room!).
+              const directSwarmEscalation =
+                frontierPolicy === "oracle_plus_flash_swarm" &&
+                !isFrontierFirst &&
+                (!isLoopOrHallucination ||
+                  sharedState.turnIndex >= 6 ||
+                  elapsedSecNow >= budget.maxDurationSec * 0.15);
+
+              if (directSwarmEscalation) {
+                // Low-cost scaling mode: 1-shot restrained Flagship Oracle consultation -> K parallel Flash Swarm!
+                const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
+                  stallReason,
+                  remainingCostRatio,
+                  remainingTimeRatio,
+                );
+                if (shouldBreakToSwarm) break;
+                continue;
+              }
 
               if (!isLoopOrHallucination && !isFrontierFirst) {
-                if (frontierPolicy === "oracle_plus_flash_swarm") {
-                  // Low-cost scaling mode: 1-shot restrained Flagship Oracle consultation -> K parallel Flash Swarm!
-                  const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
-                    stallReason,
-                    remainingCostRatio,
-                    remainingTimeRatio,
-                  );
-                  if (shouldBreakToSwarm) break;
-                  continue;
-                }
                 // Full-upgrade mode time/budget stall (NOT a repetitive error/hallucination loop):
                 // Preserve all uncurated context & scripts — upgrade IN-PLACE directly to Frontier (L2)!
                 await upgradeInPlaceToFrontier(
@@ -1237,6 +1316,28 @@ export class ProgressiveSolverRunner {
             continue;
           }
 
+          // Route L0 premature exit (give-up / maxTurnsPerWorker) through Oracle + Swarm if ample budget/time remain!
+          if (
+            !isFrontierFirst &&
+            frontierPolicy === "oracle_plus_flash_swarm" &&
+            escalationLevel < 3 &&
+            sharedState.turnIndex >= 1 &&
+            remCostRatio >= 0.25 &&
+            remTimeRatio >= 0.22
+          ) {
+            const exitCause =
+              sharedState.turnIndex >= budget.maxTurnsPerWorker
+                ? `L0 reached maxTurnsPerWorker (${sharedState.turnIndex}) without flag`
+                : `L0 stopped after ${earlyGiveupNudgesUsed} continuation nudges without flag`;
+            const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
+              exitCause,
+              remCostRatio,
+              remTimeRatio,
+            );
+            if (shouldBreakToSwarm) break;
+            if (sharedState.turnIndex < budget.maxTurnsPerWorker) continue;
+          }
+
           // Normal turn completion without flag or interrupt
           break;
         }
@@ -1278,83 +1379,87 @@ export class ProgressiveSolverRunner {
         let priorWorkTar: Buffer | undefined;
         let reuseSandboxForFirstRacer: SwappableSandboxHandle | undefined;
 
+        // Pack L0 delta files (new/modified vs /work/.orig, including /work/.sub/ artifacts & /tmp scripts)
+        // in BOTH modes so Racer #2+ in flash_swarm also mounts `/work/.prior_solver/` read-only in 0s!
+        try {
+          const deltaPackCmd = [
+            "python3 - <<'PY'",
+            "import os, tarfile",
+            "SKIP_TOP = {'.orig', '.logs', '.prior_solver', 'node_modules', '__pycache__', '.git'}",
+            "MAX_FILE = 2 * 1024 * 1024",
+            "MAX_TOTAL = 6 * 1024 * 1024",
+            "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
+            "added = 0",
+            "total = 0",
+            "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
+            "    for root, dirs, files in os.walk('/work'):",
+            "        rel_root = os.path.relpath(root, '/work')",
+            "        if rel_root == '.':",
+            "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
+            "        else:",
+            "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
+            "        for fn in files:",
+            "            p = os.path.join(root, fn)",
+            "            rel = os.path.relpath(p, '/work')",
+            "            orig = os.path.join('/work/.orig', rel)",
+            "            try:",
+            "                st = os.stat(p)",
+            "                if st.st_size == 0 or st.st_size > MAX_FILE or total + st.st_size > MAX_TOTAL:",
+            "                    continue",
+            "                if os.path.exists(orig):",
+            "                    ost = os.stat(orig)",
+            "                    if ost.st_size == st.st_size and open(p, 'rb').read(65536) == open(orig, 'rb').read(65536):",
+            "                        continue",
+            "                tf.add(p, arcname=rel)",
+            "                total += st.st_size",
+            "                added += 1",
+            "            except OSError:",
+            "                pass",
+            "    if os.path.isdir('/tmp'):",
+            "        for root, dirs, files in os.walk('/tmp'):",
+            "            rel_tmp = os.path.relpath(root, '/tmp')",
+            "            depth = 0 if rel_tmp == '.' else rel_tmp.count(os.sep) + 1",
+            "            if depth == 0:",
+            "                dirs[:] = [d for d in sorted(dirs) if not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
+            "            else:",
+            "                dirs[:] = []",
+            "            for fn in sorted(files):",
+            "                if fn.startswith('_ctf_') or fn.startswith('tmux-') or fn.startswith('.'):",
+            "                    continue",
+            "                _, ext = os.path.splitext(fn.lower())",
+            "                if ext not in TMP_EXTS:",
+            "                    continue",
+            "                p = os.path.join(root, fn)",
+            "                arc_sub = fn if rel_tmp == '.' else os.path.join(rel_tmp, fn)",
+            "                try:",
+            "                    st = os.stat(p)",
+            "                    if st.st_size == 0 or st.st_size > 512 * 1024 or total + st.st_size > MAX_TOTAL:",
+            "                        continue",
+            "                    tf.add(p, arcname=os.path.join('_tmp', arc_sub))",
+            "                    total += st.st_size",
+            "                    added += 1",
+            "                except OSError:",
+            "                    pass",
+            "print(f'delta_files={added} bytes={total}')",
+            "PY",
+          ].join("\n");
+          const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000 });
+          if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
+            const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
+            if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+              priorWorkTar = buf;
+            }
+          }
+          await sandbox.exec("rm -f /tmp/_ctf_work_l3.tar.gz", { timeoutMs: 5_000 }).catch(() => {});
+        } catch {
+          priorWorkTar = undefined;
+        }
+
         if (targetRacerMode === "flash_swarm") {
           // Transfer ownership of L0's live warm sandbox straight to Racer #1
           reuseSandboxForFirstRacer = swappableSandbox;
           sandbox = undefined;
         } else {
-          try {
-            const deltaPackCmd = [
-              "python3 - <<'PY'",
-              "import os, tarfile",
-              "SKIP_TOP = {'.orig', '.logs', '.prior_solver', '.sub', 'node_modules', '__pycache__', '.git'}",
-              "MAX_FILE = 2 * 1024 * 1024",
-              "MAX_TOTAL = 6 * 1024 * 1024",
-              "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
-              "added = 0",
-              "total = 0",
-              "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
-              "    for root, dirs, files in os.walk('/work'):",
-              "        rel_root = os.path.relpath(root, '/work')",
-              "        if rel_root == '.':",
-              "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
-              "        else:",
-              "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
-              "        for fn in files:",
-              "            p = os.path.join(root, fn)",
-              "            rel = os.path.relpath(p, '/work')",
-              "            orig = os.path.join('/work/.orig', rel)",
-              "            try:",
-              "                st = os.stat(p)",
-              "                if st.st_size == 0 or st.st_size > MAX_FILE or total + st.st_size > MAX_TOTAL:",
-              "                    continue",
-              "                if os.path.exists(orig):",
-              "                    ost = os.stat(orig)",
-              "                    if ost.st_size == st.st_size and open(p, 'rb').read(65536) == open(orig, 'rb').read(65536):",
-              "                        continue",
-              "                tf.add(p, arcname=rel)",
-              "                total += st.st_size",
-              "                added += 1",
-              "            except OSError:",
-              "                pass",
-              "    if os.path.isdir('/tmp'):",
-              "        for root, dirs, files in os.walk('/tmp'):",
-              "            rel_tmp = os.path.relpath(root, '/tmp')",
-              "            depth = 0 if rel_tmp == '.' else rel_tmp.count(os.sep) + 1",
-              "            if depth == 0:",
-              "                dirs[:] = [d for d in sorted(dirs) if not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
-              "            else:",
-              "                dirs[:] = []",
-              "            for fn in sorted(files):",
-              "                if fn.startswith('_ctf_') or fn.startswith('tmux-') or fn.startswith('.'):",
-              "                    continue",
-              "                _, ext = os.path.splitext(fn.lower())",
-              "                if ext not in TMP_EXTS:",
-              "                    continue",
-              "                p = os.path.join(root, fn)",
-              "                arc_sub = fn if rel_tmp == '.' else os.path.join(rel_tmp, fn)",
-              "                try:",
-              "                    st = os.stat(p)",
-              "                    if st.st_size == 0 or st.st_size > 512 * 1024 or total + st.st_size > MAX_TOTAL:",
-              "                        continue",
-              "                    tf.add(p, arcname=os.path.join('_tmp', arc_sub))",
-              "                    total += st.st_size",
-              "                    added += 1",
-              "                except OSError:",
-              "                    pass",
-              "print(f'delta_files={added} bytes={total}')",
-              "PY",
-            ].join("\n");
-            const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000 });
-            if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
-              const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
-              if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
-                priorWorkTar = buf;
-              }
-            }
-          } catch {
-            priorWorkTar = undefined;
-          }
           await sandbox.destroy();
           sandbox = undefined;
         }

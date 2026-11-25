@@ -362,7 +362,11 @@ export class MemoryAgentRuntime {
    * Persistent state lives in SQLite (Living Brief + Evidence Ledger + FTS5 traces),
    * eliminating quadratic context growth across long multi-hour CTF solves.
    */
-  private async createEphemeralSession(tools: ToolDefinition[]): Promise<AgentSession> {
+  private async createEphemeralSession(
+    tools: ToolDefinition[],
+    priorityMode: "sync" | "async" = "async",
+  ): Promise<AgentSession> {
+    const priorityTag = priorityMode === "sync" ? "[PRIORITY:SYNC_MEMORY]\n" : "[PRIORITY:ASYNC_MEMORY]\n";
     const loader = new DefaultResourceLoader({
       cwd: process.cwd(),
       agentDir: process.cwd(),
@@ -371,7 +375,7 @@ export class MemoryAgentRuntime {
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: MEMORY_AGENT_SYSTEM_PROMPT,
+      systemPrompt: `${priorityTag}${MEMORY_AGENT_SYSTEM_PROMPT}`,
     });
     await loader.reload();
 
@@ -480,9 +484,9 @@ export class MemoryAgentRuntime {
     }
     if (this.opts.getSolverCostUsd) {
       const solverCost = Math.max(0, this.opts.getSolverCostUsd());
-      // Keep background memory spend proportional (~22% of solver+oracle+racer spend) after a $0.010 seed floor
-      // so cheap Flash Swarm runs curate peer broadcasts without overspending on memory.
-      const dynamicCap = Math.max(0.010, solverCost * 0.22);
+      // Keep background memory spend proportional (~25% of solver+oracle+racer spend) after a $0.025 seed floor
+      // so cheap Flash Swarm races never starve peer-broadcast curation mid-race (bounded by maxAsyncCostUsd).
+      const dynamicCap = Math.max(0.025, solverCost * 0.25);
       if (this.cumulativeCostUsd >= dynamicCap) {
         return false;
       }
@@ -694,7 +698,18 @@ export class MemoryAgentRuntime {
 
     const citedTraceIds = new Set<string>();
     const prevSharedRev = this.opts.repos.memory.getBrief(this.opts.jobId, "shared_ground_truth")?.revision ?? 0;
-    const session = await this.createEphemeralSession(this.buildCuratorTools(batch.aliasMap, citedTraceIds, uncurated));
+    const isSyncGate =
+      reason.startsWith("compact:") ||
+      reason.startsWith("clean_room:") ||
+      reason === "frontier_oracle" ||
+      reason === "mid_race_oracle" ||
+      reason === "escalate_racing" ||
+      reason === "operator_escalate_racing" ||
+      reason === "sync_gate";
+    const session = await this.createEphemeralSession(
+      this.buildCuratorTools(batch.aliasMap, citedTraceIds, uncurated),
+      isSyncGate ? "sync" : "async",
+    );
     this.activeSession = session;
     let succeeded = false;
     let timedOut = false;
@@ -934,6 +949,22 @@ export class MemoryAgentRuntime {
   }
 
   /**
+   * Marks a single ledger entry revision as already delivered to `workerId` (e.g. after direct
+   * `session.steer()` push of a mid-race Oracle correction) without suppressing other peer alerts.
+   */
+  markAlertEntrySeen(
+    workerId: string,
+    entry: Pick<MemoryLedgerEntry, "id" | "revision" | "epistemicStatus">,
+  ): void {
+    let seen = this.deliveredAlertIdsByWorker.get(workerId);
+    if (!seen) {
+      seen = new Set();
+      this.deliveredAlertIdsByWorker.set(workerId, seen);
+    }
+    seen.add(`${entry.id}:r${entry.revision}:${entry.epistemicStatus}`);
+  }
+
+  /**
    * Returns incremental high-priority alerts (contested hallucinations, hints, newly observed shared facts)
    * not yet delivered to this worker. Strictly enforces Racing anti-contagion.
    */
@@ -1026,7 +1057,7 @@ export class MemoryAgentRuntime {
     const tools = this.buildCuratorTools().filter(
       (t) => t.name === "search_traces" || t.name === "read_ledger",
     );
-    const session = await this.createEphemeralSession(tools);
+    const session = await this.createEphemeralSession(tools, "sync");
     let aborted = false;
     const abortSession = () => {
       aborted = true;

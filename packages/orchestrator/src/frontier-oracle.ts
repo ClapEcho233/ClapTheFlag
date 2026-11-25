@@ -183,30 +183,83 @@ async function harvestWorkspaceSourceSnippets(
   }
 }
 
-function harvestRecentTraces(repos: Repositories, jobId: string, maxTotalChars = 4_500): string {
+export function harvestRecentTraces(
+  repos: Repositories,
+  jobId: string,
+  maxTotalChars = 7_000,
+  focusWorkerId?: string,
+): string {
   try {
-    const traces = repos.toolTraces.listByJob(jobId, 40, 0);
+    // Always fetch the MOST RECENT 120 traces (oldest->newest), never oldest-first!
+    const traces = repos.toolTraces.listRecentByJob(jobId, 120);
     const metaTools = new Set(["propose_note", "ask_memory", "read_trace"]);
-    const interesting = traces.filter(
-      (t) => !metaTools.has(t.toolName) && (t.rawOutput?.trim().length ?? 0) > 0,
-    );
-    const recent = interesting.slice(-5);
-    const parts: string[] = [];
+    const interesting = traces.filter((t) => {
+      if (metaTools.has(t.toolName)) return false;
+      const trimmedLen = t.rawOutput?.trim().length ?? 0;
+      if (trimmedLen === 0) return false;
+      // Drop trivial write/edit acknowledgement lines so real execution traces fit in window
+      if ((t.toolName === "write" || t.toolName === "edit") && trimmedLen < 140) return false;
+      return true;
+    });
+    if (interesting.length === 0) return "";
+
+    const indexById = new Map<string, number>();
+    interesting.forEach((t, idx) => indexById.set(t.id, idx));
+
+    const pickedIds = new Set<string>();
+    const picked: typeof interesting = [];
+    const addTrace = (t: (typeof interesting)[number]) => {
+      if (pickedIds.has(t.id)) return;
+      pickedIds.add(t.id);
+      picked.push(t);
+    };
+
+    // 1) Focus worker's last 3 traces (e.g. exact WRONG_FLAG worker) get top priority
+    if (focusWorkerId) {
+      const focusTraces = interesting.filter((t) => t.workerId === focusWorkerId).slice(-3);
+      for (const t of focusTraces) addTrace(t);
+    }
+
+    // 2) Top 3 highest-signal traces across recent history (high signalScore >= 4)
+    const highSignal = [...interesting]
+      .filter((t) => (t.signalScore ?? 0) >= 4)
+      .sort((a, b) => (b.signalScore ?? 0) - (a.signalScore ?? 0) || (indexById.get(b.id) ?? 0) - (indexById.get(a.id) ?? 0))
+      .slice(0, 3);
+    for (const t of highSignal) addTrace(t);
+
+    // 3) Fill with most recent traces across all workers (up to 9 total candidates)
+    for (const t of interesting.slice(-7).reverse()) {
+      if (picked.length >= 9) break;
+      addTrace(t);
+    }
+
+    // Format in priority order first to fit maxTotalChars, then sort chosen entries chronologically
+    const chosenFormatted: Array<{ order: number; entry: string }> = [];
     let used = 0;
-    for (const t of recent) {
+    for (const t of picked) {
       const raw = (t.rawOutput ?? "").trim();
-      const perTraceCap = 1_050;
+      const perTraceCap = 1_100;
       const snippet =
         raw.length > perTraceCap
-          ? `${raw.slice(0, 620)}\n...\n${raw.slice(-360)}`
+          ? `${raw.slice(0, 650)}\n...\n${raw.slice(-380)}`
           : raw;
-      const argsPreview = (t.argsJson ?? "").slice(0, 140);
-      const entry = `[Trace #${t.id} ${t.toolName} rc=${t.exitCode ?? "?"}] ${argsPreview}\n${snippet}`;
-      if (used + entry.length > maxTotalChars && parts.length > 0) break;
-      parts.push(entry.slice(0, Math.max(200, maxTotalChars - used)));
-      used += entry.length;
+      const argsPreview = (t.argsJson ?? "").slice(0, 150);
+      const workerTag = focusWorkerId && t.workerId === focusWorkerId ? ` worker=${t.workerId}*` : ` worker=${t.workerId}`;
+      const entry = `[Trace #${t.id} ${t.toolName} rc=${t.exitCode ?? "?"} sig=${t.signalScore ?? 0}${workerTag}] ${argsPreview}\n${snippet}`;
+      if (used + entry.length > maxTotalChars && chosenFormatted.length > 0) {
+        if (maxTotalChars - used < 280) continue;
+        const clipped = entry.slice(0, maxTotalChars - used);
+        chosenFormatted.push({ order: indexById.get(t.id) ?? 0, entry: clipped });
+        used += clipped.length;
+        break;
+      }
+      const bounded = entry.slice(0, Math.max(240, maxTotalChars - used));
+      chosenFormatted.push({ order: indexById.get(t.id) ?? 0, entry: bounded });
+      used += bounded.length;
     }
-    return parts.join("\n\n");
+
+    chosenFormatted.sort((a, b) => a.order - b.order);
+    return chosenFormatted.map((c) => c.entry).join("\n\n");
   } catch {
     return "";
   }
@@ -583,7 +636,7 @@ export async function consultFrontierOracle(
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
   const [sourceSnippets, recentTraces] = await Promise.all([
     harvestWorkspaceSourceSnippets(opts.sandbox, 11_000),
-    Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 4_500)),
+    Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 7_000)),
   ]);
 
   const userPrompt = [
@@ -824,13 +877,15 @@ export async function consultFrontierOracle(
           ].join("\n")
         : userPrompt;
 
-      // Always run Flash fallback with thinking="off" on a fresh stateless session: 2-6s, ~$0.0004, 0% CoT spiral!
+      // Run Flash distiller with thinking="minimal" (on BigModel glm-5.3-flash, "minimal" enforces tight
+      // reasoning_effort cap cleanly whereas "off" can spiral unpredictably; honor "off" in unit tests).
+      const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "minimal";
       const fallback = await runOracleAttempt(
         stdSel,
-        "off",
+        distillerThinking,
         30_000,
-        22_000,
-        4_000,
+        24_000,
+        6_500,
         distillPrompt,
       );
       totalCostUsd += fallback.costUsd;
@@ -905,11 +960,14 @@ export interface MidRaceMicroOracleOptions {
   triggerReason: string;
   priorDiagnosis?: string;
   rejectedFlags: string[];
+  focusWorkerId?: string;
+  wrongFlagExplanation?: string;
   timeoutMs?: number;
 }
 
 export interface MidRaceMicroOracleResult {
   correction?: string;
+  ledgerEntry?: { id: string; revision: number; epistemicStatus: "inferred" };
   costUsd: number;
   inputTokens: number;
   outputTokens: number;
@@ -926,9 +984,10 @@ Rules:
   2) Exact 1-2 concrete fixes to run & verify immediately.`;
 
 /**
- * Restrained 2nd Micro-Oracle (fires AT MOST ONCE mid-race on WRONG_FLAG or 62% midpoint stall):
- * Costs ~$0.005 on flagship `glm-5.3` (low), falls back to Flash (`thinking="off"`) formatter if CoT-capped,
- * and broadcasts a concise correction hint straight to all active racers via `shared_ground_truth`.
+ * Restrained 2nd Micro-Oracle (fires AT MOST ONCE with a valid correction mid-race on WRONG_FLAG,
+ * swarm stall, or 62% midpoint checkpoint):
+ * Costs ~$0.005 on flagship `glm-5.3` (low), retries once on 429, falls back to Flash (`minimal`)
+ * distiller if CoT-capped or errored, and broadcasts a concise correction straight to all active racers.
  */
 export async function consultMidRaceMicroOracle(
   opts: MidRaceMicroOracleOptions,
@@ -940,7 +999,7 @@ export async function consultMidRaceMicroOracle(
     return { costUsd: 0, inputTokens: 0, outputTokens: 0, elapsedMs: Date.now() - startedAt };
   }
 
-  const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 4_200);
+  const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 6_000, opts.focusWorkerId);
   const sharedBrief = opts.memory.ledger.renderDeterministicBrief(
     opts.jobId,
     ["shared_ground_truth"],
@@ -952,6 +1011,9 @@ export async function consultMidRaceMicroOracle(
     `- Trigger: ${opts.triggerReason}`,
     opts.rejectedFlags.length > 0
       ? `- Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-5).join(", ")}`
+      : "",
+    opts.wrongFlagExplanation
+      ? `- Worker's Derivation Explanation for Rejected Flag: ${opts.wrongFlagExplanation.slice(0, 500)}`
       : "",
     opts.priorDiagnosis ? `- Earlier Oracle #1 Diagnosis: ${opts.priorDiagnosis.slice(0, 450)}` : "",
     sharedBrief ? `\n## Current Shared Ground Truth\n${sharedBrief}` : "",
@@ -999,6 +1061,7 @@ export async function consultMidRaceMicroOracle(
     let sawText = false;
     let aborted = false;
     let timer: NodeJS.Timeout | undefined;
+    const queueSafetyMs = Math.max(preMs + 35_000, 70_000);
     const arm = (ms: number) => {
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
@@ -1010,7 +1073,7 @@ export async function consultMidRaceMicroOracle(
         }
       }, ms);
     };
-    arm(Math.max(preMs + 30_000, 65_000));
+    arm(queueSafetyMs);
     const unsub = session.subscribe((ev) => {
       if (aborted) return;
       const typed = ev as {
@@ -1018,14 +1081,16 @@ export async function consultMidRaceMicroOracle(
         message?: { role?: string };
         assistantMessageEvent?: { type?: string; delta?: string };
       };
-      if (typed.type === "message_start" && typed.message?.role === "assistant" && !sawText) {
+      if (typed.type === "auto_retry_start") {
+        arm(queueSafetyMs);
+      } else if (typed.type === "message_start" && typed.message?.role === "assistant" && !sawText) {
         arm(preMs);
       } else if (typed.type === "message_update") {
         const ame = typed.assistantMessageEvent;
         if (ame?.type === "text_delta" && ame.delta) {
           if (!sawText) {
             sawText = true;
-            arm(20_000);
+            arm(22_000);
           }
         } else if (ame?.type === "thinking_delta" && ame.delta && !sawText) {
           thinkingChars += ame.delta.length;
@@ -1045,21 +1110,37 @@ export async function consultMidRaceMicroOracle(
     try {
       await session.prompt(textPrompt);
       const stats = session.getSessionStats();
+      const msgs = session.state.messages as Array<{
+        role?: string;
+        stopReason?: string;
+        errorMessage?: string;
+      }>;
+      const lastAsst = [...msgs].reverse().find((m) => m?.role === "assistant");
+      const isErr = lastAsst?.stopReason === "error";
+      const errMsg = typeof lastAsst?.errorMessage === "string" ? lastAsst.errorMessage : undefined;
+      const isRateLimit = Boolean(
+        isErr && errMsg && /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+      );
       return {
         reply: (session.getLastAssistantText() ?? "").trim(),
         thinkingText,
         costUsd: stats.cost ?? 0,
         inputTokens: stats.tokens.input ?? 0,
         outputTokens: stats.tokens.output ?? 0,
+        isRateLimit,
+        error: isErr,
       };
-    } catch {
+    } catch (err) {
       const stats = session.getSessionStats();
+      const errMsg = err instanceof Error ? err.message : String(err);
       return {
         reply: "",
         thinkingText,
         costUsd: stats.cost ?? 0,
         inputTokens: stats.tokens.input ?? 0,
         outputTokens: stats.tokens.output ?? 0,
+        isRateLimit: /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+        error: true,
       };
     } finally {
       if (timer) clearTimeout(timer);
@@ -1072,10 +1153,11 @@ export async function consultMidRaceMicroOracle(
   let totalIn = 0;
   let totalOut = 0;
   let modelLabel = frontierSel.label;
+  const frontierThinking = capOracleThinkingLevel(frontierSel.thinkingLevel);
 
-  const first = await runOnce(
+  let first = await runOnce(
     frontierSel,
-    capOracleThinkingLevel(frontierSel.thinkingLevel),
+    frontierThinking,
     opts.timeoutMs ?? 28_000,
     6_500,
     prompt,
@@ -1085,27 +1167,46 @@ export async function consultMidRaceMicroOracle(
   totalOut += first.outputTokens;
   let correction = first.reply;
 
-  if (!correction && first.thinkingText.trim().length >= 200) {
-    const distill = await runOnce(
-      stdSel,
-      "off",
-      15_000,
-      3_000,
-      `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-3800)}`,
+  if (!correction && first.isRateLimit) {
+    await new Promise((r) => setTimeout(r, 3_000));
+    const retry = await runOnce(
+      frontierSel,
+      frontierThinking,
+      opts.timeoutMs ?? 28_000,
+      6_500,
+      prompt,
     );
+    totalCost += retry.costUsd;
+    totalIn += retry.inputTokens;
+    totalOut += retry.outputTokens;
+    if (retry.reply) {
+      correction = retry.reply;
+    } else if (retry.thinkingText.length > first.thinkingText.length) {
+      first = retry;
+    }
+  }
+
+  if (!correction) {
+    const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "minimal";
+    const hasDraft = first.thinkingText.trim().length >= 200;
+    const distillPrompt = hasDraft
+      ? `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-3800)}`
+      : prompt;
+    const distill = await runOnce(stdSel, distillerThinking, 22_000, 5_000, distillPrompt);
     totalCost += distill.costUsd;
     totalIn += distill.inputTokens;
     totalOut += distill.outputTokens;
     if (distill.reply) {
       correction = distill.reply;
-      modelLabel = `${frontierSel.label}->${stdSel.label}`;
+      modelLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
     }
   }
 
   if (correction) {
     const clipped = correction.slice(0, 950);
+    let ledgerEntry: { id: string; revision: number; epistemicStatus: "inferred" } | undefined;
     try {
-      opts.memory.ledger.upsertEntry({
+      const upserted = opts.memory.ledger.upsertEntry({
         jobId: opts.jobId,
         scope: "shared_ground_truth",
         epistemicStatus: "inferred",
@@ -1115,11 +1216,19 @@ export async function consultMidRaceMicroOracle(
         citations: [],
         actor: "memory_agent",
       });
+      if (upserted.ok) {
+        ledgerEntry = {
+          id: upserted.entry.id,
+          revision: upserted.entry.revision,
+          epistemicStatus: "inferred",
+        };
+      }
     } catch {
       // Non-fatal
     }
     return {
       correction: clipped,
+      ledgerEntry,
       costUsd: totalCost,
       inputTokens: totalIn,
       outputTokens: totalOut,

@@ -274,8 +274,16 @@ export class MemoryLedgerService {
    * Builds a deterministic, citation-grounded brief straight from SQLite ledger entries.
    * Used immediately after Phase 0 Recon or as a guaranteed fallback if LLM curation is unavailable.
    */
-  renderDeterministicBrief(jobId: string, scopes: MemoryScope[], maxTokens = 1200): string {
-    const entries = this.repos.memory.listLedgerByJob(jobId, { scopes });
+  renderDeterministicBrief(
+    jobId: string,
+    scopes: MemoryScope[],
+    maxTokens = 1200,
+    options?: { excludeInferred?: boolean; excludeTopics?: string[] },
+  ): string {
+    const excludeTopics = options?.excludeTopics ? new Set(options.excludeTopics) : undefined;
+    const entries = this.repos.memory
+      .listLedgerByJob(jobId, { scopes })
+      .filter((e) => !(excludeTopics && excludeTopics.has(e.topic)));
     if (entries.length === 0) {
       return "## Living Memory Brief\n\n_No curated findings yet._";
     }
@@ -311,12 +319,16 @@ export class MemoryLedgerService {
         title: "[ATTEMPTED — FAILED (NOT GLOBALLY RULED OUT)]",
         items: entries.filter((e) => e.kind === "attempt_failed" && e.epistemicStatus !== "superseded"),
       },
-      {
-        title: "[INFERRED — UNVERIFIED]",
-        items: entries.filter(
-          (e) => e.epistemicStatus === "inferred" && e.kind !== "attempt_failed" && e.kind !== "hint",
-        ),
-      },
+      ...(options?.excludeInferred
+        ? []
+        : [
+            {
+              title: "[INFERRED — UNVERIFIED]",
+              items: entries.filter(
+                (e) => e.epistemicStatus === "inferred" && e.kind !== "attempt_failed" && e.kind !== "hint",
+              ),
+            },
+          ]),
     ];
 
     const lines: string[] = ["## Living Memory Brief"];

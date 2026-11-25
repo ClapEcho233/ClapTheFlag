@@ -238,6 +238,7 @@ export interface Repositories {
     markCurated(traceIds: string[], curatedAt?: string): void;
     updateInjectionRisk(id: string, risk: InjectionRisk, detailJson?: string): void;
     listByJob(jobId: string, limit?: number, offset?: number): ToolTraceRecord[];
+    listRecentByJob(jobId: string, limit?: number, workerId?: string): ToolTraceRecord[];
     listByWorker(workerId: string, limit?: number): ToolTraceRecord[];
     searchFts(jobId: string, query: string, limit?: number): ToolTraceRecord[];
     findContainingText(jobId: string, needle: string, limit?: number): ToolTraceRecord[];
@@ -668,6 +669,16 @@ export function createRepositories(db: SqliteDatabase): Repositories {
           .prepare(`SELECT * FROM tool_traces WHERE job_id = ? ORDER BY rowid ASC LIMIT ? OFFSET ?`)
           .all(jobId, limit, offset) as Record<string, unknown>[];
         return rows.map(mapTraceRow);
+      },
+      listRecentByJob(jobId, limit = 80, workerId) {
+        const rows = workerId
+          ? (db
+              .prepare(`SELECT * FROM tool_traces WHERE job_id = ? AND worker_id = ? ORDER BY rowid DESC LIMIT ?`)
+              .all(jobId, workerId, limit) as Record<string, unknown>[])
+          : (db
+              .prepare(`SELECT * FROM tool_traces WHERE job_id = ? ORDER BY rowid DESC LIMIT ?`)
+              .all(jobId, limit) as Record<string, unknown>[]);
+        return rows.reverse().map(mapTraceRow);
       },
       listByWorker(workerId, limit = 200) {
         const rows = db

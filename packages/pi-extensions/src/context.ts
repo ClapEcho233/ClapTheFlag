@@ -42,6 +42,7 @@ export interface SubagentSpawnRequest {
   modelTier?: "fast" | "standard";
   timeoutSec?: number;
   maxCostUsd: number;
+  signal?: AbortSignal;
 }
 
 export interface SubagentSpawnResult {
