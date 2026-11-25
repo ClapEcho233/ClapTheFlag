@@ -590,7 +590,23 @@ export class DockerSandboxProvider implements SandboxProvider {
     }
 
     // Strict minimal environment: NEVER pass host process.env / LLM API keys!
-    const env: string[] = ["TERM=xterm-256color", "LANG=C.UTF-8", "LC_ALL=C.UTF-8"];
+    // Include runtime hygiene defaults so Python/pwntools never lose stdout on timeout,
+    // GDB never hangs on offline debuginfod, Sage stays out of /work, and OpenBLAS/OMP
+    // respect the container's vCPU quota without tripping pidsLimit=256.
+    const cpuQuota = String(Math.max(1, Math.round(this.config.limits.nanoCpus / 1_000_000_000)));
+    const env: string[] = [
+      "TERM=xterm-256color",
+      "LANG=C.UTF-8",
+      "LC_ALL=C.UTF-8",
+      "PYTHONUNBUFFERED=1",
+      "PWNLIB_NOTERM=1",
+      "DEBUGINFOD_URLS=",
+      "DOT_SAGE=/tmp/.sage",
+      `OMP_NUM_THREADS=${cpuQuota}`,
+      `OPENBLAS_NUM_THREADS=${cpuQuota}`,
+      `MKL_NUM_THREADS=${cpuQuota}`,
+      `NUMEXPR_NUM_THREADS=${cpuQuota}`,
+    ];
     if (options.targetEnv) {
       for (const [k, v] of Object.entries(options.targetEnv)) {
         if (/^(TARGET_|CHALLENGE_)/.test(k)) {

@@ -140,6 +140,11 @@ public class DecompileQuery extends GhidraScript {
         return externalFallback != null ? externalFallback : parsed;
     }
 
+    private String displayFuncName(Function f) {
+        String full = f.getName(true);
+        return (full != null && !full.isEmpty()) ? full : f.getName();
+    }
+
     private Function resolveFunction(String target) {
         if (target == null || target.equals("-") || target.isEmpty()) {
             return null;
@@ -148,7 +153,7 @@ public class DecompileQuery extends GhidraScript {
         FunctionIterator iter = currentProgram.getFunctionManager().getFunctions(true);
         while (iter.hasNext()) {
             Function f = iter.next();
-            if (f.getName().equals(target)) {
+            if (displayFuncName(f).equals(target) || f.getName().equals(target)) {
                 if (!f.isExternal() && !f.isThunk()) return f;
                 if (exactFallback == null) exactFallback = f;
             }
@@ -174,7 +179,7 @@ public class DecompileQuery extends GhidraScript {
         while (iter.hasNext()) {
             Function f = iter.next();
             if (f.isExternal()) continue;
-            if (f.getName().toLowerCase().contains(lower)) {
+            if (displayFuncName(f).toLowerCase().contains(lower) || f.getName().toLowerCase().contains(lower)) {
                 if (!f.isThunk()) return f;
                 if (subFallback == null) subFallback = f;
             }
@@ -490,8 +495,9 @@ public class DecompileQuery extends GhidraScript {
             int shown = Math.min(limit, nonThunks.size());
             for (int i = 0; i < shown; i++) {
                 Function f = nonThunks.get(i);
-                sb.append(String.format("0x%s  %-36s  size=%d\n",
-                    f.getEntryPoint().toString(), f.getName(), f.getBody().getNumAddresses()));
+                sb.append(String.format("0x%s (elf_off=%-8s)  %-38s  size=%d\n",
+                    f.getEntryPoint().toString(), formatElfOffset(f.getEntryPoint()),
+                    displayFuncName(f), f.getBody().getNumAddresses()));
             }
             if (nonThunks.size() > shown) {
                 sb.append(String.format("... (%d more non-thunk functions; use list_functions with higher limit)\n",
@@ -529,8 +535,9 @@ public class DecompileQuery extends GhidraScript {
             int count = Math.min(limit, toList.size());
             for (int i = 0; i < count; i++) {
                 Function f = toList.get(i);
-                sb.append(String.format("0x%s  %-36s  size=%d\n",
-                    f.getEntryPoint().toString(), f.getName(), f.getBody().getNumAddresses()));
+                sb.append(String.format("0x%s (elf_off=%-8s)  %-38s  size=%d\n",
+                    f.getEntryPoint().toString(), formatElfOffset(f.getEntryPoint()),
+                    displayFuncName(f), f.getBody().getNumAddresses()));
             }
             sb.append(String.format("\n(listed %d/%d non-thunk functions; %d thunks omitted)\n",
                 count, nonThunks.size(), thunks.size()));

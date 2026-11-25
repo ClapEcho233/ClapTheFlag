@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 Deterministic Phase 0 Recon Probe for ClapTheFlag (0 LLM tokens).
-Inspects /work attachments, ELF/PE protections & bundled libc versions, multi-file web topology,
-read-only archive TOCs, crypto parameter summaries, manifest component versions, and target probes.
+Inspects /work attachments, ELF/PE/.NET binaries & bundled libc/ld offsets, PCAP/pcapng summaries,
+multi-file web/proxy topology, read-only archive TOCs, crypto/script parameter summaries,
+manifest component versions, and cookie/redirect-aware HTTP/TCP target probes.
 Outputs a single JSON document to stdout.
 """
 import argparse
+import http.cookiejar
 import json
 import os
 import re
@@ -18,7 +20,11 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-SKIP_DIRS = {".orig", ".logs", ".sub", "node_modules", ".git", "__pycache__", ".venv", "venv"}
+SKIP_DIRS = {
+    ".orig", ".logs", ".sub", ".prior_solver",
+    "node_modules", ".git", "__pycache__", ".venv", "venv",
+    "target", "build", "dist", "vendor", ".gradle", ".mvn", ".next",
+}
 MAX_FILES = 200
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -76,9 +82,107 @@ def collect_files(root: Path) -> list[dict]:
 
 def is_bundled_shared_lib(path_str: str, ft: str) -> bool:
     name = Path(path_str).name.lower()
-    if re.search(r"(?:^libc[-._]|^ld-linux|^ld-musl|\.so(?:\.\d+)*$)", name):
+    if re.search(r"(?:^libc[-._]|^ld-linux|^ld-musl|^ld-\d|\.so(?:\.\d+)*$)", name):
         return "ELF" in ft
     return False
+
+
+def compact_checksec_summary(checksec_out: str) -> str:
+    if not checksec_out:
+        return ""
+    tags: list[str] = []
+    for pat, label in (
+        (r"RELRO:\s*([^\n]+)", "RELRO"),
+        (r"Stack:\s*([^\n]+)", "Canary"),
+        (r"NX:\s*([^\n]+)", "NX"),
+        (r"PIE:\s*([^\n]+)", "PIE"),
+    ):
+        m = re.search(pat, checksec_out)
+        if m:
+            tags.append(f"{label}={m.group(1).strip()}")
+    if tags:
+        return ", ".join(tags)
+    return re.sub(r"\s+", " ", checksec_out).strip()[:240]
+
+
+def extract_libc_offsets(path: str) -> dict[str, str]:
+    offsets: dict[str, str] = {}
+    targets = {
+        "system", "puts", "printf", "environ",
+        "__free_hook", "__malloc_hook", "_IO_2_1_stdout_", "_IO_2_1_stdin_",
+    }
+    syms_out = run_cmd(["readelf", "-Ws", path], timeout=4)
+    for line in syms_out.splitlines():
+        parts = line.split()
+        if len(parts) < 8:
+            continue
+        raw_name = parts[-1].split("@")[0]
+        if raw_name in targets and raw_name not in offsets:
+            try:
+                val = int(parts[1], 16)
+                if val > 0:
+                    offsets[raw_name] = f"0x{val:x}"
+            except ValueError:
+                pass
+    try:
+        raw = Path(path).read_bytes()
+        idx = raw.find(b"/bin/sh\x00")
+        if idx >= 0:
+            offsets["/bin/sh"] = f"0x{idx:x}"
+    except OSError:
+        pass
+    return offsets
+
+
+def inspect_pe_or_dotnet(path: str, ft: str) -> dict:
+    info: dict = {}
+    try:
+        import pefile  # type: ignore
+
+        pe = pefile.PE(path, fast_load=True)
+        try:
+            machine = pe.FILE_HEADER.Machine
+            if machine == 0x8664:
+                info["arch"] = "amd64"
+            elif machine == 0x14C:
+                info["arch"] = "i386"
+            elif machine == 0xAA64:
+                info["arch"] = "arm64"
+            secs = [s.Name.rstrip(b"\x00").decode("ascii", errors="ignore") for s in pe.sections[:8]]
+            if secs:
+                info["checksec"] = f"PE sections=[{','.join(secs)}]"
+            # COM/CLR Directory #14 reliably detects .NET even when `file` misses it
+            if len(pe.OPTIONAL_HEADER.DATA_DIRECTORY) > 14:
+                clr = pe.OPTIONAL_HEADER.DATA_DIRECTORY[14]
+                if clr.VirtualAddress != 0 and clr.Size != 0:
+                    info["langHint"] = "dotnet"
+        finally:
+            pe.close()
+    except Exception:
+        pass
+
+    if info.get("langHint") == "dotnet" or "Mono/.Net" in ft or ".Net assembly" in ft:
+        info["langHint"] = "dotnet"
+        try:
+            import dnfile  # type: ignore
+
+            dn = dnfile.dnPE(path)
+            try:
+                types: list[str] = []
+                if dn.net and dn.net.mdtables and dn.net.mdtables.TypeDef:
+                    for row in dn.net.mdtables.TypeDef.rows[:16]:
+                        tname = str(row.TypeName or "")
+                        tns = str(row.TypeNamespace or "")
+                        if tname and tname != "<Module>":
+                            types.append(f"{tns}.{tname}" if tns else tname)
+                if types:
+                    prev = info.get("checksec", "")
+                    info["checksec"] = f"{prev} CLR types=[{','.join(types[:8])}]".strip()
+            finally:
+                dn.close()
+        except Exception:
+            pass
+    return info
 
 
 def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -94,40 +198,72 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
         if is_bundled_shared_lib(path, ft):
             if len(bundled_libs) >= 8:
                 continue
+            name_low = Path(path).name.lower()
+            role = "ld" if re.match(r"^ld[-._]", name_low) else ("libc" if re.match(r"^libc[-._]", name_low) else "lib")
             notes = run_cmd(["readelf", "-n", path], timeout=4)
             bid_m = re.search(r"Build ID:\s*([0-9a-fA-F]+)", notes)
             glibc_ver = None
+            glibc_semver = None
             if f["sizeBytes"] <= 12_000_000:
                 try:
                     raw = Path(path).read_bytes()
                     gm = re.search(rb"GNU C Library[^\x00\n]{0,120}", raw)
                     if gm:
                         glibc_ver = gm.group(0).decode("ascii", errors="ignore").strip()
+                        sm = re.search(r"(?:GLIBC|version)\s+([0-9]+\.[0-9]+)", glibc_ver, re.IGNORECASE)
+                        if sm:
+                            glibc_semver = sm.group(1)
                 except OSError:
                     pass
-            entry: dict = {"path": path}
+            if not glibc_semver:
+                fn_m = re.search(r"-(2\.\d+)(?:\.so|$)", name_low)
+                if fn_m:
+                    glibc_semver = fn_m.group(1)
+            entry: dict = {"path": path, "role": role}
             if glibc_ver:
                 entry["glibcVersion"] = glibc_ver
+            if glibc_semver:
+                entry["glibcSemver"] = glibc_semver
             if bid_m:
                 entry["buildId"] = bid_m.group(1)
+            if "stripped" in ft.lower() and "not stripped" not in ft.lower():
+                entry["stripped"] = True
+            if role == "libc" and f["sizeBytes"] <= 12_000_000:
+                offs = extract_libc_offsets(path)
+                if offs:
+                    entry["libcOffsets"] = offs
             bundled_libs.append(entry)
             continue
 
         if len(binaries) >= 10:
             continue
 
-        checksec_raw = run_cmd(["checksec", f"--file={path}"], timeout=5).strip()
-        checksec_out = ANSI_RE.sub("", checksec_raw)
-        if not checksec_out:
-            checksec_out = run_cmd(["readelf", "-h", "-l", path], timeout=5)[:1000]
-        ldd_out = run_cmd(["ldd", path], timeout=4).strip()
-        libs = [line.strip() for line in ldd_out.splitlines() if "=>" in line or "ld-" in line][:12]
         arch = (
             "amd64"
-            if "x86-64" in ft
-            else ("i386" if "80386" in ft else ("arm64" if "aarch64" in ft else None))
+            if ("x86-64" in ft or "PE32+" in ft)
+            else ("i386" if ("80386" in ft or "PE32" in ft) else ("arm64" if "aarch64" in ft else None))
         )
 
+        # PE32 / .NET binaries: skip ELF tools (checksec/readelf/ldd) and inspect via pefile/dnfile!
+        if "PE32" in ft and "ELF" not in ft:
+            pe_info = inspect_pe_or_dotnet(path, ft)
+            b_entry: dict = {
+                "path": path,
+                "arch": pe_info.get("arch") or arch,
+                "checksec": pe_info.get("checksec", ft[:200]),
+                "linkedLibs": [],
+            }
+            if pe_info.get("langHint"):
+                b_entry["langHint"] = pe_info["langHint"]
+            binaries.append(b_entry)
+            continue
+
+        checksec_raw = run_cmd(["checksec", f"--file={path}"], timeout=5).strip()
+        checksec_out = compact_checksec_summary(ANSI_RE.sub("", checksec_raw))
+        if not checksec_out and "ELF" in ft:
+            checksec_out = run_cmd(["readelf", "-h", path], timeout=4)[:400]
+
+        libs: list[str] = []
         interp = None
         rpath = None
         lang_hint = None
@@ -150,6 +286,8 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
                 sectionless = True
             if ".debug_info" in re_out:
                 has_debug_info = True
+            # Reliable DT_NEEDED extraction (doesn't fail on relative/custom INTERP like host ldd does)
+            libs = re.findall(r"\(NEEDED\)\s+Shared library:\s*\[([^\]]+)\]", re_out)[:12]
             std_exec = {".init", ".plt", ".plt.got", ".plt.sec", ".text", ".fini"}
             for sm in re.finditer(
                 r"^\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+([A-Za-z]+)\b",
@@ -222,8 +360,6 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             for sym in ("seccomp_init", "seccomp_load", "prctl", "ptrace", "mprotect", "system", "execve"):
                 if re.search(rf"\b{sym}(?:@|\b)", dyns):
                     seccomp_syms.append(sym)
-        elif "Mono/.Net" in ft or ".Net assembly" in ft:
-            lang_hint = "dotnet"
 
         if not lang_hint and f["sizeBytes"] <= 20_000_000:
             try:
@@ -242,10 +378,10 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             except OSError:
                 pass
 
-        b_entry: dict = {
+        b_entry = {
             "path": path,
             "arch": arch,
-            "checksec": checksec_out[:900],
+            "checksec": checksec_out[:400],
             "linkedLibs": libs,
         }
         if interp:
@@ -285,16 +421,18 @@ def build_workspace_map(files: list[dict]) -> dict | None:
     priority_re = re.compile(
         r"(?:^|/)(?:docker-compose[^/]*|compose\.ya?ml|dockerfile[^/]*|nginx[^/]*\.conf|haproxy[^/]*\.cfg|caddyfile|"
         r"package\.json|requirements[^/]*\.txt|pyproject\.toml|pom\.xml|build\.gradle(?:\.kts)?|go\.mod|cargo\.toml|composer\.json|"
-        r"(?:app|server|main|index|run|routes|views|auth|middleware|config|settings|flag|chall|challenge|vuln)[^/]*\.(?:py|js|ts|go|java|php|rb|rs|c|cpp|sage|sh))$",
+        r"application\.(?:properties|ya?ml)|"
+        r"[^/]*(?:controller|filter|waf|security|servlet|router|handler|validator|sandbox|jail|middleware|proxy)[^/]*\.(?:py|js|ts|go|java|kt|php|rb|rs)|"
+        r"(?:app|server|main|index|run|routes|views|auth|config|settings|flag|chall|challenge|vuln|eval|bot)[^/]*\.(?:py|js|ts|go|java|php|rb|rs|c|cpp|sage|sh))$",
         re.IGNORECASE,
     )
     for f in files:
         rel = f["path"].removeprefix("/work/")
         parts = rel.split("/")
-        key = "/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else ".")
+        key = "/".join(parts[:3]) if len(parts) > 3 else ("/".join(parts[:2]) if len(parts) > 2 else (parts[0] if len(parts) > 1 else "."))
         dir_counts[key] = dir_counts.get(key, 0) + 1
         if priority_re.search(rel):
-            score = 0 if len(parts) <= 2 else 1
+            score = 0 if len(parts) <= 3 else 1
             priority.append((score, f["path"]))
     priority.sort()
     top_dirs = dict(sorted(dir_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:15])
@@ -316,22 +454,54 @@ def extract_web_topology(files: list[dict]) -> dict | None:
             text = p.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
-        if name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
-            in_svc = False
-            for line in text.splitlines():
-                if re.match(r"^services:\s*$", line):
-                    in_svc = True
-                    continue
-                if in_svc and re.match(r"^[a-zA-Z0-9_-]+:", line):
-                    in_svc = False
-                if in_svc:
-                    sm = re.match(r"^  ([a-zA-Z0-9_.-]+):\s*$", line)
-                    if sm and len(compose_services) < 12:
-                        compose_services.append(f"{sm.group(1)} ({f['path']})")
-        elif "nginx" in name or name.endswith(".conf") or "haproxy" in name:
-            for lm in re.finditer(r"(?:location\s+([^\s{]+)|proxy_pass\s+([^;\s]+)|acl\s+[^\n]{1,60}|http-request\s+[^\n]{1,60})", text):
+        if re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
+            parsed_yaml = False
+            try:
+                import yaml  # type: ignore
+
+                doc = yaml.safe_load(text)
+                if isinstance(doc, dict) and isinstance(doc.get("services"), dict):
+                    parsed_yaml = True
+                    for sname, cfg in list(doc["services"].items())[:12]:
+                        meta = []
+                        if isinstance(cfg, dict):
+                            if cfg.get("image"):
+                                meta.append(f"img={cfg['image']}")
+                            if cfg.get("ports"):
+                                meta.append(f"ports={cfg['ports'][:3]}")
+                            if cfg.get("depends_on"):
+                                deps = cfg["depends_on"]
+                                dep_names = list(deps.keys()) if isinstance(deps, dict) else (deps if isinstance(deps, list) else [])
+                                if dep_names:
+                                    meta.append(f"deps={','.join(str(d) for d in dep_names[:4])}")
+                        suffix = f" [{'; '.join(meta)}]" if meta else ""
+                        compose_services.append(f"{sname}{suffix} ({f['path']})")
+            except Exception:
+                parsed_yaml = False
+            if not parsed_yaml:
+                in_svc = False
+                for line in text.splitlines():
+                    if re.match(r"^services:\s*$", line):
+                        in_svc = True
+                        continue
+                    if in_svc and re.match(r"^[a-zA-Z0-9_-]+:", line):
+                        in_svc = False
+                    if in_svc:
+                        sm = re.match(r"^\s{2,4}([a-zA-Z0-9_.-]+):\s*$", line)
+                        if sm and len(compose_services) < 12:
+                            compose_services.append(f"{sm.group(1)} ({f['path']})")
+        elif "nginx" in name or name.endswith(".conf") or "haproxy" in name or name == "caddyfile":
+            uncommented = "\n".join(
+                line for line in text.splitlines() if not line.lstrip().startswith("#")
+            )
+            for lm in re.finditer(
+                r"(?:location\s+[^\s{]+|proxy_pass\s+[^;\s]+|upstream\s+[^\s{]+|rewrite\s+[^;\n]{1,70}|alias\s+[^;\n]{1,60}|"
+                r"frontend\s+\S+|backend\s+\S+|use_backend\s+[^\n]{1,70}|default_backend\s+\S+|server\s+\S+\s+\S+|"
+                r"acl\s+[^\n]{1,70}|http-request\s+[^\n]{1,70}|reverse_proxy\s+[^\n]{1,70}|handle(?:_path)?\s+[^\n{]{1,60})",
+                uncommented,
+            ):
                 frag = lm.group(0).strip()
-                if frag and len(proxy_routes) < 16:
+                if frag and len(proxy_routes) < 20:
                     proxy_routes.append(f"{p.name}: {frag[:90]}")
     if not compose_services and not proxy_routes:
         return None
@@ -350,18 +520,29 @@ def inspect_archives(files: list[dict]) -> list[dict]:
             break
         p = Path(f["path"])
         lower = p.name.lower()
-        if lower.endswith(".zip") and f["sizeBytes"] <= 100_000_000:
+        if lower.endswith((".zip", ".jar", ".war", ".apk")) and f["sizeBytes"] <= 100_000_000:
             try:
                 with zipfile.ZipFile(p, "r") as zf:
                     infos = zf.infolist()
                     enc = any(bool(i.flag_bits & 0x1) for i in infos)
                     sample = [{"name": i.filename[:120], "size": i.file_size} for i in infos[:30]]
-                    archives.append({
+                    art_exts = sorted({
+                        Path(i.filename).suffix.lower()
+                        for i in infos
+                        if Path(i.filename).suffix.lower() in {
+                            ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".apk", ".dex", ".wasm",
+                            ".pcap", ".pcapng", ".sage", ".java", ".class", ".py",
+                        }
+                    })[:10]
+                    entry: dict = {
                         "path": f["path"],
                         "memberCount": len(infos),
                         "encrypted": enc,
                         "sampleMembers": sample,
-                    })
+                    }
+                    if art_exts:
+                        entry["artifactExts"] = art_exts
+                    archives.append(entry)
             except Exception:
                 pass
         elif re.search(r"\.(?:tar|tar\.gz|tgz|tar\.xz|tar\.bz2)$", lower) and f["sizeBytes"] <= 50_000_000:
@@ -369,52 +550,188 @@ def inspect_archives(files: list[dict]) -> list[dict]:
                 with tarfile.open(p, "r:*") as tf:
                     members = tf.getmembers()
                     sample = [{"name": m.name[:120], "size": m.size} for m in members[:30]]
-                    archives.append({
+                    art_exts = sorted({
+                        Path(m.name).suffix.lower()
+                        for m in members
+                        if Path(m.name).suffix.lower() in {
+                            ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".pcap", ".pcapng", ".sage",
+                        }
+                    })[:10]
+                    entry = {
                         "path": f["path"],
                         "memberCount": len(members),
                         "sampleMembers": sample,
-                    })
+                    }
+                    if art_exts:
+                        entry["artifactExts"] = art_exts
+                    archives.append(entry)
             except Exception:
                 pass
+        elif lower.endswith(".7z") and f["sizeBytes"] <= 100_000_000:
+            out = run_cmd(["7z", "l", "-slt", str(p)], timeout=5)
+            paths_7z = re.findall(r"^Path = (.+)$", out, re.MULTILINE)[1:]
+            if paths_7z:
+                archives.append({
+                    "path": f["path"],
+                    "memberCount": len(paths_7z),
+                    "encrypted": "Encrypted = +" in out,
+                    "sampleMembers": [{"name": nm[:120], "size": 0} for nm in paths_7z[:30]],
+                })
     return archives
+
+
+def inspect_pcaps(files: list[dict]) -> list[dict]:
+    pcaps: list[dict] = []
+    for f in files:
+        if len(pcaps) >= 3:
+            break
+        lower = f["path"].lower()
+        ft_low = f["fileType"].lower()
+        if not (lower.endswith((".pcap", ".pcapng", ".cap")) or "pcap" in ft_low or "capture file" in ft_low):
+            continue
+        if f["sizeBytes"] > 60_000_000:
+            pcaps.append({"path": f["path"], "note": f"large capture ({f['sizeBytes']}B)"})
+            continue
+        phs = run_cmd(["tshark", "-r", f["path"], "-q", "-z", "io,phs"], timeout=4)
+        protos = re.findall(r"^\s*([a-z0-9_.-]+)\s+frames:(\d+)\s+bytes:(\d+)", phs, re.MULTILINE)
+        proto_summary = [f"{pr}({fr}f)" for pr, fr, _ in protos[:12]]
+        http_out = run_cmd(
+            ["tshark", "-r", f["path"], "-Y", "http.request", "-T", "fields", "-e", "http.request.method", "-e", "http.host", "-e", "http.request.uri"],
+            timeout=4,
+        )
+        http_reqs = [line.strip().replace("\t", " ")[:120] for line in http_out.splitlines() if line.strip()][:8]
+        dns_out = run_cmd(
+            ["tshark", "-r", f["path"], "-Y", "dns.qry.name", "-T", "fields", "-e", "dns.qry.name"],
+            timeout=4,
+        )
+        dns_q = list(dict.fromkeys(line.strip()[:100] for line in dns_out.splitlines() if line.strip()))[:8]
+        entry: dict = {"path": f["path"]}
+        if proto_summary:
+            entry["protocols"] = proto_summary
+        if http_reqs:
+            entry["httpRequests"] = http_reqs
+        if dns_q:
+            entry["dnsQueries"] = dns_q
+        pcaps.append(entry)
+    return pcaps
+
+
+def describe_json_val(val) -> str | None:
+    if isinstance(val, bool):
+        return str(val)
+    if isinstance(val, int):
+        if abs(val) <= 1_000_000:
+            return str(val)
+        return f"~{val.bit_length()}b"
+    if isinstance(val, str):
+        if len(val) >= 32 and re.fullmatch(r"[0-9a-fA-F]+", val):
+            return f"hex({len(val)//2}B)"
+        if len(val) <= 24:
+            return repr(val)
+        return f"str({len(val)}c)"
+    if isinstance(val, list):
+        if not val:
+            return "list(0)"
+        first = val[0]
+        if isinstance(first, list):
+            sample_b = ""
+            if first and isinstance(first[0], int):
+                sample_b = f", ~{max(1, abs(first[0]).bit_length())}b"
+            return f"mat({len(val)}x{len(first)}{sample_b})"
+        if isinstance(first, int):
+            max_b = max(abs(x).bit_length() for x in val[:16] if isinstance(x, int))
+            return f"vec({len(val)}, ~{max_b}b)"
+        return f"list({len(val)})"
+    if isinstance(val, dict):
+        return f"dict({len(val)} keys)"
+    return None
 
 
 def summarize_crypto(files: list[dict]) -> list[dict]:
     summaries: list[dict] = []
     crypto_mod_re = re.compile(
-        r"\b(Crypto|Cryptodome|sage|fpylll|ecdsa|z3|gmpy2|sympy|hashlib|hmac|random|secrets|numpy|scipy)\b"
+        r"\b(Crypto|Cryptodome|cryptography|sage|fpylll|flint|galois|fastecdsa|ecdsa|z3|gmpy2|sympy|hashlib|hmac|random|secrets|numpy|scipy)\b"
     )
+    jail_re = re.compile(
+        r"\b(RestrictedUnpickler|unpickle|pickle\.loads|addaudithook|__builtins__|ast\.parse|eval\(|exec\(|compile\()\b"
+    )
+    prim_pats = [
+        ("RSA", r"\b(?:pow\([^,]+,\s*e\s*,\s*n\)|getPrime|bytes_to_long|long_to_bytes|RSA\.import|PKCS1)\b"),
+        ("ECC", r"\b(?:EllipticCurve|ECDSA|secp256|ed25519|Point\()\b"),
+        ("Lattice", r"\b(?:LLL|BKZ|fpylll|small_roots|IntegerMatrix|closest_vector)\b"),
+        ("Poly/GF", r"\b(?:PolynomialRing|GF\(|Zmod\(|GF2|crc32)\b"),
+        ("Symmetric", r"\b(?:AES\.new|ChaCha20|DES\.new|MODE_CBC|MODE_ECB|MODE_CTR|MODE_GCM)\b"),
+        ("PRNG", r"\b(?:random\.getrandbits|Mersenne|MT19937|LCG)\b"),
+    ]
     for f in files:
-        if len(summaries) >= 8:
+        if len(summaries) >= 10:
             break
         p = Path(f["path"])
         lower = p.name.lower()
-        if lower.endswith((".py", ".sage")) and 0 < f["sizeBytes"] <= 65_536:
+        if lower.endswith((".py", ".sage")) and 0 < f["sizeBytes"] <= 262_144:
             try:
-                text = p.read_text(encoding="utf-8", errors="ignore")
+                text = p.read_text(encoding="utf-8", errors="ignore")[:65_536]
             except OSError:
                 continue
             imports = sorted(set(crypto_mod_re.findall(text)))[:10]
-            if not imports and not lower.endswith(".sage"):
+            jails = sorted(set(jail_re.findall(text)))[:6]
+            prims = [tag for tag, pat in prim_pats if re.search(pat, text)]
+            if not imports and not jails and not prims and not lower.endswith(".sage"):
                 continue
             defs = re.findall(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:12]
-            summaries.append({"path": f["path"], "imports": imports, "defs": defs})
-        elif lower.endswith((".txt", ".json", ".out")) and 0 < f["sizeBytes"] <= 262_144:
+            item: dict = {"path": f["path"], "imports": imports, "defs": defs}
+            if prims:
+                item["primitives"] = prims
+            if jails:
+                item["sandboxPrimitives"] = jails
+            summaries.append(item)
+        elif lower.endswith((".pem", ".pub", ".key")) and 0 < f["sizeBytes"] <= 65_536:
+            pem_info = run_cmd(["openssl", "pkey", "-pubin", "-in", str(p), "-text", "-noout"], timeout=3)
+            if "Public-Key" not in pem_info:
+                pem_info = run_cmd(["openssl", "pkey", "-in", str(p), "-text", "-noout"], timeout=3)
+            key_line = next((l.strip() for l in pem_info.splitlines() if "Key:" in l or "Exponent:" in l or "ASN1 OID:" in l), "")
+            if key_line:
+                summaries.append({"path": f["path"], "vars": [key_line[:100]]})
+        elif lower.endswith(".json") and 0 < f["sizeBytes"] <= 2_000_000 and p.name.lower() not in ("package.json", "package-lock.json", "composer.json", "tsconfig.json"):
             try:
-                text = p.read_text(encoding="utf-8", errors="ignore")
+                obj = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(obj, dict):
+                    var_notes: list[str] = []
+                    for k, v in list(obj.items())[:12]:
+                        desc = describe_json_val(v)
+                        if desc:
+                            var_notes.append(f"{k}={desc}")
+                    if var_notes:
+                        summaries.append({"path": f["path"], "vars": var_notes})
+            except Exception:
+                pass
+        elif (lower.endswith((".txt", ".out", ".log", ".dat")) or ("ASCII text" in f["fileType"] and "." not in p.name)) and 0 < f["sizeBytes"] <= 2_000_000:
+            try:
+                with p.open("rb") as fp:
+                    raw = fp.read(65_536)
+                text = raw.decode("utf-8", errors="ignore")
             except OSError:
                 continue
-            var_notes: list[str] = []
-            for m in re.finditer(r"^\s*([A-Za-z_][A-Za-z0-9_]{0,20})\s*[:=]\s*(0x[0-9a-fA-F]+|\d{10,}|\[|\{)", text, re.MULTILINE):
-                name_v, val = m.group(1), m.group(2)
+            var_notes = []
+            for m in re.finditer(
+                r'^\s*["\']?([A-Za-z_][A-Za-z0-9_]{0,20})["\']?\s*[:=]\s*(0x[0-9a-fA-F]+|-?\d+|["\']?[0-9a-fA-F]{32,}["\']?|\[|\{|\()',
+                text,
+                re.MULTILINE,
+            ):
+                name_v, val = m.group(1), m.group(2).strip("'\"")
                 if val.startswith("0x"):
                     var_notes.append(f"{name_v}({(len(val)-2)*4}b hex)")
-                elif val.isdigit():
-                    bits = int(len(val) * 3.3219)
-                    var_notes.append(f"{name_v}(~{bits}b)")
+                elif re.fullmatch(r"-?\d+", val):
+                    ival = int(val)
+                    if abs(ival) <= 1_000_000:
+                        var_notes.append(f"{name_v}={ival}")
+                    else:
+                        var_notes.append(f"{name_v}(~{ival.bit_length()}b)")
+                elif len(val) >= 32 and re.fullmatch(r"[0-9a-fA-F]+", val):
+                    var_notes.append(f"{name_v}(hex {len(val)//2}B)")
                 else:
                     var_notes.append(f"{name_v}({val}...)")
-                if len(var_notes) >= 10:
+                if len(var_notes) >= 12:
                     break
             if var_notes:
                 summaries.append({"path": f["path"], "vars": var_notes})
@@ -470,7 +787,7 @@ def extract_components(files: list[dict]) -> list[dict]:
             for m in re.finditer(r"pip3?\s+install\b[^\n]*", text):
                 for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:===|==|>=|<=|~=)([0-9][A-Za-z0-9._-]*)", m.group(0)):
                     add(pm.group(1), pm.group(2), f["path"])
-        elif name in ("docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"):
+        elif re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
             for m in re.finditer(r"^\s*image\s*:\s*['\"]?([^\s:@'\"]+):([^\s@'\"]+)['\"]?", text, re.MULTILINE):
                 add(m.group(1), m.group(2), f["path"])
         elif name == "go.mod":
@@ -487,12 +804,13 @@ def extract_components(files: list[dict]) -> list[dict]:
             except Exception:
                 pass
         elif name == "pom.xml":
+            clean_xml = re.sub(r"<!--[\s\S]*?-->", "", text)
             props: dict[str, str] = {}
-            pm_blk = re.search(r"<properties>([\s\S]*?)</properties>", text, re.IGNORECASE)
+            pm_blk = re.search(r"<properties>([\s\S]*?)</properties>", clean_xml, re.IGNORECASE)
             if pm_blk:
                 for pm in re.finditer(r"<([A-Za-z0-9._-]+)>([^<]+)</\1>", pm_blk.group(1)):
                     props[pm.group(1)] = pm.group(2).strip()
-            for blk in re.finditer(r"<(?:dependency|parent)>([\s\S]*?)</(?:dependency|parent)>", text, re.IGNORECASE):
+            for blk in re.finditer(r"<(?:dependency|parent)>([\s\S]*?)</(?:dependency|parent)>", clean_xml, re.IGNORECASE):
                 art = re.search(r"<artifactId>([^<]+)</artifactId>", blk.group(1), re.IGNORECASE)
                 ver = re.search(r"<version>([^<]+)</version>", blk.group(1), re.IGNORECASE)
                 if art and ver:
@@ -504,6 +822,9 @@ def extract_components(files: list[dict]) -> list[dict]:
                 add(m.group(1), m.group(2), f["path"])
             for m in re.finditer(r"['\"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([0-9][A-Za-z0-9._-]*)['\"]", text):
                 add(m.group(2), m.group(3), f["path"])
+            sb_m = re.search(r"springBootVersion\s*=\s*['\"]([0-9][A-Za-z0-9._-]*)['\"]", text)
+            if sb_m:
+                add("spring-boot", sb_m.group(1), f["path"])
         elif name == "pyproject.toml":
             for m in re.finditer(r"['\"]([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)['\"]", text):
                 add(m.group(1), m.group(2), f["path"])
@@ -521,11 +842,21 @@ def parse_html_hints(body: str) -> dict:
         if title:
             out["htmlTitle"] = title
     forms = []
-    for fm in re.finditer(r"<form\b([^>]*)>", body, re.IGNORECASE):
-        attrs = fm.group(1)
+    for fm in re.finditer(r"<form\b([^>]*)>([\s\S]*?)</form>", body, re.IGNORECASE):
+        attrs, inner = fm.group(1), fm.group(2)
         act = re.search(r"action\s*=\s*['\"]?([^'\"\s>]+)", attrs, re.IGNORECASE)
         meth = re.search(r"method\s*=\s*['\"]?([^'\"\s>]+)", attrs, re.IGNORECASE)
-        forms.append({"action": act.group(1) if act else "", "method": (meth.group(1) if meth else "GET").upper()})
+        fields = []
+        for inp in re.finditer(r"<(?:input|textarea|select)\b([^>]*)>", inner, re.IGNORECASE):
+            ia = inp.group(1)
+            nm = re.search(r"name\s*=\s*['\"]?([^'\"\s>]+)", ia, re.IGNORECASE)
+            tp = re.search(r"type\s*=\s*['\"]?([^'\"\s>]+)", ia, re.IGNORECASE)
+            if nm and len(fields) < 10:
+                fields.append(f"{nm.group(1)}:{tp.group(1).lower() if tp else 'text'}")
+        fobj: dict = {"action": act.group(1) if act else "", "method": (meth.group(1) if meth else "GET").upper()}
+        if fields:
+            fobj["fields"] = fields
+        forms.append(fobj)
         if len(forms) >= 6:
             break
     if forms:
@@ -539,6 +870,7 @@ def parse_html_hints(body: str) -> dict:
 def probe_target(url: str | None, host: str | None, port: int | None) -> dict | None:
     if url:
         redirects: list[dict] = []
+        jar = http.cookiejar.CookieJar()
 
         class RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -546,7 +878,7 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                     redirects.append({"status": code, "location": str(headers.get("Location", newurl))[:200]})
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-        handlers: list = [RecordingRedirectHandler()]
+        handlers: list = [urllib.request.HTTPCookieProcessor(jar), RecordingRedirectHandler()]
         if url.lower().startswith("https://"):
             handlers.append(urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
         opener = urllib.request.build_opener(*handlers)
@@ -557,12 +889,16 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
         try:
             with opener.open(req, timeout=5) as resp:
                 raw_body = resp.read(8192).decode("utf-8", errors="replace")
+                set_cookies = resp.headers.get_all("Set-Cookie") or []
                 res: dict = {
                     "reachable": True,
                     "httpStatus": resp.status,
+                    "finalUrl": resp.geturl()[:300],
                     "headers": {k.lower(): v for k, v in resp.headers.items()},
                     "bodySnippet": raw_body[:1024],
                 }
+                if set_cookies:
+                    res["setCookies"] = [c[:160] for c in set_cookies[:6]]
                 if redirects:
                     res["redirectChain"] = redirects
                 res.update(parse_html_hints(raw_body))
@@ -573,12 +909,16 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                 raw_body = e.read(4096).decode("utf-8", errors="replace")
             except Exception:
                 pass
+            set_cookies = (e.headers.get_all("Set-Cookie") or []) if e.headers else []
             res = {
                 "reachable": True,
                 "httpStatus": e.code,
+                "finalUrl": e.geturl()[:300] if hasattr(e, "geturl") else url,
                 "headers": {k.lower(): v for k, v in e.headers.items()} if e.headers else {},
                 "bodySnippet": raw_body[:1024],
             }
+            if set_cookies:
+                res["setCookies"] = [c[:160] for c in set_cookies[:6]]
             if redirects:
                 res["redirectChain"] = redirects
             res.update(parse_html_hints(raw_body))
@@ -589,11 +929,20 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
     if host and port:
         try:
             with socket.create_connection((host, port), timeout=5) as sock:
-                sock.settimeout(2)
-                try:
-                    data = sock.recv(1024).decode("utf-8", errors="replace")
-                except socket.timeout:
-                    data = ""
+                sock.settimeout(1.8)
+                chunks: list[bytes] = []
+                total = 0
+                while total < 8192:
+                    try:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        sock.settimeout(0.35)
+                    except socket.timeout:
+                        break
+                data = b"".join(chunks).decode("utf-8", errors="replace")
                 return {"reachable": True, "banner": data}
         except Exception as e:
             return {"reachable": False, "banner": str(e)}
@@ -618,6 +967,7 @@ def main() -> None:
     workspace_map = build_workspace_map(files)
     web_topology = extract_web_topology(files)
     archives = inspect_archives(files)
+    pcaps = inspect_pcaps(files)
     crypto_summary = summarize_crypto(files)
     components = extract_components(files)
     target_probe = probe_target(args.target_url, args.target_host, args.target_port)
@@ -627,6 +977,8 @@ def main() -> None:
         summary_parts.append(f"bundled_libs={len(bundled_libs)}")
     if archives:
         summary_parts.append(f"archives={len(archives)}")
+    if pcaps:
+        summary_parts.append(f"pcaps={len(pcaps)}")
     if target_probe is not None:
         summary_parts.append(f"target_reachable={target_probe['reachable']}")
 
@@ -645,6 +997,8 @@ def main() -> None:
         result["webTopology"] = web_topology
     if archives:
         result["archives"] = archives
+    if pcaps:
+        result["pcaps"] = pcaps
     if crypto_summary:
         result["cryptoSummary"] = crypto_summary
 

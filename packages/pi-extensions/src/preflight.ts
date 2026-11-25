@@ -17,7 +17,7 @@ const ORIG_MUTATE_RE =
   /(?:\b(?:rm|mv|chmod|chown|truncate|dd|tee|sed\s+-i)\b[^;&|\n]*\/work\/\.orig\b|[>]{1,2}\s*\/work\/\.orig\b)/;
 
 const OFFLINE_PKG_INSTALL_RE =
-  /(?:^|&&|\|\||;)\s*(?:sudo\s+)?(?:apt(?:-get)?\s+(?:update|install|upgrade)\b|apk\s+(?:update|add)\b|pip3?\s+(?:install|download)\b|python3?\s+-m\s+pip\s+(?:install|download)\b|npm\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
+  /(?:^|&&|\|\||;|\n)\s*(?:sudo\s+)?(?:apt(?:-get)?\s+(?:update|install|upgrade)\b|apk\s+(?:update|add)\b|(?:\/[^\s]+\/)?pip3?\s+(?:install|download)\b|python3?\s+-m\s+pip\s+(?:install|download)\b|sage\s+--?pip\s+(?:install|download)\b|(?:conda|mamba)\s+install\b|npm\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
 
 /**
  * Deterministic 0-second preflight filter for bash commands.
@@ -78,50 +78,73 @@ export function checkBashPreflight(
     };
   }
 
-  // Extract first pipeline segment / primary command for interactive checks
-  const firstSegment = trimmed.split(/&&|\|\||;/)[0]?.trim() ?? trimmed;
-  const hasPipeIn = /\|/.test(trimmed);
-  const hasStdinRedirect = /<|<<</.test(trimmed);
+  // Check interactive traps across every shell statement (skipping heredoc bodies)
+  const checkableHead = trimmed.includes("<<") ? (trimmed.split("\n")[0] ?? trimmed) : trimmed;
+  const statements = checkableHead.split(/&&|\|\||;|\n/);
+  for (const rawStmt of statements) {
+    const stmt = rawStmt.trim();
+    if (!stmt) continue;
+    // Only the FIRST pipeline stage receives no piped stdin; later stages (`echo hi | nc ...`) DO receive stdin!
+    const firstPipeStage = stmt.split("|")[0]?.trim() ?? stmt;
+    const hasStdinRedirect = /<|<<</.test(firstPipeStage);
+    // Strip leading env assignments (`VAR=val`), `env`, or `timeout [flags] <sec>` wrappers
+    const core = firstPipeStage
+      .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env)\s+)+/, "")
+      .replace(/^(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?\s+/, "")
+      .trim();
 
-  // 4. Bare interactive editors/pagers/monitors
-  if (/^(vim|vi|nvim|nano|emacs|less|more|man|top|htop|tmux\s+attach)\b/.test(firstSegment)) {
-    return {
-      blocked: true,
-      category: "cmd_hallucination",
-      reason: `Blocked interactive terminal program ('${firstSegment.split(/\s+/)[0]}') inside non-interactive bash. Use read/edit/write tools or non-interactive flags instead.`,
-    };
-  }
+    // 4. Bare interactive editors/pagers/monitors
+    if (/^(vim|vi|nvim|nano|emacs|less|more|man|top|htop|tmux\s+attach)\b/.test(core)) {
+      return {
+        blocked: true,
+        category: "cmd_hallucination",
+        reason: `Blocked interactive terminal program ('${core.split(/\s+/)[0]}') inside non-interactive bash. Use read/edit/write tools or non-interactive flags instead.`,
+      };
+    }
 
-  // 5. Bare gdb without -batch / --batch
-  if (/^gdb\b/.test(firstSegment) && !/\s(--batch|-batch)\b/.test(trimmed) && !hasPipeIn && !hasStdinRedirect) {
-    return {
-      blocked: true,
-      category: "cmd_hallucination",
-      reason: "Blocked interactive 'gdb' inside bash (would hang until timeout). Use tty_open('gdb1', 'gdb ...') for interactive debugging, or pass 'gdb -batch -ex ...'.",
-    };
-  }
+    // 5. Bare gdb without -batch / --batch
+    if (/^gdb\b/.test(core) && !/\s(--batch|-batch)\b/.test(core) && !hasStdinRedirect) {
+      return {
+        blocked: true,
+        category: "cmd_hallucination",
+        reason:
+          "Blocked interactive 'gdb' inside bash (would hang until timeout). Use tty_open('gdb1', 'gdb ...') for interactive debugging, or pass 'gdb -nx -batch -ex ...'.",
+      };
+    }
 
-  // 6. Bare nc / netcat / telnet / ssh without stdin/pipe/-z/timeout
-  if (
-    /^(nc|netcat|ncat|telnet|ssh)\b/.test(firstSegment) &&
-    !hasPipeIn &&
-    !hasStdinRedirect &&
-    !/\s(-z|-w\s*\d|--version|-h)\b/.test(trimmed)
-  ) {
-    return {
-      blocked: true,
-      category: "cmd_hallucination",
-      reason: "Blocked interactive network client (nc/telnet/ssh) without stdin redirection inside bash. Use tty_open for interactive sessions, or write a pwntools Python script.",
-    };
-  }
+    // 6. Bare nc / netcat / telnet / ssh without stdin/pipe/-z/-w/-q/-N (allow non-interactive `ssh host 'cmd'`)
+    if (/^(nc|netcat|ncat|telnet)\b/.test(core) && !hasStdinRedirect && !/\s(-z|-w\s*\d|-q\s*\d|-N|--recv-only|--version|-h)\b/.test(core)) {
+      return {
+        blocked: true,
+        category: "cmd_hallucination",
+        reason:
+          "Blocked interactive network client (nc/telnet) without stdin redirection inside bash. Use tty_open for interactive sessions, or write a pwntools Python script.",
+      };
+    }
+    if (/^ssh\b/.test(core) && !hasStdinRedirect && !/\s(-V|--version|-h)\b/.test(core)) {
+      const positional = core
+        .replace(/^ssh\s+/, "")
+        .replace(/(?:-[bcDEeFIiJLlmOopQRSWw]\s+\S+|-[1246AaCfGgKkMNnqsTtVvXxYy]+)/g, "")
+        .trim();
+      const hasRemoteCmd = /\s+\S/.test(positional);
+      if (!hasRemoteCmd) {
+        return {
+          blocked: true,
+          category: "cmd_hallucination",
+          reason:
+            "Blocked interactive 'ssh' without remote command or stdin redirection inside bash. Pass a command (`ssh host 'cmd'`) or use tty_open.",
+        };
+      }
+    }
 
-  // 7. Bare REPL invocations (python3 / sage / node with no script or -c/-m/-e)
-  if (/^(python3?|sage|node|irb|ghci)\s*$/.test(trimmed) && !hasPipeIn && !hasStdinRedirect) {
-    return {
-      blocked: true,
-      category: "cmd_hallucination",
-      reason: `Blocked bare REPL '${trimmed}' inside bash. Pass a script/inline '-c' or use tty_open.`,
-    };
+    // 7. Bare REPL invocations (python3 / python3 -i / sage / sage -q / node with no script or -c/-m/-e)
+    if (/^(?:python3?(?:\s+-i)?|sage(?:\s+-q)?|node|irb|ghci)\s*$/.test(core) && !hasStdinRedirect) {
+      return {
+        blocked: true,
+        category: "cmd_hallucination",
+        reason: `Blocked bare REPL '${core}' inside bash. Pass a script/inline '-c' or use tty_open.`,
+      };
+    }
   }
 
   // 8. Gratuitous long blind sleep (>= 20s) in top-level shell commands
@@ -165,7 +188,18 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
       const hash = createHash("sha1").update(cmd).digest("hex").slice(0, 10);
       return `bash:script:${head}#${hash}`;
     }
-    const normalized = cmd
+    // Preserve distinguishing filters/expressions/stream indices for forensics, search, gdb/r2 batch, and piped nc probes
+    if (/\b(?:tshark|gdb|r2|radare2|rg|grep|objdump|readelf)\b/.test(cmd) || /\|\s*(?:nc|ncat|netcat|socat)\b/.test(cmd)) {
+      const head = cmd.replace(/\s+/g, " ").slice(0, 50);
+      const hash = createHash("sha1").update(cmd).digest("hex").slice(0, 10);
+      return `bash:probe:${head}#${hash}`;
+    }
+    // For curl/wget, preserve URL path structure (only normalizing numeric IDs to <NUM>) so
+    // `curl 'http://t/login'` vs `curl 'http://t/admin'` stay distinct while `/item/1` vs `/item/99` still coalesce!
+    const preserveUrls = /\b(?:curl|wget)\b/.test(cmd)
+      ? cmd.replace(/(['"])(https?:\/\/[^'"]+)\1/g, (_m, _q, url: string) => url)
+      : cmd;
+    const normalized = preserveUrls
       .replace(/'[^']*'/g, "'<STR>'")
       .replace(/"[^"]*"/g, '"<STR>"')
       .replace(/0x[0-9a-fA-F]+/g, "<HEX>")
@@ -207,24 +241,56 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
 const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "browser_eval"]);
 
 const RUNTIME_ERROR_ZERO_EXIT_RE =
-  /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError):|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
+  /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
 
-export function classifyErrorFingerprint(rawText: string, isError: boolean, toolName?: string): string | null {
+const SPECIFIC_ERROR_LINE_RE =
+  /(?:\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError|AssertionError|KeyError|IndexError|OSError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s|\bKilled\b)/i;
+
+const REMOTE_NET_PROBE_RE = /^\s*(?:timeout\s+\S+\s+)?(?:curl|wget)\b|\|\s*(?:nc|ncat|netcat|socat)\b/;
+
+export function classifyErrorFingerprint(
+  rawText: string,
+  isError: boolean,
+  toolName?: string,
+  command?: string,
+): string | null {
   // Never treat content dumps (source files, decompilation, or interactive TTY buffers) as tool failures
   if (!isError && toolName && CONTENT_READ_TOOLS.has(toolName)) {
     return null;
   }
-  if (!isError && !RUNTIME_ERROR_ZERO_EXIT_RE.test(rawText)) {
-    return null;
+  // On exit code 0: ignore remote server tracebacks from curl/wget/nc probes and expected SIGSEGV inside gdb/strace!
+  if (!isError) {
+    if (command && REMOTE_NET_PROBE_RE.test(command)) {
+      return null;
+    }
+    if (
+      (command && /\b(?:gdb|strace|ltrace)\b/.test(command)) ||
+      /Program received signal SIGSEGV/i.test(rawText)
+    ) {
+      return null;
+    }
+    if (!RUNTIME_ERROR_ZERO_EXIT_RE.test(rawText)) {
+      return null;
+    }
   }
-  const lineMatcher = isError
-    ? /\b(error|exception|not found|no such file|denied|timeout|segfault|failed)\b/i
-    : RUNTIME_ERROR_ZERO_EXIT_RE;
-  const firstErrLine =
-    rawText
-      .split("\n")
-      .find((line) => lineMatcher.test(line)) ?? rawText.slice(0, 120);
-  return firstErrLine
+  const lines = rawText.split("\n");
+  // Scan bottom-up for the concrete exception line first so distinct Python/Sage errors
+  // don't all collapse onto "Traceback (most recent call last):"!
+  let picked: string | undefined;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (SPECIFIC_ERROR_LINE_RE.test(line)) {
+      picked = line;
+      break;
+    }
+  }
+  if (!picked) {
+    const lineMatcher = isError
+      ? /\b(error|exception|not found|no such file|denied|timeout|segfault|failed)\b/i
+      : RUNTIME_ERROR_ZERO_EXIT_RE;
+    picked = lines.find((line) => lineMatcher.test(line)) ?? rawText.slice(0, 120);
+  }
+  return picked
     .replace(/0x[0-9a-fA-F]+/g, "<HEX>")
     .replace(/\b\d+\b/g, "<NUM>")
     .replace(/\s+/g, " ")
@@ -274,8 +340,14 @@ export class SemanticLoopTracker {
     return { isLoop: false, count: sameErrCount };
   }
 
-  recordOutcome(signature: string, rawText: string, isError: boolean, toolName?: string): void {
-    const errorFingerprint = classifyErrorFingerprint(rawText, isError, toolName);
+  recordOutcome(
+    signature: string,
+    rawText: string,
+    isError: boolean,
+    toolName?: string,
+    command?: string,
+  ): void {
+    const errorFingerprint = classifyErrorFingerprint(rawText, isError, toolName, command);
     this.history.push({ signature, errorFingerprint });
     if (this.history.length > 30) {
       this.history.shift();

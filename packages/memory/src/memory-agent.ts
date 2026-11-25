@@ -480,9 +480,9 @@ export class MemoryAgentRuntime {
     }
     if (this.opts.getSolverCostUsd) {
       const solverCost = Math.max(0, this.opts.getSolverCostUsd());
-      // Keep background memory spend proportional (~25% of solver+oracle+racer spend) after a $0.014 seed floor
-      // so cheap Flash Swarm runs never starve peer-broadcast curation!
-      const dynamicCap = Math.max(0.014, solverCost * 0.25);
+      // Keep background memory spend proportional (~22% of solver+oracle+racer spend) after a $0.010 seed floor
+      // so cheap Flash Swarm runs curate peer broadcasts without overspending on memory.
+      const dynamicCap = Math.max(0.010, solverCost * 0.22);
       if (this.cumulativeCostUsd >= dynamicCap) {
         return false;
       }

@@ -646,6 +646,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           promptSnippet: "Inspect JS-rendered web targets, cookies, network traffic, and DOM via Playwright",
           parameters: Type.Object({
             url: Type.String({ minLength: 4, description: "Target URL to load" }),
+            session: Type.Optional(Type.String({ description: "Optional persistent browser session name (saves/restores cookies & localStorage across calls)" })),
             js: Type.Optional(Type.String({ description: "Optional JavaScript expression/function body to evaluate in page context" })),
             actions: Type.Optional(
               Type.Array(
@@ -653,8 +654,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   type: Type.Union([
                     Type.Literal("click"),
                     Type.Literal("fill"),
+                    Type.Literal("select"),
                     Type.Literal("press"),
                     Type.Literal("wait"),
+                    Type.Literal("wait_for_selector"),
+                    Type.Literal("wait_for_networkidle"),
                     Type.Literal("goto"),
                     Type.Literal("screenshot"),
                   ]),

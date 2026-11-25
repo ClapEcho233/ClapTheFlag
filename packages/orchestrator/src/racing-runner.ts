@@ -425,14 +425,17 @@ export class RacingSolverRunner {
           },
         });
 
+        let effectiveBaselineThinking: typeof modelSel.thinkingLevel = modelSel.thinkingLevel;
         let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
+        let unlockToolTurnsRemaining = 0;
         let racerSessionRef: { setThinkingLevel: (level: typeof modelSel.thinkingLevel) => void } | undefined;
         let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
         let consecutiveRacerWatchdogs = 0;
-        const racerWatchdogMs = racerMode === "flash_swarm" ? 55_000 : 70_000;
-        const racerWatchdogChars = racerMode === "flash_swarm" ? 9_000 : 13_000;
-        const racerRecoveryMs = racerMode === "flash_swarm" ? 75_000 : 95_000;
-        const racerRecoveryChars = racerMode === "flash_swarm" ? 13_000 : 20_000;
+        const isCryptoTask = spec.category === "crypto" || imageProfile === "ctf-crypto";
+        const racerWatchdogMs = racerMode === "flash_swarm" ? (isCryptoTask ? 65_000 : 55_000) : 70_000;
+        const racerWatchdogChars = racerMode === "flash_swarm" ? (isCryptoTask ? 11_500 : 9_000) : 13_000;
+        const racerRecoveryMs = racerMode === "flash_swarm" ? 80_000 : 95_000;
+        const racerRecoveryChars = racerMode === "flash_swarm" ? (isCryptoTask ? 15_000 : 13_000) : 20_000;
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -469,20 +472,26 @@ export class RacingSolverRunner {
           },
           onTurnEnd: (turnInfo) => {
             if (turnInfo.toolCount > 0) {
-              // Any turn executing a real tool immediately clears consecutive watchdog streaks & unlock caps!
+              // Any turn executing a real tool clears consecutive watchdog streaks;
+              // keep thinking=off unlock active for 2 consecutive tool turns to break persistent spirals.
               consecutiveRacerWatchdogs = 0;
-              sharedState.stripThinkingNextTurn = false;
-              racerWatchdogRef?.updateLimits({
-                maxSingleTurnNoToolMs: racerWatchdogMs,
-                maxThinkingCharsNoTool: racerWatchdogChars,
-              });
-              if (restoreRacerThinking && racerSessionRef) {
-                try {
-                  racerSessionRef.setThinkingLevel(restoreRacerThinking);
-                } catch {
-                  // ignore
+              if (unlockToolTurnsRemaining > 0) {
+                unlockToolTurnsRemaining -= 1;
+              }
+              if (unlockToolTurnsRemaining === 0) {
+                sharedState.stripThinkingNextTurn = false;
+                racerWatchdogRef?.updateLimits({
+                  maxSingleTurnNoToolMs: racerWatchdogMs,
+                  maxThinkingCharsNoTool: racerWatchdogChars,
+                });
+                if (restoreRacerThinking && racerSessionRef) {
+                  try {
+                    racerSessionRef.setThinkingLevel(restoreRacerThinking);
+                  } catch {
+                    // ignore
+                  }
+                  restoreRacerThinking = undefined;
                 }
-                restoreRacerThinking = undefined;
               }
             }
           },
@@ -509,7 +518,7 @@ export class RacingSolverRunner {
           noTools: "builtin",
           customTools: createSandboxTools(sandbox, {
             defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-            maxTimeoutSec: Math.min(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+            maxTimeoutSec: Math.max(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
             getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
           }),
@@ -661,13 +670,25 @@ export class RacingSolverRunner {
               sharedState.pendingRollback = undefined;
               watchdogRecoveries += 1;
               consecutiveRacerWatchdogs += 1;
-              if (watchdogRecoveries >= 5) break;
+              if (watchdogRecoveries >= 10) break;
+              // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so a racer
+              // never gets trapped bouncing back into medium thinking spirals and dying early!
+              if (watchdogRecoveries >= 2 && effectiveBaselineThinking === "medium") {
+                effectiveBaselineThinking = "low";
+              }
               if (consecutiveRacerWatchdogs >= 2) {
-                if (!restoreRacerThinking) restoreRacerThinking = modelSel.thinkingLevel;
-                // Strip prior assistant thinking blocks on next turn so BigModel obeys thinking=disabled!
+                if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
+                unlockToolTurnsRemaining = 2;
+                // Strip prior assistant thinking blocks so BigModel obeys thinking=disabled!
                 sharedState.stripThinkingNextTurn = true;
                 try {
                   session.setThinkingLevel("off");
+                } catch {
+                  // ignore
+                }
+              } else if (effectiveBaselineThinking !== modelSel.thinkingLevel && !restoreRacerThinking) {
+                try {
+                  session.setThinkingLevel(effectiveBaselineThinking);
                 } catch {
                   // ignore
                 }

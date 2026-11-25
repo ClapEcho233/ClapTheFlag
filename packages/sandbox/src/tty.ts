@@ -22,13 +22,15 @@ export class TmuxTtyManager {
   async open(name: string, command: string): Promise<string> {
     const session = sanitizeSessionName(name);
     this.lastCaptureLines.delete(session);
+    const initSleepSec = /^\s*(?:timeout\s+\S+\s+)?gdb\b/.test(command) ? "1.20" : "0.45";
     // Kill stale session with the same name if any, then spawn detached tmux pane
     // with remain-on-exit enabled so fast-exiting commands preserve their output for inspection.
     const cmd = [
       `tmux kill-session -t ${shellQuote(session)} 2>/dev/null || true`,
       `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(command)}`,
       `tmux set-option -t ${shellQuote(session)} remain-on-exit on 2>/dev/null || true`,
-      `sleep 0.35`,
+      `sleep ${initSleepSec}`,
+      `printf '__CTF_PANE_META__=%s\\n' "$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
       `tmux capture-pane -p -J -t ${shellQuote(session)} -S -60`,
     ].join(" && ");
 
@@ -44,25 +46,29 @@ export class TmuxTtyManager {
     const waitSec = Math.min(Math.max((options?.waitMs ?? 450) / 1000, 0.1), 10);
     const lines = Math.min(Math.max(options?.lines ?? 60, 10), 400);
 
-    const steps: string[] = [
-      `tmux has-session -t ${shellQuote(session)}`,
-    ];
-
+    // Check pane liveness first so we never silently type into an exited gdb/nc session
+    const sendParts: string[] = [];
     if (options?.specialKey) {
-      steps.push(`tmux send-keys -t ${shellQuote(session)} ${shellQuote(options.specialKey)}`);
+      sendParts.push(`tmux send-keys -t ${shellQuote(session)} ${shellQuote(options.specialKey)}`);
     } else {
       if (input.length > 0) {
-        steps.push(`tmux send-keys -t ${shellQuote(session)} -l -- ${shellQuote(input)}`);
+        sendParts.push(`tmux send-keys -t ${shellQuote(session)} -l -- ${shellQuote(input)}`);
       }
       if (options?.pressEnter !== false) {
-        steps.push(`tmux send-keys -t ${shellQuote(session)} Enter`);
+        sendParts.push(`tmux send-keys -t ${shellQuote(session)} Enter`);
       }
     }
+    const sendChain = sendParts.length > 0 ? `${sendParts.join(" && ")} && sleep ${waitSec.toFixed(2)}` : `sleep ${waitSec.toFixed(2)}`;
 
-    steps.push(`sleep ${waitSec.toFixed(2)}`);
-    steps.push(`tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines}`);
+    const cmd = [
+      `tmux has-session -t ${shellQuote(session)}`,
+      `DEAD="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
+      `if [ "\${DEAD%%:*}" != "1" ]; then ${sendChain}; DEAD="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"; fi`,
+      `printf '__CTF_PANE_META__=%s\\n' "$DEAD"`,
+      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines}`,
+    ].join(" && ");
 
-    const res = await this.execFn(steps.join(" && "), { timeoutMs: Math.ceil(waitSec * 1000) + 10_000 });
+    const res = await this.execFn(cmd, { timeoutMs: Math.ceil(waitSec * 1000) + 10_000 });
     if (res.exitCode !== 0 && !res.stdout) {
       throw new Error(`TTY session '${name}' send failed (closed or missing): ${res.combined.trim()}`);
     }
@@ -72,7 +78,11 @@ export class TmuxTtyManager {
   async read(name: string, lines = 60): Promise<string> {
     const session = sanitizeSessionName(name);
     const clamped = Math.min(Math.max(lines, 10), 400);
-    const cmd = `tmux has-session -t ${shellQuote(session)} && tmux capture-pane -p -J -t ${shellQuote(session)} -S -${clamped}`;
+    const cmd = [
+      `tmux has-session -t ${shellQuote(session)}`,
+      `printf '__CTF_PANE_META__=%s\\n' "$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
+      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -${clamped}`,
+    ].join(" && ");
     const res = await this.execFn(cmd, { timeoutMs: 10_000 });
     if (res.exitCode !== 0) {
       throw new Error(`TTY session '${name}' not active: ${res.combined.trim()}`);
@@ -89,7 +99,18 @@ export class TmuxTtyManager {
   }
 
   private formatCapture(name: string, session: string, raw: string, allowDiff: boolean): string {
-    const trimmed = raw.replace(/\s+$/g, "");
+    let paneDeadNote = "";
+    let cleanedRaw = raw;
+    const metaMatch = /^__CTF_PANE_META__=([^\n]*)\n?/.exec(cleanedRaw);
+    if (metaMatch) {
+      cleanedRaw = cleanedRaw.slice(metaMatch[0].length);
+      const [deadFlag, exitStatus] = (metaMatch[1] ?? "").split(":");
+      if (deadFlag === "1") {
+        paneDeadNote = ` [PANE EXITED status=${exitStatus || "?"} — process terminated; reopen with tty_open]`;
+      }
+    }
+
+    const trimmed = cleanedRaw.replace(/\s+$/g, "");
     const curLines = trimmed.split("\n");
     const prevLines = this.lastCaptureLines.get(session);
     this.lastCaptureLines.set(session, curLines);
@@ -106,13 +127,27 @@ export class TmuxTtyManager {
         const keepFrom = Math.max(0, commonPrefix - 6);
         body = curLines.slice(keepFrom).join("\n");
         headerSuffix = ` (diff: skipped ${keepFrom} unchanged leading lines)`;
+      } else {
+        // Scroll-aware suffix overlap: find if a tail block of prevLines shifted upward into curLines
+        const anchorLen = Math.min(6, prevLines.length);
+        const tailAnchor = prevLines.slice(-anchorLen).join("\n");
+        if (tailAnchor.trim().length >= 20) {
+          for (let idx = curLines.length - anchorLen - 1; idx >= 4; idx--) {
+            if (curLines.slice(idx, idx + anchorLen).join("\n") === tailAnchor) {
+              const keepFrom = Math.max(0, idx);
+              body = curLines.slice(keepFrom).join("\n");
+              headerSuffix = ` (scroll-diff: skipped ${keepFrom} prior lines)`;
+              break;
+            }
+          }
+        }
       }
     }
 
     const maxChars = 12_000;
     if (body.length <= maxChars) {
-      return `[tty:${name}${headerSuffix}]\n${body}`;
+      return `[tty:${name}${headerSuffix}${paneDeadNote}]\n${body}`;
     }
-    return `[tty:${name}${headerSuffix} (truncated to last ${maxChars} chars)]\n${body.slice(-maxChars)}`;
+    return `[tty:${name}${headerSuffix}${paneDeadNote} (truncated to last ${maxChars} chars)]\n${body.slice(-maxChars)}`;
   }
 }

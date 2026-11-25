@@ -455,7 +455,7 @@ export class ProgressiveSolverRunner {
         noTools: "builtin",
         customTools: createSandboxTools(sandbox, {
           defaultTimeoutSec: Math.min(30, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
-          maxTimeoutSec: Math.min(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
+          maxTimeoutSec: Math.max(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
           getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000),
         }),
@@ -500,8 +500,9 @@ export class ProgressiveSolverRunner {
         },
       });
 
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? 55_000;
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? 8_500;
+      const isCryptoSolver = spec.category === "crypto" || sandbox.imageProfile === "ctf-crypto";
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isCryptoSolver ? 65_000 : 55_000);
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isCryptoSolver ? 11_500 : 8_500);
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       const watchdog = attachLlmTurnWatchdog({

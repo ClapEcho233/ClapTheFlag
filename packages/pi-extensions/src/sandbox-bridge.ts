@@ -91,15 +91,16 @@ function assertNotOrigBackup(containerPath: string): void {
 
 export function extractInlineCommandTimeoutSec(command: string): number | undefined {
   let maxSec = 0;
+  // Match Unix `timeout [flags] <duration>[s|m]` without letting no-value short flags (e.g. `-v`) swallow the duration.
   const re =
-    /(?:^|[;&|]\s*|\s)(?:\/usr\/bin\/)?timeout\s+(?:(?:-[a-zA-Z]+(?:\s+\S+)?|--[a-zA-Z-]+(?:=\S+)?)\s+)*(\d+)(s|m)?\b/g;
+    /(?:^|[;&|\n]\s*|\s)(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--(?:kill-after|signal)(?:=\S+|\s+\S+)|--[a-z-]+|-[a-zA-Z]+)\s+)*(\d+(?:\.\d+)?)(s|m)?\b/g;
   for (const m of command.matchAll(re)) {
     const num = Number(m[1]);
     if (!Number.isFinite(num) || num <= 0) continue;
     const sec = m[2] === "m" ? num * 60 : num;
     if (sec > maxSec) maxSec = sec;
   }
-  return maxSec > 0 ? maxSec : undefined;
+  return maxSec > 0 ? Math.ceil(maxSec) : undefined;
 }
 
 export function createSandboxOperations(
@@ -133,12 +134,14 @@ export function createSandboxOperations(
       }
       const inlineTimeoutSec =
         execOpts.timeout === undefined ? extractInlineCommandTimeoutSec(command) : undefined;
+      const isSageCmd = /\bsage\b/.test(command);
+      const effectiveDefaultSec = isSageCmd ? Math.min(baseMaxTimeoutSec, Math.max(defaultTimeoutSec, 45)) : defaultTimeoutSec;
       const inferredExplicitSec =
-        inlineTimeoutSec !== undefined && inlineTimeoutSec > defaultTimeoutSec
+        inlineTimeoutSec !== undefined && inlineTimeoutSec > effectiveDefaultSec
           ? Math.min(inlineTimeoutSec + 5, baseMaxTimeoutSec)
           : undefined;
       const hasExplicitTimeout = execOpts.timeout !== undefined || inferredExplicitSec !== undefined;
-      const capUpper = hasExplicitTimeout ? baseMaxTimeoutSec : Math.min(baseMaxTimeoutSec, defaultTimeoutSec);
+      const capUpper = hasExplicitTimeout ? baseMaxTimeoutSec : Math.min(baseMaxTimeoutSec, effectiveDefaultSec);
       let dynamicCapSec = capUpper;
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
@@ -148,7 +151,7 @@ export function createSandboxOperations(
           dynamicCapSec = Math.min(capUpper, Math.max(floorSec, Math.floor(rem * budgetRatio)));
         }
       }
-      const requested = execOpts.timeout ?? inferredExplicitSec ?? defaultTimeoutSec;
+      const requested = execOpts.timeout ?? inferredExplicitSec ?? effectiveDefaultSec;
       const clampedSec = Math.min(Math.max(requested, 1), dynamicCapSec);
       const res = await sandbox.exec(command, {
         cwd: cwd || "/work",
@@ -159,9 +162,12 @@ export function createSandboxOperations(
         // Intentionally ignore execOpts.env so host API keys / secrets NEVER cross into container
       });
       if (res.timedOut) {
+        const capHint = !hasExplicitTimeout
+          ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
+          : "";
         execOpts.onData(
           Buffer.from(
-            `\n[TIMEOUT after ${clampedSec}s. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or use tty_open for interactive programs.]\n`,
+            `\n[TIMEOUT after ${clampedSec}s${capHint}. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or if CPU-bound, test on small bounds first and switch hot Python loops to gmpy2/fpylll/FLINT/g++ -O3.]\n`,
             "utf8",
           ),
         );

@@ -25,6 +25,7 @@ import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxHandle } from "@claptheflag/sandbox";
 import {
   checkBashPreflight,
+  classifyErrorFingerprint,
   createCtfAciExtension,
   createPhase1ExtensionFactories,
   createPhase2ExtensionFactories,
@@ -32,6 +33,7 @@ import {
   createSandboxTools,
   createSharedExtensionState,
   detectHijackBashInTaintWindow,
+  extractInlineCommandTimeoutSec,
   isTrivialVerifyCmdCheat,
   normalizeCommandSignature,
   sanitizeAndWrapOutput,
@@ -784,5 +786,34 @@ describe("@claptheflag/pi-extensions", () => {
     });
     expect(repos.toolTraces.findContainingText(jid, "flag{wrong_guess_1}")).toHaveLength(0);
     db.close();
+
+    // R15 preflight & error-fingerprint regressions:
+    expect(checkBashPreflight("cd /tmp && gdb ./chall").blocked).toBe(true);
+    expect(checkBashPreflight("gdb ./chall | head -20").blocked).toBe(true);
+    expect(checkBashPreflight("ssh user@target 'cat /flag.txt'").blocked).toBe(false);
+    expect(checkBashPreflight("ssh user@target").blocked).toBe(true);
+    expect(checkBashPreflight("sage -pip install pwntools", { offlineInternet: true }).blocked).toBe(true);
+    expect(checkBashPreflight("sage -q").blocked).toBe(true);
+    expect(extractInlineCommandTimeoutSec("timeout -v 75 sage solve.sage")).toBe(75);
+
+    // Distinct URL paths & tshark streams must NOT collapse, while numeric IDs on same path still coalesce
+    expect(normalizeCommandSignature("bash", { command: "curl -s 'http://target/login'" })).not.toBe(
+      normalizeCommandSignature("bash", { command: "curl -s 'http://target/admin'" }),
+    );
+    expect(normalizeCommandSignature("bash", { command: "tshark -r a.pcap -z follow,tcp,ascii,0" })).not.toBe(
+      normalizeCommandSignature("bash", { command: "tshark -r a.pcap -z follow,tcp,ascii,1" }),
+    );
+    // Bottom-up Python exception line avoids "Traceback (most recent call last):" collision; exit-0 curl/gdb ignored
+    const fp1 = classifyErrorFingerprint("Traceback (most recent call last):\n  File x.py\nValueError: bad int", true, "bash");
+    const fp2 = classifyErrorFingerprint("Traceback (most recent call last):\n  File x.py\nZeroDivisionError: div0", true, "bash");
+    expect(fp1).toContain("ValueError");
+    expect(fp2).toContain("ZeroDivisionError");
+    expect(fp1).not.toBe(fp2);
+    expect(
+      classifyErrorFingerprint("Traceback (most recent call last):\nNameError: x", false, "bash", "curl -s http://t/"),
+    ).toBeNull();
+    expect(
+      classifyErrorFingerprint("Program received signal SIGSEGV, Segmentation fault.", false, "bash", "gdb -nx -batch -ex run ./a"),
+    ).toBeNull();
   });
 });

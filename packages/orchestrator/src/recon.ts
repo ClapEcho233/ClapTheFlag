@@ -120,8 +120,11 @@ function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedCo
     }
   }
   for (const lib of probe.bundledLibs ?? []) {
-    if (lib.glibcVersion) {
-      add("glibc", lib.glibcVersion, lib.path);
+    const cleanVer =
+      lib.glibcSemver ??
+      /(?:GLIBC|version)\s+([0-9]+\.[0-9]+)/i.exec(lib.glibcVersion ?? "")?.[1];
+    if (cleanVer) {
+      add("glibc", cleanVer, lib.path);
     }
   }
   return out;
@@ -239,8 +242,14 @@ function inferCategoryDeterministically(
     return "web";
   }
   const names = probe.files.map((f) => f.path.toLowerCase()).join(" ");
-  if (/\.(pcap|pcapng|mem|raw|vmem|dd)\b/.test(names)) return "forensics";
-  if (/(rsa|aes|cipher|encrypt|sage|mod|elliptic)/.test(`${names} ${challenge.description.toLowerCase()}`)) {
+  if (
+    /\.(pcap|pcapng|mem|raw|vmem|dd)\b/.test(names) ||
+    (probe.pcaps && probe.pcaps.length > 0) ||
+    (probe.archives ?? []).some((a) => (a.artifactExts ?? []).some((e) => e === ".pcap" || e === ".pcapng"))
+  ) {
+    return "forensics";
+  }
+  if (/\b(?:rsa|aes|cipher|encrypt|sage|elliptic|lattice)\b/.test(`${names} ${challenge.description.toLowerCase()}`)) {
     return "crypto";
   }
   return "misc";
@@ -267,8 +276,10 @@ function recommendImageFromProbe(
         /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(f.path) ||
         /(ELF|PE32|Mono\/\.Net|Mach-O|Dalvik)/i.test(f.fileType),
     ) ||
-    (probe.archives ?? []).some((a) =>
-      a.sampleMembers.some((m) => /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(m.name)),
+    (probe.archives ?? []).some(
+      (a) =>
+        a.sampleMembers.some((m) => /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(m.name)) ||
+        (a.artifactExts ?? []).some((e) => /^\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(e)),
     );
   if (hasRevArtifact) {
     return "ctf-rev-pwn";
@@ -278,9 +289,15 @@ function recommendImageFromProbe(
   }
   const hasCryptoArtifact =
     probe.files.some((f) => /\.sage$/i.test(f.path)) ||
-    (probe.archives ?? []).some((a) => a.sampleMembers.some((m) => /\.sage$/i.test(m.name))) ||
-    (probe.cryptoSummary ?? []).some((c) =>
-      (c.imports ?? []).some((imp) => /^(sage|fpylll|Crypto|Cryptodome|ecdsa|gmpy2)$/i.test(imp)),
+    (probe.archives ?? []).some(
+      (a) =>
+        a.sampleMembers.some((m) => /\.sage$/i.test(m.name)) ||
+        (a.artifactExts ?? []).includes(".sage"),
+    ) ||
+    (probe.cryptoSummary ?? []).some(
+      (c) =>
+        (c.imports ?? []).some((imp) => /^(sage|fpylll|flint|Crypto|Cryptodome|cryptography|ecdsa|gmpy2|sympy|z3)$/i.test(imp)) ||
+        (c.primitives ?? []).some((p) => /^(RSA|ECC|Lattice|Poly\/GF)$/i.test(p)),
     );
   if (hasCryptoArtifact) {
     return "ctf-crypto";
@@ -305,6 +322,7 @@ function parseProbeJson(stdout: string): ReconProbeResult {
           workspaceMap: parsed.workspaceMap,
           webTopology: parsed.webTopology,
           archives: Array.isArray(parsed.archives) ? parsed.archives : undefined,
+          pcaps: Array.isArray(parsed.pcaps) ? parsed.pcaps : undefined,
           cryptoSummary: Array.isArray(parsed.cryptoSummary) ? parsed.cryptoSummary : undefined,
           components: Array.isArray(parsed.components) ? parsed.components : [],
           targetProbe: parsed.targetProbe,
@@ -449,17 +467,58 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   if (probe.bundledLibs && probe.bundledLibs.length > 0) {
     const firstLib = probe.bundledLibs[0]!;
     const libDesc = probe.bundledLibs
-      .map((l) => `${l.path}${l.glibcVersion ? ` [${l.glibcVersion.slice(0, 70)}]` : ""}${l.buildId ? ` buildId=${l.buildId.slice(0, 16)}` : ""}`)
+      .map((l) => {
+        const tags: string[] = [];
+        if (l.role) tags.push(l.role);
+        if (l.glibcSemver) tags.push(`glibc=${l.glibcSemver}`);
+        else if (l.glibcVersion) tags.push(l.glibcVersion.slice(0, 60));
+        if (l.stripped) tags.push("stripped");
+        if (l.buildId) tags.push(`buildId=${l.buildId.slice(0, 12)}`);
+        if (l.libcOffsets && Object.keys(l.libcOffsets).length > 0) {
+          const offs = Object.entries(l.libcOffsets)
+            .slice(0, 8)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(",");
+          tags.push(`offs={${offs}}`);
+        }
+        return `${l.path}${tags.length > 0 ? ` [${tags.join(" ")}]` : ""}`;
+      })
       .join("; ");
-    keyObservations.push(`Bundled Libs: ${libDesc.slice(0, 220)}`);
+    keyObservations.push(`Bundled Libs: ${libDesc.slice(0, 260)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: "bundled_libs",
-      claim: `Bundled shared libraries: ${libDesc.slice(0, 400)}`,
+      claim: `Bundled shared libraries: ${libDesc.slice(0, 520)}`,
       citations: [{ traceId, exactQuote: firstLib.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.pcaps && probe.pcaps.length > 0) {
+    const firstPcap = probe.pcaps[0]!;
+    const pcapDesc = probe.pcaps
+      .map((pc) => {
+        const bits: string[] = [];
+        if (pc.protocols?.length) bits.push(`protos=${pc.protocols.slice(0, 8).join(",")}`);
+        if (pc.httpRequests?.length) bits.push(`http=[${pc.httpRequests.slice(0, 4).join("; ")}]`);
+        if (pc.dnsQueries?.length) bits.push(`dns=[${pc.dnsQueries.slice(0, 4).join(",")}]`);
+        if (pc.note) bits.push(pc.note);
+        return `${pc.path}${bits.length > 0 ? ` (${bits.join(" | ")})` : ""}`;
+      })
+      .join("; ");
+    keyObservations.push(`PCAPs: ${pcapDesc.slice(0, 240)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "pcap_summary",
+      claim: `PCAP overview: ${pcapDesc.slice(0, 520)}`,
+      citations: [{ traceId, exactQuote: firstPcap.path }],
       sourceWorkerId: workerId,
       actor: "recon",
     });
@@ -518,20 +577,22 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     const cDesc = probe.cryptoSummary
       .map((c) => {
         const bits: string[] = [];
-        if (c.imports?.length) bits.push(`imports=${c.imports.join(",")}`);
+        if (c.primitives?.length) bits.push(`prims=${c.primitives.join(",")}`);
+        if (c.sandboxPrimitives?.length) bits.push(`jail=${c.sandboxPrimitives.join(",")}`);
+        if (c.imports?.length) bits.push(`imports=${c.imports.slice(0, 6).join(",")}`);
         if (c.defs?.length) bits.push(`defs=${c.defs.slice(0, 6).join(",")}`);
-        if (c.vars?.length) bits.push(`vars=${c.vars.slice(0, 6).join(",")}`);
+        if (c.vars?.length) bits.push(`vars=${c.vars.slice(0, 8).join(",")}`);
         return `${c.path} (${bits.join("; ")})`;
       })
       .join("; ");
-    keyObservations.push(`Crypto: ${cDesc.slice(0, 220)}`);
+    keyObservations.push(`Crypto/Scripts: ${cDesc.slice(0, 260)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: "crypto_overview",
-      claim: `Crypto files summary: ${cDesc.slice(0, 400)}`,
+      claim: `Crypto/script summary: ${cDesc.slice(0, 560)}`,
       citations: [{ traceId, exactQuote: firstC.path }],
       sourceWorkerId: workerId,
       actor: "recon",
@@ -662,11 +723,42 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
     const parts: string[] = [];
     if (tp.httpStatus !== undefined) parts.push(`http=${tp.httpStatus}`);
+    if (tp.finalUrl && tp.finalUrl !== target?.url) parts.push(`finalUrl=${tp.finalUrl}`);
+    if (tp.redirectChain && tp.redirectChain.length > 0) {
+      parts.push(`redirects=${tp.redirectChain.map((r) => `${r.status}->${r.location}`).join(",")}`);
+    }
     if (tp.headers && Object.keys(tp.headers).length > 0) {
-      parts.push(`headers=${JSON.stringify(tp.headers).slice(0, 220)}`);
+      // Prioritize security/stack headers before generic date/content-length so they never get truncated
+      const priorityKeys = [
+        "server", "x-powered-by", "set-cookie", "location",
+        "content-security-policy", "www-authenticate", "x-aspnet-version", "content-type",
+      ];
+      const ordered: Record<string, string> = {};
+      for (const pk of priorityKeys) {
+        if (tp.headers[pk] !== undefined) ordered[pk] = tp.headers[pk]!;
+      }
+      for (const [k, v] of Object.entries(tp.headers)) {
+        if (k.startsWith("x-") && !(k in ordered)) ordered[k] = v;
+      }
+      const hdrObj = Object.keys(ordered).length > 0 ? ordered : tp.headers;
+      parts.push(`headers=${JSON.stringify(hdrObj).slice(0, 280)}`);
+    }
+    if (tp.setCookies && tp.setCookies.length > 0) {
+      parts.push(`cookies=[${tp.setCookies.slice(0, 3).join("; ")}]`);
+    }
+    if (tp.htmlTitle) parts.push(`title=${JSON.stringify(tp.htmlTitle)}`);
+    if (tp.forms && tp.forms.length > 0) {
+      const fStr = tp.forms
+        .slice(0, 4)
+        .map((fm) => `${fm.method} ${fm.action || "/"}${fm.fields?.length ? `(${fm.fields.join(",")})` : ""}`)
+        .join("; ");
+      parts.push(`forms=[${fStr}]`);
+    }
+    if (tp.scripts && tp.scripts.length > 0) {
+      parts.push(`scripts=[${tp.scripts.slice(0, 6).join(", ")}]`);
     }
     if (tp.banner && tp.banner.trim()) {
-      parts.push(`banner=${JSON.stringify(tp.banner.trim().slice(0, 260))}`);
+      parts.push(`banner=${JSON.stringify(tp.banner.trim().slice(0, 480))}`);
     }
     if (tp.bodySnippet && tp.bodySnippet.trim()) {
       parts.push(`body=${JSON.stringify(tp.bodySnippet.replace(/\s+/g, " ").trim().slice(0, 280))}`);

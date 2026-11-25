@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Playwright browser inspection helper for ClapTheFlag `ctf-web` containers.
-Uses standard desktop browser headers/viewport and polite pacing between actions,
-capturing console output, network traffic (with 3xx redirects & small JSON API previews),
-cookies, web storage, DOM summary, and resilient JS evaluation (auto-wrapping function bodies).
+Uses standard desktop browser headers/viewport, captures latest main-frame navigation status/headers,
+filters static asset noise out of the network log, records postData/pageErrors/dialogs/hidden form inputs,
+and supports optional persistent `session` storage_state across calls.
 """
 import argparse
 import base64
@@ -20,6 +20,8 @@ DESKTOP_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/134.0.0.0 Safari/537.36"
 )
+SESSION_DIR = Path("/tmp/_ctf_web_sessions")
+NOISY_RESOURCE_TYPES = {"image", "font", "media"}
 
 
 def evaluate_resilient(page, js_code: str):
@@ -37,8 +39,10 @@ def evaluate_resilient(page, js_code: str):
     if looks_like_body:
         try:
             return page.evaluate(f"async () => {{\n{js_code}\n}}")
-        except Exception:
-            pass
+        except Exception as exc:
+            # Only fall back to bare expression evaluation on JS syntax errors; preserve real runtime errors!
+            if "SyntaxError" not in str(exc):
+                raise
     return page.evaluate(js_code)
 
 
@@ -58,13 +62,23 @@ def main() -> None:
     cookies = payload.get("cookies") or []
     actions = payload.get("actions") or []
     js_code = payload.get("js")
+    session_name = payload.get("session")
+    session_path: Path | None = None
+    if session_name:
+        safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(session_name))[:32]
+        if safe_name:
+            SESSION_DIR.mkdir(parents=True, exist_ok=True)
+            session_path = SESSION_DIR / f"{safe_name}.json"
 
     console_logs: list[dict] = []
+    page_errors: list[str] = []
+    dialogs: list[dict] = []
     network_events: list[dict] = []
     screenshots: list[str] = []
     action_errors: list[dict] = []
     eval_result = None
     eval_error = None
+    latest_doc_resp = [None]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(
@@ -76,16 +90,19 @@ def main() -> None:
             ],
         )
         try:
-            context = browser.new_context(
-                user_agent=DESKTOP_UA,
-                viewport={"width": 1366, "height": 768},
-                locale="en-US",
-                extra_http_headers={
+            ctx_kwargs: dict = {
+                "user_agent": DESKTOP_UA,
+                "viewport": {"width": 1366, "height": 768},
+                "locale": "en-US",
+                "extra_http_headers": {
                     "Accept-Language": "en-US,en;q=0.9",
                     **{str(k): str(v) for k, v in extra_headers.items()},
                 },
-                ignore_https_errors=True,
-            )
+                "ignore_https_errors": True,
+            }
+            if session_path and session_path.is_file():
+                ctx_kwargs["storage_state"] = str(session_path)
+            context = browser.new_context(**ctx_kwargs)
             context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
             )
@@ -93,7 +110,10 @@ def main() -> None:
             if cookies:
                 norm_cookies = []
                 for c in cookies:
-                    item = {"name": str(c["name"]), "value": str(c["value"]), "url": str(c.get("url") or url)}
+                    item: dict = {"name": str(c["name"]), "value": str(c["value"]), "url": str(c.get("url") or url)}
+                    for opt_k in ("path", "httpOnly", "secure", "sameSite", "expires"):
+                        if opt_k in c and c[opt_k] is not None:
+                            item[opt_k] = c[opt_k]
                     norm_cookies.append(item)
                 context.add_cookies(norm_cookies)
 
@@ -105,31 +125,65 @@ def main() -> None:
                 lambda msg: len(console_logs) < 40
                 and console_logs.append({"type": msg.type, "text": msg.text[:400]}),
             )
+            page.on(
+                "pageerror",
+                lambda err: len(page_errors) < 15 and page_errors.append(str(err)[:300]),
+            )
+
+            def on_dialog(dlg):
+                if len(dialogs) < 10:
+                    dialogs.append({"type": dlg.type, "message": dlg.message[:300]})
+                try:
+                    dlg.dismiss()
+                except Exception:
+                    pass
+
+            page.on("dialog", on_dialog)
 
             def on_response(resp):
-                if len(network_events) >= 40:
-                    return
-                ct = resp.headers.get("content-type", "")[:80]
-                entry: dict = {
-                    "method": resp.request.method,
-                    "url": resp.url[:300],
-                    "status": resp.status,
-                    "contentType": ct,
-                }
-                if 300 <= resp.status < 400 and resp.headers.get("location"):
-                    entry["location"] = resp.headers.get("location", "")[:300]
-                if any(tok in ct.lower() for tok in ("application/json", "text/plain", "application/graphql")):
-                    try:
-                        body = resp.text()
-                        if body:
-                            entry["bodyPreview"] = body[:512]
-                    except Exception:
-                        pass
-                network_events.append(entry)
+                try:
+                    req = resp.request
+                    rtype = req.resource_type
+                    if rtype == "document" and resp.frame == page.main_frame:
+                        latest_doc_resp[0] = resp
+                    # Skip noisy static assets (images/fonts/media/200-css) so API/form/redirect traffic never gets starved
+                    if rtype in NOISY_RESOURCE_TYPES:
+                        return
+                    if rtype == "stylesheet" and resp.status < 400:
+                        return
+                    if len(network_events) >= 45:
+                        return
+                    ct = resp.headers.get("content-type", "")[:80]
+                    entry: dict = {
+                        "method": req.method,
+                        "resourceType": rtype,
+                        "url": resp.url[:300],
+                        "status": resp.status,
+                        "contentType": ct,
+                    }
+                    if req.post_data:
+                        entry["postData"] = req.post_data[:300]
+                    if 300 <= resp.status < 400 and resp.headers.get("location"):
+                        entry["location"] = resp.headers.get("location", "")[:300]
+                    if resp.headers.get("set-cookie"):
+                        entry["setCookie"] = resp.headers.get("set-cookie", "")[:160]
+                    is_api = any(tok in ct.lower() for tok in ("json", "text/plain", "xml", "graphql"))
+                    if is_api or resp.status >= 400:
+                        try:
+                            body = resp.text()
+                            if body:
+                                entry["bodyPreview"] = body[:512]
+                        except Exception:
+                            pass
+                    network_events.append(entry)
+                except Exception:
+                    pass
 
             page.on("response", on_response)
 
             resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if resp:
+                latest_doc_resp[0] = resp
             try:
                 page.wait_for_load_state("networkidle", timeout=min(5000, timeout_ms))
             except Exception:
@@ -139,16 +193,24 @@ def main() -> None:
                 atype = act.get("type")
                 try:
                     if atype == "goto" and act.get("value"):
-                        page.goto(str(act["value"]), wait_until="domcontentloaded", timeout=timeout_ms)
+                        r2 = page.goto(str(act["value"]), wait_until="domcontentloaded", timeout=timeout_ms)
+                        if r2:
+                            latest_doc_resp[0] = r2
                     elif atype == "click" and act.get("selector"):
                         page.locator(str(act["selector"])).first.click(timeout=timeout_ms)
                     elif atype == "fill" and act.get("selector"):
                         page.locator(str(act["selector"])).first.fill(str(act.get("value", "")), timeout=timeout_ms)
+                    elif atype == "select" and act.get("selector"):
+                        page.locator(str(act["selector"])).first.select_option(str(act.get("value", "")), timeout=timeout_ms)
                     elif atype == "press" and act.get("value"):
                         if act.get("selector"):
                             page.locator(str(act["selector"])).first.press(str(act["value"]), timeout=timeout_ms)
                         else:
                             page.keyboard.press(str(act["value"]))
+                    elif atype == "wait_for_selector" and act.get("selector"):
+                        page.locator(str(act["selector"])).first.wait_for(timeout=int(act.get("ms", 5000)))
+                    elif atype == "wait_for_networkidle":
+                        page.wait_for_load_state("networkidle", timeout=int(act.get("ms", 5000)))
                     elif atype == "wait":
                         page.wait_for_timeout(int(act.get("ms", 500)))
                     elif atype == "screenshot":
@@ -178,9 +240,14 @@ def main() -> None:
                         action: f.action,
                         method: f.method,
                         inputs: Array.from(f.elements).slice(0, 15).map(e => ({
-                          tag: e.tagName, name: e.name || '', type: e.type || ''
+                          tag: e.tagName,
+                          name: e.name || '',
+                          id: e.id || '',
+                          type: e.type || '',
+                          value: (e.type === 'hidden' || e.type === 'submit') ? String(e.value || '').slice(0, 120) : ''
                         }))
                       })),
+                      scripts: Array.from(document.querySelectorAll('script[src]')).slice(0, 12).map(s => s.getAttribute('src')),
                       links: Array.from(document.querySelectorAll('a[href]')).slice(0, 25).map(a => a.getAttribute('href')),
                       textSnippet: (document.body?.innerText || '').slice(0, 3000)
                     })"""
@@ -210,12 +277,27 @@ def main() -> None:
             except Exception:
                 storage_summary = {}
 
+            if session_path:
+                try:
+                    context.storage_state(path=str(session_path))
+                except Exception:
+                    pass
+
+            final_resp = latest_doc_resp[0] or resp
             result = {
                 "finalUrl": page.url,
-                "status": resp.status if resp else None,
-                "responseHeaders": dict(resp.headers) if resp else {},
+                "status": final_resp.status if final_resp else None,
+                "responseHeaders": dict(final_resp.headers) if final_resp else {},
                 "cookies": [
-                    {"name": c["name"], "value": c["value"], "domain": c.get("domain"), "httpOnly": c.get("httpOnly")}
+                    {
+                        "name": c["name"],
+                        "value": c["value"],
+                        "domain": c.get("domain"),
+                        "path": c.get("path"),
+                        "httpOnly": c.get("httpOnly"),
+                        "secure": c.get("secure"),
+                        "sameSite": c.get("sameSite"),
+                    }
                     for c in context.cookies()
                 ],
                 "storage": storage_summary,
@@ -223,6 +305,8 @@ def main() -> None:
                 "evalResult": eval_result,
                 "evalError": eval_error,
                 "actionErrors": action_errors,
+                "pageErrors": page_errors,
+                "dialogs": dialogs,
                 "console": console_logs,
                 "network": network_events,
                 "screenshots": screenshots,

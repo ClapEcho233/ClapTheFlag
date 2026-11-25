@@ -779,14 +779,22 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
       const traceId = snap?.traceId ?? event.toolCallId;
 
       const sig = sigByCallId.get(event.toolCallId);
+      const bashCmd =
+        event.toolName === "bash"
+          ? String((event.input as { command?: string } | undefined)?.command ?? "")
+          : undefined;
       if (sig) {
-        loopTracker.recordOutcome(sig, rawText, event.isError, event.toolName);
+        loopTracker.recordOutcome(sig, rawText, event.isError, event.toolName, bashCmd);
         sigByCallId.delete(event.toolCallId);
       }
 
       // Track objective per-turn progress independently of async Memory Agent latency
       if (!event.isError) {
-        if (event.toolName === "write" || event.toolName === "edit") {
+        if (
+          event.toolName === "write" ||
+          event.toolName === "edit" ||
+          (bashCmd && /(?:>\s*(?:\/work|\/tmp|\S+\.(?:py|sage|c|sh))\b|\b(?:patchelf|tee|sed\s+-i|chmod\s+\+x)\b)/.test(bashCmd))
+        ) {
           loopTracker.resetOnMutation();
           ctx.shared.turnHadConcreteProgress = true;
         } else if (
@@ -799,7 +807,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         } else if (
           sig &&
           !ctx.shared.seenSuccessSignatures.has(sig) &&
-          classifyErrorFingerprint(rawText, false, event.toolName) === null
+          classifyErrorFingerprint(rawText, false, event.toolName, bashCmd) === null
         ) {
           ctx.shared.seenSuccessSignatures.add(sig);
           ctx.shared.turnHadConcreteProgress = true;

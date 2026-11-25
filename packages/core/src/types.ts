@@ -128,8 +128,12 @@ export interface ReconProbeResult {
   }>;
   bundledLibs?: Array<{
     path: string;
+    role?: "libc" | "ld" | "lib";
     glibcVersion?: string;
+    glibcSemver?: string;
     buildId?: string;
+    stripped?: boolean;
+    libcOffsets?: Record<string, string>;
   }>;
   workspaceMap?: {
     dirCounts: Record<string, number>;
@@ -143,22 +147,34 @@ export interface ReconProbeResult {
     path: string;
     memberCount: number;
     encrypted?: boolean;
+    artifactExts?: string[];
     sampleMembers: Array<{ name: string; size: number }>;
+  }>;
+  pcaps?: Array<{
+    path: string;
+    protocols?: string[];
+    httpRequests?: string[];
+    dnsQueries?: string[];
+    note?: string;
   }>;
   cryptoSummary?: Array<{
     path: string;
     imports?: string[];
     defs?: string[];
     vars?: string[];
+    primitives?: string[];
+    sandboxPrimitives?: string[];
   }>;
   components: DetectedComponent[];
   targetProbe?: {
     reachable: boolean;
     httpStatus?: number;
+    finalUrl?: string;
     headers?: Record<string, string>;
+    setCookies?: string[];
     redirectChain?: Array<{ status: number; location: string }>;
     htmlTitle?: string;
-    forms?: Array<{ action: string; method: string }>;
+    forms?: Array<{ action: string; method: string; fields?: string[] }>;
     scripts?: string[];
     bodySnippet?: string;
     banner?: string;

@@ -20,7 +20,7 @@ Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
 - Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
-- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify) — NOT vague advice like "analyze the binary more carefully".
+- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`) — NOT vague advice like "analyze the binary more carefully".
 - Keep internal reasoning brief and direct — emit the compact JSON object immediately without exhaustive step-by-step mental enumeration.
 - Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) using strictly valid JSON escaping (always double backslashes like "\\\\x41", "\\\\d+", "C:\\\\path") matching this exact schema:
 {
@@ -89,53 +89,89 @@ function capOracleThinkingLevel(level: ThinkingLevel): ThinkingLevel {
 
 async function harvestWorkspaceSourceSnippets(
   sandbox: SandboxHandle | undefined,
-  maxTotalBytes = 8_500,
+  maxTotalBytes = 11_000,
 ): Promise<string> {
   if (!sandbox) return "";
   try {
     const cmd = [
       "python3 - <<'PY'",
-      "import os",
+      "import os, re",
       `MAX_TOTAL = ${maxTotalBytes}`,
       "MAX_PER_FILE = 3000",
-      "EXTS = {'.py','.js','.ts','.mjs','.cjs','.java','.c','.cc','.cpp','.h','.hpp','.go','.rs','.php','.rb','.sh','.sage','.sql','.yml','.yaml','.json','.xml','.toml','.cfg','.ini','.conf','.txt','.md','.html','.sol'}",
-      "NAMES = {'Dockerfile','Makefile','docker-compose.yml','compose.yml','requirements.txt','package.json','pom.xml','go.mod','Cargo.toml','Gemfile'}",
-      "SKIP_DIRS = {'.orig','.logs','.sub','.prior_solver','node_modules','.git','__pycache__','venv','.venv','dist','build','target'}",
+      "CODE_EXTS = {'.py','.js','.ts','.mjs','.cjs','.java','.kt','.c','.cc','.cpp','.h','.hpp','.go','.rs','.php','.rb','.sh','.sage','.sol'}",
+      "TMPL_EXTS = {'.jsp','.ejs','.hbs','.j2','.jinja2','.vm','.twig','.ftl','.properties','.gradle','.kts'}",
+      "CFG_EXTS = {'.sql','.yml','.yaml','.json','.xml','.toml','.cfg','.ini','.conf','.txt','.md','.html'}",
+      "ALL_EXTS = CODE_EXTS | TMPL_EXTS | CFG_EXTS",
+      "SKIP_DIRS = {'.orig','.logs','.sub','.prior_solver','node_modules','.git','__pycache__','venv','.venv','dist','build','target','vendor','.gradle','.mvn','.next','static','assets','images','fonts'}",
+      "SKIP_FILES = {'package-lock.json','yarn.lock','pnpm-lock.yaml','cargo.lock','poetry.lock','composer.lock','gradlew','gradlew.bat'}",
+      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|middleware|proxy|sandbox|jail|eval|bypass|exploit|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
+      "TIER1_NAMES = {'pom.xml','build.gradle','build.gradle.kts','package.json','requirements.txt','pyproject.toml','go.mod','cargo.toml','composer.json','makefile','gemfile'}",
+      "all_files = []",
       "cands = []",
       "for root, dirs, files in os.walk('/work'):",
       "    dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]",
       "    for fn in sorted(files):",
-      "        p = os.path.join(root, fn)",
-      "        _, ext = os.path.splitext(fn.lower())",
-      "        if fn not in NAMES and ext not in EXTS:",
+      "        low = fn.lower()",
+      "        if low in SKIP_FILES or low.endswith(('.min.js','.min.css','.map','.lock')):",
       "            continue",
+      "        p = os.path.join(root, fn)",
+      "        rel = os.path.relpath(p, '/work')",
       "        try:",
       "            sz = os.path.getsize(p)",
       "        except OSError:",
       "            continue",
-      "        if sz == 0 or sz > 64_000:",
+      "        all_files.append(f'{rel} ({sz}B)')",
+      "        _, ext = os.path.splitext(low)",
+      "        is_special = low.startswith('dockerfile') or low == 'caddyfile' or low in TIER1_NAMES",
+      "        if not is_special and ext not in ALL_EXTS:",
       "            continue",
-      "        prio = 0 if (fn in NAMES or ext in {'.py','.js','.ts','.java','.c','.cpp','.go','.rs','.php','.sage'}) else 1",
-      "        cands.append((prio, sz, p))",
+      "        if sz == 0:",
+      "            continue",
+      "        if TIER0_RE.search(low) or low.startswith('dockerfile') or low == 'caddyfile':",
+      "            tier = 0",
+      "        elif low in TIER1_NAMES or ext in TMPL_EXTS:",
+      "            tier = 1",
+      "        elif ext in CODE_EXTS:",
+      "            tier = 2",
+      "        else:",
+      "            tier = 3",
+      "        # Prefer informative medium files (120B..16KB) over tiny boilerplate stubs (<120B) or huge dumps",
+      "        stub_pen = 1 if sz < 120 else (2 if sz > 64000 else 0)",
+      "        cands.append((tier, stub_pen, -min(sz, 4000), rel, p, sz))",
       "cands.sort()",
       "out = []",
       "used = 0",
-      "for _, _, p in cands:",
+      "if all_files:",
+      "    tree_block = '=== Workspace Files ===\\n' + ', '.join(all_files[:60]) + (f' (+{len(all_files)-60} more)' if len(all_files)>60 else '') + '\\n'",
+      "    out.append(tree_block[:1500])",
+      "    used += len(out[-1])",
+      "for _, _, _, rel, p, sz in cands:",
       "    if used >= MAX_TOTAL:",
       "        break",
       "    try:",
-      "        raw = open(p, 'rb').read(MAX_PER_FILE + 256)",
+      "        with open(p, 'rb') as fp:",
+      "            if sz > 64000:",
+      "                head = fp.read(1800)",
+      "                fp.seek(max(0, sz - 800))",
+      "                tail = fp.read(800)",
+      "                if b'\\x00' in head:",
+      "                    continue",
+      "                txt = head.decode('utf-8', errors='replace') + '\\n... [large file head+tail slice] ...\\n' + tail.decode('utf-8', errors='replace')",
+      "            else:",
+      "                raw = fp.read(MAX_PER_FILE + 256)",
+      "                if b'\\x00' in raw:",
+      "                    continue",
+      "                txt = raw.decode('utf-8', errors='replace')",
+      "                if len(txt) > MAX_PER_FILE:",
+      "                    txt = txt[:MAX_PER_FILE] + '\\n... [truncated]'",
       "    except OSError:",
       "        continue",
-      "    if b'\\x00' in raw:",
-      "        continue",
-      "    txt = raw.decode('utf-8', errors='replace')",
-      "    if len(txt) > MAX_PER_FILE:",
-      "        txt = txt[:MAX_PER_FILE] + '\\n... [truncated]'",
-      "    block = f'=== {p} ===\\n{txt}\\n'",
-      "    if used + len(block) > MAX_TOTAL and out:",
-      "        break",
-      "    out.append(block[:MAX_TOTAL - used])",
+      "    block = f'=== /work/{rel} ===\\n{txt}\\n'",
+      "    if used + len(block) > MAX_TOTAL and len(out) > 1:",
+      "        if MAX_TOTAL - used < 400:",
+      "            break",
+      "        block = block[:MAX_TOTAL - used]",
+      "    out.append(block)",
       "    used += len(block)",
       "print(''.join(out))",
       "PY",
@@ -546,7 +582,7 @@ export async function consultFrontierOracle(
   ];
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
   const [sourceSnippets, recentTraces] = await Promise.all([
-    harvestWorkspaceSourceSnippets(opts.sandbox, 8_500),
+    harvestWorkspaceSourceSnippets(opts.sandbox, 11_000),
     Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 4_500)),
   ]);
 
@@ -788,12 +824,12 @@ export async function consultFrontierOracle(
           ].join("\n")
         : userPrompt;
 
-      // Always run Flash fallback with thinking="off" on a fresh stateless session: 2-4s, ~$0.0004, 0% CoT spiral!
+      // Always run Flash fallback with thinking="off" on a fresh stateless session: 2-6s, ~$0.0004, 0% CoT spiral!
       const fallback = await runOracleAttempt(
         stdSel,
         "off",
-        20_000,
-        18_000,
+        30_000,
+        22_000,
         4_000,
         distillPrompt,
       );
