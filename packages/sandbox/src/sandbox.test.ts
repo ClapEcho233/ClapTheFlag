@@ -69,8 +69,17 @@ describe("@claptheflag/sandbox", () => {
     await tty.send("dbg", "", { specialKey: "Up", waitMs: 100 });
     expect(seen[3]).toContain("send-keys -t 'ctf_dbg' 'Up'");
 
+    // R24: passing BOTH `input` and `specialKey` emits literal input FIRST then specialKey (never silently drops input)
+    await tty.send("dbg", "x/4gx $rsp", { specialKey: "Enter", waitMs: 100 });
+    expect(seen[4]).toContain("send-keys -t 'ctf_dbg' -l -- 'x/4gx $rsp'");
+    expect(seen[4]).toContain("send-keys -t 'ctf_dbg' 'Enter'");
+
+    // R24: env-prefixed & gdb-multiarch invocations still disable pagination
+    await tty.open("dbg2", "TERM=xterm gdb-multiarch ./arm_bin");
+    expect(seen[5]).toContain("set pagination off");
+
     await tty.close("dbg");
-    expect(seen[4]).toContain("kill-session -t 'ctf_dbg'");
+    expect(seen[6]).toContain("kill-session -t 'ctf_dbg'");
   });
 
   it("supports MockSandboxHandle virtual filesystem and tty", async () => {

@@ -182,7 +182,9 @@ def main() -> None:
                         entry["location"] = resp.headers.get("location", "")[:300]
                     if resp.headers.get("set-cookie"):
                         entry["setCookie"] = resp.headers.get("set-cookie", "")[:160]
-                    is_api = any(tok in ct.lower() for tok in ("json", "text/plain", "xml", "graphql"))
+                    is_api = rtype in ("xhr", "fetch") or any(
+                        tok in ct.lower() for tok in ("json", "text/plain", "xml", "graphql")
+                    )
                     if is_api or resp.status >= 400:
                         try:
                             body = resp.text()
@@ -215,6 +217,10 @@ def main() -> None:
                             latest_doc_resp[0] = r2
                     elif atype == "click" and act.get("selector"):
                         page.locator(str(act["selector"])).first.click(timeout=act_ms)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=1200)
+                        except Exception:
+                            pass
                     elif atype == "fill" and act.get("selector"):
                         page.locator(str(act["selector"])).first.fill(str(act.get("value", "")), timeout=act_ms)
                     elif atype == "select" and act.get("selector"):
@@ -224,6 +230,10 @@ def main() -> None:
                             page.locator(str(act["selector"])).first.press(str(act["value"]), timeout=act_ms)
                         else:
                             page.keyboard.press(str(act["value"]))
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=1200)
+                        except Exception:
+                            pass
                     elif atype == "wait_for_selector" and act.get("selector"):
                         page.locator(str(act["selector"])).first.wait_for(timeout=int(act.get("ms", 5000)))
                     elif atype == "wait_for_networkidle":

@@ -22,23 +22,32 @@ export class TmuxTtyManager {
   async open(name: string, command: string): Promise<string> {
     const session = sanitizeSessionName(name);
     this.lastCaptureLines.delete(session);
-    const isGdb = /^\s*(?:timeout\s+\S+\s+)?gdb\b/.test(command);
-    const initSleepSec = isGdb ? "1.20" : "0.45";
+    const gdbRe =
+      /(^|(?:&&|;)\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env|timeout\s+(?:-[ks]\s+\S+\s+)?\S+)\s+)*(?:\/usr\/bin\/)?gdb(?:-multiarch)?\b/;
+    const isGdb = gdbRe.test(command);
+    const maxPolls = isGdb ? 15 : 8; // up to ~2.25s for GEF/gdb startup, ~1.2s normal (exits early once settled!)
     // Disable GDB pagination & confirmation prompts automatically so long backtraces/disasm never stall on "--Type <RET>--"
     let launchCmd = command;
     if (isGdb && !/set\s+pagination\s+off/.test(command)) {
       launchCmd = command.replace(
-        /^(\s*(?:timeout\s+\S+\s+)?gdb\b)/,
-        `$1 -ex 'set pagination off' -ex 'set confirm off'`,
+        gdbRe,
+        (m) => `${m} -ex 'set pagination off' -ex 'set confirm off'`,
       );
     }
     // Set remain-on-exit atomically via `; set-option` chained inside the single tmux invocation
     // and run via `bash -lc` so shell syntax (pipes, redirects, PATH) works reliably.
     const wrappedShellCmd = `bash -lc ${shellQuote(launchCmd)}`;
+    const pollWait =
+      `_prev=""; _st=0; for _i in $(seq 1 ${maxPolls}); do sleep 0.15; ` +
+      `_d="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}' 2>/dev/null || echo 1)"; ` +
+      `_cur="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -60 2>/dev/null)"; ` +
+      `[ "$_d" = "1" ] && break; ` +
+      `if [ -n "$_cur" ] && [ "$_cur" = "$_prev" ]; then _st=$((_st+1)); [ $_st -ge 2 ] && break; else _st=0; fi; ` +
+      `_prev="$_cur"; done`;
     const cmd = [
       `tmux kill-session -t ${shellQuote(session)} 2>/dev/null || true`,
       `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(wrappedShellCmd)} \\; set-option -t ${shellQuote(session)} remain-on-exit on`,
-      `sleep ${initSleepSec}`,
+      pollWait,
       `printf '__CTF_PANE_META__=%s\\n' "$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
       `tmux capture-pane -p -J -t ${shellQuote(session)} -S -60`,
     ].join(" && ");
@@ -52,22 +61,32 @@ export class TmuxTtyManager {
 
   async send(name: string, input: string, options?: TtySendOptions): Promise<string> {
     const session = sanitizeSessionName(name);
-    const waitSec = Math.min(Math.max((options?.waitMs ?? 450) / 1000, 0.1), 10);
+    const waitMs = Math.min(Math.max(options?.waitMs ?? 1200, 100), 10_000);
+    const maxPolls = Math.max(1, Math.min(65, Math.ceil(waitMs / 150)));
     const lines = Math.min(Math.max(options?.lines ?? 60, 10), 400);
 
-    // Check pane liveness first so we never silently type into an exited gdb/nc session
+    // Emit literal `input` BEFORE `specialKey` when BOTH are provided (never silently drop `input`!)
     const sendParts: string[] = [];
+    if (input.length > 0) {
+      sendParts.push(`tmux send-keys -t ${shellQuote(session)} -l -- ${shellQuote(input)}`);
+    }
     if (options?.specialKey) {
       sendParts.push(`tmux send-keys -t ${shellQuote(session)} ${shellQuote(options.specialKey)}`);
-    } else {
-      if (input.length > 0) {
-        sendParts.push(`tmux send-keys -t ${shellQuote(session)} -l -- ${shellQuote(input)}`);
-      }
-      if (options?.pressEnter !== false) {
-        sendParts.push(`tmux send-keys -t ${shellQuote(session)} Enter`);
-      }
+    } else if (options?.pressEnter !== false) {
+      sendParts.push(`tmux send-keys -t ${shellQuote(session)} Enter`);
     }
-    const sendChain = sendParts.length > 0 ? `${sendParts.join(" && ")} && sleep ${waitSec.toFixed(2)}` : `sleep ${waitSec.toFixed(2)}`;
+    const adaptivePoll =
+      `_chg=0; _st=0; _prev="$_before"; for _i in $(seq 1 ${maxPolls}); do sleep 0.15; ` +
+      `_d="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}' 2>/dev/null || echo 1)"; ` +
+      `_cur="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines} 2>/dev/null)"; ` +
+      `[ "$_d" = "1" ] && break; ` +
+      `if [ "$_cur" != "$_before" ]; then _chg=1; fi; ` +
+      `if [ "$_chg" = "1" ] && [ "$_cur" = "$_prev" ]; then _st=$((_st+1)); [ $_st -ge 2 ] && break; else _st=0; fi; ` +
+      `_prev="$_cur"; done`;
+    const sendChain =
+      sendParts.length > 0
+        ? `_before="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines} 2>/dev/null)" && ${sendParts.join(" && ")} && ${adaptivePoll}`
+        : `_before="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines} 2>/dev/null)" && ${adaptivePoll}`;
 
     const cmd = [
       `tmux has-session -t ${shellQuote(session)}`,
@@ -77,7 +96,7 @@ export class TmuxTtyManager {
       `tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines}`,
     ].join(" && ");
 
-    const res = await this.execFn(cmd, { timeoutMs: Math.ceil(waitSec * 1000) + 10_000 });
+    const res = await this.execFn(cmd, { timeoutMs: waitMs + 10_000 });
     if (res.exitCode !== 0 && !res.stdout) {
       throw new Error(`TTY session '${name}' send failed (closed or missing): ${res.combined.trim()}`);
     }

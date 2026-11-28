@@ -165,6 +165,15 @@ export interface ReconProbeResult {
     primitives?: string[];
     sandboxPrimitives?: string[];
   }>;
+  gitRepos?: Array<{
+    path: string;
+    commits?: number;
+    recent?: string[];
+  }>;
+  sqliteSchemas?: Array<{
+    path: string;
+    tables: string[];
+  }>;
   components: DetectedComponent[];
   targetProbe?: {
     reachable: boolean;

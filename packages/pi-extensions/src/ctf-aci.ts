@@ -33,7 +33,7 @@ const GHIDRA_STAGED_PY = `${GHIDRA_STAGE_DIR}/ghidra_decompile.py`;
 const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v4";
+const GHIDRA_HOST_CACHE_VERSION = "v5";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -41,12 +41,14 @@ const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
 let hostGhidraAssets: { py: Buffer; java: Buffer } | null | undefined;
 const stagedGhidraContainers = new Map<string, Promise<boolean>>();
 /**
- * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v3::${itemKey}`.
+ * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v5::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
- * even across fresh containers — eliminating duplicate 45-150s cold JVM launches on the same binary!
+ * even across fresh containers or copied paths (`/tmp/`, `/work/.prior_solver/`), while tracking warm
+ * container projects strictly per `(containerId, binaryPath)` so cold containers always get full cold timeouts!
  */
 const hostGhidraResultCache = new Map<string, { ok: boolean; text: string }>();
-const hostGhidraKnownPaths = new Set<string>();
+const hostGhidraKnownJobs = new Set<string>();
+const hostGhidraKnownContainers = new Set<string>();
 const hostGhidraJobBinaryLocks = new Map<string, Promise<unknown>>();
 
 function setHostGhidraCacheEntry(cacheKey: string, val: { ok: boolean; text: string }): void {
@@ -307,11 +309,10 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         }
       }
 
-      // Host-side job-scoped SHA-256 cache lookup (only when ctx.jobId is present and path was previously analyzed)
+      // Host-side job-scoped SHA-256 cache lookup across ANY path in this job (including `/tmp/` or `.prior_solver/`)
       const hostCachedByKey = new Map<string, { ok: boolean; cached: boolean; text: string }>();
       let verifiedSha: string | undefined;
-      const jobPathKey = ctx.jobId ? `${ctx.jobId}::${batch.binaryPath}` : undefined;
-      if (jobPathKey && hostGhidraKnownPaths.has(jobPathKey)) {
+      if (ctx.jobId && hostGhidraKnownJobs.has(ctx.jobId)) {
         try {
           const shaRes = await ctx.sandbox.exec(
             `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | cut -c1-32`,
@@ -360,9 +361,10 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
       const staged = await ensureGhidraScriptsStaged(ctx.sandbox);
 
-      // Decouple cold Ghidra import/analysis timeout from warm cached queries so medium/large
-      // stripped binaries finish importing & persist `.ready` instead of aborting at 65s.
-      const isWarmKnown = Boolean(jobPathKey && hostGhidraKnownPaths.has(jobPathKey));
+      // Decouple cold Ghidra import/analysis timeout strictly per `(containerId, binaryPath)` so
+      // a fresh Racer #2 container never inherits L0's warm timeout on an uncached function query!
+      const containerPathKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
+      const isWarmKnown = hostGhidraKnownContainers.has(containerPathKey);
       const baseExecMs = isWarmKnown ? 65_000 : 105_000;
       const execTimeoutMs = Math.min(150_000, baseExecMs + Math.max(0, missingItems.length - 1) * 10_000);
       const pyTimeoutSec = Math.max(25, Math.floor(execTimeoutMs / 1000) - 5);
@@ -416,8 +418,9 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
       if (parsed && parsed.results && typeof parsed.results === "object") {
         const sha = (parsed.binary_sha256 ?? verifiedSha)?.toLowerCase();
+        hostGhidraKnownContainers.add(containerPathKey);
         if (ctx.jobId && sha && /^[0-9a-f]{16,}$/i.test(sha)) {
-          hostGhidraKnownPaths.add(`${ctx.jobId}::${batch.binaryPath}`);
+          hostGhidraKnownJobs.add(ctx.jobId);
           for (const item of missingItems) {
             const r = parsed.results[item.id];
             if (r && r.ok && r.text) {

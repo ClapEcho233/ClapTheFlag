@@ -235,6 +235,28 @@ export function checkBashPreflight(
     }
   }
 
+  // 9. Unredirected top-level background `&` daemon (holds Docker exec stdout/stderr pipes open until timeout & SIGKILL!)
+  {
+    const bgSegments = unquoted.split(/&&|\|\||;|\n/);
+    for (const seg of bgSegments) {
+      const s = seg.trim();
+      if (!s || !/(?:^|[^&>])&\s*$/.test(s)) continue;
+      // Allow background jobs that redirect stdout/stderr cleanly (or run with `wait` in same command)
+      const hasStdoutRedir = /(?:^|\s)(?:1?>|&>)/.test(s);
+      const hasStderrRedir = /(?:2>&1|2>|&>)/.test(s);
+      const hasWaitLater = /\bwait\b/.test(unquoted);
+      if (!hasWaitLater && !(hasStdoutRedir && hasStderrRedir)) {
+        return {
+          blocked: true,
+          category: "cmd_hallucination",
+          reason:
+            "Blocked unredirected background command ending with '&' — Docker exec stays open until timeout and SIGKILLs the daemon when stdout/stderr FDs remain inherited. " +
+            "Redirect stdout, stderr, and stdin cleanly (e.g. `cmd >/tmp/bg.log 2>&1 </dev/null &`).",
+        };
+      }
+    }
+  }
+
   return { blocked: false };
 }
 

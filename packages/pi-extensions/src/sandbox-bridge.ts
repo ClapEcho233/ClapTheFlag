@@ -113,6 +113,7 @@ export function createSandboxOperations(
   write: WriteOperations;
   edit: EditOperations;
   trackMutation: <T>(p: Promise<T>) => Promise<T>;
+  lastEditFileBuf: Map<string, string>;
 } {
   const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
   const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 90, defaultTimeoutSec);
@@ -207,9 +208,17 @@ export function createSandboxOperations(
         }
       }
       const buf = await sandbox.readFile(absPath);
-      if (buf.length > MAX_TEXT_READ_BYTES && !sniffImageMimeFromMagic(buf)) {
+      const imgMime = sniffImageMimeFromMagic(buf);
+      if (buf.length > MAX_TEXT_READ_BYTES && !imgMime) {
         throw new Error(
           `File '${absPath}' is ${(buf.length / (1024 * 1024)).toFixed(1)}MB (>4MB limit for read). Inspect it selectively with bash (head/tail/strings/tshark/python3).`,
+        );
+      }
+      // Binary NUL-byte guard: prevent dumping up to 18KB of UTF-8 \uFFFD mojibake from ELF/zip/pcap/pdf/pyc files into LLM context
+      if (!imgMime && buf.subarray(0, Math.min(buf.length, 8192)).includes(0)) {
+        throw new Error(
+          `File '${absPath}' is binary (${buf.length} bytes, contains NUL bytes) and cannot be read as UTF-8 text. ` +
+            `Inspect it via bash (file, strings, xxd, readelf, objdump, tshark, unzip -l, python3) or ghidra_decompile.`,
         );
       }
       return buf;
@@ -254,8 +263,18 @@ export function createSandboxOperations(
     },
   };
 
+  const lastEditFileBuf = new Map<string, string>();
   const edit: EditOperations = {
-    readFile: (absPath) => sandbox.readFile(absPath),
+    async readFile(absPath) {
+      const buf = await sandbox.readFile(absPath);
+      if (buf.length > MAX_TEXT_READ_BYTES) {
+        throw new Error(
+          `File '${absPath}' is ${(buf.length / (1024 * 1024)).toFixed(1)}MB (>4MB limit for edit).`,
+        );
+      }
+      lastEditFileBuf.set(absPath, buf.toString("utf8"));
+      return buf;
+    },
     async writeFile(absPath, content) {
       assertNotOrigBackup(absPath);
       await trackMutation(sandbox.writeFile(absPath, content));
@@ -263,7 +282,88 @@ export function createSandboxOperations(
     access: (absPath) => sandbox.access(absPath),
   };
 
-  return { bash, read, write, edit, trackMutation };
+  return { bash, read, write, edit, trackMutation, lastEditFileBuf };
+}
+
+function buildMissingToolHint(output: string, exitCode: number | null, currentProfile: string): string {
+  const isNotFound =
+    exitCode === 127 ||
+    /command not found|ModuleNotFoundError:\s*No module named/i.test(output);
+  if (!isNotFound) return "";
+
+  const hints: string[] = [];
+  if (/(?:No module named ['"](?:fpylll|flint|cypari|sage)|sage:\s*command not found|fpylll)/i.test(output)) {
+    if (currentProfile === "ctf-crypto") {
+      hints.push(
+        "Note: In `ctf-crypto`, `fpylll`/FLINT/PARI live inside Sage's conda env (`/opt/sage-env`), NOT `/opt/ctf-venv`'s `python3`. Run `sage solve.sage` or `sage -python script.py`.",
+      );
+    } else {
+      hints.push(
+        `Note: \`sage\`/\`fpylll\`/FLINT are pre-installed in \`ctf-crypto\` (current profile='${currentProfile}'). Call \`upgrade_sandbox("ctf-crypto", ...)\` to switch while preserving /work.`,
+      );
+    }
+  }
+  if (
+    currentProfile !== "ctf-rev-pwn" &&
+    /(?:No module named ['"](?:angr|capstone|keystone|unicorn|ropper|xdis)|(?:r2|radare2|upx|monodis|pycdc|pycdas|pyinstxtractor|one_gadget|seccomp-tools|qemu-):\s*(?:command )?not found)/i.test(
+      output,
+    )
+  ) {
+    hints.push(
+      `Note: Ghidra, angr, radare2, upx, monodis, pycdc, pyinstxtractor, one_gadget, seccomp-tools, and qemu-user are pre-installed in \`ctf-rev-pwn\`. Call \`upgrade_sandbox("ctf-rev-pwn", ...)\` to switch while preserving /work.`,
+    );
+  }
+  if (
+    currentProfile !== "ctf-web" &&
+    /(?:No module named ['"](?:playwright|httpx|mitmproxy)|(?:node|npm|jwt_tool|mitmdump):\s*(?:command )?not found)/i.test(
+      output,
+    )
+  ) {
+    hints.push(
+      `Note: Playwright Chromium (\`browser_eval\`), node/npm, jwt_tool, httpx, and mitmdump are pre-installed in \`ctf-web\`. Call \`upgrade_sandbox("ctf-web", ...)\` to switch while preserving /work.`,
+    );
+  }
+  return hints.length > 0 ? `\n\n[TOOLCHAIN HINT] ${hints.join(" ")}` : "";
+}
+
+function findClosestLineRangeHint(fileContent: string, needle: string): string {
+  const fileLines = fileContent.split("\n");
+  const needleLines = needle
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 3);
+  if (fileLines.length === 0 || needleLines.length === 0) return "";
+
+  const anchor = needleLines[0]!;
+  let bestLineIdx = -1;
+  let bestScore = 0;
+  const anchorTokens = anchor.split(/\W+/).filter((t) => t.length >= 2);
+  for (let i = 0; i < fileLines.length; i++) {
+    const trimmed = fileLines[i]!.trim();
+    if (!trimmed) continue;
+    let score = 0;
+    if (trimmed === anchor) score = 100;
+    else if (trimmed.includes(anchor) || anchor.includes(trimmed)) score = 70;
+    else if (anchorTokens.length > 0) {
+      let hits = 0;
+      for (const tok of anchorTokens) {
+        if (trimmed.includes(tok)) hits += 1;
+      }
+      score = Math.round((hits / anchorTokens.length) * 55);
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestLineIdx = i;
+    }
+  }
+  if (bestLineIdx < 0 || bestScore < 25) return "";
+  const start = Math.max(0, bestLineIdx - 2);
+  const end = Math.min(fileLines.length, bestLineIdx + Math.min(12, Math.max(6, needleLines.length + 3)));
+  const numbered = fileLines
+    .slice(start, end)
+    .map((l, idx) => `${start + idx + 1}: ${l}`)
+    .join("\n");
+  return `\n\nClosest lines in file (lines ${start + 1}-${end}):\n${numbered.slice(0, 1200)}`;
 }
 
 /**
@@ -313,7 +413,10 @@ export function createSandboxTools(
       const exitCode = res.exitCode;
       const isError = exitCode !== null && exitCode !== 0;
       const output = textBody.length > 0 ? textBody : "(no output)";
-      const finalText = isError ? `${output}\n\nCommand exited with code ${exitCode}` : output;
+      const hint = buildMissingToolHint(textBody, exitCode, sandbox.imageProfile);
+      const finalText = isError
+        ? `${output}${hint}\n\nCommand exited with code ${exitCode}`
+        : `${output}${hint}`;
       return {
         content: [{ type: "text", text: finalText }],
         details: { exitCode },
@@ -332,6 +435,44 @@ export function createSandboxTools(
     };
   };
 
+  const baseEditTool = createEditToolDefinition("/work", {
+    operations: ops.edit,
+  }) as unknown as ToolDefinition;
+  const enhancedEditTool: ToolDefinition = {
+    ...baseEditTool,
+    execute: async (...args: Parameters<ToolDefinition["execute"]>) =>
+      ops.trackMutation(
+        (async () => {
+          try {
+            return await baseEditTool.execute(...args);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const params = (args[1] ?? {}) as {
+              path?: string;
+              oldText?: string;
+              edits?: Array<{ oldText?: string }>;
+            };
+            const targetPath = params.path?.startsWith("/")
+              ? params.path
+              : params.path
+                ? `/work/${params.path.replace(/^\.\//, "")}`
+                : "";
+            const cached = targetPath ? ops.lastEditFileBuf.get(targetPath) : undefined;
+            const needle = params.edits?.[0]?.oldText ?? params.oldText ?? "";
+            if (cached && needle && /could not find|not unique|multiple occurrences/i.test(msg)) {
+              const hint = findClosestLineRangeHint(cached, needle);
+              if (hint) {
+                throw new Error(`${msg}${hint}`);
+              }
+            }
+            throw err;
+          } finally {
+            ops.lastEditFileBuf.clear();
+          }
+        })(),
+      ),
+  };
+
   return [
     bashTool as unknown as ToolDefinition,
     createReadToolDefinition("/work", {
@@ -342,10 +483,6 @@ export function createSandboxTools(
         operations: ops.write,
       }) as unknown as ToolDefinition,
     ),
-    wrapMutatingTool(
-      createEditToolDefinition("/work", {
-        operations: ops.edit,
-      }) as unknown as ToolDefinition,
-    ),
+    enhancedEditTool,
   ];
 }

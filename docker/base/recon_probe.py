@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import ssl
 import subprocess
 import tarfile
@@ -386,6 +387,8 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
                 if mi_vals:
                     modinfo = "; ".join(mi_vals)[:120]
             dyns = run_cmd(["readelf", "--dyn-syms", path], timeout=4)
+            if is_static and not is_stripped and "Symbol table '.dynsym'" not in dyns:
+                dyns = run_cmd(["readelf", "--syms", path], timeout=4)
             for sym in ("seccomp_init", "seccomp_load", "prctl", "ptrace", "mprotect", "system", "execve"):
                 if re.search(rf"\b{sym}(?:@|\b)", dyns):
                     seccomp_syms.append(sym)
@@ -647,7 +650,8 @@ def inspect_archives(files: list[dict]) -> list[dict]:
                         Path(m.name).suffix.lower()
                         for m in members
                         if Path(m.name).suffix.lower() in {
-                            ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".pcap", ".pcapng", ".sage",
+                            ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".apk", ".dex", ".wasm",
+                            ".pcap", ".pcapng", ".sage", ".java", ".class", ".py",
                         }
                     })[:10]
                     entry = {
@@ -886,6 +890,12 @@ def extract_components(files: list[dict]) -> list[dict]:
             for m in re.finditer(r"pip3?\s+install\b[^\n]*", text):
                 for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:===|==|>=|<=|~=)([0-9][A-Za-z0-9._-]*)", m.group(0)):
                     add(pm.group(1), pm.group(2), src_path)
+            for m in re.finditer(r"npm\s+(?:install|i)\b[^\n]*", text):
+                for pm in re.finditer(r"(@?[A-Za-z0-9_./-]+)@([0-9][A-Za-z0-9._-]*)", m.group(0)):
+                    add(pm.group(1), pm.group(2), src_path)
+            for m in re.finditer(r"apt(?:-get)?\s+install\b[^\n]*", text):
+                for pm in re.finditer(r"\b([a-z0-9][a-z0-9+.-]{1,40})=([0-9][0-9A-Za-z._:~+-]*)", m.group(0)):
+                    add(pm.group(1), pm.group(2), src_path)
         elif re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
             for m in re.finditer(r"^\s*image\s*:\s*['\"]?([^\s:@'\"]+):([^\s@'\"]+)['\"]?", text, re.MULTILINE):
                 add(m.group(1), m.group(2), src_path)
@@ -1073,6 +1083,66 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
     return None
 
 
+def inspect_git_repos(root: Path) -> list[dict]:
+    repos: list[dict] = []
+    candidates = [root]
+    try:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and child.name not in ALWAYS_SKIP_DIRS:
+                candidates.append(child)
+    except OSError:
+        pass
+    for cand in candidates[:12]:
+        git_dir = cand / ".git"
+        if not git_dir.exists():
+            continue
+        rel = str(cand.relative_to(root))
+        disp = "/work" if rel == "." else f"/work/{rel}"
+        cnt_raw = run_cmd(["git", "-C", str(cand), "rev-list", "--all", "--count"], timeout=2).strip()
+        log_raw = run_cmd(["git", "-C", str(cand), "log", "--all", "--oneline", "-n", "5"], timeout=2).strip()
+        entry: dict = {"path": disp}
+        if cnt_raw.isdigit():
+            entry["commits"] = int(cnt_raw)
+        if log_raw:
+            entry["recent"] = [ln.strip()[:80] for ln in log_raw.splitlines() if ln.strip()][:5]
+        repos.append(entry)
+        if len(repos) >= 3:
+            break
+    return repos
+
+
+def inspect_sqlite_dbs(files: list[dict]) -> list[dict]:
+    dbs: list[dict] = []
+    for f in files:
+        if len(dbs) >= 3:
+            break
+        lower = f["path"].lower()
+        ft_low = f["fileType"].lower()
+        if not (lower.endswith((".db", ".sqlite", ".sqlite3")) or "sqlite" in ft_low):
+            continue
+        if f["sizeBytes"] > 50_000_000:
+            continue
+        try:
+            conn = sqlite3.connect(f"file:{f['path']}?mode=ro", uri=True, timeout=1.5)
+            try:
+                rows = conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 10"
+                ).fetchall()
+                tables = []
+                for name, sql in rows:
+                    cols = ""
+                    if sql and "(" in sql:
+                        cols = re.sub(r"\s+", " ", sql[sql.find("(") :]).strip()[:90]
+                    tables.append(f"{name}{cols}")
+                if tables:
+                    dbs.append({"path": f["path"], "tables": tables})
+            finally:
+                conn.close()
+        except Exception:
+            continue
+    return dbs
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--work-dir", default="/work")
@@ -1093,6 +1163,8 @@ def main() -> None:
     archives = inspect_archives(files)
     pcaps = inspect_pcaps(files)
     crypto_summary = summarize_crypto(files)
+    git_repos = inspect_git_repos(root) if root.exists() else []
+    sqlite_schemas = inspect_sqlite_dbs(files)
     components = extract_components(files)
     target_probe = probe_target(args.target_url, args.target_host, args.target_port)
 
@@ -1103,6 +1175,10 @@ def main() -> None:
         summary_parts.append(f"archives={len(archives)}")
     if pcaps:
         summary_parts.append(f"pcaps={len(pcaps)}")
+    if git_repos:
+        summary_parts.append(f"git_repos={len(git_repos)}")
+    if sqlite_schemas:
+        summary_parts.append(f"sqlite={len(sqlite_schemas)}")
     if target_probe is not None:
         summary_parts.append(f"target_reachable={target_probe['reachable']}")
 
@@ -1125,6 +1201,10 @@ def main() -> None:
         result["pcaps"] = pcaps
     if crypto_summary:
         result["cryptoSummary"] = crypto_summary
+    if git_repos:
+        result["gitRepos"] = git_repos
+    if sqlite_schemas:
+        result["sqliteSchemas"] = sqlite_schemas
 
     print(json.dumps(result, ensure_ascii=False))
 

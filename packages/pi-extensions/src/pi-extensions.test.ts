@@ -945,5 +945,40 @@ describe("@claptheflag/pi-extensions", () => {
     expect(persisted.lastError).toContain("persisted across edits");
     // Fires once as pivot signal, then unlocks next attempt cleanly
     expect(pTracker.wouldLoop("bash:python3 exp.py").isLoop).toBe(false);
+
+    // R24: preflight blocks unredirected background `&` daemons while allowing redirected ones & `wait`
+    expect(checkBashPreflight("python3 -m http.server 8000 &").blocked).toBe(true);
+    expect(checkBashPreflight("python3 -m http.server 8000 >/tmp/http.log 2>&1 </dev/null &").blocked).toBe(false);
+    expect(checkBashPreflight("python3 worker.py & wait").blocked).toBe(false);
+
+    // R24: read binary NUL-byte guard, edit fuzzy-line mismatch hint, and bash missing-tool hint
+    const sbx = new MockSandboxHandle("ctf-crypto", async (cmd) => {
+      if (cmd.includes("fpylll")) {
+        return { stdout: "", stderr: "ModuleNotFoundError: No module named 'fpylll'\n", exitCode: 1 };
+      }
+      return { stdout: "ok\n", exitCode: 0 };
+    });
+    await sbx.writeFile("/work/bin.elf", Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]));
+    await sbx.writeFile("/work/exp.py", "a = 1\nkey = 0x1234\nprint(key)\n");
+    const opsR24 = createSandboxOperations(sbx);
+    await expect(opsR24.read.readFile("/work/bin.elf")).rejects.toThrow(/binary.*NUL bytes/i);
+
+    const tools = createSandboxTools(sbx);
+    const bashT = tools.find((t) => t.name === "bash")!;
+    const bashRes = await bashT.execute("call1", { command: "python3 -c 'import fpylll'" } as never, undefined, undefined, undefined as never);
+    const bashTxt = (bashRes.content[0] as { text: string }).text;
+    expect(bashTxt).toContain("[TOOLCHAIN HINT]");
+    expect(bashTxt).toContain("sage");
+
+    const editT = tools.find((t) => t.name === "edit")!;
+    await expect(
+      editT.execute(
+        "call2",
+        { path: "/work/exp.py", edits: [{ oldText: "key = 0x9999", newText: "key = 0x42" }] } as never,
+        undefined,
+        undefined,
+        undefined as never,
+      ),
+    ).rejects.toThrow(/Closest lines in file[\s\S]*2: key = 0x1234/);
   });
 });

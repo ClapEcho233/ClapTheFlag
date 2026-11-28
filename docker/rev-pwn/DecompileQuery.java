@@ -54,6 +54,87 @@ public class DecompileQuery extends GhidraScript {
     private static final Set<String> STD_EXEC_BLOCKS = new HashSet<>(
         Arrays.asList(".text", ".init", ".fini", ".plt", ".plt.got", ".plt.sec", "EXTERNAL")
     );
+    private static final Set<String> INTERESTING_IMPORTS = new HashSet<>(
+        Arrays.asList(
+            "gets", "strcpy", "strncpy", "strcat", "sprintf", "snprintf", "vsprintf",
+            "scanf", "__isoc99_scanf", "sscanf", "read", "fgets", "fread", "memcpy", "memmove",
+            "malloc", "calloc", "realloc", "free", "mmap", "mprotect", "system", "execve",
+            "popen", "ptrace", "prctl", "seccomp_init", "seccomp_load", "strcmp", "strncmp", "memcmp"
+        )
+    );
+
+    private String formatSecurityImportsAndStrings() {
+        StringBuilder out = new StringBuilder();
+        Map<String, LinkedHashSet<String>> impCallers = new LinkedHashMap<>();
+        FunctionIterator fIter = currentProgram.getFunctionManager().getFunctions(true);
+        while (fIter.hasNext()) {
+            Function f = fIter.next();
+            if (!f.isExternal() && !f.isThunk()) continue;
+            String rawName = f.getName();
+            String baseName = rawName.startsWith("_") && !INTERESTING_IMPORTS.contains(rawName)
+                ? rawName.replaceFirst("^_+", "") : rawName;
+            boolean interesting = INTERESTING_IMPORTS.contains(rawName)
+                || INTERESTING_IMPORTS.contains(baseName)
+                || rawName.startsWith("EVP_") || rawName.startsWith("AES_")
+                || rawName.startsWith("SHA") || rawName.startsWith("MD5");
+            if (!interesting) continue;
+            ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(f.getEntryPoint());
+            while (refs.hasNext()) {
+                Reference ref = refs.next();
+                Function caller = getFunctionContaining(ref.getFromAddress());
+                if (caller == null || caller.isThunk() || caller.isExternal()) continue;
+                impCallers.computeIfAbsent(rawName, k -> new LinkedHashSet<>())
+                    .add(displayFuncName(caller));
+            }
+        }
+        if (!impCallers.isEmpty()) {
+            out.append("\n## Key Imported Call Sites\n");
+            int lines = 0;
+            for (Map.Entry<String, LinkedHashSet<String>> e : impCallers.entrySet()) {
+                if (lines >= 16) break;
+                List<String> cs = new ArrayList<>(e.getValue());
+                if (cs.size() > 6) cs = cs.subList(0, 6);
+                out.append(String.format("  %-18s <- %s\n", e.getKey(), String.join(", ", cs)));
+                lines++;
+            }
+        }
+
+        List<String> strLines = new ArrayList<>();
+        Iterator<Data> dIter = currentProgram.getListing().getDefinedData(true);
+        while (dIter.hasNext() && strLines.size() < 14) {
+            Data d = dIter.next();
+            if (!d.hasStringValue()) continue;
+            Object val = d.getValue();
+            if (val == null) continue;
+            String s = val.toString().replace("\r", "\\r").replace("\n", "\\n").trim();
+            if (s.length() < 4 || s.length() > 96) continue;
+            String low = s.toLowerCase();
+            if (!(low.contains("flag") || low.contains("pass") || low.contains("win")
+                || low.contains("admin") || low.contains("shell") || low.contains("/bin/sh")
+                || low.contains("secret") || low.contains("key") || low.contains("correct")
+                || low.contains("wrong") || low.contains("congrat") || low.contains("denied")
+                || low.contains("ctf{") || low.contains("htb{") || low.contains("sekai{"))) {
+                continue;
+            }
+            LinkedHashSet<String> callers = new LinkedHashSet<>();
+            ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(d.getMinAddress());
+            while (refs.hasNext() && callers.size() < 4) {
+                Function caller = getFunctionContaining(refs.next().getFromAddress());
+                if (caller != null && !caller.isThunk() && !caller.isExternal()) {
+                    callers.add(displayFuncName(caller));
+                }
+            }
+            if (callers.isEmpty()) continue;
+            strLines.add(String.format("  0x%s \"%s\" <- %s\n",
+                d.getMinAddress().toString(), s.length() > 60 ? s.substring(0, 60) + "..." : s,
+                String.join(", ", callers)));
+        }
+        if (!strLines.isEmpty()) {
+            out.append("\n## Notable Referenced Strings\n");
+            for (String sl : strLines) out.append(sl);
+        }
+        return out.toString();
+    }
 
     private DecompInterface sharedIfc;
 
@@ -547,6 +628,7 @@ public class DecompileQuery extends GhidraScript {
                     nonThunks.size() - shown));
             }
             sb.append(formatSpecialSectionsAndConstructors(nonThunks));
+            sb.append(formatSecurityImportsAndStrings());
             List<Function> autoTargets = pickOverviewTargets(nonThunks);
             if (!autoTargets.isEmpty()) {
                 sb.append("\n## Entry / Main Decompilation\n");
