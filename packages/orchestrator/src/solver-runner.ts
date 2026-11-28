@@ -266,6 +266,8 @@ export class ProgressiveSolverRunner {
       const primaryFrontierSel = modelPool.getFrontierPool()[0];
       const frontierPolicy =
         appConfig.models.defaults.frontierPolicy ?? "oracle_plus_flash_swarm";
+      const isSwarmPolicy =
+        frontierPolicy === "hybrid_frontier_swarm" || frontierPolicy === "oracle_plus_flash_swarm";
       const isFrontierFirst = Boolean(
         primaryFrontierSel &&
           primaryFrontierSel.label === solverModelSel.label &&
@@ -281,21 +283,30 @@ export class ProgressiveSolverRunner {
               hardBranch0TimeRatio: 0,
               ...opts.stallConfig,
             }
-          : frontierPolicy === "oracle_plus_flash_swarm"
+          : frontierPolicy === "hybrid_frontier_swarm"
             ? {
-                // Low-cost Flash-first scaling: escalate stuck single Flash early (~28% = 100s),
-                // while actively progressing L0 gets grace up to 36% (~130s) before Swarm scaling!
+                // Fast Flash L0 for quick Easy/Med solves; escalate stalled/hard tasks cleanly (~28%-36% wall-clock)
+                // straight into interactive Frontier + clean-room Flash Hybrid Swarm with ~64-72% time remaining!
                 branchTimeRatio: 0.28,
                 minTurnsForBranchTimeStall: 6,
                 hardBranch0TimeRatio: 0.36,
                 ...opts.stallConfig,
               }
-            : {
-                branchTimeRatio: 0.36,
-                minTurnsForBranchTimeStall: 6,
-                hardBranch0TimeRatio: 0.45,
-                ...opts.stallConfig,
-              },
+            : frontierPolicy === "oracle_plus_flash_swarm"
+              ? {
+                  // Low-cost Flash-first scaling: escalate stuck single Flash at ~32% (~115s),
+                  // while actively progressing L0 gets grace up to 42% (~150s) before Oracle + Swarm scaling!
+                  branchTimeRatio: 0.32,
+                  minTurnsForBranchTimeStall: 6,
+                  hardBranch0TimeRatio: 0.42,
+                  ...opts.stallConfig,
+                }
+              : {
+                  branchTimeRatio: 0.36,
+                  minTurnsForBranchTimeStall: 6,
+                  hardBranch0TimeRatio: 0.45,
+                  ...opts.stallConfig,
+                },
         initialObservedCount,
       );
       let escalationLevel = 0; // 0 = initial, 1 = clean-room rollback done, 2 = post-oracle/upgraded, 3 = racing
@@ -380,7 +391,7 @@ export class ProgressiveSolverRunner {
           const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
           if (
             !isFrontierFirst &&
-            frontierPolicy === "oracle_plus_flash_swarm" &&
+            isSwarmPolicy &&
             escalationLevel < 3 &&
             (l0WrongFlags >= 2 || (l0WrongFlags >= 1 && elapsedSec >= budget.maxDurationSec * 0.2))
           ) {
@@ -448,7 +459,7 @@ export class ProgressiveSolverRunner {
               return undefined;
             }
             if (
-              frontierPolicy === "oracle_plus_flash_swarm" &&
+              isSwarmPolicy &&
               escalationLevel === 0 &&
               hadVeryRecentProgress &&
               evalRes.trigger === "branch_time_share" &&
@@ -534,8 +545,8 @@ export class ProgressiveSolverRunner {
         spec.category === "rev" ||
         sandbox.imageProfile === "ctf-crypto" ||
         sandbox.imageProfile === "ctf-rev-pwn";
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 100_000 : 85_000);
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 22_000 : 18_000);
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 85_000 : 75_000);
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 19_000 : 16_000);
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       const watchdog = attachLlmTurnWatchdog({
@@ -609,15 +620,59 @@ export class ProgressiveSolverRunner {
         remainingTimeRatio: number,
       ): Promise<boolean> => {
         if (!memory) return false;
-        await memory.flushSharedGroundTruth("frontier_oracle");
-
         const desiredSwarmWorkers = Math.max(
           2,
           Math.min(
-            racingWorkersOverride ?? appConfig.models.defaults.racingWorkers ?? 3,
+            racingWorkersOverride ?? appConfig.models.defaults.racingWorkers ?? 2,
             appConfig.maxConcurrentSandboxes,
           ),
         );
+
+        // Hybrid Frontier Swarm (`hybrid_frontier_swarm`): SKIP the blocking 40-84s tool-less 1-shot Oracle
+        // and immediately hand L0's warm container + verified trace history to an interactive tool-using
+        // Frontier Racer #1 (`glm-5.3` low) paired with a clean-room orthogonal Flash Racer #2!
+        if (frontierPolicy === "hybrid_frontier_swarm") {
+          await memory.flushSharedGroundTruth("escalate_racing");
+          const postCostRatio =
+            budget.maxCostUsd > 0 ? (budget.maxCostUsd - getCurrentCostUsd()) / budget.maxCostUsd : 0;
+          const postTimeRatio =
+            budget.maxDurationSec > 0
+              ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
+              : 0;
+          if (postCostRatio >= 0.18 && postTimeRatio >= 0.2) {
+            escalationLevel = 3;
+            const frontierLabel = primaryFrontierSel?.label ?? solverModelSel.label;
+            eventBus.emit("worker.escalated", {
+              jobId,
+              workerId,
+              level: 3,
+              action: "escalate_racing",
+              detail: `Direct Hybrid Frontier Swarm (${frontierLabel} warm + ${solverModelSel.label} clean-room, ${(postTimeRatio * 100).toFixed(0)}% time left): ${reasonText.slice(0, 100)}`,
+            });
+            escalatedToRacing = true;
+            return true;
+          }
+          // Tight remaining time/budget: upgrade L0 in-place to Frontier (low thinking) without destroying context!
+          if (primaryFrontierSel && !isRunningOnFrontier && postCostRatio >= 0.1) {
+            await upgradeInPlaceToFrontier(
+              `In-place Frontier takeover (${reasonText})`,
+              `[FRONTIER TAKEOVER] Upgraded in-place to ${primaryFrontierSel.label} with ${(postTimeRatio * 100).toFixed(0)}% time left (${reasonText}). ` +
+                `Review verified facts & workspace scripts, fix the root bug empirically with tools, and submit the verified flag.`,
+            );
+            if (primaryFrontierSel.thinkingLevel !== "off") {
+              try {
+                session.setThinkingLevel("low");
+              } catch {
+                // ignore
+              }
+            }
+            return false;
+          }
+          nextPrompt = `[PROGRESS CHECK] ${reasonText}. Verify your key assumption empirically right now and submit the flag.`;
+          return false;
+        }
+
+        await memory.flushSharedGroundTruth("frontier_oracle");
 
         // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
         if (!oracleConsulted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {
@@ -733,8 +788,8 @@ export class ProgressiveSolverRunner {
                   }
               : consecutiveWatchdogAborts >= 1
                 ? {
-                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 115_000),
-                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 28_000),
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 105_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 24_000),
                   }
                 : {
                     maxSingleTurnNoToolMs,
@@ -778,8 +833,10 @@ export class ProgressiveSolverRunner {
             break;
           }
 
-          const turnWatchdogFired = watchdog.didFire();
-          const turnWatchdogReason = watchdog.getReason();
+          const hitLengthTruncatedNoTool =
+            !watchdog.didFire() && watchdog.wasLengthTruncatedNoTool(msgCountBefore);
+          const turnWatchdogFired = watchdog.didFire() || hitLengthTruncatedNoTool;
+          const turnWatchdogReason = hitLengthTruncatedNoTool ? "thinking_spiral" : watchdog.getReason();
 
           // Detect resolved non-retryable provider errors (`stopReason === "error"` does not throw from session.prompt)
           const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
@@ -983,14 +1040,14 @@ export class ProgressiveSolverRunner {
             watchdogRecoveriesUsed += 1;
             consecutiveWatchdogAborts += 1;
             if (watchdogRecoveriesUsed >= 6) {
-              if (!isFrontierFirst && frontierPolicy === "oracle_plus_flash_swarm" && escalationLevel < 3) {
+              if (!isFrontierFirst && isSwarmPolicy && escalationLevel < 3) {
                 const curC = getCurrentCostUsd();
                 const remC = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curC) / budget.maxCostUsd : 0;
                 const remT =
                   budget.maxDurationSec > 0
                     ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
                     : 0;
-                if (remC >= 0.25 && remT >= 0.22) {
+                if (remC >= 0.18 && remT >= 0.2) {
                   await runOracleAndEscalateToFlashSwarm(
                     `L0 reached ${watchdogRecoveriesUsed} watchdog aborts`,
                     remC,
@@ -1001,12 +1058,19 @@ export class ProgressiveSolverRunner {
               break;
             }
 
-            // If running tiered (standard != frontier) and standard hits 2 consecutive thinking aborts:
-            // - In oracle_plus_flash_swarm: consult 1-shot Oracle & scale to parallel Flash Swarm (no full flagship takeover)
-            // - In full_upgrade: upgrade IN-PLACE to Frontier
-            if (consecutiveWatchdogAborts >= 2 && !isFrontierFirst && escalationLevel < 2) {
+            // Escalate L0 Flash when it hits 2 consecutive thinking/length spirals — or even 1 spiral in
+            // hybrid_frontier_swarm once >= 20% wall-clock has elapsed (e.g. ezmaze/diffecient math wall)!
+            const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
+            const shouldEscalateOnWatchdog =
+              !isFrontierFirst &&
+              escalationLevel < 2 &&
+              (consecutiveWatchdogAborts >= 2 ||
+                (frontierPolicy === "hybrid_frontier_swarm" &&
+                  consecutiveWatchdogAborts >= 1 &&
+                  l0ElapsedSec >= budget.maxDurationSec * 0.2));
+            if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
-              if (frontierPolicy === "oracle_plus_flash_swarm") {
+              if (isSwarmPolicy) {
                 const curC = getCurrentCostUsd();
                 const remC = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curC) / budget.maxCostUsd : 0;
                 const remT =
@@ -1014,7 +1078,7 @@ export class ProgressiveSolverRunner {
                     ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
                     : 0;
                 const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
-                  `2 consecutive Flash thinking/no-tool aborts`,
+                  `Flash thinking/length spiral (${watchdogRecoveriesUsed}x at ${Math.round(l0ElapsedSec)}s)`,
                   remC,
                   remT,
                 );
@@ -1158,10 +1222,10 @@ export class ProgressiveSolverRunner {
               // Under oracle_plus_flash_swarm, skip wasteful solo L1 Clean-Room Rollback once L0 has
               // already spent >= 6 turns or >= 15% wall-clock (Racer #2 already starts clean-room!).
               const directSwarmEscalation =
-                frontierPolicy === "oracle_plus_flash_swarm" &&
+                isSwarmPolicy &&
                 !isFrontierFirst &&
                 (!isLoopOrHallucination ||
-                  sharedState.turnIndex >= 6 ||
+                  sharedState.turnIndex >= 5 ||
                   elapsedSecNow >= budget.maxDurationSec * 0.15);
 
               if (directSwarmEscalation) {
@@ -1272,8 +1336,8 @@ export class ProgressiveSolverRunner {
             }
 
             if (escalationLevel === 1) {
-              if (frontierPolicy === "oracle_plus_flash_swarm" && !isFrontierFirst) {
-                // Clean-Room Flash branch also stalled -> 1-shot restrained Oracle + parallel Flash Swarm!
+              if (isSwarmPolicy && !isFrontierFirst) {
+                // Clean-Room Flash branch also stalled -> escalate to Swarm!
                 const shouldBreakToSwarm = await runOracleAndEscalateToFlashSwarm(
                   stallReason,
                   remainingCostRatio,
@@ -1334,14 +1398,14 @@ export class ProgressiveSolverRunner {
             continue;
           }
 
-          // Route L0 premature exit (give-up / maxTurnsPerWorker) through Oracle + Swarm if ample budget/time remain!
+          // Route L0 premature exit (give-up / maxTurnsPerWorker) through Swarm if ample budget/time remain!
           if (
             !isFrontierFirst &&
-            frontierPolicy === "oracle_plus_flash_swarm" &&
+            isSwarmPolicy &&
             escalationLevel < 3 &&
             sharedState.turnIndex >= 1 &&
-            remCostRatio >= 0.25 &&
-            remTimeRatio >= 0.22
+            remCostRatio >= 0.18 &&
+            remTimeRatio >= 0.2
           ) {
             const exitCause =
               sharedState.turnIndex >= budget.maxTurnsPerWorker
@@ -1393,7 +1457,11 @@ export class ProgressiveSolverRunner {
       if (escalatedToRacing && !sharedState.acceptedFlag && !control?.cancelled) {
         const currentProfile = sandbox.imageProfile;
         const targetRacerMode =
-          frontierPolicy === "oracle_plus_flash_swarm" ? "flash_swarm" : "heterogeneous";
+          frontierPolicy === "hybrid_frontier_swarm"
+            ? "hybrid_frontier"
+            : frontierPolicy === "oracle_plus_flash_swarm"
+              ? "flash_swarm"
+              : "heterogeneous";
         let priorWorkTar: Buffer | undefined;
         let reuseSandboxForFirstRacer: SwappableSandboxHandle | undefined;
 
@@ -1473,8 +1541,8 @@ export class ProgressiveSolverRunner {
           priorWorkTar = undefined;
         }
 
-        if (targetRacerMode === "flash_swarm") {
-          // Transfer ownership of L0's live warm sandbox straight to Racer #1
+        if (targetRacerMode === "flash_swarm" || targetRacerMode === "hybrid_frontier") {
+          // Transfer ownership of L0's live warm sandbox straight to Racer #1 (0s boot, preserves /work, /tmp & Ghidra cache!)
           reuseSandboxForFirstRacer = swappableSandbox;
           sandbox = undefined;
         } else {

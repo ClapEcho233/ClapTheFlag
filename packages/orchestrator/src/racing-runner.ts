@@ -41,6 +41,7 @@ import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
   consultMidRaceMicroOracle,
   formatOraclePlanForRacer,
+  harvestRecentTraces,
   type FrontierOracleBrief,
 } from "./frontier-oracle.js";
 import { attachSessionStreamEvents, type LiveJobControl } from "./job-control.js";
@@ -78,8 +79,8 @@ export interface EscalatedRaceOptions {
   startedAtMs: number;
   sessionDir: string;
   racingWorkers?: number;
-  /** "flash_swarm": scale low-cost standard workers in parallel with diverse thinking/plans; "heterogeneous": mix frontier pool */
-  racerMode?: "flash_swarm" | "heterogeneous";
+  /** "hybrid_frontier": interactive Frontier Racer #1 (warm) + clean-room Flash Racer #2; "flash_swarm": Kx Flash; "heterogeneous": mix frontier pool */
+  racerMode?: "hybrid_frontier" | "flash_swarm" | "heterogeneous";
   /** Optional 1-shot restrained Flagship Oracle consultation brief with orthogonal blueprints */
   oracleBrief?: FrontierOracleBrief;
   /** Optional warm L0 container transferred directly to Racer #1 (0s boot, preserves /work, /tmp, Ghidra cache) */
@@ -102,6 +103,58 @@ export interface RaceExecutionOutcome {
   racerInputTokens: number;
   racerOutputTokens: number;
   failureReason?: string;
+}
+
+function capInteractiveFrontierThinking(level: ThinkingLevel): ThinkingLevel {
+  // Empirically probed on BigModel glm-5.3: "low" finishes cleanly (~15-28s) whereas "medium" frequently
+  // exceeds 45s+ per turn. Keep interactive Frontier racers crisp at "low" while honoring "off"/"minimal".
+  if (level === "medium" || level === "high" || level === "xhigh") return "low";
+  return level;
+}
+
+function selectHybridFrontierModels(
+  modelPool: ModelPool,
+  desiredCount: number,
+): ResolvedModelSelection[] {
+  const frontier = modelPool.getFrontierPool();
+  const std = modelPool.getTier("standard");
+  const chosen: ResolvedModelSelection[] = [];
+
+  // Racer #1: Interactive Frontier (`glm-5.3`, low thinking) inheriting L0's warm container & verified traces!
+  if (frontier[0]) {
+    chosen.push({
+      model: frontier[0].model,
+      thinkingLevel: capInteractiveFrontierThinking(frontier[0].thinkingLevel),
+      label: frontier[0].label,
+    });
+  }
+
+  // Racer #2: Clean-room orthogonal Flash (`glm-5.3-flash`, low thinking) exploring an independent vector!
+  if (chosen.length < desiredCount) {
+    chosen.push({
+      model: std.model,
+      thinkingLevel: std.thinkingLevel === "off" ? "off" : "low",
+      label: std.label,
+    });
+  }
+
+  // Racer #3+: additional unique Frontier models (if configured) or Flash
+  for (let i = 1; i < frontier.length && chosen.length < desiredCount; i++) {
+    const f = frontier[i]!;
+    chosen.push({
+      model: f.model,
+      thinkingLevel: capInteractiveFrontierThinking(f.thinkingLevel),
+      label: f.label,
+    });
+  }
+  while (chosen.length < desiredCount) {
+    chosen.push({
+      model: std.model,
+      thinkingLevel: std.thinkingLevel === "off" ? "off" : "low",
+      label: std.label,
+    });
+  }
+  return chosen;
 }
 
 function selectFlashSwarmModels(
@@ -194,9 +247,13 @@ export class RacingSolverRunner {
     const workerCount = Math.max(2, Math.min(requestedK, appConfig.maxConcurrentSandboxes));
     const racerMode = opts.racerMode ?? "heterogeneous";
     const models =
-      racerMode === "flash_swarm"
-        ? selectFlashSwarmModels(modelPool, workerCount)
-        : selectHeterogeneousModels(modelPool, workerCount);
+      racerMode === "hybrid_frontier"
+        ? selectHybridFrontierModels(modelPool, workerCount)
+        : racerMode === "flash_swarm"
+          ? selectFlashSwarmModels(modelPool, workerCount)
+          : selectHeterogeneousModels(modelPool, workerCount);
+    const hasInteractiveFrontierRacer =
+      racerMode === "hybrid_frontier" || racerMode === "heterogeneous";
     const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
     const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
 
@@ -242,6 +299,7 @@ export class RacingSolverRunner {
       triggerOpts?: { focusWorkerId?: string; wrongFlagExplanation?: string; skipFlush?: boolean },
     ): Promise<void> => {
       if (
+        hasInteractiveFrontierRacer ||
         midRaceOracleSucceeded ||
         midRaceOracleInFlight ||
         midRaceOracleAttempts >= 2 ||
@@ -464,6 +522,7 @@ export class RacingSolverRunner {
           onSubagentCost: (delta) => {
             racerSubagentCostUsd += delta;
             workerCosts.set(workerId, (workerCosts.get(workerId) ?? 0) + delta);
+            opts.onRacerCostUpdate?.(totalRacerAndMicroOracleCost());
           },
         });
 
@@ -474,19 +533,21 @@ export class RacingSolverRunner {
         let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
         let consecutiveRacerWatchdogs = 0;
         let prevSemanticLoopBlocks = 0;
+        const stdLabel = modelPool.getTier("standard").label;
+        const isFrontierRacer =
+          modelSel.label !== stdLabel ||
+          (racerMode === "hybrid_frontier" && racerIdx === 0) ||
+          racerMode === "heterogeneous";
         const isHeavyReasoningTask =
           spec.category === "crypto" ||
           spec.category === "pwn" ||
           spec.category === "rev" ||
           imageProfile === "ctf-crypto" ||
           imageProfile === "ctf-rev-pwn";
-        const racerWatchdogMs =
-          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 100_000 : 85_000) : 110_000;
-        const racerWatchdogChars =
-          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 22_000 : 18_000) : 26_000;
-        const racerRecoveryMs = racerMode === "flash_swarm" ? 120_000 : 130_000;
-        const racerRecoveryChars =
-          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 28_000 : 24_000) : 32_000;
+        const racerWatchdogMs = isFrontierRacer ? 60_000 : isHeavyReasoningTask ? 80_000 : 70_000;
+        const racerWatchdogChars = isFrontierRacer ? 11_500 : isHeavyReasoningTask ? 18_500 : 15_500;
+        const racerRecoveryMs = isFrontierRacer ? 75_000 : 100_000;
+        const racerRecoveryChars = isFrontierRacer ? 15_000 : 23_000;
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -672,7 +733,8 @@ export class RacingSolverRunner {
           "shared_ground_truth",
           ...priorWorkerScopes,
         ];
-        const isCleanOrthogonalRacer = racerMode === "flash_swarm" && racerIdx > 0;
+        const isCleanOrthogonalRacer =
+          (racerMode === "flash_swarm" || racerMode === "hybrid_frontier") && racerIdx > 0;
         const deterministicBrief = memory.ledger.renderDeterministicBrief(jobId, handoffScopes, 1200, {
           excludeInferred: isCleanOrthogonalRacer,
           excludeTopics: opts.oracleBrief ? ["oracle:diagnosis"] : undefined,
@@ -693,13 +755,26 @@ export class RacingSolverRunner {
         const oracleSection = opts.oracleBrief
           ? `\n\n${formatOraclePlanForRacer(opts.oracleBrief, racerIdx)}`
           : "";
+        // In hybrid_frontier mode, hand Racer #1 (interactive Frontier) a compact recent high-signal
+        // trace digest from L0 (actual code, decompilation, errors) so it diagnoses & executes on Turn 1!
+        const priorTracesSection =
+          racerMode === "hybrid_frontier" && racerIdx === 0 && priorWorkerScopes.length > 0
+            ? (() => {
+                const digest = harvestRecentTraces(repos, jobId, 4_500);
+                return digest
+                  ? `\n\n## Prior Solver High-Signal Tool Outputs (Empirical Evidence — Verify & Fix Root Bug)\n${digest}`
+                  : "";
+              })()
+            : "";
         const fallbackRoleAngles = [
-          `You are Swarm Worker #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): refine and complete the strongest verified path empirically.`,
+          racerMode === "hybrid_frontier"
+            ? `You are Frontier Lead Racer #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): the faster solver stalled or failed. Keep initial reasoning brief and emit a concrete tool call IMMEDIATELY on Turn 1 (never spend >30s reasoning in your head without calling tools). Critically verify the actual source/binary/target empirically, fix the root bug, and submit the verified flag.`
+            : `You are Swarm Worker #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): refine and complete the strongest verified path empirically.`,
           `You are Swarm Worker #2 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): start completely FRESH on an ORTHOGONAL attack surface / bug class — avoid repeating dead ends tried by the prior solver.`,
           `You are Swarm Worker #3 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): take an independent deep-analysis / automation angle (e.g., symbolic/algebraic solver, decompilation/binary trace, protocol/edge-case fuzzing, or parallel \`spawn_subagent\` fan-out).`,
         ];
         const racerDiversityNote =
-          racerMode === "flash_swarm"
+          racerMode === "flash_swarm" || racerMode === "hybrid_frontier"
             ? `\n\n_Swarm Assignment: ${fallbackRoleAngles[racerIdx % fallbackRoleAngles.length]} Verified ground-truth facts from peers arrive automatically via [MEMORY AGENT UPDATE]._`
             : racerIdx === 0
               ? ""
@@ -710,7 +785,7 @@ export class RacingSolverRunner {
           : shouldMountPriorWork
             ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference._`
             : "";
-        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${oracleSection}${racerDiversityNote}`;
+        let nextPrompt = `${buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle)}${priorFilesNote}${priorTracesSection}${oracleSection}${racerDiversityNote}`;
         let rollbacks = 0;
         let watchdogRecoveries = 0;
         let racerEarlyGiveupNudges = 0;
@@ -756,7 +831,7 @@ export class RacingSolverRunner {
             const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
             const isTransientProviderErr = Boolean(
               resolvedProviderErr &&
-                /(?:429|\b1302\b|rate.?limit|速率限制|\b50[0234]\b|timeout|timed out|overloaded|econn|socket|fetch failed|network|temporarily unavailable)/i.test(
+                /(?:429|\b1302\b|rate.?limit|速率限制|\b50[0234]\b|timeout|timed out|overloaded|econn|socket|other side closed|terminated|fetch failed|network|temporarily unavailable)/i.test(
                   resolvedProviderErr,
                 ),
             );
@@ -766,10 +841,11 @@ export class RacingSolverRunner {
               !watchdog.didFire() &&
               !sharedState.pendingRollback &&
               !control?.hasPendingAction(workerId) &&
-              racerProviderRetries < 2
+              racerProviderRetries < 5
             ) {
               racerProviderRetries += 1;
               await session.waitForIdle().catch(() => {});
+              const retryBackoffMs = Math.min(12_000, 3_000 * racerProviderRetries);
               await new Promise<void>((resolve) => {
                 if (raceAbort.signal.aborted) {
                   resolve();
@@ -778,7 +854,7 @@ export class RacingSolverRunner {
                 const t = setTimeout(() => {
                   raceAbort.signal.removeEventListener("abort", onAbort);
                   resolve();
-                }, 3_000);
+                }, retryBackoffMs);
                 const onAbort = () => {
                   clearTimeout(t);
                   resolve();
@@ -793,7 +869,10 @@ export class RacingSolverRunner {
               continue;
             }
 
-            if (watchdog.didFire()) {
+            const racerLengthNoTool =
+              !watchdog.didFire() && watchdog.wasLengthTruncatedNoTool(msgCountBefore);
+            const racerWatchdogTripped = watchdog.didFire() || racerLengthNoTool;
+            if (racerWatchdogTripped) {
               await session.waitForIdle().catch(() => {});
               sharedState.stallInterruptReason = undefined;
               sharedState.stallInterruptTrigger = undefined;
@@ -826,7 +905,7 @@ export class RacingSolverRunner {
               }
               const activeLimits = watchdog.getActiveLimits();
               const detail =
-                watchdog.getReason() === "thinking_spiral"
+                racerLengthNoTool || watchdog.getReason() === "thinking_spiral"
                   ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without a tool call`
                   : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing a tool`;
               nextPrompt =
@@ -1089,6 +1168,7 @@ export class RacingSolverRunner {
           ? "online_ctf"
           : appConfig.sandbox.networkMode;
 
+      let standaloneRacerCostAcc = 0;
       const memoryModelSel = modelPool.getTier("memory");
       memory = new MemoryAgentRuntime({
         jobId,
@@ -1099,6 +1179,7 @@ export class RacingSolverRunner {
         modelRuntime: modelPool.runtime,
         thinkingLevel: memoryModelSel.thinkingLevel,
         maxAsyncCostUsd: Math.max(0.05, budget.maxCostUsd * budget.memoryBudgetRatio),
+        getSolverCostUsd: () => standaloneRacerCostAcc,
       });
 
       // Phase 0 Recon in temporary ctf-base sandbox
@@ -1158,6 +1239,7 @@ export class RacingSolverRunner {
       });
       eventBus.emit("job.status", { jobId, status: "solving" });
 
+      const solveStartedAtMs = Date.now();
       const outcome = await this.runRace({
         jobId,
         control,
@@ -1175,9 +1257,12 @@ export class RacingSolverRunner {
         memory,
         cveKb,
         budget,
-        startedAtMs,
+        startedAtMs: solveStartedAtMs,
         sessionDir,
         racingWorkers: opts.racingWorkers,
+        onRacerCostUpdate: (totalRacerCost) => {
+          standaloneRacerCostAcc = totalRacerCost;
+        },
       });
 
       const memoryCost = memory.getCostUsd();

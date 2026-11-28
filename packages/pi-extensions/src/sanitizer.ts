@@ -269,6 +269,15 @@ export function computeSignalScore(
   score += Math.min(techBonus, 3);
 
   if (toolName === "write" || toolName === "edit") score += 1;
+  // Prioritize actual decompiled code, browser DOM/network traces, and substantial source reads
+  // in handoff/Oracle trace harvesting instead of letting crash tracebacks crowd them out.
+  if (
+    toolName === "ghidra_decompile" ||
+    toolName === "browser_eval" ||
+    (toolName === "read" && rawText.length >= 250)
+  ) {
+    score += 2;
+  }
   return score;
 }
 

@@ -39,7 +39,7 @@ export interface SubagentSpawnRequest {
   context?: string;
   workingSubdir?: string;
   files?: string[];
-  modelTier?: "fast" | "standard";
+  modelTier?: "fast" | "standard" | "frontier";
   timeoutSec?: number;
   maxCostUsd: number;
   signal?: AbortSignal;

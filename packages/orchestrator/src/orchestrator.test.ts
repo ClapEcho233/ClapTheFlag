@@ -1168,9 +1168,189 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(harvested).toContain("output_marker_55");
       expect(harvested).toContain("output_marker_25");
       expect(harvested).not.toContain("Wrote 20 bytes");
+
+      // R18: StallDetector catches repeated semantic loop blocks even when write/edit sets hadConcreteProgress=true
+      const editSpinDet = new StallDetector({ semanticLoopThreshold: 2 });
+      const editSpinRes = editSpinDet.evaluateTurn({
+        turnIndex: 5,
+        toolSignatures: ["edit(path)"],
+        hadError: false,
+        hadConcreteProgress: true,
+        totalCostUsd: 0.02,
+        maxJobCostUsd: 1.5,
+        observedVerifiedCount: 0,
+        contestedCount: 0,
+        semanticLoopBlocks: 2,
+        elapsedSec: 60,
+        maxDurationSec: 360,
+      });
+      expect(editSpinRes.stalled).toBe(true);
+      expect(editSpinRes.trigger).toBe("contested_hallucination_loop");
     } finally {
       rmSync(sessionsDir, { recursive: true, force: true });
       db.close();
     }
+  });
+
+  it("uses hybrid_frontier_swarm policy: direct zero-oracle escalation to interactive Frontier Racer #1 + clean-room Flash Racer #2", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.defaults.frontierPolicy = "hybrid_frontier_swarm";
+    appConfig.models.defaults.racingWorkers = 2;
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-hybrid-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+      const flashFaux = fauxProvider({
+        provider: "faux-flash-h",
+        models: [{ id: "flash-h", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const frontierFaux = fauxProvider({
+        provider: "faux-frontier-h",
+        models: [{ id: "pro-h", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-mem-h",
+        models: [{ id: "mem-h", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses([
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+        fauxAssistantMessage("ok"),
+      ]);
+
+      // L0 Flash stalls -> escalates directly to Hybrid Swarm WITHOUT calling Oracle ->
+      // Racer #1 (interactive Frontier pro-h) uses tools & submits the real flag!
+      flashFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+        // Clean-room Racer #2 (flash) explores orthogonally
+        fauxAssistantMessage("Checking alternate encoding."),
+      ]);
+      frontierFaux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Solved directly by interactive Frontier Racer #1",
+          }),
+        ]),
+      ]);
+
+      const modelRuntime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      modelRuntime.registerNativeProvider(flashFaux.provider);
+      modelRuntime.registerNativeProvider(frontierFaux.provider);
+      modelRuntime.registerNativeProvider(memFaux.provider);
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime,
+        fast: { model: flashFaux.getModel(), thinkingLevel: "off", label: "faux-flash-h/flash-h" },
+        standard: { model: flashFaux.getModel(), thinkingLevel: "off", label: "faux-flash-h/flash-h" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-h/mem-h" },
+        frontier: [{ model: frontierFaux.getModel(), thinkingLevel: "medium", label: "faux-frontier-h/pro-h" }],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [{ path: "/work/secret.txt", sizeBytes: 72, fileType: "ASCII text" }],
+              binaries: [],
+              components: [],
+              rawSummary: "files=1",
+            }),
+            exitCode: 0,
+          };
+        }
+        if (cmd === "false") {
+          return { stdout: "", stderr: "Error: command failed", exitCode: 1 };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+      const runner = new ProgressiveSolverRunner();
+      const escalations: string[] = [];
+      eventBus.on("worker.escalated", (e) => escalations.push(`${e.level}:${e.action}`));
+
+      const res = await runner.solve({
+        challengeId: "local:01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        sessionsRootDir: sessionsDir,
+        stallConfig: { noProgressTurns: 2, repetitionOrErrorRatio: 0.4 },
+        budget: { maxDurationSec: 120, maxCostUsd: 1.5, memoryBudgetRatio: 0.2, maxTurnsPerWorker: 10, maxSubagentCalls: 2, subagentMaxCostUsd: 0.2 },
+      });
+
+      expect(res.solved).toBe(true);
+      expect(res.flag).toBe("flag{clap_misc_base64_ok}");
+      expect(escalations).toContain("3:escalate_racing");
+      // Direct hybrid escalation must NOT spend a blocking 1-shot frontier_oracle call
+      expect(escalations).not.toContain("2:frontier_oracle");
+      const workers = repos.workers.listByJob(res.job.id);
+      const racers = workers.filter((w) => w.role === "racer");
+      expect(racers.some((r) => r.modelId === "faux-frontier-h/pro-h")).toBe(true);
+      expect(racers.some((r) => r.modelId === "faux-flash-h/flash-h")).toBe(true);
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
+
+  it("defaults custom provider models to text-only input and applies AIMD step-down on 429 rate limits", async () => {
+    const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.customProviders = [
+      {
+        name: "custom-text-gw",
+        baseUrl: "https://example.invalid/v1",
+        apiKeyEnv: "DUMMY_TEST_KEY",
+        api: "openai-completions",
+        maxConcurrentRequests: 3,
+        models: [
+          {
+            id: "text-only-default",
+            reasoning: true,
+            contextWindow: 128_000,
+            maxTokens: 8192,
+          },
+          {
+            id: "vision-explicit",
+            reasoning: false,
+            input: ["text", "image"],
+            contextWindow: 128_000,
+            maxTokens: 4096,
+          },
+        ],
+      },
+    ];
+    const pool = await ModelPool.create(appConfig.models);
+    expect(pool.runtime.getModel("custom-text-gw", "text-only-default")?.input).toEqual(["text"]);
+    expect(pool.runtime.getModel("custom-text-gw", "vision-explicit")?.input).toEqual(["text", "image"]);
+
+    // Verify AIMD step-down lowers effective concurrency from 2 -> 1 upon notifyRateLimit
+    const limiter = new ProviderConcurrencyLimiter({
+      "gw/pro": { maxConcurrent: 2, minIntervalMs: 0 },
+    });
+    limiter.notifyRateLimit("gw/pro", 250, true);
+    const release1 = await limiter.acquire("gw/pro");
+    let secondAcquired = false;
+    const p2 = limiter.acquire("gw/pro").then((rel) => {
+      secondAcquired = true;
+      return rel;
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(secondAcquired).toBe(false);
+    release1();
+    const release2 = await p2;
+    expect(secondAcquired).toBe(true);
+    release2();
   });
 });

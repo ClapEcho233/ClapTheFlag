@@ -104,7 +104,13 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     );
 
     const tier = req.modelTier ?? "fast";
-    const modelSel = opts.modelPool.getTier(tier);
+    let modelSel =
+      tier === "frontier"
+        ? opts.modelPool.getFrontierPool()[0] ?? opts.modelPool.getTier("standard")
+        : opts.modelPool.getTier(tier);
+    if (tier === "frontier" && (modelSel.thinkingLevel === "medium" || modelSel.thinkingLevel === "high" || modelSel.thinkingLevel === "xhigh")) {
+      modelSel = { ...modelSel, thinkingLevel: "low" };
+    }
     const subSessionDir = join(opts.sessionDir, "subagents");
     mkdirSync(subSessionDir, { recursive: true });
     const sessionManager = SessionManager.create(subWorkDir, subSessionDir);

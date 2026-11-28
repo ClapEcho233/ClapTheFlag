@@ -20,6 +20,7 @@ interface QueuedWaiter {
 
 interface ProviderBucket {
   maxConcurrent: number;
+  effectiveMaxConcurrent: number;
   minIntervalMs: number;
   active: number;
   peakActive: number;
@@ -28,6 +29,7 @@ interface ProviderBucket {
   cooldownUntil: number;
   consecutiveRateLimits: number;
   lastRateLimitAt: number;
+  lastRecoveryAt: number;
   spacingTimer: NodeJS.Timeout | null;
   queue: QueuedWaiter[];
 }
@@ -56,12 +58,15 @@ export class ProviderConcurrencyLimiter {
     const existing = this.buckets.get(provider);
     if (existing) {
       existing.maxConcurrent = Math.max(1, Math.floor(policy.maxConcurrent));
+      existing.effectiveMaxConcurrent = Math.min(existing.effectiveMaxConcurrent, existing.maxConcurrent);
       existing.minIntervalMs = Math.max(0, Math.floor(policy.minIntervalMs ?? 0));
       this.drain(existing);
       return;
     }
+    const maxC = Math.max(1, Math.floor(policy.maxConcurrent));
     this.buckets.set(provider, {
-      maxConcurrent: Math.max(1, Math.floor(policy.maxConcurrent)),
+      maxConcurrent: maxC,
+      effectiveMaxConcurrent: maxC,
       minIntervalMs: Math.max(0, Math.floor(policy.minIntervalMs ?? 0)),
       active: 0,
       peakActive: 0,
@@ -70,6 +75,7 @@ export class ProviderConcurrencyLimiter {
       cooldownUntil: 0,
       consecutiveRateLimits: 0,
       lastRateLimitAt: 0,
+      lastRecoveryAt: 0,
       spacingTimer: null,
       queue: [],
     });
@@ -151,9 +157,19 @@ export class ProviderConcurrencyLimiter {
     return bestIdx;
   }
 
+  private maybeRecoverConcurrency(bucket: ProviderBucket, now: number): void {
+    if (bucket.effectiveMaxConcurrent >= bucket.maxConcurrent) return;
+    const reference = Math.max(bucket.lastRateLimitAt, bucket.lastRecoveryAt);
+    if (now - reference >= 45_000) {
+      bucket.effectiveMaxConcurrent = Math.min(bucket.maxConcurrent, bucket.effectiveMaxConcurrent + 1);
+      bucket.lastRecoveryAt = now;
+    }
+  }
+
   private drain(bucket: ProviderBucket): void {
     if (bucket.spacingTimer) return;
-    while (bucket.active < bucket.maxConcurrent && bucket.queue.length > 0) {
+    this.maybeRecoverConcurrency(bucket, Date.now());
+    while (bucket.active < bucket.effectiveMaxConcurrent && bucket.queue.length > 0) {
       const now = Date.now();
       const waitForSpacing = bucket.minIntervalMs > 0 ? bucket.lastLaunchAt + bucket.minIntervalMs - now : 0;
       const waitForCooldown = bucket.cooldownUntil - now;
@@ -192,11 +208,12 @@ export class ProviderConcurrencyLimiter {
     }
 
     const now = Date.now();
+    this.maybeRecoverConcurrency(bucket, now);
     const spacingReady =
       (bucket.minIntervalMs === 0 || now - bucket.lastLaunchAt >= bucket.minIntervalMs) &&
       now >= bucket.cooldownUntil;
 
-    if (bucket.active < bucket.maxConcurrent && bucket.queue.length === 0 && spacingReady) {
+    if (bucket.active < bucket.effectiveMaxConcurrent && bucket.queue.length === 0 && spacingReady) {
       bucket.active += 1;
       bucket.totalAcquired += 1;
       if (bucket.active > bucket.peakActive) {
@@ -238,17 +255,20 @@ export class ProviderConcurrencyLimiter {
     };
   }
 
-  notifyRateLimit(key: string, baseCooldownMs = 1800): void {
+  notifyRateLimit(key: string, baseCooldownMs = 2500, reduceConcurrency = true): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
     const now = Date.now();
-    // Exponential cooldown on clustered 429s, resetting after 30s of clean traffic
+    // Exponential cooldown + AIMD concurrency step-down on clustered 429s, recovering after 45s clean traffic
     if (now - bucket.lastRateLimitAt > 30_000) {
       bucket.consecutiveRateLimits = 1;
     } else {
       bucket.consecutiveRateLimits = Math.min(4, bucket.consecutiveRateLimits + 1);
     }
     bucket.lastRateLimitAt = now;
+    if (reduceConcurrency && bucket.effectiveMaxConcurrent > 1) {
+      bucket.effectiveMaxConcurrent = Math.max(1, bucket.effectiveMaxConcurrent - 1);
+    }
     const scaledCooldown = Math.min(
       12_000,
       Math.max(250, baseCooldownMs) * 2 ** (bucket.consecutiveRateLimits - 1),
@@ -371,12 +391,12 @@ function attachProviderConcurrencyLimiter(
       typeof msg.errorMessage === "string" &&
       /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(msg.errorMessage)
     ) {
-      // Cool down ONLY the offending per-model bucket when configured so a Flash 429
-      // never unnecessarily stalls independent Frontier (`glm-5.3`) slots!
+      // Step down offending per-model concurrency & apply brief provider spacing nudge on account-wide 429/1302
       if (limiter.hasExplicitPolicy(modelKey)) {
-        limiter.notifyRateLimit(modelKey, 1800);
+        limiter.notifyRateLimit(modelKey, 2500, true);
+        limiter.notifyRateLimit(provider, 1200, false);
       } else {
-        limiter.notifyRateLimit(provider, 1800);
+        limiter.notifyRateLimit(provider, 2500, true);
       }
     }
   };
@@ -491,7 +511,9 @@ export class ModelPool {
           id: m.id,
           name: m.name ?? m.id,
           reasoning: m.reasoning,
-          input: ["text", "image"] as ("text" | "image")[],
+          // Default custom models to text-only unless `input` explicitly declares image/vision support
+          // so reading PNGs in CTF challenges never crashes text-only OpenAI-compat APIs (e.g. BigModel 400/1210)!
+          input: (m.input && m.input.length > 0 ? m.input : ["text"]) as ("text" | "image")[],
           contextWindow: m.contextWindow,
           maxTokens: m.maxTokens,
           cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

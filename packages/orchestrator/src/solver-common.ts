@@ -344,6 +344,8 @@ export interface LlmTurnWatchdogHandle {
   getReason: () => "no_tool_timeout" | "thinking_spiral" | undefined;
   getActiveLimits: () => { maxSingleTurnNoToolMs: number; maxThinkingCharsNoTool: number };
   getResolvedProviderError: (msgCountBefore: number) => string | undefined;
+  /** True when the latest assistant message since `msgCountBefore` hit `stopReason === "length"` with zero tool calls */
+  wasLengthTruncatedNoTool: (msgCountBefore: number) => boolean;
   dispose: () => void;
 }
 
@@ -535,6 +537,24 @@ export function attachLlmTurnWatchdog(params: {
         }
       }
       return undefined;
+    },
+    wasLengthTruncatedNoTool(msgCountBefore: number) {
+      const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
+        role?: string;
+        stopReason?: string;
+        content?: Array<{ type?: string }>;
+      }>;
+      for (let i = newMsgs.length - 1; i >= 0; i--) {
+        const m = newMsgs[i];
+        if (m?.role === "assistant") {
+          if (m.stopReason === "length") {
+            const hasTool = Array.isArray(m.content) && m.content.some((c) => c?.type === "toolCall");
+            return !hasTool;
+          }
+          break;
+        }
+      }
+      return false;
     },
     dispose() {
       unsub();

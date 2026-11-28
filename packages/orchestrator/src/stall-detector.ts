@@ -169,6 +169,26 @@ export class StallDetector {
       return { stalled: false };
     }
 
+    // Always check hard hallucination / semantic dead-loop triggers BEFORE the hadConcreteProgress
+    // early return so an edit->same-error spin loop cannot mask repeated contested/loop blocks!
+    const newContestedEarly = input.contestedCount - this.branchBaseContested;
+    if (newContestedEarly >= this.cfg.contestedThreshold) {
+      return {
+        stalled: true,
+        trigger: "contested_hallucination_loop",
+        reason: `${newContestedEarly} contested Memory Agent hallucination alerts on this branch`,
+      };
+    }
+
+    const newSemanticLoopsEarly = input.semanticLoopBlocks - this.branchBaseSemanticLoops;
+    if (newSemanticLoopsEarly >= this.cfg.semanticLoopThreshold) {
+      return {
+        stalled: true,
+        trigger: "contested_hallucination_loop",
+        reason: `${newSemanticLoopsEarly} semantic dead-loop blocks on this branch without pivoting`,
+      };
+    }
+
     // Any new observed/verified fact OR objective concrete tool progress resets the short-term
     // no-progress clock (preventing false stalls caused solely by async Memory Agent latency),
     // while still enforcing the per-branch wall-clock share ceiling.

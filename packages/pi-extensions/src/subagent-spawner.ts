@@ -48,8 +48,9 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
             }),
           ),
           model_tier: Type.Optional(
-            Type.Union([Type.Literal("fast"), Type.Literal("standard")], {
-              description: "Model tier for the sub-agent (default: fast for triage, standard for complex code/math)",
+            Type.Union([Type.Literal("fast"), Type.Literal("standard"), Type.Literal("frontier")], {
+              description:
+                "Model tier for the sub-agent (fast/standard for triage/scripts, frontier for hard math/crypto/pwn/WAF exploit synthesis with full tools)",
             }),
           ),
           timeout_sec: Type.Optional(

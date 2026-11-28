@@ -46,6 +46,7 @@ export const CustomProviderConfigSchema = z.object({
         id: z.string().min(1),
         name: z.string().optional(),
         reasoning: z.boolean().default(false),
+        input: z.array(z.enum(["text", "image"])).optional(),
         contextWindow: z.number().int().positive().default(128_000),
         maxTokens: z.number().int().positive().default(16_384),
         /** Optional per-model concurrency cap (applied alongside provider maxConcurrentRequests) */
@@ -90,7 +91,7 @@ export const ModelsConfigSchema = z.object({
     .object({
       strategyMode: z.enum(["progressive", "racing"]).default("progressive"),
       frontierPolicy: z
-        .enum(["oracle_plus_flash_swarm", "full_upgrade"])
+        .enum(["oracle_plus_flash_swarm", "hybrid_frontier_swarm", "full_upgrade"])
         .default("oracle_plus_flash_swarm"),
       racingWorkers: z.number().int().min(2).max(4).default(2),
       budget: SolveBudgetSchema.default({}),
