@@ -180,16 +180,33 @@ export function rewriteDockerfileMirrors(
       ? mirrorPrefix
       : `${mirrorPrefix}/`
     : "";
+  // Derive Docker Hub root mirror for third-party `user/repo:tag` images (e.g. `m.daocloud.io/docker.io/library/` -> `m.daocloud.io/docker.io/`)
+  const hubMirrorPrefix = normalizedPrefix.replace(/library\/$/, "");
 
   out = out.replace(
-    /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?:[:@][^\s]+)?)(?=\s|$)/gim,
+    /^(\s*FROM\s+(?:--platform=\S+\s+)?)([a-z0-9_.-]+(?:\/[a-z0-9_.-]+)?(?:[:@][^\s]+)?)(?=\s|$)/gim,
     (_full, lead: string, rawImage: string) => {
       const lower = rawImage.toLowerCase();
-      if (lower === "scratch" || rawImage.includes("/") || rawImage.includes("$") || stageAliases.has(lower)) {
+      if (lower === "scratch" || rawImage.includes("$") || stageAliases.has(lower)) {
         return `${lead}${rawImage}`;
       }
-      const mapped = remapDeprecatedOfficialImage(rawImage);
-      return `${lead}${normalizedPrefix}${mapped}`;
+      if (!rawImage.includes("/")) {
+        const mapped = remapDeprecatedOfficialImage(rawImage);
+        return `${lead}${normalizedPrefix}${mapped}`;
+      }
+      // Third-party Docker Hub `user/repo:tag` (first segment has no registry dot/port and is not localhost/llmctf)
+      const firstSeg = rawImage.split("/")[0]?.toLowerCase() ?? "";
+      if (
+        hubMirrorPrefix &&
+        firstSeg &&
+        !firstSeg.includes(".") &&
+        !firstSeg.includes(":") &&
+        firstSeg !== "localhost" &&
+        firstSeg !== "llmctf"
+      ) {
+        return `${lead}${hubMirrorPrefix}${rawImage}`;
+      }
+      return `${lead}${rawImage}`;
     },
   );
 
@@ -428,13 +445,30 @@ export function isolateComposeYaml(
       !svc.build &&
       options.mirrorPrefix &&
       typeof svc.image === "string" &&
-      svc.image.trim() &&
-      !svc.image.includes("/")
+      svc.image.trim()
     ) {
+      const rawImg = svc.image.trim();
       const normMirror = options.mirrorPrefix.endsWith("/")
         ? options.mirrorPrefix
         : `${options.mirrorPrefix}/`;
-      svc.image = `${normMirror}${remapDeprecatedOfficialImage(svc.image.trim())}`;
+      const hubMirror = normMirror.replace(/library\/$/, "");
+      if (!rawImg.includes("/")) {
+        svc.image = `${normMirror}${remapDeprecatedOfficialImage(rawImg)}`;
+      } else {
+        const parts = rawImg.split("/");
+        const firstSeg = parts[0]?.toLowerCase() ?? "";
+        if (
+          parts.length === 2 &&
+          hubMirror &&
+          firstSeg &&
+          !firstSeg.includes(".") &&
+          !firstSeg.includes(":") &&
+          firstSeg !== "localhost" &&
+          firstSeg !== "llmctf"
+        ) {
+          svc.image = `${hubMirror}${rawImg}`;
+        }
+      }
     }
     svc.networks = {
       [networkName]: {

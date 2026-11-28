@@ -334,6 +334,7 @@ export class RacingSolverRunner {
           rejectedFlags: [...sharedRejectedFlags],
           focusWorkerId: triggerOpts?.focusWorkerId,
           wrongFlagExplanation: triggerOpts?.wrongFlagExplanation,
+          signal: raceAbort.signal,
         });
         midRaceOracleCostUsd += res.costUsd;
         midRaceOracleInTokens += res.inputTokens;

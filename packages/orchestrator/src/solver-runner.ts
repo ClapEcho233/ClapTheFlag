@@ -514,12 +514,16 @@ export class ProgressiveSolverRunner {
       activeSessionRef = session;
 
       let timedOut = false;
+      const solverWallAbort = new AbortController();
+      const onControlCancelForOracle = () => solverWallAbort.abort();
+      control?.signal.addEventListener("abort", onControlCancelForOracle, { once: true });
       let wallTimer: NodeJS.Timeout | undefined;
       const armWallTimer = () => {
         if (wallTimer) clearTimeout(wallTimer);
         const remainingMs = Math.max(100, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
         wallTimer = setTimeout(() => {
           timedOut = true;
+          solverWallAbort.abort();
           void session.abort();
         }, remainingMs);
       };
@@ -688,6 +692,7 @@ export class ProgressiveSolverRunner {
             modelPool,
             stallReason: reasonText,
             desiredPlans: desiredSwarmWorkers,
+            signal: solverWallAbort.signal,
           });
           oracleCostUsd += consultRes.costUsd;
           oracleInTokens += consultRes.inputTokens;

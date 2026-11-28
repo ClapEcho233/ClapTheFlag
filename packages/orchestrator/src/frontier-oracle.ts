@@ -63,11 +63,13 @@ export interface FrontierOracleOptions {
   modelPool: ModelPool;
   stallReason: string;
   desiredPlans: number;
-  /** Max time waiting BEFORE first JSON text token arrives (default: 40_000) */
+  /** Max time waiting BEFORE first JSON text token arrives (default: 65_000) */
   timeoutMs?: number;
-  /** Extra streaming grace once first text token arrives (default: 30_000) */
+  /** Extra streaming grace once first text token arrives (default: 35_000) */
   streamFinishGraceMs?: number;
   maxThinkingChars?: number;
+  /** Optional abort signal (e.g. job wall-clock timeout or cancellation) to cancel in-flight Oracle streams immediately */
+  signal?: AbortSignal;
 }
 
 export interface FrontierOracleResult {
@@ -102,14 +104,17 @@ async function harvestWorkspaceSourceSnippets(
       "TMPL_EXTS = {'.jsp','.ejs','.hbs','.j2','.jinja2','.vm','.twig','.ftl','.properties','.gradle','.kts'}",
       "CFG_EXTS = {'.sql','.yml','.yaml','.json','.xml','.toml','.cfg','.ini','.conf','.txt','.md','.html'}",
       "ALL_EXTS = CODE_EXTS | TMPL_EXTS | CFG_EXTS",
-      "SKIP_DIRS = {'.orig','.logs','.sub','.prior_solver','node_modules','.git','__pycache__','venv','.venv','dist','build','target','vendor','.gradle','.mvn','.next','static','assets','images','fonts'}",
+      "ALWAYS_SKIP_DIRS = {'.orig','.logs','.sub','.prior_solver','node_modules','.git','__pycache__','venv','.venv','vendor','.gradle','.mvn','.next','static','assets','images','fonts'}",
+      "NESTED_BUILD_DIRS = {'dist','build','target'}",
+      "BUILD_MARKERS = ('package.json','Cargo.toml','pom.xml','build.gradle','build.gradle.kts','node_modules')",
       "SKIP_FILES = {'package-lock.json','yarn.lock','pnpm-lock.yaml','cargo.lock','poetry.lock','composer.lock','gradlew','gradlew.bat'}",
       "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|middleware|proxy|sandbox|jail|eval|bypass|exploit|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
       "TIER1_NAMES = {'pom.xml','build.gradle','build.gradle.kts','package.json','requirements.txt','pyproject.toml','go.mod','cargo.toml','composer.json','makefile','gemfile'}",
       "all_files = []",
       "cands = []",
       "for root, dirs, files in os.walk('/work'):",
-      "    dirs[:] = [d for d in sorted(dirs) if d not in SKIP_DIRS]",
+      "    has_marker = root != '/work' and any(os.path.exists(os.path.join(root, mk)) for mk in BUILD_MARKERS)",
+      "    dirs[:] = [d for d in sorted(dirs) if d not in ALWAYS_SKIP_DIRS and not (has_marker and d in NESTED_BUILD_DIRS)]",
       "    for fn in sorted(files):",
       "        low = fn.lower()",
       "        if low in SKIP_FILES or low.endswith(('.min.js','.min.css','.map','.lock')):",
@@ -238,10 +243,10 @@ export function harvestRecentTraces(
     let used = 0;
     for (const t of picked) {
       const raw = (t.rawOutput ?? "").trim();
-      const perTraceCap = 1_100;
+      const perTraceCap = 1_600;
       const snippet =
         raw.length > perTraceCap
-          ? `${raw.slice(0, 650)}\n...\n${raw.slice(-380)}`
+          ? `${raw.slice(0, 950)}\n...\n${raw.slice(-550)}`
           : raw;
       const argsPreview = (t.argsJson ?? "").slice(0, 150);
       const workerTag = focusWorkerId && t.workerId === focusWorkerId ? ` worker=${t.workerId}*` : ` worker=${t.workerId}`;
@@ -621,9 +626,21 @@ export async function consultFrontierOracle(
   }
 
   const desiredPlans = Math.max(2, Math.min(opts.desiredPlans, 3));
-  const preTextTimeoutMs = opts.timeoutMs ?? 40_000;
+  // Empirically calibrated on glm-5.3: healthy diagnoses finish in 13-35s (<11k thinking chars),
+  // whereas waiting 65s+/16k+ on thinking spirals wastes 40s and starves Swarm racing time.
+  const preTextTimeoutMs = opts.timeoutMs ?? 42_000;
   const streamFinishGraceMs = opts.streamFinishGraceMs ?? 30_000;
-  const maxThinkingChars = opts.maxThinkingChars ?? 9_500;
+  const maxThinkingChars = opts.maxThinkingChars ?? 11_000;
+
+  if (opts.signal?.aborted) {
+    return {
+      costUsd: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      elapsedMs: Date.now() - startedAt,
+      skippedReason: "aborted_before_oracle",
+    };
+  }
 
   const priorWorkerScopes = opts.repos.workers
     .listByJob(opts.jobId)
@@ -636,7 +653,7 @@ export async function consultFrontierOracle(
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
   const [sourceSnippets, recentTraces] = await Promise.all([
     harvestWorkspaceSourceSnippets(opts.sandbox, 11_000),
-    Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 7_000)),
+    Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 9_000)),
   ]);
 
   const userPrompt = [
@@ -725,8 +742,24 @@ export async function consultFrontierOracle(
       }, ms);
     };
     // Queue/socket safety cap BEFORE message_start so semaphore waiting never steals preTextTimeoutMs!
-    const queueSafetyMs = Math.max(attemptPreTextMs + 45_000, 90_000);
+    const queueSafetyMs = Math.max(attemptPreTextMs + 45_000, 110_000);
     armTimer(queueSafetyMs);
+
+    const onExternalAbort = () => {
+      aborted = true;
+      try {
+        void session.abort();
+      } catch {
+        // ignore
+      }
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onExternalAbort();
+      } else {
+        opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
 
     const unsub = session.subscribe((ev) => {
       if (aborted) return;
@@ -811,6 +844,7 @@ export async function consultFrontierOracle(
       };
     } finally {
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onExternalAbort);
       unsub();
       session.dispose();
     }
@@ -840,7 +874,7 @@ export async function consultFrontierOracle(
   // 2) If Attempt 1 hit CoT cap / timed out / returned unusable JSON -> preserve flagship's streamed
   //    `thinkingText` (if >= 300 chars) and let low-cost `stdSel` with `thinking="off"` distill it into
   //    crisp valid JSON in 2-4s for ~$0.0004 (ZERO CoT spiral risk!).
-  if (!brief || brief.plans.length < 2) {
+  if ((!brief || brief.plans.length < 2) && !opts.signal?.aborted) {
     if (first.isRateLimit) {
       await new Promise((r) => setTimeout(r, 3_000));
       const retry = await runOracleAttempt(
@@ -969,6 +1003,8 @@ export interface MidRaceMicroOracleOptions {
   focusWorkerId?: string;
   wrongFlagExplanation?: string;
   timeoutMs?: number;
+  /** Optional abort signal (e.g. raceAbort.signal) so in-flight micro-Oracle cancels immediately when a racer wins */
+  signal?: AbortSignal;
 }
 
 export interface MidRaceMicroOracleResult {
@@ -1001,11 +1037,11 @@ export async function consultMidRaceMicroOracle(
   const startedAt = Date.now();
   const frontierSel = opts.modelPool.getFrontierPool()[0];
   const stdSel = opts.modelPool.getTier("standard");
-  if (!frontierSel || frontierSel.label === stdSel.label) {
+  if (!frontierSel || frontierSel.label === stdSel.label || opts.signal?.aborted) {
     return { costUsd: 0, inputTokens: 0, outputTokens: 0, elapsedMs: Date.now() - startedAt };
   }
 
-  const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 6_000, opts.focusWorkerId);
+  const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 8_000, opts.focusWorkerId);
   const sharedBrief = opts.memory.ledger.renderDeterministicBrief(
     opts.jobId,
     ["shared_ground_truth"],
@@ -1086,6 +1122,21 @@ export async function consultMidRaceMicroOracle(
       }, ms);
     };
     arm(queueSafetyMs);
+    const onExtAbort = () => {
+      aborted = true;
+      try {
+        void session.abort();
+      } catch {
+        // ignore
+      }
+    };
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        onExtAbort();
+      } else {
+        opts.signal.addEventListener("abort", onExtAbort, { once: true });
+      }
+    }
     const unsub = session.subscribe((ev) => {
       if (aborted) return;
       const typed = ev as {
@@ -1156,6 +1207,7 @@ export async function consultMidRaceMicroOracle(
       };
     } finally {
       if (timer) clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onExtAbort);
       unsub();
       session.dispose();
     }
@@ -1170,8 +1222,8 @@ export async function consultMidRaceMicroOracle(
   let first = await runOnce(
     frontierSel,
     frontierThinking,
-    opts.timeoutMs ?? 40_000,
-    12_000,
+    opts.timeoutMs ?? 42_000,
+    12_500,
     prompt,
   );
   totalCost += first.costUsd;
@@ -1179,32 +1231,34 @@ export async function consultMidRaceMicroOracle(
   totalOut += first.outputTokens;
   let correction = first.reply;
 
-  if (!correction && first.isRateLimit) {
+  if (!correction && first.isRateLimit && !opts.signal?.aborted) {
     await new Promise((r) => setTimeout(r, 3_000));
-    const retry = await runOnce(
-      frontierSel,
-      frontierThinking,
-      opts.timeoutMs ?? 40_000,
-      12_000,
-      prompt,
-    );
-    totalCost += retry.costUsd;
-    totalIn += retry.inputTokens;
-    totalOut += retry.outputTokens;
-    if (retry.reply) {
-      correction = retry.reply;
-    } else if (retry.thinkingText.length > first.thinkingText.length) {
-      first = retry;
+    if (!opts.signal?.aborted) {
+      const retry = await runOnce(
+        frontierSel,
+        frontierThinking,
+        opts.timeoutMs ?? 42_000,
+        12_500,
+        prompt,
+      );
+      totalCost += retry.costUsd;
+      totalIn += retry.inputTokens;
+      totalOut += retry.outputTokens;
+      if (retry.reply) {
+        correction = retry.reply;
+      } else if (retry.thinkingText.length > first.thinkingText.length) {
+        first = retry;
+      }
     }
   }
 
-  if (!correction) {
+  if (!correction && !opts.signal?.aborted) {
     const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
     const hasDraft = first.thinkingText.trim().length >= 200;
     const distillPrompt = hasDraft
-      ? `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-3800)}`
+      ? `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-4500)}`
       : prompt;
-    const distill = await runOnce(stdSel, distillerThinking, 30_000, 12_000, distillPrompt);
+    const distill = await runOnce(stdSel, distillerThinking, 35_000, 14_000, distillPrompt);
     totalCost += distill.costUsd;
     totalIn += distill.inputTokens;
     totalOut += distill.outputTokens;
@@ -1214,8 +1268,8 @@ export async function consultMidRaceMicroOracle(
     }
   }
 
-  if (correction) {
-    const clipped = correction.slice(0, 950);
+  if (correction && !opts.signal?.aborted) {
+    const clipped = correction.slice(0, 1600);
     let ledgerEntry: { id: string; revision: number; epistemicStatus: "inferred" } | undefined;
     try {
       const upserted = opts.memory.ledger.upsertEntry({

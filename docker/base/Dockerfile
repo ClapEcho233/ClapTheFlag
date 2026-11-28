@@ -87,5 +87,21 @@ RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS
        pefile \
        dnfile
 
+# Standard CTF Forensics / Stego / OCR / SVG / PDF / Audio / SQLite toolchain
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    steghide \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    zbar-tools \
+    librsvg2-bin \
+    poppler-utils \
+    pngcheck \
+    sox \
+    sqlite3 \
+    foremost \
+    && rm -rf /var/lib/apt/lists/* \
+    && if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi \
+    && /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS pytesseract
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

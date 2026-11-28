@@ -458,6 +458,8 @@ networks:
     const javaDf = [
       "FROM gradle:7.5-jdk11 AS build",
       "FROM openjdk:11-slim",
+      "FROM tiangolo/uwsgi-nginx-flask:python3.8",
+      "FROM ghcr.io/example/custom:1.0",
       "RUN apt-get update && apt-get install -y netcat-openbsd",
     ].join("\n");
     const rewrittenJava = rewriteDockerfileMirrors(
@@ -466,6 +468,8 @@ networks:
       "http://mirrors.tuna.tsinghua.edu.cn/ubuntu",
     );
     expect(rewrittenJava).toContain("FROM m.daocloud.io/docker.io/library/eclipse-temurin:11-jre-jammy");
+    expect(rewrittenJava).toContain("FROM m.daocloud.io/docker.io/tiangolo/uwsgi-nginx-flask:python3.8");
+    expect(rewrittenJava).toContain("FROM ghcr.io/example/custom:1.0");
     expect(rewrittenJava).toContain("DEBIAN_FRONTEND=noninteractive");
     expect(rewrittenJava).toContain("VERSION_CODENAME=(jessie|stretch|buster|bullseye)");
     expect(rewrittenJava).toContain("s|[a-z0-9_-]*-updates||g");
