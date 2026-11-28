@@ -50,14 +50,14 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
           model_tier: Type.Optional(
             Type.Union([Type.Literal("fast"), Type.Literal("standard"), Type.Literal("frontier")], {
               description:
-                "Model tier for the sub-agent (fast/standard for triage/scripts, frontier for hard math/crypto/pwn/WAF exploit synthesis with full tools)",
+                "Model tier for the sub-agent (fast/standard recommended for focused parallel scripting, reversing, or log/file triage)",
             }),
           ),
           timeout_sec: Type.Optional(
             Type.Number({
               minimum: 15,
-              maximum: 150,
-              description: "Optional wall-clock timeout in seconds (clamped to <=35% of parent remaining time, default 65s)",
+              maximum: 80,
+              description: "Optional wall-clock timeout in seconds (clamped to <=25% of parent remaining time, default 45s)",
             }),
           ),
           max_cost_usd: Type.Optional(

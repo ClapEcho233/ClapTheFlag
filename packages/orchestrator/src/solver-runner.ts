@@ -791,15 +791,10 @@ export class ProgressiveSolverRunner {
                     maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 110_000),
                     maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 26_000),
                   }
-              : consecutiveWatchdogAborts >= 1
-                ? {
-                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 105_000),
-                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 24_000),
-                  }
-                : {
-                    maxSingleTurnNoToolMs,
-                    maxThinkingCharsNoTool,
-                  };
+              : {
+                  maxSingleTurnNoToolMs,
+                  maxThinkingCharsNoTool,
+                };
           const promptGuard = watchdog.beginPrompt(promptLimits);
 
           try {
@@ -1063,16 +1058,16 @@ export class ProgressiveSolverRunner {
               break;
             }
 
-            // Escalate L0 Flash when it hits 2 consecutive thinking/length spirals — or even 1 spiral in
-            // hybrid_frontier_swarm once >= 20% wall-clock has elapsed (e.g. ezmaze/diffecient math wall)!
+            // Escalate L0 Flash on 2 consecutive thinking/length spirals — or immediately on 1 spiral
+            // once >= 28% wall-clock has elapsed under swarm policies (avoids wasting 150s+ before Oracle/Swarm).
             const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
             const shouldEscalateOnWatchdog =
               !isFrontierFirst &&
               escalationLevel < 2 &&
               (consecutiveWatchdogAborts >= 2 ||
-                (frontierPolicy === "hybrid_frontier_swarm" &&
+                (isSwarmPolicy &&
                   consecutiveWatchdogAborts >= 1 &&
-                  l0ElapsedSec >= budget.maxDurationSec * 0.2));
+                  l0ElapsedSec >= budget.maxDurationSec * 0.28));
             if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
               if (isSwarmPolicy) {

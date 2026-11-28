@@ -103,5 +103,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi \
     && /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS pytesseract
 
+# Common scientific, symbolic math, PDF, and JWT/X.509 Python libraries across all CTF categories
+RUN if [ -n "$PIP_INDEX_URL" ]; then PIP_OPTS="-i $PIP_INDEX_URL"; else PIP_OPTS=""; fi \
+    && /opt/ctf-venv/bin/pip install --no-cache-dir $PIP_OPTS \
+       numpy \
+       sympy \
+       pypdf \
+       pyjwt \
+       jwcrypto \
+       cryptography
+
 WORKDIR /work
 CMD ["sleep", "infinity"]

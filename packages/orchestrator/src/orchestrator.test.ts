@@ -1353,4 +1353,99 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(secondAcquired).toBe(true);
     release2();
   });
+
+  it("routes frontier sub-agents to fast standard tier under oracle_plus_flash_swarm", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.defaults.frontierPolicy = "oracle_plus_flash_swarm";
+    const sessionsDir = mkdtempSync(join(tmpdir(), "ctf-orch-sub-policy-"));
+
+    try {
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+      const stdFaux = fauxProvider({
+        provider: "faux-sub-std",
+        models: [{ id: "std-flash", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const frontierFaux = fauxProvider({
+        provider: "faux-sub-front",
+        models: [{ id: "front-pro", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-sub-mem",
+        models: [{ id: "mem-fast", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses([fauxAssistantMessage("ok"), fauxAssistantMessage("ok")]);
+
+      // Parent solver requests `model_tier: "frontier"`, subagent runs on `std-flash` (NOT `front-pro`!),
+      // then parent submits the verified flag.
+      stdFaux.setResponses([
+        fauxAssistantMessage([
+          fauxToolCall("spawn_subagent", {
+            goal: "Decode helper artifact in /work/secret.txt",
+            model_tier: "frontier",
+            timeout_sec: 45,
+          }),
+        ]),
+        // Sub-agent turn executed on std-flash
+        fauxAssistantMessage("Decoded cleanly on fast standard tier."),
+        // Parent turn after sub-agent completes
+        fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "Recovered after fast standard-tier subagent analysis",
+          }),
+        ]),
+      ]);
+
+      const modelRuntime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      modelRuntime.registerNativeProvider(stdFaux.provider);
+      modelRuntime.registerNativeProvider(frontierFaux.provider);
+      modelRuntime.registerNativeProvider(memFaux.provider);
+
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime,
+        fast: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-sub-std/std-flash" },
+        standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-sub-std/std-flash" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-sub-mem/mem-fast" },
+        frontier: [{ model: frontierFaux.getModel(), thinkingLevel: "medium", label: "faux-sub-front/front-pro" }],
+      });
+
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({ files: [], binaries: [], components: [], rawSummary: "files=0" }),
+            exitCode: 0,
+          };
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+
+      const runner = new ProgressiveSolverRunner();
+      const res = await runner.solve({
+        challengeId: "local:01-misc-encoding",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos,
+        eventBus,
+        appConfig,
+        sessionsRootDir: sessionsDir,
+      });
+
+      expect(res.solved).toBe(true);
+      const subWorker = repos.workers.listByJob(res.job.id).find((w) => w.role === "subagent");
+      expect(subWorker).toBeDefined();
+      expect(subWorker?.modelId).toBe("faux-sub-std/std-flash");
+      expect(subWorker?.status).toBe("completed");
+    } finally {
+      rmSync(sessionsDir, { recursive: true, force: true });
+      db.close();
+    }
+  });
 });

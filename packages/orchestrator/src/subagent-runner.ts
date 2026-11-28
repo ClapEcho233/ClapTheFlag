@@ -103,7 +103,14 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       900,
     );
 
-    const tier = req.modelTier ?? "fast";
+    const requestedTier = req.modelTier ?? "fast";
+    const frontierPolicy = opts.appConfig.models.defaults.frontierPolicy ?? "oracle_plus_flash_swarm";
+    // Under `oracle_plus_flash_swarm`, Frontier is reserved for 1-shot Oracle planning while interactive
+    // multi-turn sub-agents stay on the fast standard tier so they never stall the parent for 120s+.
+    const tier =
+      requestedTier === "frontier" && frontierPolicy === "oracle_plus_flash_swarm"
+        ? "standard"
+        : requestedTier;
     let modelSel =
       tier === "frontier"
         ? opts.modelPool.getFrontierPool()[0] ?? opts.modelPool.getTier("standard")
@@ -148,11 +155,12 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     };
 
     const subStartedAtMs = Date.now();
-    const requestedWallMs = Math.min(150_000, Math.max(15_000, (req.timeoutSec ?? 65) * 1000));
+    const requestedWallMs = Math.min(80_000, Math.max(15_000, (req.timeoutSec ?? 45) * 1000));
     const subWallCapMs = Math.max(
       15_000,
-      Math.min(requestedWallMs, Math.floor((opts.budget.maxDurationSec * 1000 - (subStartedAtMs - opts.startedAtMs)) * 0.35)),
+      Math.min(requestedWallMs, Math.floor((opts.budget.maxDurationSec * 1000 - (subStartedAtMs - opts.startedAtMs)) * 0.25)),
     );
+    const softWrapUpMs = Math.max(11_000, Math.floor(subWallCapMs * 0.78));
 
     const sharedState = createSharedExtensionState();
     let latestSubCost = 0;
@@ -183,10 +191,14 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       }),
       onTurnEnd: (turnInfo) => {
         if (inWrapUp) return undefined;
-        // Reserve the final turn so sub-agent synthesizes findings cleanly instead of dying mid-tool
+        // Reserve the final turn or final ~22% of wall-clock so sub-agent synthesizes cleanly instead of dying mid-tool
         if (turnInfo.turnIndex >= Math.max(2, subMaxTurns - 1)) {
           wrapUpTriggered = true;
           return { abortReason: "subagent_turn_cap_wrapup" };
+        }
+        if (Date.now() - subStartedAtMs >= softWrapUpMs) {
+          wrapUpTriggered = true;
+          return { abortReason: "subagent_time_cap_wrapup" };
         }
         return undefined;
       },
@@ -258,13 +270,23 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
 
     const watchdog = attachLlmTurnWatchdog({
       session,
-      maxSingleTurnNoToolMs: Math.min(60_000, Math.floor(subWallCapMs * 0.7)),
-      maxThinkingCharsNoTool: 16_000,
-      shouldSuppress: () => inWrapUp || timedOut || parentAborted,
+      maxSingleTurnNoToolMs: Math.min(50_000, Math.floor(subWallCapMs * 0.7)),
+      maxThinkingCharsNoTool: 14_000,
+      shouldSuppress: () => inWrapUp || timedOut || wrapUpTriggered || parentAborted,
     });
+    const softWrapTimer = setTimeout(() => {
+      if (!inWrapUp && !timedOut && !parentAborted) {
+        wrapUpTriggered = true;
+        try {
+          void session.abort();
+        } catch {
+          // ignore
+        }
+      }
+    }, softWrapUpMs);
     const timer = setTimeout(() => {
       timedOut = true;
-      session.abort();
+      void session.abort();
     }, subWallCapMs);
 
     const filesSection =
@@ -315,7 +337,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         }
         if (timedOut || parentAborted || wrapUpTriggered) break;
         const subLeftMs = subWallCapMs - (Date.now() - subStartedAtMs);
-        if (watchdog.didFire() && subWatchdogRecoveries < 1 && subLeftMs >= 20_000) {
+        if (watchdog.didFire() && subWatchdogRecoveries < 1 && subLeftMs >= 14_000) {
           subWatchdogRecoveries += 1;
           await session.waitForIdle().catch(() => {});
           sharedState.stripThinkingNextTurn = true;
@@ -333,6 +355,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       summary = session.getLastAssistantText()?.trim() || summary;
       if (parentAborted || timedOut || watchdog.didFire()) status = "aborted";
     } finally {
+      clearTimeout(softWrapTimer);
       clearTimeout(timer);
     }
 
@@ -345,7 +368,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       sharedState.stallInterruptTrigger = undefined;
       sharedState.stripThinkingNextTurn = true;
       try {
-        session.setThinkingLevel("off");
+        session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
       } catch {
         // ignore
       }
@@ -377,7 +400,9 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         if (wrapText) {
           summary = wrapText;
           wrapUpProducedText = true;
-          if (wrapUpTriggered && !timedOut) status = "completed";
+          if (!parentAborted && (wrapUpTriggered || sharedState.turnIndex > 0)) {
+            status = "completed";
+          }
         }
       } catch {
         // Fallback below extracts deterministic trace tail
