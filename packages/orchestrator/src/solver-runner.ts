@@ -551,8 +551,8 @@ export class ProgressiveSolverRunner {
         spec.category === "rev" ||
         sandbox.imageProfile === "ctf-crypto" ||
         sandbox.imageProfile === "ctf-rev-pwn";
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 85_000 : 75_000);
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 19_000 : 16_000);
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 68_000 : 60_000);
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 15_000 : 13_500);
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       const watchdog = attachLlmTurnWatchdog({
@@ -685,6 +685,7 @@ export class ProgressiveSolverRunner {
         // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
         if (!oracleConsulted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {
           oracleConsulted = true;
+          const remMsNow = Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
           const consultRes = await consultFrontierOracle({
             jobId,
             workerId,
@@ -696,6 +697,7 @@ export class ProgressiveSolverRunner {
             modelPool,
             stallReason: reasonText,
             desiredPlans: desiredSwarmWorkers,
+            maxTotalMs: Math.min(66_000, Math.max(30_000, Math.floor(remMsNow * 0.28))),
             signal: solverWallAbort.signal,
           });
           oracleCostUsd += consultRes.costUsd;
@@ -770,6 +772,7 @@ export class ProgressiveSolverRunner {
         return false;
       };
 
+      let lastCompactTurn = -99;
       try {
         while (!timedOut && !sharedState.acceptedFlag && !control?.cancelled) {
           if (control?.paused) {
@@ -779,14 +782,31 @@ export class ProgressiveSolverRunner {
             repos.workers.update(workerId, { status: "running" });
           }
 
+          // Proactive compaction on 1M-context models before stale tool output / thinking blocks bloat TTFB
+          const remSecBeforeTurn = budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000;
+          if (
+            remSecBeforeTurn > 60 &&
+            sharedState.turnIndex - lastCompactTurn >= 12
+          ) {
+            const ctxUsage = session.getContextUsage();
+            if (typeof ctxUsage?.tokens === "number" && ctxUsage.tokens >= 65_000) {
+              lastCompactTurn = sharedState.turnIndex;
+              try {
+                await session.compact();
+              } catch {
+                // Non-fatal
+              }
+            }
+          }
+
           const msgCountBefore = session.state.messages.length;
           // Adaptive watchdog ceilings:
-          // Give reasoning models realistic space for hard math/heap/jail derivations instead of aborting mid-thought!
+          // Give Frontier realistic space for hard derivations, while tightening Flash recovery turns.
           const onFrontier = isRunningOnFrontier && !pendingRestoreModelAfterUnlock;
           const promptLimits = pendingRestoreModelAfterUnlock
             ? {
-                maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 75_000),
-                maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 16_000),
+                maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 50_000),
+                maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 10_500),
               }
             : onFrontier
               ? consecutiveWatchdogAborts >= 1
@@ -798,10 +818,15 @@ export class ProgressiveSolverRunner {
                     maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 110_000),
                     maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 26_000),
                   }
-              : {
-                  maxSingleTurnNoToolMs,
-                  maxThinkingCharsNoTool,
-                };
+              : sharedState.stripThinkingNextTurn
+                ? {
+                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 55_000),
+                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 12_500),
+                  }
+                : {
+                    maxSingleTurnNoToolMs,
+                    maxThinkingCharsNoTool,
+                  };
           const promptGuard = watchdog.beginPrompt(promptLimits);
 
           try {
@@ -1065,16 +1090,16 @@ export class ProgressiveSolverRunner {
               break;
             }
 
-            // Escalate L0 Flash on 2 consecutive thinking/length spirals — or immediately on 1 spiral
-            // once >= 28% wall-clock has elapsed under swarm policies (avoids wasting 150s+ before Oracle/Swarm).
+            // Escalate L0 Flash on 2 total L0 spirals (immune to 1-tool streak resets) — or immediately on
+            // 1 spiral once >= 28% wall-clock has elapsed under swarm policies.
             const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
             const shouldEscalateOnWatchdog =
               !isFrontierFirst &&
               escalationLevel < 2 &&
               (consecutiveWatchdogAborts >= 2 ||
                 (isSwarmPolicy &&
-                  consecutiveWatchdogAborts >= 1 &&
-                  l0ElapsedSec >= budget.maxDurationSec * 0.28));
+                  (watchdogRecoveriesUsed >= 2 ||
+                    (consecutiveWatchdogAborts >= 1 && l0ElapsedSec >= budget.maxDurationSec * 0.28))));
             if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
               if (isSwarmPolicy) {
@@ -1098,6 +1123,12 @@ export class ProgressiveSolverRunner {
                   `You are now running on the frontier model. Immediately emit a concrete tool call (write/run a short Python verification script via \`bash\`) instead of lengthy in-head derivations.`,
               );
               continue;
+            }
+
+            // On early non-Frontier L0 Abort #1 (before escalation threshold), strip prior thinking blocks
+            // so BigModel (`clear_thinking: false`) doesn't replay the spiral straight into Abort #2 (keep `low` thinking!).
+            if (!isRunningOnFrontier) {
+              sharedState.stripThinkingNextTurn = true;
             }
 
             // On Frontier (glm-5.3):

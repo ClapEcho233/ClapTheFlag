@@ -417,7 +417,7 @@ export class RacingSolverRunner {
       const elapsedSec = (now - startedAtMs) / 1000;
       const raceElapsedSec = (now - raceStartedAtMs) / 1000;
       const remainingSec = budget.maxDurationSec - elapsedSec;
-      // Require BOTH >= 62% overall elapsed AND >= 50s inside Racing so racers actually execute Oracle #1's
+      // Require BOTH >= 62% overall elapsed AND >= 50s inside Racing so racers execute Oracle #1's
       // blueprints (and can trigger a high-signal WRONG_FLAG first) before spending the generic midpoint check.
       if (
         elapsedSec >= budget.maxDurationSec * 0.62 &&
@@ -442,12 +442,15 @@ export class RacingSolverRunner {
         ? setTimeout(() => checkMidpointMicroOracle(), midpointTargetMs)
         : setTimeout(() => checkMidpointMicroOracle(), 15_000);
 
-    // Periodic shared_ground_truth flush checkpoint during active race (30s cadence) + fallback midpoint check
+    // Decoupled timers: 0ms midpoint check every 15s; relaxed 60s async memory checkpoint so background
+    // curation stops contending with foreground Flash Racers for BigModel's concurrency slots.
+    const midpointPollInterval = setInterval(() => {
+      checkMidpointMicroOracle();
+    }, 15_000);
     const syncInterval = setInterval(() => {
       if (raceAbort.signal.aborted || acceptedFlag) return;
       void memory.flushSharedGroundTruth("racing_checkpoint");
-      checkMidpointMicroOracle();
-    }, 30_000);
+    }, 60_000);
 
     const runSingleRacer = async (
       racerIdx: number,
@@ -581,6 +584,7 @@ export class RacingSolverRunner {
         let racerSessionRef: { setThinkingLevel: (level: typeof modelSel.thinkingLevel) => void } | undefined;
         let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
         let consecutiveRacerWatchdogs = 0;
+        let keepThinkingStripped = false;
         let prevSemanticLoopBlocks = 0;
         const stdLabel = modelPool.getTier("standard").label;
         const isFrontierRacer =
@@ -593,10 +597,12 @@ export class RacingSolverRunner {
           spec.category === "rev" ||
           imageProfile === "ctf-crypto" ||
           imageProfile === "ctf-rev-pwn";
-        const racerWatchdogMs = isFrontierRacer ? 60_000 : isHeavyReasoningTask ? 80_000 : 70_000;
-        const racerWatchdogChars = isFrontierRacer ? 11_500 : isHeavyReasoningTask ? 18_500 : 15_500;
-        const racerRecoveryMs = isFrontierRacer ? 75_000 : 100_000;
-        const racerRecoveryChars = isFrontierRacer ? 15_000 : 23_000;
+        // Non-inflating Flash Racer ceilings: stop expanding to 100s/23k on spiral recovery while
+        // preserving room for valid 9k-12k crypto/rev turns.
+        const racerWatchdogMs = isFrontierRacer ? 60_000 : isHeavyReasoningTask ? 62_000 : 55_000;
+        const racerWatchdogChars = isFrontierRacer ? 11_500 : isHeavyReasoningTask ? 14_000 : 12_500;
+        const racerRecoveryMs = isFrontierRacer ? 75_000 : 55_000;
+        const racerRecoveryChars = isFrontierRacer ? 15_000 : 12_500;
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -640,9 +646,13 @@ export class RacingSolverRunner {
             );
           },
           onTurnEnd: (turnInfo) => {
+            const hadNonEditExecution = turnInfo.toolSignatures.some(
+              (s) => !s.startsWith("write(") && !s.startsWith("edit:"),
+            );
             if (turnInfo.hadError) {
               racerErrorStreaks.set(workerId, (racerErrorStreaks.get(workerId) ?? 0) + 1);
-            } else if (turnInfo.hadConcreteProgress) {
+            } else if (turnInfo.hadConcreteProgress && hadNonEditExecution) {
+              // Do NOT wipe error streaks on bare `write`/`edit` turns (prevents `edit -> fail -> edit -> fail` blindness)
               racerErrorStreaks.set(workerId, 0);
             }
             if (sharedState.semanticLoopBlocks > prevSemanticLoopBlocks) {
@@ -671,12 +681,12 @@ export class RacingSolverRunner {
             }
             if (turnInfo.toolCount > 0) {
               // Any turn executing a real tool clears consecutive watchdog streaks;
-              // keep minimal-thinking unlock active for 2 consecutive tool turns to break persistent spirals.
+              // keep thinking-strip unlock active for 2 consecutive tool turns (or permanently if sticky).
               consecutiveRacerWatchdogs = 0;
               if (unlockToolTurnsRemaining > 0) {
                 unlockToolTurnsRemaining -= 1;
               }
-              if (unlockToolTurnsRemaining === 0) {
+              if (unlockToolTurnsRemaining === 0 && !keepThinkingStripped) {
                 sharedState.stripThinkingNextTurn = false;
                 racerWatchdogRef?.updateLimits({
                   maxSingleTurnNoToolMs: racerWatchdogMs,
@@ -847,6 +857,7 @@ export class RacingSolverRunner {
         let watchdogRecoveries = 0;
         let racerEarlyGiveupNudges = 0;
         let racerProviderRetries = 0;
+        let lastRacerCompactTurn = -99;
 
         try {
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
@@ -856,10 +867,28 @@ export class RacingSolverRunner {
               if (raceAbort.signal.aborted) break;
               repos.workers.update(workerId, { status: "running" });
             }
+
+            // Proactive compaction on 1M-context models to curb late-turn TTFB & attention decay
+            const remSecRacer = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
+            if (remSecRacer > 60 && sharedState.turnIndex - lastRacerCompactTurn >= 12) {
+              const ctxUsage = session.getContextUsage();
+              if (typeof ctxUsage?.tokens === "number" && ctxUsage.tokens >= 65_000) {
+                lastRacerCompactTurn = sharedState.turnIndex;
+                try {
+                  await session.compact();
+                } catch {
+                  // Non-fatal
+                }
+              }
+            }
+
             const msgCountBefore = session.state.messages.length;
             const promptGuard = watchdog.beginPrompt(
               sharedState.stripThinkingNextTurn
-                ? { maxSingleTurnNoToolMs: 75_000, maxThinkingCharsNoTool: 16_000 }
+                ? {
+                    maxSingleTurnNoToolMs: isFrontierRacer ? 60_000 : 55_000,
+                    maxThinkingCharsNoTool: isFrontierRacer ? 11_500 : 12_500,
+                  }
                 : consecutiveRacerWatchdogs >= 1
                   ? { maxSingleTurnNoToolMs: racerRecoveryMs, maxThinkingCharsNoTool: racerRecoveryChars }
                   : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
@@ -872,6 +901,7 @@ export class RacingSolverRunner {
                 !acceptedFlag &&
                 !watchdog.didFire() &&
                 !sharedState.pendingRollback &&
+                !sharedState.stallInterruptReason &&
                 !control?.paused &&
                 !control?.hasPendingAction(workerId)
               ) {
@@ -954,11 +984,15 @@ export class RacingSolverRunner {
               if (watchdogRecoveries >= 2 && effectiveBaselineThinking === "medium") {
                 effectiveBaselineThinking = "low";
               }
-              if (consecutiveRacerWatchdogs >= 2) {
+              if (!isFrontierRacer && watchdogRecoveries >= 2) {
+                // Sticky thinking-strip on Flash racers after 2 total spirals prevents repeat re-ignition
+                keepThinkingStripped = true;
+              }
+              if (consecutiveRacerWatchdogs >= (isFrontierRacer ? 2 : 1)) {
                 if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
                 unlockToolTurnsRemaining = 2;
-                // Strip prior assistant thinking blocks and use `low` thinking (empirically fastest on BigModel
-                // with ~200 reasoning chars, avoiding `minimal`/`off` overshoot spirals).
+                // Strip prior assistant thinking blocks and keep `low` thinking (empirically fastest on BigModel,
+                // avoiding `off`/`minimal` overshoot spirals).
                 sharedState.stripThinkingNextTurn = true;
                 try {
                   session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
@@ -983,14 +1017,16 @@ export class RacingSolverRunner {
               continue;
             }
             consecutiveRacerWatchdogs = 0;
-            sharedState.stripThinkingNextTurn = false;
-            if (restoreRacerThinking) {
-              try {
-                session.setThinkingLevel(restoreRacerThinking);
-              } catch {
-                // ignore
+            if (!keepThinkingStripped && unlockToolTurnsRemaining === 0) {
+              sharedState.stripThinkingNextTurn = false;
+              if (restoreRacerThinking) {
+                try {
+                  session.setThinkingLevel(restoreRacerThinking);
+                } catch {
+                  // ignore
+                }
+                restoreRacerThinking = undefined;
               }
-              restoreRacerThinking = undefined;
             }
 
             const pendingAction = control?.shiftPendingAction(workerId);
@@ -1165,6 +1201,7 @@ export class RacingSolverRunner {
       unsubBudget?.();
       control?.signal.removeEventListener("abort", onExternalCancel);
       clearTimeout(midpointTimer);
+      clearInterval(midpointPollInterval);
       clearInterval(syncInterval);
       if (opts.reuseSandboxForFirstRacer && !reusedSandboxClaimed) {
         await opts.reuseSandboxForFirstRacer.destroy();

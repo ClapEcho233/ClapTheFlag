@@ -951,6 +951,12 @@ describe("@claptheflag/pi-extensions", () => {
     expect(checkBashPreflight("python3 -m http.server 8000 >/tmp/http.log 2>&1 </dev/null &").blocked).toBe(false);
     expect(checkBashPreflight("python3 worker.py & wait").blocked).toBe(false);
 
+    // R26: preflight interactive-program guard requires whitespace/EOS so variable assignments like `top=a[:1140]` aren't blocked
+    expect(checkBashPreflight("top=a[:1140]; echo $top").blocked).toBe(false);
+    expect(checkBashPreflight("more=1 && echo ok").blocked).toBe(false);
+    expect(checkBashPreflight("top").blocked).toBe(true);
+    expect(checkBashPreflight("top -d 1").blocked).toBe(true);
+
     // R24: read binary NUL-byte guard, edit fuzzy-line mismatch hint, and bash missing-tool hint
     const sbx = new MockSandboxHandle("ctf-crypto", async (cmd) => {
       if (cmd.includes("fpylll")) {

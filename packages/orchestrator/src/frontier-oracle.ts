@@ -37,6 +37,27 @@ Rules:
 }
 - Provide as many genuinely ORTHOGONAL plans as requested (Plan 1 = highest-probability primary exploit; Plan 2 = distinct alternative bug class / mathematical formulation / entry surface; Plan 3 = independent creative/tooling/automation path). Keep each step concise (<= 160 chars) so the JSON stays compact and fast.`;
 
+const ORACLE_DISTILLER_SYSTEM_PROMPT = `You are a fast mechanical JSON formatter for a CTF solver fleet.
+DO NOT re-solve, re-derive, or re-verify the challenge from scratch.
+Immediately extract the diagnosis, dead ends, and concrete orthogonal execution plans from the Senior Architect draft below and output ONLY a single valid JSON object (no markdown fences, no prose; always double backslashes like "\\\\x41"):
+{
+  "diagnosis": "Concise 2-3 sentence summary preserving exact technical findings",
+  "deadEnds": ["Pitfall to avoid"],
+  "plans": [
+    {
+      "title": "Short plan title",
+      "angle": "Distinct attack vector",
+      "steps": ["Concrete step 1", "Concrete step 2", "Concrete step 3"],
+      "verifyCheck": "Exact empirical signal"
+    }
+  ]
+}
+Keep internal reasoning minimal and emit the JSON immediately.`;
+
+const MICRO_ORACLE_DISTILLER_SYSTEM_PROMPT = `You are a fast mechanical formatter for a CTF solver fleet.
+DO NOT re-solve or re-derive the challenge from scratch.
+Immediately condense the Senior Debugger draft below into 4-6 crisp, actionable bullet points (<= 220 words total) preserving exact offsets, keys, payloads, and code fixes verbatim. Emit the bullet points immediately with minimal internal reasoning.`;
+
 export interface FrontierOraclePlan {
   title: string;
   angle: string;
@@ -63,10 +84,12 @@ export interface FrontierOracleOptions {
   modelPool: ModelPool;
   stallReason: string;
   desiredPlans: number;
-  /** Max time waiting BEFORE first JSON text token arrives (default: 65_000) */
+  /** Max time waiting BEFORE first JSON text token arrives (default: 32_000) */
   timeoutMs?: number;
-  /** Extra streaming grace once first text token arrives (default: 35_000) */
+  /** Extra streaming grace once first text token arrives (default: 22_000) */
   streamFinishGraceMs?: number;
+  /** Hard total wall-clock budget across Attempt 1 + fallback distiller (default: 52_000) */
+  maxTotalMs?: number;
   maxThinkingChars?: number;
   /** Optional abort signal (e.g. job wall-clock timeout or cancellation) to cancel in-flight Oracle streams immediately */
   signal?: AbortSignal;
@@ -806,10 +829,13 @@ export async function consultFrontierOracle(
   }
 
   const desiredPlans = Math.max(2, Math.min(opts.desiredPlans, 3));
-  // Empirically calibrated on glm-5.3: healthy diagnoses finish in 13-35s (<11k thinking chars),
-  // whereas waiting 65s+/16k+ on thinking spirals wastes 40s and starves Swarm racing time.
+  // Empirically calibrated on glm-5.3: healthy diagnoses finish in 13-35s (<11k thinking chars);
+  // keep full 42s/11k headroom on Attempt 1 so flagship never clips mid-diagnosis, while capping
+  // the pure-formatter Flash distiller tightly (20s/5.5k) when Attempt 1 does abort.
+  const maxTotalMs = Math.max(25_000, opts.maxTotalMs ?? 66_000);
+  const oracleDeadlineMs = startedAt + maxTotalMs;
   const preTextTimeoutMs = opts.timeoutMs ?? 42_000;
-  const streamFinishGraceMs = opts.streamFinishGraceMs ?? 30_000;
+  const streamFinishGraceMs = opts.streamFinishGraceMs ?? 28_000;
   const maxThinkingChars = opts.maxThinkingChars ?? 11_000;
 
   if (opts.signal?.aborted) {
@@ -1053,69 +1079,75 @@ export async function consultFrontierOracle(
   let brief = first.reply ? parseFrontierOracleResponse(first.reply, frontierSel.label) : null;
   let fallbackOutcome: string | undefined;
 
-  // Smart fallback:
+  // Smart fallback bounded by `oracleDeadlineMs`:
   // 1) If Attempt 1 hit HTTP 429/1302 rate limit -> brief 3s cooldown then retry ONCE on frontier (low).
-  // 2) If Attempt 1 hit CoT cap / timed out / returned unusable JSON -> preserve flagship's streamed
-  //    `thinkingText` (if >= 300 chars) and let low-cost `stdSel` with `thinking="off"` distill it into
-  //    crisp valid JSON in 2-4s for ~$0.0004 (ZERO CoT spiral risk!).
-  if ((!brief || brief.plans.length < 2) && !opts.signal?.aborted) {
-    if (first.isRateLimit) {
+  // 2) If Attempt 1 produced 0 plans (CoT cap / timeout / unparseable) -> distill flagship's streamed
+  //    `thinkingText` using a dedicated pure-formatter system prompt (`ORACLE_DISTILLER_SYSTEM_PROMPT`)
+  //    so Flash never tries to re-solve from scratch. Skip if >= 1 valid plan already parsed or < 8s left.
+  // 3) Deterministic Draft Salvage: if distiller still aborts/fails and flagship produced >= 400 chars of
+  //    analysis, synthesize a structured brief directly from the raw draft so flagship reasoning is never wasted.
+  const salvagedDraft = first.thinkingText.trim();
+  const remainingOracleMs = () => oracleDeadlineMs - Date.now();
+  if ((!brief || brief.plans.length === 0) && !opts.signal?.aborted) {
+    if (first.isRateLimit && remainingOracleMs() >= 12_000) {
       await new Promise((r) => setTimeout(r, 3_000));
-      const retry = await runOracleAttempt(
-        frontierSel,
-        initialThinking,
-        35_000,
-        25_000,
-        maxThinkingChars,
-      );
-      totalCostUsd += retry.costUsd;
-      totalInputTokens += retry.inputTokens;
-      totalOutputTokens += retry.outputTokens;
-      const retryBrief = retry.reply
-        ? parseFrontierOracleResponse(retry.reply, frontierSel.label)
-        : null;
-      if (retryBrief && (!brief || retryBrief.plans.length > brief.plans.length)) {
-        brief = retryBrief;
-        usedModelLabel = frontierSel.label;
-      } else {
-        fallbackOutcome = retry.isRateLimit
-          ? "retry_429"
-          : retry.error
-            ? `retry_err:${(retry.errorMessage ?? "err").slice(0, 40)}`
-            : retry.aborted
-              ? "retry_aborted"
-              : "retry_empty";
+      const remAfterCooldown = remainingOracleMs();
+      if (!opts.signal?.aborted && remAfterCooldown >= 8_000) {
+        const retry = await runOracleAttempt(
+          frontierSel,
+          initialThinking,
+          Math.min(28_000, remAfterCooldown),
+          18_000,
+          maxThinkingChars,
+        );
+        totalCostUsd += retry.costUsd;
+        totalInputTokens += retry.inputTokens;
+        totalOutputTokens += retry.outputTokens;
+        const retryBrief = retry.reply
+          ? parseFrontierOracleResponse(retry.reply, frontierSel.label)
+          : null;
+        if (retryBrief && (!brief || retryBrief.plans.length > brief.plans.length)) {
+          brief = retryBrief;
+          usedModelLabel = frontierSel.label;
+        } else {
+          fallbackOutcome = retry.isRateLimit
+            ? "retry_429"
+            : retry.error
+              ? `retry_err:${(retry.errorMessage ?? "err").slice(0, 40)}`
+              : retry.aborted
+                ? "retry_aborted"
+                : "retry_empty";
+        }
       }
-    } else if (first.aborted || first.error || !brief || brief.plans.length === 0) {
-      const salvagedDraft = first.thinkingText.trim();
+    } else if ((first.aborted || first.error || !brief || brief.plans.length === 0) && remainingOracleMs() >= 8_000) {
       const hasDraft = salvagedDraft.length >= 300;
       const distillPrompt = hasDraft
         ? [
             `# Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
             `Requested Orthogonal Blueprints: ${desiredPlans}`,
-            opts.spec.description ? `Description: ${opts.spec.description.slice(0, 400)}` : "",
-            opts.reconReport.summary ? `\n## Key Recon Facts\n${opts.reconReport.summary.slice(0, 1000)}` : "",
-            ledgerBrief ? `\n## Verified Ground Truth\n${ledgerBrief.slice(0, 900)}` : "",
+            opts.spec.description ? `Description: ${opts.spec.description.slice(0, 350)}` : "",
+            opts.reconReport.summary ? `\n## Key Recon Facts\n${opts.reconReport.summary.slice(0, 800)}` : "",
+            ledgerBrief ? `\n## Verified Ground Truth\n${ledgerBrief.slice(0, 700)}` : "",
             ``,
             `## Draft Senior Architect Analysis (from ${frontierSel.label} before output cap)`,
-            salvagedDraft.slice(-4500),
+            salvagedDraft.slice(-4200),
             ``,
-            `Distill the Senior Architect analysis above IMMEDIATELY into ONLY the required valid JSON object ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans"). Preserve all specific offsets, payloads, keys, and equations verbatim; escape backslashes properly.`,
+            `Extract the required JSON ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans") directly from the draft above. Preserve offsets/payloads/keys/equations verbatim.`,
           ]
             .filter(Boolean)
             .join("\n")
         : userPrompt;
 
-      // Run Flash distiller with thinking="low" (empirically fastest & cleanest on BigModel glm-5.3-flash)
-      // and a realistic 14k thinking ceiling so valid JSON distillation isn't prematurely aborted.
+      // Pure-formatter Flash distiller with thinking="low" (BigModel-safe) and tight 5.5k/20s cap
       const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
       const fallback = await runOracleAttempt(
         stdSel,
         distillerThinking,
-        40_000,
-        24_000,
+        Math.min(20_000, Math.max(10_000, remainingOracleMs())),
         14_000,
+        5_500,
         distillPrompt,
+        hasDraft ? ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
       );
       totalCostUsd += fallback.costUsd;
       totalInputTokens += fallback.inputTokens;
@@ -1136,6 +1168,41 @@ export async function consultFrontierOracle(
             : "fb_unparseable";
       }
     }
+  }
+
+  // Deterministic Draft Salvage: never throw away substantial flagship reasoning if distiller aborted/timed out
+  if ((!brief || brief.plans.length === 0) && salvagedDraft.length >= 400 && !opts.signal?.aborted) {
+    const excerpt = salvagedDraft.slice(-1600).replace(/\s+/g, " ").trim();
+    const salvageLabel = `${frontierSel.label} (raw draft)`;
+    brief = {
+      diagnosis: `[Raw Senior Architect Draft — verify empirically] ${excerpt}`,
+      deadEnds: [],
+      plans: [
+        {
+          title: "Primary Empirical Verification of Architect Draft",
+          angle: "Directly test and verify the lead/equations/offsets described in the Architect Draft above",
+          steps: [
+            "Extract the concrete vulnerability/equation/offset lead from the Raw Architect Draft above",
+            "Write a minimal local verification script in /work to confirm the lead empirically",
+            "Run the exploit against the target and submit the verified flag",
+          ],
+          verifyCheck: "Observed expected leak/decrypt/shell output confirming the draft lead",
+        },
+        {
+          title: "Independent Orthogonal Angle",
+          angle: "Explore an independent attack surface/tooling approach not assumed by prior failed turns",
+          steps: [
+            "Re-check raw challenge source/binary/protocol boundaries for overlooked edge cases",
+            "Build an independent probe script testing an alternative hypothesis",
+            "Verify any recovered secret/flag empirically and submit",
+          ],
+          verifyCheck: "Novel concrete evidence or valid flag from orthogonal path",
+        },
+      ],
+      modelLabel: salvageLabel,
+      rawFallback: excerpt,
+    };
+    usedModelLabel = salvageLabel;
   }
 
   if (brief) {
@@ -1266,6 +1333,7 @@ export async function consultMidRaceMicroOracle(
     preMs: number,
     thinkCap: number,
     textPrompt: string,
+    systemPromptOverride?: string,
   ) => {
     const loader = new DefaultResourceLoader({
       cwd: process.cwd(),
@@ -1275,7 +1343,7 @@ export async function consultMidRaceMicroOracle(
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: MICRO_ORACLE_SYSTEM_PROMPT,
+      systemPrompt: systemPromptOverride ?? MICRO_ORACLE_SYSTEM_PROMPT,
     });
     await loader.reload();
     const { session } = await createAgentSession({
@@ -1417,8 +1485,8 @@ export async function consultMidRaceMicroOracle(
   let first = await runOnce(
     frontierSel,
     frontierThinking,
-    opts.timeoutMs ?? 42_000,
-    12_500,
+    opts.timeoutMs ?? 40_000,
+    12_000,
     prompt,
   );
   totalCost += first.costUsd;
@@ -1432,8 +1500,8 @@ export async function consultMidRaceMicroOracle(
       const retry = await runOnce(
         frontierSel,
         frontierThinking,
-        opts.timeoutMs ?? 42_000,
-        12_500,
+        opts.timeoutMs ?? 40_000,
+        12_000,
         prompt,
       );
       totalCost += retry.costUsd;
@@ -1449,26 +1517,38 @@ export async function consultMidRaceMicroOracle(
 
   if (!correction && !opts.signal?.aborted) {
     const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
-    const hasDraft = first.thinkingText.trim().length >= 200;
+    const draft = first.thinkingText.trim();
+    const hasDraft = draft.length >= 200;
     const distillPrompt = hasDraft
       ? [
           `Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
           `Trigger: ${opts.triggerReason}`,
           opts.rejectedFlags.length > 0 ? `Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-3).join(", ")}` : "",
-          `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers (preserve exact offsets, keys, and code fixes verbatim):`,
+          `Condense this Senior Debugger draft into 4-6 crisp actionable bullet points (<= 220 words), preserving exact offsets, keys, and code fixes verbatim:`,
           ``,
-          first.thinkingText.slice(-4500),
+          draft.slice(-4000),
         ]
           .filter(Boolean)
           .join("\n")
       : prompt;
-    const distill = await runOnce(stdSel, distillerThinking, 35_000, 14_000, distillPrompt);
+    const distill = await runOnce(
+      stdSel,
+      distillerThinking,
+      18_000,
+      5_000,
+      distillPrompt,
+      hasDraft ? MICRO_ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
+    );
     totalCost += distill.costUsd;
     totalIn += distill.inputTokens;
     totalOut += distill.outputTokens;
     if (distill.reply) {
       correction = distill.reply;
       modelLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
+    } else if (draft.length >= 300) {
+      // Deterministic salvage of raw flagship debugging draft
+      correction = `[Raw Senior Debugger Draft — verify empirically] ${draft.slice(-1200).replace(/\s+/g, " ").trim()}`;
+      modelLabel = `${frontierSel.label} (raw draft)`;
     }
   }
 

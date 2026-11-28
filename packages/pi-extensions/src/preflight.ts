@@ -152,8 +152,8 @@ export function checkBashPreflight(
     const hasTimeoutWrapper = timeoutPrefixRe.test(noEnv);
     const core = noEnv.replace(timeoutPrefixRe, "").trim();
 
-    // 4. Bare interactive editors/pagers/monitors
-    if (/^(vim|vi|nvim|nano|emacs|less|more|man|top|htop|tmux\s+attach)\b/.test(core)) {
+    // 4. Bare interactive editors/pagers/monitors (require whitespace or end-of-token so assignments like `top=a[:10]` aren't blocked)
+    if (/^(vim|vi|nvim|nano|emacs|less|more|man|top|htop|tmux\s+attach)(?:\s|$)/.test(core)) {
       return {
         blocked: true,
         category: "cmd_hallucination",

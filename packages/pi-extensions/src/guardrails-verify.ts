@@ -217,27 +217,23 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         const txt = extractMessageText(m).trimStart();
         return txt.startsWith("[TURN WATCHDOG]") || txt.startsWith("[ACTION-UNLOCK TURN]");
       };
-      const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
-      const hasEmptyAbort = messages.some((m) => {
-        if (m?.role !== "assistant" || m.stopReason !== "aborted") return false;
+      const isEmptyNoToolStop = (m: { role?: string; stopReason?: string; content?: unknown } | undefined): boolean => {
+        if (m?.role !== "assistant") return false;
+        if (m.stopReason !== "aborted" && m.stopReason !== "length") return false;
         if (!Array.isArray(m.content)) return true;
         return !m.content.some(
           (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
         );
-      });
+      };
+      const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
+      const hasEmptyAbort = messages.some((m) => isEmptyNoToolStop(m));
       const hasAdjacentWatchdog = messages.some(
         (m, idx) => isWatchdogUserPrompt(m) && messages[idx + 1]?.role === "user",
       );
       if (!hasEmptyAbort && !hasAdjacentWatchdog && !stripThinking) return undefined;
 
       let filtered = hasEmptyAbort
-        ? messages.filter((m) => {
-            if (m?.role !== "assistant" || m.stopReason !== "aborted") return true;
-            if (!Array.isArray(m.content)) return false;
-            return m.content.some(
-              (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
-            );
-          })
+        ? messages.filter((m) => !isEmptyNoToolStop(m))
         : messages;
 
       // Drop any superseded watchdog user turn immediately followed by another user turn
@@ -395,10 +391,16 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
     });
 
     pi.on("turn_end", async (event, extCtx) => {
-      // Ignore watchdog-aborted or provider-errored turns so they never burn maxTurnsPerWorker,
-      // corrupt lastCleanLeafId onto an aborted leaf, or pollute StallDetector/Memory with truncated output.
-      const stopReason = (event.message as { stopReason?: string } | undefined)?.stopReason;
-      if (stopReason === "aborted" || stopReason === "error") {
+      // Ignore watchdog-aborted, provider-errored, or 0-tool length-truncated turns so they never burn
+      // maxTurnsPerWorker, corrupt lastCleanLeafId, or pollute StallDetector/Memory with truncated output.
+      const msgObj = event.message as { stopReason?: string; content?: unknown } | undefined;
+      const stopReason = msgObj?.stopReason;
+      const isLengthNoTool =
+        stopReason === "length" &&
+        event.toolResults.length === 0 &&
+        (!Array.isArray(msgObj?.content) ||
+          !msgObj.content.some((b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall"));
+      if (stopReason === "aborted" || stopReason === "error" || isLengthNoTool) {
         ctx.shared.turnToolSignatures.length = 0;
         ctx.shared.turnHadError = false;
         ctx.shared.turnHadConcreteProgress = false;

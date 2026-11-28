@@ -359,6 +359,18 @@ export interface LlmTurnWatchdogHandle {
  * - Pauses during in-flight tool execution, compaction, and API auto-retry
  * - Supports per-prompt adaptive limits so Frontier deep math/heap derivations aren't trapped in repeat abort loops
  */
+export function resolveSafeLowThinking(sel: {
+  model?: { reasoning?: boolean };
+  thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+}): "off" | "low" {
+  // BigModel Z.AI (`thinkingFormat: "zai"`) omits `reasoning_effort` when thinkingLevel="off",
+  // causing reasoning models (e.g. glm-5.3-flash) to fall back to unbounded high reasoning.
+  if (sel.thinkingLevel === "off" && !sel.model?.reasoning) {
+    return "off";
+  }
+  return "low";
+}
+
 export function attachLlmTurnWatchdog(params: {
   session: AgentSession;
   maxSingleTurnNoToolMs: number;
@@ -391,6 +403,8 @@ export function attachLlmTurnWatchdog(params: {
     };
     if (ev.type === "turn_start") {
       promptStartedAtMs = Date.now();
+      turnSawToolCall = false;
+      turnThinkingChars = 0;
     } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
       turnSawToolCall = true;
@@ -398,6 +412,11 @@ export function attachLlmTurnWatchdog(params: {
     } else if (ev.type === "tool_execution_end") {
       inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
       promptStartedAtMs = Date.now();
+      if (inFlightToolCalls === 0 && !llmTurnActive) {
+        // Re-arm silent-socket detection for the upcoming LLM turn after tool execution completes
+        turnSawToolCall = false;
+        turnThinkingChars = 0;
+      }
     } else if (ev.type === "auto_retry_start") {
       isRetrying = true;
       llmTurnActive = false;
@@ -477,7 +496,7 @@ export function attachLlmTurnWatchdog(params: {
       promptStartedAtMs = Date.now();
 
       const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(activeMaxNoToolMs, 100) / 4)));
-      const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs * 2, 120_000);
+      const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs + 35_000, 75_000);
       const timer =
         activeMaxNoToolMs > 0
           ? setInterval(() => {
