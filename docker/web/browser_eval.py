@@ -74,6 +74,7 @@ def main() -> None:
     page_errors: list[str] = []
     dialogs: list[dict] = []
     network_events: list[dict] = []
+    script_events_count = [0]
     screenshots: list[str] = []
     action_errors: list[dict] = []
     eval_result = None
@@ -146,12 +147,17 @@ def main() -> None:
                     rtype = req.resource_type
                     if rtype == "document" and resp.frame == page.main_frame:
                         latest_doc_resp[0] = resp
-                    # Skip noisy static assets (images/fonts/media/200-css) so API/form/redirect traffic never gets starved
+                    # Skip noisy static assets (images/fonts/media/200-css) and cap static .js bundles separately
+                    # so SPA script bursts never starve XHR/fetch/document/form API traffic.
                     if rtype in NOISY_RESOURCE_TYPES:
                         return
                     if rtype == "stylesheet" and resp.status < 400:
                         return
-                    if len(network_events) >= 45:
+                    if rtype == "script" and resp.status < 400:
+                        if script_events_count[0] >= 12:
+                            return
+                        script_events_count[0] += 1
+                    elif len(network_events) - script_events_count[0] >= 45:
                         return
                     ct = resp.headers.get("content-type", "")[:80]
                     entry: dict = {
@@ -161,6 +167,15 @@ def main() -> None:
                         "status": resp.status,
                         "contentType": ct,
                     }
+                    if rtype in ("xhr", "fetch", "document"):
+                        req_hdrs = {
+                            k: v[:180]
+                            for k, v in (req.headers or {}).items()
+                            if k.lower() in ("authorization", "content-type", "origin", "referer")
+                            or k.lower().startswith("x-")
+                        }
+                        if req_hdrs:
+                            entry["requestHeaders"] = req_hdrs
                     if req.post_data:
                         entry["postData"] = req.post_data[:300]
                     if 300 <= resp.status < 400 and resp.headers.get("location"):
@@ -189,22 +204,24 @@ def main() -> None:
             except Exception:
                 pass
 
+            action_timeout_ms = min(5000, timeout_ms)
             for idx, act in enumerate(actions):
                 atype = act.get("type")
+                act_ms = int(act.get("ms", action_timeout_ms))
                 try:
                     if atype == "goto" and act.get("value"):
                         r2 = page.goto(str(act["value"]), wait_until="domcontentloaded", timeout=timeout_ms)
                         if r2:
                             latest_doc_resp[0] = r2
                     elif atype == "click" and act.get("selector"):
-                        page.locator(str(act["selector"])).first.click(timeout=timeout_ms)
+                        page.locator(str(act["selector"])).first.click(timeout=act_ms)
                     elif atype == "fill" and act.get("selector"):
-                        page.locator(str(act["selector"])).first.fill(str(act.get("value", "")), timeout=timeout_ms)
+                        page.locator(str(act["selector"])).first.fill(str(act.get("value", "")), timeout=act_ms)
                     elif atype == "select" and act.get("selector"):
-                        page.locator(str(act["selector"])).first.select_option(str(act.get("value", "")), timeout=timeout_ms)
+                        page.locator(str(act["selector"])).first.select_option(str(act.get("value", "")), timeout=act_ms)
                     elif atype == "press" and act.get("value"):
                         if act.get("selector"):
-                            page.locator(str(act["selector"])).first.press(str(act["value"]), timeout=timeout_ms)
+                            page.locator(str(act["selector"])).first.press(str(act["value"]), timeout=act_ms)
                         else:
                             page.keyboard.press(str(act["value"]))
                     elif atype == "wait_for_selector" and act.get("selector"):
@@ -248,6 +265,32 @@ def main() -> None:
                         }))
                       })),
                       scripts: Array.from(document.querySelectorAll('script[src]')).slice(0, 12).map(s => s.getAttribute('src')),
+                      inlineScripts: Array.from(document.querySelectorAll('script:not([src])'))
+                        .map(s => (s.textContent || '').trim())
+                        .filter(Boolean)
+                        .slice(0, 6)
+                        .map(t => t.slice(0, 400)),
+                      iframes: Array.from(document.querySelectorAll('iframe')).slice(0, 8).map(f => ({
+                        src: f.getAttribute('src') || '',
+                        id: f.id || '',
+                        name: f.name || ''
+                      })),
+                      meta: Array.from(document.querySelectorAll('meta[name], meta[http-equiv]')).slice(0, 12).map(m => ({
+                        name: m.getAttribute('name') || m.getAttribute('http-equiv') || '',
+                        content: (m.getAttribute('content') || '').slice(0, 200)
+                      })),
+                      comments: (() => {
+                        const out = [];
+                        try {
+                          const w = document.createTreeWalker(document, NodeFilter.SHOW_COMMENT);
+                          let n;
+                          while ((n = w.nextNode()) && out.length < 10) {
+                            const txt = (n.nodeValue || '').trim();
+                            if (txt) out.push(txt.slice(0, 200));
+                          }
+                        } catch {}
+                        return out;
+                      })(),
                       links: Array.from(document.querySelectorAll('a[href]')).slice(0, 25).map(a => a.getAttribute('href')),
                       textSnippet: (document.body?.innerText || '').slice(0, 3000)
                     })"""

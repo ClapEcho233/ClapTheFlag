@@ -33,7 +33,7 @@ const GHIDRA_STAGED_PY = `${GHIDRA_STAGE_DIR}/ghidra_decompile.py`;
 const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v3";
+const GHIDRA_HOST_CACHE_VERSION = "v4";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -188,14 +188,34 @@ function normalizeGhidraItems(params: {
   action: GhidraAction;
   target?: string;
   targets?: string[];
+  filter?: string;
+  offset?: number;
   limit?: number;
 }): { items?: GhidraQueryItem[]; error?: string } {
   const defaultLimit = params.action === "overview" ? 40 : params.action === "disasm" ? 160 : 80;
   const limit = params.limit ?? defaultLimit;
 
-  if (params.action === "overview" || params.action === "list_functions") {
+  if (params.action === "overview") {
     return {
       items: [{ key: `${params.action}|-|${limit}`, action: params.action, target: "-", limit }],
+    };
+  }
+  if (params.action === "list_functions") {
+    const filter = (params.filter ?? "").trim().replace(/[\t\r\n]/g, " ");
+    const offset = Math.max(0, Math.floor(params.offset ?? 0));
+    const encodedTarget =
+      filter || offset > 0
+        ? `filter=${filter};offset=${offset}`
+        : "-";
+    return {
+      items: [
+        {
+          key: `list_functions|${encodedTarget}|${limit}`,
+          action: "list_functions",
+          target: encodedTarget,
+          limit,
+        },
+      ],
     };
   }
 
@@ -340,9 +360,13 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
       const staged = await ensureGhidraScriptsStaged(ctx.sandbox);
 
-      const execTimeoutMs = Math.min(120_000, 65_000 + Math.max(0, missingItems.length - 1) * 10_000);
-      const pyTimeoutSec = Math.max(20, Math.floor(execTimeoutMs / 1000) - 5);
-      const analysisTimeoutSec = Math.min(35, Math.max(15, pyTimeoutSec - 20));
+      // Decouple cold Ghidra import/analysis timeout from warm cached queries so medium/large
+      // stripped binaries finish importing & persist `.ready` instead of aborting at 65s.
+      const isWarmKnown = Boolean(jobPathKey && hostGhidraKnownPaths.has(jobPathKey));
+      const baseExecMs = isWarmKnown ? 65_000 : 105_000;
+      const execTimeoutMs = Math.min(150_000, baseExecMs + Math.max(0, missingItems.length - 1) * 10_000);
+      const pyTimeoutSec = Math.max(25, Math.floor(execTimeoutMs / 1000) - 5);
+      const analysisTimeoutSec = isWarmKnown ? 35 : Math.min(55, Math.max(25, pyTimeoutSec - 30));
       const maxOutputBytes = Math.min(512_000, Math.max(64_000, missingItems.length * 36_000));
 
       const payloadB64 = Buffer.from(
@@ -467,6 +491,14 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
     }
   };
 
+  const scopeTtyName = (rawName: string): string => {
+    if ((ctx.depth ?? 0) >= 1) {
+      const subTag = (ctx.workerId || "sub").replace(/[^a-zA-Z0-9]/g, "").slice(-6) || "sub";
+      return `sub_${subTag}_${rawName}`;
+    }
+    return rawName;
+  };
+
   return (pi) => {
     pi.registerTool(
       defineTool({
@@ -483,7 +515,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           command: Type.String({ description: "Command to launch in the interactive pane" }),
         }),
         execute: async (_id, params) => {
-          const output = await ctx.sandbox.ttyOpen(params.name, params.command);
+          const output = await ctx.sandbox.ttyOpen(scopeTtyName(params.name), params.command);
           return {
             content: [{ type: "text", text: output }],
             details: { session: params.name },
@@ -497,7 +529,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         name: "tty_send",
         label: "Send input to interactive TTY",
         description:
-          "Send text or a control key to an active tty_open session and return the updated terminal screen.",
+          "Send text or a control/navigation key to an active tty_open session and return the updated terminal screen.",
         promptSnippet: "Send text or control keys to an open interactive TTY session",
         parameters: Type.Object({
           name: Type.String({ description: "Active TTY session name" }),
@@ -511,13 +543,21 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               Type.Literal("Escape"),
               Type.Literal("Enter"),
               Type.Literal("Tab"),
+              Type.Literal("Up"),
+              Type.Literal("Down"),
+              Type.Literal("Left"),
+              Type.Literal("Right"),
+              Type.Literal("Space"),
+              Type.Literal("BSpace"),
+              Type.Literal("PageUp"),
+              Type.Literal("PageDown"),
             ]),
           ),
           waitMs: Type.Optional(Type.Number({ minimum: 100, maximum: 10_000 })),
           lines: Type.Optional(Type.Number({ minimum: 10, maximum: 400 })),
         }),
         execute: async (_id, params) => {
-          const output = await ctx.sandbox.ttySend(params.name, params.input ?? "", {
+          const output = await ctx.sandbox.ttySend(scopeTtyName(params.name), params.input ?? "", {
             pressEnter: params.pressEnter,
             specialKey: params.specialKey,
             waitMs: params.waitMs,
@@ -542,7 +582,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           lines: Type.Optional(Type.Number({ minimum: 10, maximum: 400 })),
         }),
         execute: async (_id, params) => {
-          const output = await ctx.sandbox.ttyRead(params.name, params.lines);
+          const output = await ctx.sandbox.ttyRead(scopeTtyName(params.name), params.lines);
           return {
             content: [{ type: "text", text: output }],
             details: { session: params.name },
@@ -561,7 +601,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           name: Type.String(),
         }),
         execute: async (_id, params) => {
-          await ctx.sandbox.ttyClose(params.name);
+          await ctx.sandbox.ttyClose(scopeTtyName(params.name));
           return {
             content: [{ type: "text", text: `Closed TTY session '${params.name}'.` }],
             details: { session: params.name },
@@ -744,6 +784,12 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 maxItems: 12,
                 description: "Batch of function/data names or hex addresses to decompile/xref/disasm in ONE JVM run",
               }),
+            ),
+            filter: Type.Optional(
+              Type.String({ description: "Optional case-insensitive substring filter for action='list_functions'" }),
+            ),
+            offset: Type.Optional(
+              Type.Number({ minimum: 0, description: "Optional pagination start offset for action='list_functions'" }),
             ),
             limit: Type.Optional(Type.Number({ minimum: 1, maximum: 300 })),
           }),

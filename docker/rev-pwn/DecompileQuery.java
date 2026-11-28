@@ -33,6 +33,7 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
+import ghidra.program.database.mem.AddressSourceInfo;
 import ghidra.program.model.mem.Memory;
 import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Reference;
@@ -67,10 +68,18 @@ public class DecompileQuery extends GhidraScript {
     private String formatElfOffset(Address addr) {
         if (addr == null) return "?";
         long off = addr.getOffset() - currentProgram.getImageBase().getOffset();
-        if (off >= 0) {
-            return "0x" + Long.toHexString(off);
+        String rva = off >= 0 ? ("0x" + Long.toHexString(off)) : ("-0x" + Long.toHexString(-off));
+        try {
+            AddressSourceInfo src = currentProgram.getMemory().getAddressSourceInfo(addr);
+            if (src != null && src.getFileOffset() >= 0) {
+                long foff = src.getFileOffset();
+                if (foff != off) {
+                    return rva + ", file_off=0x" + Long.toHexString(foff);
+                }
+            }
+        } catch (Exception ignored) {
         }
-        return "-0x" + Long.toHexString(-off);
+        return rva;
     }
 
     private Address parseHexAddressWithBaseFallback(String rawTarget) {
@@ -145,7 +154,10 @@ public class DecompileQuery extends GhidraScript {
         return (full != null && !full.isEmpty()) ? full : f.getName();
     }
 
+    private List<String> lastAmbiguousMatches = new ArrayList<>();
+
     private Function resolveFunction(String target) {
+        lastAmbiguousMatches = new ArrayList<>();
         if (target == null || target.equals("-") || target.isEmpty()) {
             return null;
         }
@@ -174,15 +186,25 @@ public class DecompileQuery extends GhidraScript {
         }
 
         String lower = target.toLowerCase();
+        List<Function> nonThunkMatches = new ArrayList<>();
         Function subFallback = null;
         iter = currentProgram.getFunctionManager().getFunctions(true);
         while (iter.hasNext()) {
             Function f = iter.next();
             if (f.isExternal()) continue;
             if (displayFuncName(f).toLowerCase().contains(lower) || f.getName().toLowerCase().contains(lower)) {
-                if (!f.isThunk()) return f;
-                if (subFallback == null) subFallback = f;
+                if (!f.isThunk()) nonThunkMatches.add(f);
+                else if (subFallback == null) subFallback = f;
             }
+        }
+        if (!nonThunkMatches.isEmpty()) {
+            if (nonThunkMatches.size() > 1) {
+                for (int i = 1; i < Math.min(nonThunkMatches.size(), 8); i++) {
+                    Function alt = nonThunkMatches.get(i);
+                    lastAmbiguousMatches.add(displayFuncName(alt) + "@0x" + alt.getEntryPoint().toString());
+                }
+            }
+            return nonThunkMatches.get(0);
         }
         return subFallback;
     }
@@ -253,6 +275,27 @@ public class DecompileQuery extends GhidraScript {
                     String s = extractPrintableStringAt(to, 96);
                     if (s != null) {
                         preview = "\"" + s + "\"";
+                    } else {
+                        // Show first 16 raw bytes for non-ASCII data tables (S-boxes, keys, XOR masks)
+                        long avail = blk.getEnd().subtract(to) + 1;
+                        int n = (int) Math.min(16, Math.max(0, avail));
+                        if (n >= 4) {
+                            byte[] raw = new byte[n];
+                            try {
+                                mem.getBytes(to, raw);
+                                boolean nonZero = false;
+                                StringBuilder hx = new StringBuilder("bytes=[");
+                                for (int bi = 0; bi < n; bi++) {
+                                    int v = raw[bi] & 0xff;
+                                    if (v != 0) nonZero = true;
+                                    if (bi > 0) hx.append(' ');
+                                    hx.append(String.format("%02x", v));
+                                }
+                                hx.append("]");
+                                if (nonZero) preview = hx.toString();
+                            } catch (Exception ignored) {
+                            }
+                        }
                     }
                 }
                 if (preview != null) {
@@ -520,27 +563,52 @@ public class DecompileQuery extends GhidraScript {
         }
 
         if (action.equals("list_functions")) {
+            String filterLower = "";
+            int startOffset = 0;
+            if (target != null && !target.equals("-") && !target.isEmpty()) {
+                for (String tok : target.split(";")) {
+                    if (tok.startsWith("filter=")) {
+                        filterLower = tok.substring(7).trim().toLowerCase();
+                    } else if (tok.startsWith("offset=")) {
+                        try {
+                            startOffset = Math.max(0, Integer.parseInt(tok.substring(7).trim()));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    } else if (filterLower.isEmpty()) {
+                        filterLower = tok.trim().toLowerCase();
+                    }
+                }
+            }
             List<Function> nonThunks = new ArrayList<>();
             List<Function> thunks = new ArrayList<>();
             FunctionIterator iter = currentProgram.getFunctionManager().getFunctions(true);
             while (iter.hasNext()) {
                 Function f = iter.next();
                 if (f.isExternal()) continue;
+                if (!filterLower.isEmpty()
+                        && !displayFuncName(f).toLowerCase().contains(filterLower)
+                        && !f.getName().toLowerCase().contains(filterLower)) {
+                    continue;
+                }
                 if (f.isThunk()) thunks.add(f);
                 else nonThunks.add(f);
             }
             List<Function> toList = nonThunks.isEmpty() ? thunks : nonThunks;
             sb.append("# Functions in ").append(displayName)
-              .append(" (base=0x").append(currentProgram.getImageBase().toString()).append(")\n");
-            int count = Math.min(limit, toList.size());
-            for (int i = 0; i < count; i++) {
+              .append(" (base=0x").append(currentProgram.getImageBase().toString());
+            if (!filterLower.isEmpty()) sb.append(", filter=\"").append(filterLower).append("\"");
+            if (startOffset > 0) sb.append(", offset=").append(startOffset);
+            sb.append(")\n");
+            int endIdx = Math.min(startOffset + limit, toList.size());
+            for (int i = startOffset; i < endIdx; i++) {
                 Function f = toList.get(i);
-                sb.append(String.format("0x%s (elf_off=%-8s)  %-38s  size=%d\n",
+                sb.append(String.format("0x%s (rva=%-8s)  %-38s  size=%d\n",
                     f.getEntryPoint().toString(), formatElfOffset(f.getEntryPoint()),
                     displayFuncName(f), f.getBody().getNumAddresses()));
             }
-            sb.append(String.format("\n(listed %d/%d non-thunk functions; %d thunks omitted)\n",
-                count, nonThunks.size(), thunks.size()));
+            int shown = Math.max(0, endIdx - startOffset);
+            sb.append(String.format("\n(listed %d [%d..%d] of %d matching non-thunk functions; %d thunks omitted)\n",
+                shown, startOffset, endIdx, nonThunks.size(), thunks.size()));
             return new String[] { "OK", sb.toString() };
         }
 
@@ -549,9 +617,14 @@ public class DecompileQuery extends GhidraScript {
             if (f == null) {
                 return new String[] { "ERR", "ERROR: Function not found for target '" + target + "'\n" };
             }
+            List<String> ambig = new ArrayList<>(lastAmbiguousMatches);
             String code = decompileOne(f, decompTimeoutSec, 0);
             if (code == null) {
                 return new String[] { "ERR", "ERROR: Decompilation failed for " + f.getName() + "\n" };
+            }
+            if (!ambig.isEmpty()) {
+                code = "// Note: substring '" + target + "' matched multiple functions; other candidates: "
+                    + String.join(", ", ambig) + "\n" + code;
             }
             return new String[] { "OK", code };
         }

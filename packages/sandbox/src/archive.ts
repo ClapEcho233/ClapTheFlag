@@ -40,9 +40,9 @@ export async function packDirectoryToTar(localDir: string): Promise<Buffer> {
 }
 
 /**
- * Packs a single file into a tar archive Buffer with the given basename.
+ * Packs a single file into a tar archive Buffer with the given basename and file mode.
  */
-export async function packSingleFileToTar(fileName: string, content: Buffer): Promise<Buffer> {
+export async function packSingleFileToTar(fileName: string, content: Buffer, mode = 0o644): Promise<Buffer> {
   const pack = tar.pack();
   const chunks: Buffer[] = [];
   const done = new Promise<Buffer>((resolve, reject) => {
@@ -52,7 +52,7 @@ export async function packSingleFileToTar(fileName: string, content: Buffer): Pr
     pack.on("end", () => resolve(Buffer.concat(chunks)));
     pack.on("error", reject);
   });
-  pack.entry({ name: posix.basename(fileName), type: "file", size: content.length, mode: 0o644 }, content);
+  pack.entry({ name: posix.basename(fileName), type: "file", size: content.length, mode }, content);
   pack.finalize();
   return done;
 }

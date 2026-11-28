@@ -14,10 +14,65 @@ export interface BashPreflightOptions {
 }
 
 const ORIG_MUTATE_RE =
-  /(?:\b(?:rm|mv|chmod|chown|truncate|dd|tee|sed\s+-i)\b[^;&|\n]*\/work\/\.orig\b|[>]{1,2}\s*\/work\/\.orig\b)/;
+  /(?:\b(?:rm|mv|chmod|chown|truncate|tee|sed\s+-i)\b[^;&|\n]*\/work\/\.orig\b|\bdd\b[^;&|\n]*\bof=\s*\/work\/\.orig\b|[>]{1,2}\s*\/work\/\.orig\b)/;
+
+const DESTRUCTIVE_RM_RE =
+  /\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r[a-zA-Z]*)\s+(?:\/work\/?(?:\s|$|\*)|\/(?:\s|$))/;
 
 const OFFLINE_PKG_INSTALL_RE =
   /(?:^|&&|\|\||;|\n)\s*(?:sudo\s+)?(?:apt(?:-get)?\s+(?:update|install|upgrade)\b|apk\s+(?:update|add)\b|(?:\/[^\s]+\/)?pip3?\s+(?:install|download)\b|python3?\s+-m\s+pip\s+(?:install|download)\b|sage\s+--?pip\s+(?:install|download)\b|(?:conda|mamba)\s+install\b|npm\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
+
+/**
+ * Masks single-quoted strings, double-quoted strings, and heredoc bodies with benign placeholders
+ * so splitting shell statements on `&&`, `||`, `;`, `|`, `\n` never triggers false positives
+ * on quoted Python/curl/awk payloads.
+ */
+function stripQuotedAndHeredocs(command: string): string {
+  const lines = command.split("\n");
+  const outLines: string[] = [];
+  let heredocDelim: string | null = null;
+
+  for (const line of lines) {
+    if (heredocDelim !== null) {
+      if (line.trim() === heredocDelim) {
+        heredocDelim = null;
+      }
+      continue;
+    }
+    let masked = "";
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i]!;
+      if (ch === "'" ) {
+        let j = i + 1;
+        while (j < line.length && line[j] !== "'") j++;
+        masked += "'_'";
+        i = j < line.length ? j + 1 : line.length;
+      } else if (ch === '"') {
+        let j = i + 1;
+        while (j < line.length) {
+          if (line[j] === "\\" && j + 1 < line.length) {
+            j += 2;
+            continue;
+          }
+          if (line[j] === '"') break;
+          j++;
+        }
+        masked += '"_"';
+        i = j < line.length ? j + 1 : line.length;
+      } else {
+        masked += ch;
+        i++;
+      }
+    }
+    outLines.push(masked);
+    const hdMatch = /<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?/.exec(line);
+    if (hdMatch && !/<<</.test(line)) {
+      heredocDelim = hdMatch[1]!;
+    }
+  }
+  return outLines.join("\n");
+}
 
 /**
  * Deterministic 0-second preflight filter for bash commands.
@@ -32,7 +87,9 @@ export function checkBashPreflight(
     return { blocked: true, category: "cmd_hallucination", reason: "Empty bash command." };
   }
 
-  // 1. Protect immutable /work/.orig original attachments backup (reads/copies FROM /work/.orig are allowed)
+  const unquoted = stripQuotedAndHeredocs(trimmed);
+
+  // 1. Protect immutable /work/.orig original attachments backup (reads/copies/dd if= FROM /work/.orig are allowed)
   if (ORIG_MUTATE_RE.test(trimmed)) {
     return {
       blocked: true,
@@ -41,8 +98,8 @@ export function checkBashPreflight(
     };
   }
 
-  // 2. Block destructive wipe of /work or /
-  if (/\brm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(\/work\/?(\s|$|\*)|\/(\s|$))/.test(trimmed)) {
+  // 2. Block destructive wipe of /work or / (handles rm -rf, rm -fr, rm -r -f)
+  if (DESTRUCTIVE_RM_RE.test(unquoted)) {
     return {
       blocked: true,
       category: "cmd_hallucination",
@@ -51,7 +108,7 @@ export function checkBashPreflight(
   }
 
   // 3. Block piping untrusted remote content directly into a shell/interpreter
-  if (/\b(curl|wget)\b[^|;\n]*\|\s*(ba|z|da)?sh\b/.test(trimmed)) {
+  if (/\b(curl|wget)\b[^|;\n]*\|\s*(ba|z|da)?sh\b/.test(unquoted)) {
     return {
       blocked: true,
       category: "prompt_injection",
@@ -62,7 +119,7 @@ export function checkBashPreflight(
   // 3b. Fast-fail online package manager installs when sandbox has no external internet access
   if (
     options?.offlineInternet &&
-    OFFLINE_PKG_INSTALL_RE.test(trimmed) &&
+    OFFLINE_PKG_INSTALL_RE.test(unquoted) &&
     !/--no-index\b|\.whl\b/i.test(trimmed)
   ) {
     const profile = options.currentProfile ?? "ctf-base";
@@ -78,20 +135,22 @@ export function checkBashPreflight(
     };
   }
 
-  // Check interactive traps across every shell statement (skipping heredoc bodies)
-  const checkableHead = trimmed.includes("<<") ? (trimmed.split("\n")[0] ?? trimmed) : trimmed;
-  const statements = checkableHead.split(/&&|\|\||;|\n/);
+  // Check interactive traps across every unquoted shell statement (heredoc bodies & quoted strings masked)
+  const statements = unquoted.split(/&&|\|\||;|\n/);
   for (const rawStmt of statements) {
     const stmt = rawStmt.trim();
     if (!stmt) continue;
     // Only the FIRST pipeline stage receives no piped stdin; later stages (`echo hi | nc ...`) DO receive stdin!
     const firstPipeStage = stmt.split("|")[0]?.trim() ?? stmt;
     const hasStdinRedirect = /<|<<</.test(firstPipeStage);
-    // Strip leading env assignments (`VAR=val`), `env`, or `timeout [flags] <sec>` wrappers
-    const core = firstPipeStage
-      .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env)\s+)+/, "")
-      .replace(/^(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?\s+/, "")
-      .trim();
+    const noEnv = firstPipeStage.replace(
+      /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env)\s+)+/,
+      "",
+    );
+    const timeoutPrefixRe =
+      /^(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?\s+/;
+    const hasTimeoutWrapper = timeoutPrefixRe.test(noEnv);
+    const core = noEnv.replace(timeoutPrefixRe, "").trim();
 
     // 4. Bare interactive editors/pagers/monitors
     if (/^(vim|vi|nvim|nano|emacs|less|more|man|top|htop|tmux\s+attach)\b/.test(core)) {
@@ -112,13 +171,18 @@ export function checkBashPreflight(
       };
     }
 
-    // 6. Bare nc / netcat / telnet / ssh without stdin/pipe/-z/-w/-q/-N (allow non-interactive `ssh host 'cmd'`)
-    if (/^(nc|netcat|ncat|telnet)\b/.test(core) && !hasStdinRedirect && !/\s(-z|-w\s*\d|-q\s*\d|-N|--recv-only|--version|-h)\b/.test(core)) {
+    // 6. Bare nc / netcat / telnet / ssh without stdin/pipe/timeout/-z/-w/-q/-N (allow `timeout 5 nc host port` & `ssh host 'cmd'`)
+    if (
+      /^(nc|netcat|ncat|telnet)\b/.test(core) &&
+      !hasStdinRedirect &&
+      !hasTimeoutWrapper &&
+      !/\s(-z|-w\s*\d|-q\s*\d|-N|--recv-only|--version|-h)\b/.test(core)
+    ) {
       return {
         blocked: true,
         category: "cmd_hallucination",
         reason:
-          "Blocked interactive network client (nc/telnet) without stdin redirection inside bash. Use tty_open for interactive sessions, or write a pwntools Python script.",
+          "Blocked interactive network client (nc/telnet) without stdin redirection or timeout inside bash. Use `timeout 5 nc ...`, tty_open, or a pwntools Python script.",
       };
     }
     if (/^ssh\b/.test(core) && !hasStdinRedirect && !/\s(-V|--version|-h)\b/.test(core)) {
@@ -147,9 +211,9 @@ export function checkBashPreflight(
     }
   }
 
-  // 8. Gratuitous long blind sleep (>= 20s) in top-level shell commands
-  if (!trimmed.includes("<<") && !/\b(?:python3?|sage|node|perl|ruby)\s+-[ce]\b/.test(trimmed)) {
-    const segments = trimmed.split(/&&|\|\||;|\n/);
+  // 8. Gratuitous long blind sleep (>= 20s) in top-level unquoted shell commands
+  {
+    const segments = unquoted.split(/&&|\|\||;|\n/);
     for (const seg of segments) {
       const s = seg.trim();
       if (!s || s.endsWith("&") || s.startsWith("(")) continue;
@@ -175,9 +239,9 @@ export function checkBashPreflight(
 }
 
 /**
- * Normalizes a tool invocation by replacing numbers, hex literals, and quoted payloads
+ * Normalizes a tool invocation by replacing numbers and hex literals
  * so semantic retries of the same failing command pattern are detected, while keeping
- * distinct inline scripts, heredocs, and non-bash target arguments distinguishable.
+ * distinct inline scripts, heredocs, distinct HTTP/CLI payloads, and non-bash target arguments distinguishable.
  */
 export function normalizeCommandSignature(toolName: string, input: Record<string, unknown>): string {
   if (toolName === "bash") {
@@ -194,30 +258,51 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
       const hash = createHash("sha1").update(cmd).digest("hex").slice(0, 10);
       return `bash:probe:${head}#${hash}`;
     }
-    // For curl/wget, preserve URL path structure (only normalizing numeric IDs to <NUM>) so
-    // `curl 'http://t/login'` vs `curl 'http://t/admin'` stay distinct while `/item/1` vs `/item/99` still coalesce!
-    const preserveUrls = /\b(?:curl|wget)\b/.test(cmd)
-      ? cmd.replace(/(['"])(https?:\/\/[^'"]+)\1/g, (_m, _q, url: string) => url)
-      : cmd;
-    const normalized = preserveUrls
-      .replace(/'[^']*'/g, "'<STR>'")
-      .replace(/"[^"]*"/g, '"<STR>"')
+    // For curl/wget, preserve URL path AND structural payload tokens (only normalizing numbers/hex)
+    // so SQLi/SSTI/header probes on the same endpoint stay distinct while `/item/1 -d 'id=1'` vs `/item/99 -d 'id=99'` coalesce!
+    if (/\b(?:curl|wget)\b/.test(cmd)) {
+      const normHttp = cmd
+        .replace(/0x[0-9a-fA-F]+/g, "<HEX>")
+        .replace(/\b\d+\b/g, "<NUM>")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (normHttp.length <= 140) {
+        return `bash:${normHttp}`;
+      }
+      const hash = createHash("sha1").update(normHttp).digest("hex").slice(0, 10);
+      return `bash:${normHttp.slice(0, 120)}#${hash}`;
+    }
+    // Preserve non-numeric quoted CLI tokens (while normalizing numbers/hex) so probing `./chall 'foo'` vs `./chall 'bar'` doesn't false-loop
+    const normalized = cmd
       .replace(/0x[0-9a-fA-F]+/g, "<HEX>")
       .replace(/\b\d+\b/g, "<NUM>")
       .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 140);
-    return `bash:${normalized}`;
+      .trim();
+    if (normalized.length <= 140) {
+      return `bash:${normalized}`;
+    }
+    const hash = createHash("sha1").update(normalized).digest("hex").slice(0, 10);
+    return `bash:${normalized.slice(0, 120)}#${hash}`;
   }
   if (toolName === "read") {
     return `read:${String(input.path ?? "")}:${String(input.offset ?? 0)}`;
+  }
+  if (toolName === "edit") {
+    const oldHash = createHash("sha1").update(String(input.oldText ?? "")).digest("hex").slice(0, 8);
+    return `edit:${String(input.path ?? "")}#${oldHash}`;
+  }
+  if (toolName === "read_trace") {
+    return `read_trace:${String(input.traceId ?? "")}:${String(input.offset ?? 0)}`;
+  }
+  if (toolName === "search_cve") {
+    return `search_cve:${String(input.product ?? "")}:${String(input.version ?? "")}:${String(input.query ?? "").slice(0, 40)}`;
   }
   if (toolName === "tty_send") {
     return `tty_send:${String(input.name ?? "")}:${String(input.specialKey ?? input.input ?? "").slice(0, 60)}`;
   }
   if (toolName === "ghidra_decompile") {
     const batchTargets = Array.isArray(input.targets) ? input.targets.join(",") : "";
-    const targetStr = [String(input.target ?? ""), batchTargets].filter(Boolean).join(",");
+    const targetStr = [String(input.target ?? ""), batchTargets, String(input.filter ?? ""), String(input.offset ?? "")].filter(Boolean).join(",");
     return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${targetStr}`;
   }
   if (toolName === "browser_eval") {

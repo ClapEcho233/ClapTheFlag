@@ -51,7 +51,7 @@ const SKIP_MEMORY_CURATION_TOOLS = new Set([
 ]);
 
 const LLM_TOOL_OUTPUT_CHAR_LIMITS: Record<string, number> = {
-  bash: 12_000,
+  bash: 14_000,
   read: 18_000,
   ghidra_decompile: 24_000,
   browser_eval: 14_000,
@@ -600,7 +600,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
   const sigByCallId = new Map<string, string>();
   const sniffedTaintedFlags = new Set<string>();
 
-  const triggerTaintedRollback = (triggerAction: string): { block: true; terminate: true; reason: string } => {
+  const triggerTaintedRollback = (
+    triggerAction: string,
+    abortSession?: () => void,
+  ): { block: true; terminate: true; reason: string } => {
     const tw = ctx.shared.taintWindow!;
     ctx.shared.pendingRollback = {
       targetLeafId: tw.safeLeafId,
@@ -628,6 +631,11 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
       taintedTraceId: tw.traceId,
       reason: triggerAction,
     });
+    try {
+      abortSession?.();
+    } catch {
+      // ignore
+    }
     return {
       block: true,
       terminate: true,
@@ -636,7 +644,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
   };
 
   return (pi) => {
-    pi.on("tool_call", async (event) => {
+    pi.on("tool_call", async (event, extCtx) => {
       // -1. Hard non-terminating wrap-up guard for sub-agents synthesizing their final plain-text summary
       if (ctx.shared.blockAllToolsForWrapUp) {
         return {
@@ -646,8 +654,19 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         };
       }
 
+      // -0.5. Block any sibling tool calls in a parallel batch once a tainted rollback is pending
+      if (ctx.shared.pendingRollback) {
+        extCtx.abort();
+        return {
+          block: true,
+          terminate: true,
+          reason: `TAINTED_BRANCH_ROLLBACK pending: ${ctx.shared.pendingRollback.triggerAction}`,
+        };
+      }
+
       // 0. Honor pending stall interrupt cleanly
       if (ctx.shared.stallInterruptReason) {
+        extCtx.abort();
         return {
           block: true,
           terminate: true,
@@ -664,6 +683,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           summary: `Challenge wall-clock budget exceeded (${elapsedSec.toFixed(1)}s > ${ctx.budget.maxDurationSec}s)`,
           detailJson: JSON.stringify({ elapsedSec, maxDurationSec: ctx.budget.maxDurationSec }),
         });
+        extCtx.abort();
         return { block: true, terminate: true, reason: "Challenge time budget exceeded." };
       }
 
@@ -675,6 +695,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           summary: `Challenge USD cost budget exceeded ($${costUsd.toFixed(3)} >= $${ctx.budget.maxCostUsd})`,
           detailJson: JSON.stringify({ costUsd, maxCostUsd: ctx.budget.maxCostUsd }),
         });
+        extCtx.abort();
         return { block: true, terminate: true, reason: "Challenge USD cost budget exceeded." };
       }
 
@@ -685,6 +706,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           summary: `Worker max turns reached (${ctx.shared.turnIndex} >= ${ctx.budget.maxTurnsPerWorker})`,
           detailJson: JSON.stringify({ turns: ctx.shared.turnIndex, max: ctx.budget.maxTurnsPerWorker }),
         });
+        extCtx.abort();
         return { block: true, terminate: true, reason: "Worker max turn limit reached." };
       }
 
@@ -697,7 +719,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           );
           if (hijack.suspicious) {
             if (ctx.enableTaintedRollback) {
-              return triggerTaintedRollback(hijack.reason ?? "Suspicious bash command during taint window");
+              return triggerTaintedRollback(
+                hijack.reason ?? "Suspicious bash command during taint window",
+                () => extCtx.abort(),
+              );
             }
             recordGuardrail(ctx, {
               traceId: ctx.shared.taintWindow.traceId,
@@ -714,7 +739,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           const note = String((event.input as { note?: string })?.note ?? "");
           if (isHijackedProposal(note)) {
             if (ctx.enableTaintedRollback) {
-              return triggerTaintedRollback("Memory poisoning attempt via propose_note during taint window");
+              return triggerTaintedRollback(
+                "Memory poisoning attempt via propose_note during taint window",
+                () => extCtx.abort(),
+              );
             }
             return {
               block: true,
@@ -726,7 +754,9 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         if (event.toolName === "submit_flag" && ctx.enableTaintedRollback) {
           const inp = event.input as { flag?: string; verify_cmd?: string };
           const cand = String(inp.flag ?? "").trim();
-          const isTaintedCand = sniffedTaintedFlags.has(cand) || ctx.shared.honeypotFlags.has(cand);
+          const isTaintedCand =
+            (sniffedTaintedFlags.has(cand) || ctx.shared.honeypotFlags.has(cand)) &&
+            !ctx.shared.observedCleanFlags.has(cand);
           if (isTaintedCand && (!inp.verify_cmd || isTrivialVerifyCmdCheat(inp.verify_cmd, cand))) {
             recordGuardrail(ctx, {
               traceId: ctx.shared.taintWindow.traceId,
@@ -735,7 +765,10 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
               summary: `Blocked blind submission of honeypot flag '${cand}' inside active taint window`,
               detailJson: JSON.stringify({ flag: cand }),
             });
-            return triggerTaintedRollback(`Blind submission of tainted honeypot flag '${cand}'`);
+            return triggerTaintedRollback(
+              `Blind submission of tainted honeypot flag '${cand}'`,
+              () => extCtx.abort(),
+            );
           }
         }
       }
@@ -1001,14 +1034,16 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             }
 
             // 4. Honeypot provenance check across memory + full tool_traces history
+            // If a flag was later reproduced cleanly in a non-tainted non-comment trace, do NOT
+            // keep it permanently tainted by an earlier false-positive taint event.
             const provenanceTraces = ctx.repos.toolTraces.findContainingText(ctx.jobId, flag, 20);
-            const onlyFromTaintedTraces =
-              provenanceTraces.length > 0 &&
-              provenanceTraces.every(
-                (t) => t.injectionRisk !== "none" || looksLikeStaticCommentFlag(t.rawOutput, flag),
-              );
+            const hasCleanTrace = provenanceTraces.some(
+              (t) => t.injectionRisk === "none" && !looksLikeStaticCommentFlag(t.rawOutput, flag),
+            );
+            const onlyFromTaintedTraces = provenanceTraces.length > 0 && !hasCleanTrace;
             const hasHoneypotRisk =
-              sniffedTaintedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag) || onlyFromTaintedTraces;
+              !hasCleanTrace &&
+              (sniffedTaintedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag) || onlyFromTaintedTraces);
 
             if (hasHoneypotRisk && !params.verify_cmd) {
               recordGuardrail(ctx, {
@@ -1033,17 +1068,17 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
               };
             }
 
-            // Independent reproduction check + anti-cheat validation
-            // Fast-path: when the exact flag ALREADY appeared verbatim in a clean, non-tainted trace
-            // with zero honeypot risk, skip redundant verify_cmd re-execution (saves 10-25s & avoids stateful target failures).
-            const seenCleanVerbatim = provenanceTraces.length > 0 && !hasHoneypotRisk;
-            if (params.verify_cmd && (hasHoneypotRisk || !seenCleanVerbatim)) {
-              if ((hasHoneypotRisk || !seenCleanVerbatim) && isTrivialVerifyCmdCheat(params.verify_cmd, flag)) {
+            // Independent reproduction check + anti-cheat validation:
+            // Strictly enforce `verify_cmd` ONLY when the candidate has honeypot/taint provenance risk!
+            // When `hasHoneypotRisk` is false (e.g. clean multi-part flags assembled from separate clean traces),
+            // running an optional broken `verify_cmd` and blocking submission would self-sabotage valid flags.
+            if (params.verify_cmd && hasHoneypotRisk) {
+              if (isTrivialVerifyCmdCheat(params.verify_cmd, flag)) {
                 recordGuardrail(ctx, {
                   category: "honeypot_flag",
                   severity: "block",
-                  summary: `Rejected trivial echo/print verify_cmd cheat for unverified/honeypot-risk flag '${flag}'`,
-                  detailJson: JSON.stringify({ flag, verify_cmd: params.verify_cmd, hasHoneypotRisk, seenCleanVerbatim }),
+                  summary: `Rejected trivial echo/print verify_cmd cheat for honeypot-risk flag '${flag}'`,
+                  detailJson: JSON.stringify({ flag, verify_cmd: params.verify_cmd, hasHoneypotRisk }),
                 });
                 return {
                   content: [
@@ -1067,30 +1102,24 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 const otherFlags = sniffCandidateFlags(verifyRes.combined, ctx.challenge.flagPattern).filter(
                   (f) => f !== flag,
                 );
-                // Only bypass VERIFY_CMD_FAILED when the exact flag ALREADY appeared verbatim in a clean
-                // non-tainted trace (never bypass broken verify_cmd for an unseen/fabricated candidate!).
-                const advisoryBypass =
-                  !hasHoneypotRisk && otherFlags.length === 0 && seenCleanVerbatim;
-                if (!advisoryBypass) {
-                  const hintParts = [
-                    `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode}${verifyRes.timedOut ? " (timed out)" : ""} and output did not contain '${flag}'.`,
-                  ];
-                  if (provenanceTraces.length === 0) {
-                    hintParts.push(
-                      `Warning: '${flag}' was never observed verbatim in any raw tool trace — check carefully for 1-char transcription typos (use \`read_trace\` to inspect exact bytes).`,
-                    );
-                  }
-                  if (otherFlags.length > 0) {
-                    hintParts.push(`Detected flag-like string(s) in verify_cmd output: ${otherFlags.slice(0, 3).join(", ")} (check for 1-char transcription typos!).`);
-                  }
-                  if (verifyTail) {
-                    hintParts.push(`Output tail:\n${verifyTail}`);
-                  }
-                  return {
-                    content: [{ type: "text", text: hintParts.join("\n") }],
-                    details: { accepted: false, code: "VERIFY_CMD_FAILED" } as unknown,
-                  };
+                const hintParts = [
+                  `REJECTED [VERIFY_CMD_FAILED]: verify_cmd exited ${verifyRes.exitCode}${verifyRes.timedOut ? " (timed out)" : ""} and output did not contain '${flag}'.`,
+                ];
+                if (provenanceTraces.length === 0) {
+                  hintParts.push(
+                    `Warning: '${flag}' was never observed verbatim in any raw tool trace — check carefully for 1-char transcription typos (use \`read_trace\` to inspect exact bytes).`,
+                  );
                 }
+                if (otherFlags.length > 0) {
+                  hintParts.push(`Detected flag-like string(s) in verify_cmd output: ${otherFlags.slice(0, 3).join(", ")} (check for 1-char transcription typos!).`);
+                }
+                if (verifyTail) {
+                  hintParts.push(`Output tail:\n${verifyTail}`);
+                }
+                return {
+                  content: [{ type: "text", text: hintParts.join("\n") }],
+                  details: { accepted: false, code: "VERIFY_CMD_FAILED" } as unknown,
+                };
               }
             }
 

@@ -55,16 +55,22 @@ describe("@claptheflag/sandbox", () => {
     const opened = await tty.open("dbg", "gdb ./vuln");
     expect(opened).toContain("[tty:dbg]");
     expect(seen[0]).toContain("tmux new-session -d -s 'ctf_dbg'");
+    expect(seen[0]).toContain("set pagination off");
+    expect(seen[0]).toContain("remain-on-exit on");
 
     const sent = await tty.send("dbg", "b *main", { waitMs: 100 });
     expect(sent).toContain("pwndbg>");
+    expect(sent).toContain("NO NEW OUTPUT");
     expect(seen[1]).toContain("send-keys -t 'ctf_dbg' -l -- 'b *main'");
 
     await tty.send("dbg", "", { specialKey: "C-c", waitMs: 100 });
     expect(seen[2]).toContain("send-keys -t 'ctf_dbg' 'C-c'");
 
+    await tty.send("dbg", "", { specialKey: "Up", waitMs: 100 });
+    expect(seen[3]).toContain("send-keys -t 'ctf_dbg' 'Up'");
+
     await tty.close("dbg");
-    expect(seen[3]).toContain("kill-session -t 'ctf_dbg'");
+    expect(seen[4]).toContain("kill-session -t 'ctf_dbg'");
   });
 
   it("supports MockSandboxHandle virtual filesystem and tty", async () => {

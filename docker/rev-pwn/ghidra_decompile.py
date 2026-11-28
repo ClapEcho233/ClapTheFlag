@@ -21,7 +21,7 @@ from typing import Any
 
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HOME", "/opt/ghidra")) / "support" / "analyzeHeadless"
 CACHE_ROOT = Path(os.environ.get("GHIDRA_CACHE_DIR", "/tmp/ghidra_cache"))
-CACHE_SCHEMA_VERSION = "v3"
+CACHE_SCHEMA_VERSION = "v4"
 CANONICAL_PROG_NAME = "program_bin"
 VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm"}
 

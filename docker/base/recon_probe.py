@@ -15,16 +15,19 @@ import socket
 import ssl
 import subprocess
 import tarfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 
-SKIP_DIRS = {
+ALWAYS_SKIP_DIRS = {
     ".orig", ".logs", ".sub", ".prior_solver",
     "node_modules", ".git", "__pycache__", ".venv", "venv",
-    "target", "build", "dist", "vendor", ".gradle", ".mvn", ".next",
+    "vendor", ".gradle", ".mvn", ".next",
 }
+NESTED_BUILD_DIRS = {"target", "build", "dist"}
+BUILD_PROJECT_MARKERS = ("package.json", "Cargo.toml", "pom.xml", "build.gradle", "build.gradle.kts", "node_modules")
 MAX_FILES = 200
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -46,7 +49,15 @@ def run_cmd(args: list[str], timeout: int = 5) -> str:
 def collect_files(root: Path) -> list[dict]:
     entries: list[tuple[Path, str, int]] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        cur = Path(dirpath)
+        # Never skip top-level `/work/dist` or `/work/build` (many CTF handouts unpack there);
+        # only skip nested `dist`/`build`/`target` inside actual build trees alongside project manifests.
+        has_build_marker = cur != root and any((cur / mk).exists() for mk in BUILD_PROJECT_MARKERS)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in ALWAYS_SKIP_DIRS and not (has_build_marker and d in NESTED_BUILD_DIRS)
+        )
         for fname in sorted(filenames):
             if len(entries) >= MAX_FILES:
                 break
@@ -105,6 +116,23 @@ def compact_checksec_summary(checksec_out: str) -> str:
     return re.sub(r"\s+", " ", checksec_out).strip()[:240]
 
 
+def file_offset_to_elf_vaddr(path: str, file_off: int) -> int | None:
+    ph_out = run_cmd(["readelf", "-lW", path], timeout=4)
+    for line in ph_out.splitlines():
+        m = re.match(
+            r"^\s*LOAD\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)",
+            line,
+        )
+        if not m:
+            continue
+        p_off = int(m.group(1), 16)
+        p_vaddr = int(m.group(2), 16)
+        p_filesz = int(m.group(3), 16)
+        if p_off <= file_off < p_off + p_filesz:
+            return p_vaddr + (file_off - p_off)
+    return None
+
+
 def extract_libc_offsets(path: str) -> dict[str, str]:
     offsets: dict[str, str] = {}
     targets = {
@@ -128,7 +156,8 @@ def extract_libc_offsets(path: str) -> dict[str, str]:
         raw = Path(path).read_bytes()
         idx = raw.find(b"/bin/sh\x00")
         if idx >= 0:
-            offsets["/bin/sh"] = f"0x{idx:x}"
+            vaddr = file_offset_to_elf_vaddr(path, idx)
+            offsets["/bin/sh"] = f"0x{(vaddr if vaddr is not None else idx):x}"
     except OSError:
         pass
     return offsets
@@ -582,8 +611,9 @@ def inspect_archives(files: list[dict]) -> list[dict]:
 
 def inspect_pcaps(files: list[dict]) -> list[dict]:
     pcaps: list[dict] = []
+    deadline = time.monotonic() + 15.0
     for f in files:
-        if len(pcaps) >= 3:
+        if len(pcaps) >= 3 or time.monotonic() >= deadline:
             break
         lower = f["path"].lower()
         ft_low = f["fileType"].lower()
@@ -592,19 +622,24 @@ def inspect_pcaps(files: list[dict]) -> list[dict]:
         if f["sizeBytes"] > 60_000_000:
             pcaps.append({"path": f["path"], "note": f"large capture ({f['sizeBytes']}B)"})
             continue
-        phs = run_cmd(["tshark", "-r", f["path"], "-q", "-z", "io,phs"], timeout=4)
+        rem = max(1, int(deadline - time.monotonic()))
+        phs = run_cmd(["tshark", "-r", f["path"], "-q", "-z", "io,phs"], timeout=min(4, rem))
         protos = re.findall(r"^\s*([a-z0-9_.-]+)\s+frames:(\d+)\s+bytes:(\d+)", phs, re.MULTILINE)
         proto_summary = [f"{pr}({fr}f)" for pr, fr, _ in protos[:12]]
-        http_out = run_cmd(
-            ["tshark", "-r", f["path"], "-Y", "http.request", "-T", "fields", "-e", "http.request.method", "-e", "http.host", "-e", "http.request.uri"],
-            timeout=4,
-        )
-        http_reqs = [line.strip().replace("\t", " ")[:120] for line in http_out.splitlines() if line.strip()][:8]
-        dns_out = run_cmd(
-            ["tshark", "-r", f["path"], "-Y", "dns.qry.name", "-T", "fields", "-e", "dns.qry.name"],
-            timeout=4,
-        )
-        dns_q = list(dict.fromkeys(line.strip()[:100] for line in dns_out.splitlines() if line.strip()))[:8]
+        http_reqs: list[str] = []
+        dns_q: list[str] = []
+        if time.monotonic() < deadline - 1.0:
+            http_out = run_cmd(
+                ["tshark", "-r", f["path"], "-Y", "http.request", "-T", "fields", "-e", "http.request.method", "-e", "http.host", "-e", "http.request.uri"],
+                timeout=min(4, max(1, int(deadline - time.monotonic()))),
+            )
+            http_reqs = [line.strip().replace("\t", " ")[:120] for line in http_out.splitlines() if line.strip()][:8]
+        if time.monotonic() < deadline - 1.0:
+            dns_out = run_cmd(
+                ["tshark", "-r", f["path"], "-Y", "dns.qry.name", "-T", "fields", "-e", "dns.qry.name"],
+                timeout=min(4, max(1, int(deadline - time.monotonic()))),
+            )
+            dns_q = list(dict.fromkeys(line.strip()[:100] for line in dns_out.splitlines() if line.strip()))[:8]
         entry: dict = {"path": f["path"]}
         if proto_summary:
             entry["protocols"] = proto_summary
@@ -886,15 +921,38 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
             url,
             headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0 Safari/537.36"},
         )
-        try:
-            with opener.open(req, timeout=5) as resp:
-                raw_body = resp.read(8192).decode("utf-8", errors="replace")
-                set_cookies = resp.headers.get_all("Set-Cookie") or []
-                res: dict = {
+        last_err = ""
+        for attempt in range(3):
+            redirects.clear()
+            try:
+                with opener.open(req, timeout=5) as resp:
+                    raw_body = resp.read(8192).decode("utf-8", errors="replace")
+                    set_cookies = resp.headers.get_all("Set-Cookie") or []
+                    res: dict = {
+                        "reachable": True,
+                        "httpStatus": resp.status,
+                        "finalUrl": resp.geturl()[:300],
+                        "headers": {k.lower(): v for k, v in resp.headers.items()},
+                        "bodySnippet": raw_body[:1024],
+                    }
+                    if set_cookies:
+                        res["setCookies"] = [c[:160] for c in set_cookies[:6]]
+                    if redirects:
+                        res["redirectChain"] = redirects
+                    res.update(parse_html_hints(raw_body))
+                    return res
+            except urllib.error.HTTPError as e:
+                raw_body = ""
+                try:
+                    raw_body = e.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                set_cookies = (e.headers.get_all("Set-Cookie") or []) if e.headers else []
+                res = {
                     "reachable": True,
-                    "httpStatus": resp.status,
-                    "finalUrl": resp.geturl()[:300],
-                    "headers": {k.lower(): v for k, v in resp.headers.items()},
+                    "httpStatus": e.code,
+                    "finalUrl": e.geturl()[:300] if hasattr(e, "geturl") else url,
+                    "headers": {k.lower(): v for k, v in e.headers.items()} if e.headers else {},
                     "bodySnippet": raw_body[:1024],
                 }
                 if set_cookies:
@@ -903,49 +961,37 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                     res["redirectChain"] = redirects
                 res.update(parse_html_hints(raw_body))
                 return res
-        except urllib.error.HTTPError as e:
-            raw_body = ""
-            try:
-                raw_body = e.read(4096).decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            set_cookies = (e.headers.get_all("Set-Cookie") or []) if e.headers else []
-            res = {
-                "reachable": True,
-                "httpStatus": e.code,
-                "finalUrl": e.geturl()[:300] if hasattr(e, "geturl") else url,
-                "headers": {k.lower(): v for k, v in e.headers.items()} if e.headers else {},
-                "bodySnippet": raw_body[:1024],
-            }
-            if set_cookies:
-                res["setCookies"] = [c[:160] for c in set_cookies[:6]]
-            if redirects:
-                res["redirectChain"] = redirects
-            res.update(parse_html_hints(raw_body))
-            return res
-        except Exception as e:
-            return {"reachable": False, "banner": str(e)}
+            except Exception as e:
+                last_err = str(e)
+                if attempt < 2:
+                    time.sleep(1.5)
+        return {"reachable": False, "banner": last_err}
 
     if host and port:
-        try:
-            with socket.create_connection((host, port), timeout=5) as sock:
-                sock.settimeout(1.8)
-                chunks: list[bytes] = []
-                total = 0
-                while total < 8192:
-                    try:
-                        chunk = sock.recv(4096)
-                        if not chunk:
+        last_err = ""
+        for attempt in range(3):
+            try:
+                with socket.create_connection((host, port), timeout=5) as sock:
+                    sock.settimeout(1.8)
+                    chunks: list[bytes] = []
+                    total = 0
+                    while total < 8192:
+                        try:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            chunks.append(chunk)
+                            total += len(chunk)
+                            sock.settimeout(0.35)
+                        except socket.timeout:
                             break
-                        chunks.append(chunk)
-                        total += len(chunk)
-                        sock.settimeout(0.35)
-                    except socket.timeout:
-                        break
-                data = b"".join(chunks).decode("utf-8", errors="replace")
-                return {"reachable": True, "banner": data}
-        except Exception as e:
-            return {"reachable": False, "banner": str(e)}
+                    data = b"".join(chunks).decode("utf-8", errors="replace")
+                    return {"reachable": True, "banner": data}
+            except Exception as e:
+                last_err = str(e)
+                if attempt < 2:
+                    time.sleep(1.5)
+        return {"reachable": False, "banner": last_err}
     return None
 
 

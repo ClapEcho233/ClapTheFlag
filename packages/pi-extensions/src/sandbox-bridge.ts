@@ -1,15 +1,16 @@
 import { posix } from "node:path";
 import {
-  createBashToolDefinition,
   createEditToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  defineTool,
   type BashOperations,
   type EditOperations,
   type ReadOperations,
   type ToolDefinition,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 
 export interface SandboxBridgeOptions {
@@ -111,13 +112,16 @@ export function createSandboxOperations(
   read: ReadOperations;
   write: WriteOperations;
   edit: EditOperations;
+  trackMutation: <T>(p: Promise<T>) => Promise<T>;
 } {
   const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
   const baseMaxTimeoutSec = Math.max(options.maxTimeoutSec ?? 90, defaultTimeoutSec);
-  const maxOutputBytes = options.maxOutputBytes ?? 16_384;
+  // Capture up to 128KB into immutable `tool_traces` (for read_trace/FTS5/flag-sniffing)
+  // while `guardrails-verify` compacts the LLM-facing view to ~14KB head+tail.
+  const maxOutputBytes = Math.min(256 * 1024, Math.max(options.maxOutputBytes ?? 131_072, 131_072));
 
-  // Barrier tracking in-flight `write`/`edit` mutations so a parallel `[write('x.py'), bash('python3 x.py')]`
-  // emitted in the same assistant turn NEVER races ahead of the file write completing.
+  // Barrier tracking in-flight `write`/`edit` mutations so a parallel `[write/edit, bash]`
+  // emitted in the same assistant turn NEVER races ahead of the file mutation completing.
   const pendingMutations = new Set<Promise<unknown>>();
   const trackMutation = <T>(p: Promise<T>): Promise<T> => {
     pendingMutations.add(p);
@@ -179,6 +183,29 @@ export function createSandboxOperations(
 
   const read: ReadOperations = {
     async readFile(absPath) {
+      // Fast size pre-check inside real containers before streaming multi-hundred-MB files over SSH getArchive
+      if (!IMAGE_EXT_RE.test(absPath)) {
+        try {
+          const st = await sandbox.exec(
+            `stat -Lc '%s' -- ${shellQuote(absPath)} 2>/dev/null || true`,
+            { timeoutMs: 4_000, maxOutputBytes: 256 },
+          );
+          const szStr = st.stdout.trim().split(/\s+/)[0] ?? "";
+          if (/^\d+$/.test(szStr)) {
+            const sz = Number(szStr);
+            if (Number.isFinite(sz) && sz > MAX_TEXT_READ_BYTES) {
+              throw new Error(
+                `File '${absPath}' is ${(sz / (1024 * 1024)).toFixed(1)}MB (>4MB limit for read). Inspect it selectively with bash (head/tail/strings/tshark/python3).`,
+              );
+            }
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes(">4MB limit for read")) {
+            throw err;
+          }
+          // Non-fatal fallback for mock sandboxes
+        }
+      }
       const buf = await sandbox.readFile(absPath);
       if (buf.length > MAX_TEXT_READ_BYTES && !sniffImageMimeFromMagic(buf)) {
         throw new Error(
@@ -236,7 +263,7 @@ export function createSandboxOperations(
     access: (absPath) => sandbox.access(absPath),
   };
 
-  return { bash, read, write, edit };
+  return { bash, read, write, edit, trackMutation };
 }
 
 /**
@@ -247,20 +274,78 @@ export function createSandboxTools(
   sandbox: SandboxHandle,
   options: SandboxBridgeOptions = {},
 ): ToolDefinition[] {
+  const defaultTimeoutSec = options.defaultTimeoutSec ?? 30;
+  const maxTimeoutSec = Math.max(options.maxTimeoutSec ?? 90, defaultTimeoutSec);
   const ops = createSandboxOperations(sandbox, options);
-  return [
-    createBashToolDefinition("/work", {
-      operations: ops.bash,
-      exposeSessionEnvironment: false,
+
+  // Container-native `bash` tool: accurately reports container limits, archives up to 128KB
+  // into SQLite `tool_traces` (compacted to ~14KB in LLM view with `#tc_...` read_trace pointer),
+  // and NEVER leaks host temp-file spillover paths.
+  const bashTool = defineTool({
+    name: "bash",
+    label: "Run bash command in container",
+    description:
+      `Execute a non-interactive bash command inside the isolated challenge container (cwd=/work). ` +
+      `Default timeout is ${defaultTimeoutSec}s (pass explicit \`timeout\` up to ${maxTimeoutSec}s for compute-heavy tasks). ` +
+      `Up to 128KB of raw stdout/stderr is archived verbatim in \`tool_traces\` (inspect full slices via \`read_trace\`); ` +
+      `long outputs are compacted to head+tail in context. Use \`tty_open\`/\`tty_send\` for interactive programs (gdb, nc, REPLs).`,
+    promptSnippet: "Execute a bash command inside the challenge container (/work)",
+    parameters: Type.Object({
+      command: Type.String({ minLength: 1, description: "Bash command to execute in /work" }),
+      timeout: Type.Optional(
+        Type.Number({
+          minimum: 1,
+          maximum: maxTimeoutSec,
+          description: `Optional timeout in seconds (default ${defaultTimeoutSec}s, max ${maxTimeoutSec}s)`,
+        }),
+      ),
     }),
+    execute: async (_id, params, signal) => {
+      const chunks: Buffer[] = [];
+      const res = await ops.bash.exec(params.command, "/work", {
+        timeout: params.timeout,
+        signal,
+        onData: (chunk) => {
+          chunks.push(chunk);
+        },
+      });
+      const textBody = Buffer.concat(chunks).toString("utf8");
+      const exitCode = res.exitCode;
+      const isError = exitCode !== null && exitCode !== 0;
+      const output = textBody.length > 0 ? textBody : "(no output)";
+      const finalText = isError ? `${output}\n\nCommand exited with code ${exitCode}` : output;
+      return {
+        content: [{ type: "text", text: finalText }],
+        details: { exitCode },
+        ...(isError ? { isError: true } : {}),
+      };
+    },
+  });
+
+  // Wrap write & edit tool executions through `trackMutation` so parallel `[edit/write, bash]`
+  // batches always finish the entire read->modify->write cycle BEFORE `bash` starts!
+  const wrapMutatingTool = (tool: ToolDefinition): ToolDefinition => {
+    const origExecute = tool.execute;
+    return {
+      ...tool,
+      execute: (...args: Parameters<ToolDefinition["execute"]>) => ops.trackMutation(origExecute(...args)),
+    };
+  };
+
+  return [
+    bashTool as unknown as ToolDefinition,
     createReadToolDefinition("/work", {
       operations: ops.read,
-    }),
-    createWriteToolDefinition("/work", {
-      operations: ops.write,
-    }),
-    createEditToolDefinition("/work", {
-      operations: ops.edit,
-    }),
-  ] as unknown as ToolDefinition[];
+    }) as unknown as ToolDefinition,
+    wrapMutatingTool(
+      createWriteToolDefinition("/work", {
+        operations: ops.write,
+      }) as unknown as ToolDefinition,
+    ),
+    wrapMutatingTool(
+      createEditToolDefinition("/work", {
+        operations: ops.edit,
+      }) as unknown as ToolDefinition,
+    ),
+  ];
 }

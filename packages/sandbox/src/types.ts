@@ -22,7 +22,21 @@ export interface ExecResult {
 export interface TtySendOptions {
   pressEnter?: boolean;
   waitMs?: number;
-  specialKey?: "C-c" | "C-d" | "C-z" | "Escape" | "Enter" | "Tab";
+  specialKey?:
+    | "C-c"
+    | "C-d"
+    | "C-z"
+    | "Escape"
+    | "Enter"
+    | "Tab"
+    | "Up"
+    | "Down"
+    | "Left"
+    | "Right"
+    | "Space"
+    | "BSpace"
+    | "PageUp"
+    | "PageDown";
   lines?: number;
 }
 

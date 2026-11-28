@@ -130,89 +130,6 @@ function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedCo
   return out;
 }
 
-async function extractSupplementalManifestComponents(
-  sandbox: SandboxHandle,
-  files: ReconProbeResult["files"],
-): Promise<DetectedComponent[]> {
-  const candidates = files
-    .filter((f) => {
-      const base = f.path.split("/").pop()?.toLowerCase() ?? "";
-      return (
-        f.sizeBytes > 0 &&
-        f.sizeBytes <= 256_000 &&
-        (base === "pom.xml" ||
-          base === "build.gradle" ||
-          base === "build.gradle.kts" ||
-          base === "pyproject.toml")
-      );
-    })
-    .slice(0, 6);
-
-  if (candidates.length === 0) return [];
-
-  const out: DetectedComponent[] = [];
-  const seen = new Set<string>();
-  const add = (product: string, version: string, sourceFile: string) => {
-    const p = product.trim().toLowerCase();
-    const v = version.trim().replace(/^[\^~>=<!\s]+/, "");
-    if (!p || !v || !/^[0-9]/.test(v) || out.length >= 30) return;
-    const key = `${p}@${v}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ product: p, version: v, sourceFile });
-  };
-
-  for (const f of candidates) {
-    let text = "";
-    try {
-      const buf = await sandbox.readFile(f.path);
-      text = buf.toString("utf8");
-    } catch {
-      continue;
-    }
-    const base = f.path.split("/").pop()?.toLowerCase() ?? "";
-
-    if (base === "pom.xml") {
-      const props = new Map<string, string>();
-      const propsBlock = /<properties>([\s\S]*?)<\/properties>/i.exec(text)?.[1] ?? "";
-      for (const pm of propsBlock.matchAll(/<([A-Za-z0-9._-]+)>([^<]+)<\/\1>/g)) {
-        props.set(pm[1]!, pm[2]!.trim());
-      }
-      const resolveVal = (raw: string) => {
-        const m = /^\$\{([^}]+)\}$/.exec(raw.trim());
-        return m ? (props.get(m[1]!) ?? raw.trim()) : raw.trim();
-      };
-      for (const block of text.matchAll(/<(?:dependency|parent)>([\s\S]*?)<\/(?:dependency|parent)>/gi)) {
-        const body = block[1]!;
-        const artifact = /<artifactId>([^<]+)<\/artifactId>/i.exec(body)?.[1]?.trim();
-        const verRaw = /<version>([^<]+)<\/version>/i.exec(body)?.[1]?.trim();
-        if (artifact && verRaw) {
-          add(artifact, resolveVal(verRaw), f.path);
-        }
-      }
-    } else if (base === "build.gradle" || base === "build.gradle.kts") {
-      for (const m of text.matchAll(
-        /\bid\s*\(?\s*['"]([A-Za-z0-9._-]+)['"]\s*\)?\s+version\s+['"]([0-9][A-Za-z0-9._-]*)['"]/g,
-      )) {
-        add(m[1]!, m[2]!, f.path);
-      }
-      for (const m of text.matchAll(
-        /['"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([0-9][A-Za-z0-9._-]*)['"]/g,
-      )) {
-        add(m[2]!, m[3]!, f.path);
-      }
-    } else if (base === "pyproject.toml") {
-      for (const m of text.matchAll(
-        /['"]([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)['"]/g,
-      )) {
-        add(m[1]!, m[2]!, f.path);
-      }
-    }
-  }
-
-  return out;
-}
-
 export function selectInitialImageProfile(category: ChallengeCategory): SandboxImageProfile {
   switch (category) {
     case "web":
@@ -376,7 +293,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   const probeCmd = staged
     ? `PROBE='${RECON_STAGED_PY}'; [ -f "$PROBE" ] || PROBE='/opt/claptheflag/recon_probe.py'; if [ -f "$PROBE" ]; then python3 "$PROBE"${argStr}; else ls -la /work; fi`
     : `if [ -f /opt/claptheflag/recon_probe.py ]; then python3 /opt/claptheflag/recon_probe.py${argStr}; else ls -la /work; fi`;
-  const execRes = await sandbox.exec(probeCmd, { timeoutMs: 25_000, maxOutputBytes: 64_000 });
+  const execRes = await sandbox.exec(probeCmd, { timeoutMs: 25_000, maxOutputBytes: 256_000 });
   const rawOutput = execRes.stdout || execRes.combined || "(no output)";
 
   const traceId = createId("tc");
@@ -601,26 +518,6 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
   const headerComponents = extractComponentsFromHttpHeaders(probe.targetProbe?.headers);
   const bannerLibComponents = extractComponentsFromBannerAndLibs(probe);
-  const supplementalComponents = await extractSupplementalManifestComponents(sandbox, probe.files);
-  let manifestTraceId: string | undefined;
-  if (supplementalComponents.length > 0) {
-    manifestTraceId = createId("tc");
-    repos.toolTraces.insert({
-      id: manifestTraceId,
-      jobId,
-      workerId,
-      turnIndex: 0,
-      toolName: "recon_manifest",
-      argsJson: JSON.stringify({ files: [...new Set(supplementalComponents.map((c) => c.sourceFile))] }),
-      rawOutput: JSON.stringify(supplementalComponents),
-      exitCode: 0,
-      durationMs: 0,
-      signalScore: 5,
-      injectionRisk: "none",
-      curatedAt: nowIso(),
-      createdAt: nowIso(),
-    });
-  }
 
   const componentTraceIds = new Map<string, string>();
   const allComponents: DetectedComponent[] = [];
@@ -635,7 +532,6 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   for (const c of probe.components) registerComp(c, traceId);
   for (const hc of headerComponents) registerComp(hc, traceId);
   for (const blc of bannerLibComponents) registerComp(blc, traceId);
-  for (const sc of supplementalComponents) registerComp(sc, manifestTraceId ?? traceId);
 
   if (allComponents.length <= 5) {
     for (const comp of allComponents) {

@@ -22,13 +22,22 @@ export class TmuxTtyManager {
   async open(name: string, command: string): Promise<string> {
     const session = sanitizeSessionName(name);
     this.lastCaptureLines.delete(session);
-    const initSleepSec = /^\s*(?:timeout\s+\S+\s+)?gdb\b/.test(command) ? "1.20" : "0.45";
-    // Kill stale session with the same name if any, then spawn detached tmux pane
-    // with remain-on-exit enabled so fast-exiting commands preserve their output for inspection.
+    const isGdb = /^\s*(?:timeout\s+\S+\s+)?gdb\b/.test(command);
+    const initSleepSec = isGdb ? "1.20" : "0.45";
+    // Disable GDB pagination & confirmation prompts automatically so long backtraces/disasm never stall on "--Type <RET>--"
+    let launchCmd = command;
+    if (isGdb && !/set\s+pagination\s+off/.test(command)) {
+      launchCmd = command.replace(
+        /^(\s*(?:timeout\s+\S+\s+)?gdb\b)/,
+        `$1 -ex 'set pagination off' -ex 'set confirm off'`,
+      );
+    }
+    // Set remain-on-exit atomically via `; set-option` chained inside the single tmux invocation
+    // and run via `bash -lc` so shell syntax (pipes, redirects, PATH) works reliably.
+    const wrappedShellCmd = `bash -lc ${shellQuote(launchCmd)}`;
     const cmd = [
       `tmux kill-session -t ${shellQuote(session)} 2>/dev/null || true`,
-      `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(command)}`,
-      `tmux set-option -t ${shellQuote(session)} remain-on-exit on 2>/dev/null || true`,
+      `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(wrappedShellCmd)} \\; set-option -t ${shellQuote(session)} remain-on-exit on`,
       `sleep ${initSleepSec}`,
       `printf '__CTF_PANE_META__=%s\\n' "$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
       `tmux capture-pane -p -J -t ${shellQuote(session)} -S -60`,
@@ -117,6 +126,19 @@ export class TmuxTtyManager {
 
     let body = trimmed;
     let headerSuffix = "";
+    if (allowDiff && prevLines && prevLines.length > 0 && curLines.length === prevLines.length) {
+      let identical = true;
+      for (let i = 0; i < curLines.length; i++) {
+        if (curLines[i] !== prevLines[i]) {
+          identical = false;
+          break;
+        }
+      }
+      if (identical) {
+        const tailLines = curLines.slice(-8).join("\n");
+        return `[tty:${name} (NO NEW OUTPUT since last read — wait longer with waitMs, send Enter/C-c, or check if prompt is waiting)${paneDeadNote}]\n${tailLines}`;
+      }
+    }
     if (allowDiff && prevLines && prevLines.length >= 12 && curLines.length >= 12) {
       let commonPrefix = 0;
       const minLen = Math.min(prevLines.length, curLines.length);

@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, posix } from "node:path";
@@ -270,9 +270,20 @@ export class DockerSandboxHandle implements SandboxHandle {
     }
 
     // Enforce container-side process-group timeout (-k 3 sends SIGKILL 3s after SIGTERM)
-    // so timed-out commands never leak orphan CPU/RAM/PID zombies inside the container.
+    // and track PGID in a tiny /tmp file so host AbortSignal / safety timeout can SIGKILL
+    // the entire container process group cleanly without leaking orphan zombies.
+    const execTag = randomBytes(6).toString("hex");
+    const pidFile = `/tmp/.ctf_pgid_${execTag}`;
     const exec = await this.container.exec({
-      Cmd: ["timeout", "-k", "3", String(timeoutSec), "bash", "-lc", command],
+      Cmd: [
+        "bash",
+        "-c",
+        'printf "%s" "$$" > "$1"; exec timeout -k 3 "$2" bash -lc "$3"',
+        "_",
+        pidFile,
+        String(timeoutSec),
+        command,
+      ],
       WorkingDir: cwd,
       AttachStdout: true,
       AttachStderr: true,
@@ -286,6 +297,26 @@ export class DockerSandboxHandle implements SandboxHandle {
     const stderrBuf = new HeadTailBuffer(maxBytes);
     const combinedBuf = new HeadTailBuffer(maxBytes);
     let timedOut = false;
+    let hostInterrupted = false;
+
+    const killContainerProcessGroup = () => {
+      if (this.destroyed) return;
+      void this.container
+        .exec({
+          Cmd: [
+            "bash",
+            "-c",
+            'p=$(cat "$1" 2>/dev/null); [ -n "$p" ] && kill -KILL -"$p" "$p" 2>/dev/null || true; rm -f "$1"',
+            "_",
+            pidFile,
+          ],
+          AttachStdout: false,
+          AttachStderr: false,
+          Tty: false,
+        })
+        .then((e) => e.start({ Detach: true }))
+        .catch(() => {});
+    };
 
     const stdoutSink = new PassThrough();
     const stderrSink = new PassThrough();
@@ -317,6 +348,8 @@ export class DockerSandboxHandle implements SandboxHandle {
 
       const onAbort = () => {
         timedOut = true;
+        hostInterrupted = true;
+        killContainerProcessGroup();
         finish();
       };
 
@@ -325,6 +358,8 @@ export class DockerSandboxHandle implements SandboxHandle {
       const hostSafetyMs = timeoutSec * 1000 + 5_000;
       const timer = setTimeout(() => {
         timedOut = true;
+        hostInterrupted = true;
+        killContainerProcessGroup();
         finish();
       }, hostSafetyMs);
 
@@ -357,13 +392,19 @@ export class DockerSandboxHandle implements SandboxHandle {
 
     const stdout = stdoutBuf.toString();
     const stderr = stderrBuf.toString();
-    const combinedRaw = Buffer.from(combinedBuf.toString(), "utf8");
-    const capped = capLinesHeadTail(combinedRaw, 1200);
+    let combinedStr = combinedBuf.toString();
+    if (!timedOut && !hostInterrupted && exitCode === 137) {
+      combinedStr +=
+        "\n[PROCESS KILLED (SIGKILL / exit 137) — likely hit container memory limit (OOM). Reduce memory footprint, batch size, or search space.]\n";
+    }
+    const combinedRaw = Buffer.from(combinedStr, "utf8");
+    const maxLines = maxBytes >= 64 * 1024 ? 3500 : 1200;
+    const capped = capLinesHeadTail(combinedRaw, maxLines);
     const combined = capped.buffer.toString("utf8");
     const truncated = combinedBuf.truncated || capped.truncated;
 
     // Emit bounded head+tail output to onData AFTER enforcing byte & line caps so
-    // Pi's bash tool never spills to host `/var/folders/.../pi-bash-*.log` temp paths.
+    // downstream callers receive clean bounded buffers.
     if (options?.onData && capped.buffer.length > 0) {
       options.onData(capped.buffer);
     }
@@ -381,8 +422,23 @@ export class DockerSandboxHandle implements SandboxHandle {
 
   async readFile(containerPath: string): Promise<Buffer> {
     const abs = normalizeContainerPath(containerPath);
-    const stream = (await this.container.getArchive({ path: abs })) as unknown as Readable;
-    return extractSingleFileFromTar(stream);
+    try {
+      const stream = (await this.container.getArchive({ path: abs })) as unknown as Readable;
+      return await extractSingleFileFromTar(stream);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // Docker getArchive returns a tar symlink entry (not regular file) when `abs` is a symlink;
+      // dereference via `readlink -f` and retry on the real target file cleanly.
+      if (/no regular file/i.test(msg)) {
+        const resolved = await this.exec(`readlink -f -- ${shellQuote(abs)}`, { timeoutMs: 5_000, maxOutputBytes: 2048 });
+        const realPath = resolved.stdout.trim();
+        if (resolved.exitCode === 0 && realPath && realPath !== abs) {
+          const stream2 = (await this.container.getArchive({ path: realPath })) as unknown as Readable;
+          return extractSingleFileFromTar(stream2);
+        }
+      }
+      throw err;
+    }
   }
 
   async writeFile(containerPath: string, content: string | Buffer): Promise<void> {
@@ -392,7 +448,9 @@ export class DockerSandboxHandle implements SandboxHandle {
       await this.mkdir(dir);
     }
     const buf = typeof content === "string" ? Buffer.from(content, "utf8") : content;
-    const tarBuf = await packSingleFileToTar(abs, buf);
+    // Preserve executable bit automatically for shebang scripts without extra SSH roundtrips
+    const mode = buf.length >= 2 && buf[0] === 0x23 && buf[1] === 0x21 ? 0o755 : 0o644;
+    const tarBuf = await packSingleFileToTar(abs, buf, mode);
     await this.container.putArchive(tarBuf, { path: dir });
   }
 
