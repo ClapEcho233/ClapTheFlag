@@ -19,7 +19,7 @@ import {
 import { LocalManifestAdapter } from "@claptheflag/adapters";
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
-import { harvestRecentTraces } from "./frontier-oracle.js";
+import { harvestRecentTraces, harvestWorkerLatestScripts } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
 import {
   diffEvalRuns,
@@ -1447,5 +1447,130 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       rmSync(sessionsDir, { recursive: true, force: true });
       db.close();
     }
+  });
+
+  it("reconstructs patched worker scripts for Oracle/Micro-Oracle and closes StallDetector error-turn mirage", () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    try {
+      const ts = nowIso();
+      const jobId = createId("job");
+      const w1 = createId("racer");
+      const w2 = createId("racer");
+      repos.jobs.create({
+        id: jobId,
+        challengeId: "local:script-test",
+        challenge: {
+          id: "local:script-test",
+          source: "local",
+          name: "script-test",
+          category: "crypto",
+          description: "test",
+          flagPattern: "flag\\{[^}]+\\}",
+          metadata: {},
+        },
+        strategyMode: "progressive",
+        status: "solving",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      for (const wid of [w1, w2]) {
+        repos.workers.create({
+          id: wid,
+          jobId,
+          role: "racer",
+          modelId: "m",
+          piSessionFile: "/tmp/m.jsonl",
+          status: "running",
+          costUsd: 0,
+          turns: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+      }
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId,
+        workerId: w1,
+        turnIndex: 1,
+        toolName: "write",
+        argsJson: JSON.stringify({ path: "/work/solve.py", content: "key = 42\nprint(key)\n" }),
+        rawOutput: "Wrote /work/solve.py",
+        exitCode: 0,
+        signalScore: 1,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId,
+        workerId: w1,
+        turnIndex: 2,
+        toolName: "edit",
+        argsJson: JSON.stringify({
+          path: "/work/solve.py",
+          edits: [{ oldText: "key = 42", newText: "key = 1337" }],
+        }),
+        rawOutput: "Edited /work/solve.py",
+        exitCode: 0,
+        signalScore: 1,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId,
+        workerId: w2,
+        turnIndex: 1,
+        toolName: "write",
+        argsJson: JSON.stringify({ path: "/work/alt.py", content: "print('alt')\n" }),
+        rawOutput: "Wrote /work/alt.py",
+        exitCode: 0,
+        signalScore: 1,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+
+      const harvested = harvestWorkerLatestScripts(repos, jobId, w1, 4000);
+      expect(harvested).toContain("/work/solve.py");
+      expect(harvested).toContain("key = 1337");
+      expect(harvested).not.toContain("key = 42");
+      expect(harvested.indexOf("/work/solve.py")).toBeLessThan(harvested.indexOf("/work/alt.py"));
+    } finally {
+      db.close();
+    }
+
+    // StallDetector: error-bearing [edit, failing-bash] turn must NOT reset stall window!
+    const det = new StallDetector({ noProgressTurns: 2, repetitionOrErrorRatio: 0.4 }, 1);
+    expect(
+      det.evaluateTurn({
+        turnIndex: 1,
+        toolSignatures: ["edit:/work/a.py#1", "bash:python3 a.py"],
+        hadError: true,
+        hadConcreteProgress: true,
+        totalCostUsd: 0.05,
+        maxJobCostUsd: 1.0,
+        observedVerifiedCount: 1,
+        contestedCount: 0,
+        semanticLoopBlocks: 0,
+      }).stalled,
+    ).toBe(false);
+    const stalled = det.evaluateTurn({
+      turnIndex: 2,
+      toolSignatures: ["edit:/work/a.py#2", "bash:python3 a.py"],
+      hadError: true,
+      hadConcreteProgress: true,
+      totalCostUsd: 0.1,
+      maxJobCostUsd: 1.0,
+      observedVerifiedCount: 1,
+      contestedCount: 0,
+      semanticLoopBlocks: 0,
+    });
+    expect(stalled.stalled).toBe(true);
   });
 });

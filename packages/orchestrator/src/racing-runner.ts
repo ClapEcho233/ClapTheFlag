@@ -83,6 +83,8 @@ export interface EscalatedRaceOptions {
   racerMode?: "hybrid_frontier" | "flash_swarm" | "heterogeneous";
   /** Optional 1-shot restrained Flagship Oracle consultation brief with orthogonal blueprints */
   oracleBrief?: FrontierOracleBrief;
+  /** Compact original challenge source snippets cached from Oracle #1 for 0ms Mid-Race Micro-Oracle reuse */
+  oracleSourceSnippets?: string;
   /** Optional warm L0 container transferred directly to Racer #1 (0s boot, preserves /work, /tmp, Ghidra cache) */
   reuseSandboxForFirstRacer?: SwappableSandboxHandle;
   /** Shared rejected flag set across L0 and all racers so peers never resubmit already-rejected flags */
@@ -277,11 +279,14 @@ export class RacingSolverRunner {
     let midRaceOracleInTokens = 0;
     let midRaceOracleOutTokens = 0;
     let midRaceOracleSucceeded = false;
+    let wrongFlagOracleSucceeded = false;
     let midRaceOracleInFlight = false;
     let midRaceOracleAttempts = 0;
-    let swarmConsecutiveErrors = 0;
+    const racerErrorStreaks = new Map<string, number>();
     let swarmSemanticLoopBlocks = 0;
+    let swarmWatchdogAborts = 0;
     let reusedSandboxClaimed = false;
+    const raceStartedAtMs = Date.now();
     const raceStartTraceCount = repos.toolTraces.countByJob(jobId);
     const minMicroOracleRemainingSec = Math.min(60, budget.maxDurationSec * 0.22);
 
@@ -296,17 +301,28 @@ export class RacingSolverRunner {
 
     const maybeTriggerMidRaceOracle = async (
       triggerReason: string,
-      triggerOpts?: { focusWorkerId?: string; wrongFlagExplanation?: string; skipFlush?: boolean },
+      triggerOpts?: {
+        focusWorkerId?: string;
+        wrongFlagExplanation?: string;
+        skipFlush?: boolean;
+        isWrongFlag?: boolean;
+      },
     ): Promise<void> => {
+      const isWrongFlag = Boolean(triggerOpts?.isWrongFlag);
       if (
         hasInteractiveFrontierRacer ||
-        midRaceOracleSucceeded ||
         midRaceOracleInFlight ||
-        midRaceOracleAttempts >= 2 ||
         raceAbort.signal.aborted ||
         acceptedFlag
       ) {
         return;
+      }
+      // Allow 1 dedicated high-signal WRONG_FLAG debugging consultation even if a generic midpoint/stall
+      // checkpoint already fired earlier (WRONG_FLAG Micro-Oracle takes ~8s/$0.007 and fixes near-miss solves).
+      if (isWrongFlag) {
+        if (wrongFlagOracleSucceeded) return;
+      } else {
+        if (midRaceOracleSucceeded || midRaceOracleAttempts >= 2) return;
       }
       const frontierSel = modelPool.getFrontierPool()[0];
       const stdSel = modelPool.getTier("standard");
@@ -314,10 +330,14 @@ export class RacingSolverRunner {
       const remainingSec = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
       const remainingCostRatio =
         budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
-      if (remainingSec < minMicroOracleRemainingSec || remainingCostRatio < 0.22) return;
+      const minRemSec = isWrongFlag ? Math.min(25, minMicroOracleRemainingSec) : minMicroOracleRemainingSec;
+      const minCostRatio = isWrongFlag ? 0.12 : 0.22;
+      if (remainingSec < minRemSec || remainingCostRatio < minCostRatio) return;
 
       midRaceOracleInFlight = true;
-      midRaceOracleAttempts += 1;
+      if (!isWrongFlag) {
+        midRaceOracleAttempts += 1;
+      }
       try {
         if (!triggerOpts?.skipFlush) {
           await memory.flushSharedGroundTruth("mid_race_oracle");
@@ -331,6 +351,7 @@ export class RacingSolverRunner {
           modelPool,
           triggerReason,
           priorDiagnosis: opts.oracleBrief?.diagnosis,
+          sourceSnippets: opts.oracleSourceSnippets,
           rejectedFlags: [...sharedRejectedFlags],
           focusWorkerId: triggerOpts?.focusWorkerId,
           wrongFlagExplanation: triggerOpts?.wrongFlagExplanation,
@@ -341,7 +362,11 @@ export class RacingSolverRunner {
         midRaceOracleOutTokens += res.outputTokens;
         opts.onRacerCostUpdate?.(totalRacerAndMicroOracleCost());
         if (res.correction) {
-          midRaceOracleSucceeded = true;
+          if (isWrongFlag) {
+            wrongFlagOracleSucceeded = true;
+          } else {
+            midRaceOracleSucceeded = true;
+          }
           const steerText =
             `[MID-RACE ORACLE CORRECTION via ${res.modelLabel}]\n` +
             `${res.correction}\n` +
@@ -383,22 +408,43 @@ export class RacingSolverRunner {
     armWallTimer();
     const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
-    // Periodic shared_ground_truth flush checkpoint during active race (30s cadence) + 62% midpoint micro-Oracle
+    const checkMidpointMicroOracle = () => {
+      if (raceAbort.signal.aborted || acceptedFlag) return;
+      if (midRaceOracleSucceeded || midRaceOracleInFlight || midRaceOracleAttempts >= 2) return;
+      const now = Date.now();
+      const elapsedSec = (now - startedAtMs) / 1000;
+      const raceElapsedSec = (now - raceStartedAtMs) / 1000;
+      const remainingSec = budget.maxDurationSec - elapsedSec;
+      // Require BOTH >= 62% overall elapsed AND >= 50s inside Racing so racers actually execute Oracle #1's
+      // blueprints (and can trigger a high-signal WRONG_FLAG first) before spending the generic midpoint check.
+      if (
+        elapsedSec >= budget.maxDurationSec * 0.62 &&
+        raceElapsedSec >= 50 &&
+        remainingSec >= minMicroOracleRemainingSec
+      ) {
+        const curTraceCount = repos.toolTraces.countByJob(jobId);
+        if (curTraceCount - raceStartTraceCount >= 6) {
+          void maybeTriggerMidRaceOracle(
+            `Mid-race checkpoint (${Math.round(elapsedSec)}s / ${budget.maxDurationSec}s, ${curTraceCount - raceStartTraceCount} racer traces) without accepted flag`,
+          );
+        }
+      }
+    };
+
+    const midpointTargetMs = Math.max(
+      startedAtMs + budget.maxDurationSec * 1000 * 0.62 - Date.now(),
+      raceStartedAtMs + 50_000 - Date.now(),
+    );
+    const midpointTimer =
+      midpointTargetMs > 0
+        ? setTimeout(() => checkMidpointMicroOracle(), midpointTargetMs)
+        : setTimeout(() => checkMidpointMicroOracle(), 15_000);
+
+    // Periodic shared_ground_truth flush checkpoint during active race (30s cadence) + fallback midpoint check
     const syncInterval = setInterval(() => {
       if (raceAbort.signal.aborted || acceptedFlag) return;
       void memory.flushSharedGroundTruth("racing_checkpoint");
-      if (!midRaceOracleSucceeded && !midRaceOracleInFlight && midRaceOracleAttempts < 2) {
-        const elapsedSec = (Date.now() - startedAtMs) / 1000;
-        const remainingSec = budget.maxDurationSec - elapsedSec;
-        if (elapsedSec >= budget.maxDurationSec * 0.62 && remainingSec >= minMicroOracleRemainingSec) {
-          const curTraceCount = repos.toolTraces.countByJob(jobId);
-          if (curTraceCount - raceStartTraceCount >= 6) {
-            void maybeTriggerMidRaceOracle(
-              `Mid-race checkpoint (${Math.round(elapsedSec)}s / ${budget.maxDurationSec}s, ${curTraceCount - raceStartTraceCount} racer traces) without accepted flag`,
-            );
-          }
-        }
-      }
+      checkMidpointMicroOracle();
     }, 30_000);
 
     const runSingleRacer = async (
@@ -587,29 +633,37 @@ export class RacingSolverRunner {
                 focusWorkerId: workerId,
                 wrongFlagExplanation: explanation,
                 skipFlush: true,
+                isWrongFlag: true,
               },
             );
           },
           onTurnEnd: (turnInfo) => {
-            if (turnInfo.hadError && !turnInfo.hadConcreteProgress) {
-              swarmConsecutiveErrors += 1;
+            if (turnInfo.hadError) {
+              racerErrorStreaks.set(workerId, (racerErrorStreaks.get(workerId) ?? 0) + 1);
             } else if (turnInfo.hadConcreteProgress) {
-              swarmConsecutiveErrors = 0;
+              racerErrorStreaks.set(workerId, 0);
             }
             if (sharedState.semanticLoopBlocks > prevSemanticLoopBlocks) {
               swarmSemanticLoopBlocks += sharedState.semanticLoopBlocks - prevSemanticLoopBlocks;
               prevSemanticLoopBlocks = sharedState.semanticLoopBlocks;
             }
+            const thisStreak = racerErrorStreaks.get(workerId) ?? 0;
+            const activeIds = [...activeRacerSessions.keys()];
+            const allActiveStuck =
+              activeIds.length >= 2 &&
+              activeIds.every((id) => (racerErrorStreaks.get(id) ?? 0) >= 3);
             if (
               !midRaceOracleSucceeded &&
               !midRaceOracleInFlight &&
               midRaceOracleAttempts < 2 &&
-              (swarmSemanticLoopBlocks >= 2 || swarmConsecutiveErrors >= 6)
+              (swarmSemanticLoopBlocks >= 2 || thisStreak >= 5 || allActiveStuck)
             ) {
               void maybeTriggerMidRaceOracle(
                 swarmSemanticLoopBlocks >= 2
                   ? `Swarm hit ${swarmSemanticLoopBlocks} semantic loop blocks without flag`
-                  : `Swarm hit ${swarmConsecutiveErrors} consecutive non-progress error turns`,
+                  : allActiveStuck
+                    ? `All ${activeIds.length} active racers hit >=3 consecutive error turns`
+                    : `Racer ${workerId} hit ${thisStreak} consecutive error turns without clean progress`,
                 { focusWorkerId: workerId },
               );
             }
@@ -880,6 +934,18 @@ export class RacingSolverRunner {
               sharedState.pendingRollback = undefined;
               watchdogRecoveries += 1;
               consecutiveRacerWatchdogs += 1;
+              swarmWatchdogAborts += 1;
+              if (
+                !midRaceOracleSucceeded &&
+                !midRaceOracleInFlight &&
+                midRaceOracleAttempts < 2 &&
+                swarmWatchdogAborts >= 3
+              ) {
+                void maybeTriggerMidRaceOracle(
+                  `Swarm hit ${swarmWatchdogAborts} thinking/no-tool watchdog aborts without flag`,
+                  { focusWorkerId: workerId },
+                );
+              }
               if (watchdogRecoveries >= 10) break;
               // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so a racer
               // never gets trapped bouncing back into medium thinking spirals and dying early!
@@ -1096,6 +1162,7 @@ export class RacingSolverRunner {
       if (wallTimer) clearTimeout(wallTimer);
       unsubBudget?.();
       control?.signal.removeEventListener("abort", onExternalCancel);
+      clearTimeout(midpointTimer);
       clearInterval(syncInterval);
       if (opts.reuseSandboxForFirstRacer && !reusedSandboxClaimed) {
         await opts.reuseSandboxForFirstRacer.destroy();

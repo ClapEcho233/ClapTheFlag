@@ -254,6 +254,7 @@ export class ProgressiveSolverRunner {
       let oracleInTokens = 0;
       let oracleOutTokens = 0;
       let oracleBrief: FrontierOracleBrief | undefined;
+      let oracleSourceSnippets: string | undefined;
       let oracleConsulted = false;
 
       const getCurrentCostUsd = () =>
@@ -454,6 +455,7 @@ export class ProgressiveSolverRunner {
             if (
               isRunningOnFrontier &&
               hadRecentProgress &&
+              elapsedSec < budget.maxDurationSec * 0.72 &&
               (evalRes.trigger === "branch_time_share" || evalRes.trigger === "no_progress_time")
             ) {
               return undefined;
@@ -699,6 +701,9 @@ export class ProgressiveSolverRunner {
           oracleOutTokens += consultRes.outputTokens;
           if (consultRes.brief) {
             oracleBrief = consultRes.brief;
+          }
+          if (consultRes.originalSourceSnippets) {
+            oracleSourceSnippets = consultRes.originalSourceSnippets;
           }
           eventBus.emit("worker.escalated", {
             jobId,
@@ -1572,6 +1577,7 @@ export class ProgressiveSolverRunner {
           racingWorkers: racingWorkersOverride,
           racerMode: targetRacerMode,
           oracleBrief,
+          oracleSourceSnippets,
           reuseSandboxForFirstRacer,
           sharedRejectedFlags,
           priorWorkTar,

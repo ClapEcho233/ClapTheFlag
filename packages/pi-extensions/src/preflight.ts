@@ -288,7 +288,14 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
     return `read:${String(input.path ?? "")}:${String(input.offset ?? 0)}`;
   }
   if (toolName === "edit") {
-    const oldHash = createHash("sha1").update(String(input.oldText ?? "")).digest("hex").slice(0, 8);
+    const editsArr = Array.isArray(input.edits)
+      ? (input.edits as Array<{ oldText?: unknown; newText?: unknown }>)
+      : undefined;
+    const sigPayload =
+      editsArr && editsArr.length > 0
+        ? editsArr.map((e) => `${String(e?.oldText ?? "")}=>${String(e?.newText ?? "")}`).join("\n---\n")
+        : String(input.oldText ?? "");
+    const oldHash = createHash("sha1").update(sigPayload).digest("hex").slice(0, 8);
     return `edit:${String(input.path ?? "")}#${oldHash}`;
   }
   if (toolName === "read_trace") {
@@ -392,37 +399,57 @@ export class SemanticLoopTracker {
   private readonly history: LoopEntry[] = [];
   private readonly windowSize: number;
   private readonly repeatThreshold: number;
+  private readonly persistentThreshold: number;
+  private lastPersistentError: string | null = null;
+  private persistentErrorCount = 0;
 
-  constructor(windowSize = 6, repeatThreshold = 4) {
+  constructor(windowSize = 6, repeatThreshold = 4, persistentThreshold = 5) {
     this.windowSize = windowSize;
     this.repeatThreshold = repeatThreshold;
+    this.persistentThreshold = persistentThreshold;
   }
 
-  /** Clears loop history after a file mutation (write/edit) so re-running the modified script is never falsely blocked */
+  /** Clears per-signature history after a file mutation (write/edit) so re-running the modified script is not falsely blocked,
+   *  while preserving cross-mutation identical-error streak tracking to catch endless edit->same-error spin loops. */
   resetOnMutation(): void {
     this.history.length = 0;
   }
 
   /**
    * Returns a warning/block reason if calling `signature` again would exceed repeatThreshold
-   * recent failures with the SAME error fingerprint.
+   * recent failures with the SAME error fingerprint (or if the exact same normalized error
+   * has persisted >= persistentThreshold consecutive runs even across script edits).
    */
   wouldLoop(signature: string): { isLoop: boolean; count: number; lastError?: string } {
     const recent = this.history.slice(-this.windowSize);
     const failingMatches = recent.filter((e) => e.signature === signature && e.errorFingerprint !== null);
-    if (failingMatches.length < this.repeatThreshold) {
-      return { isLoop: false, count: failingMatches.length };
+    if (failingMatches.length >= this.repeatThreshold) {
+      const lastErr = failingMatches[failingMatches.length - 1]!.errorFingerprint!;
+      const sameErrCount = failingMatches.filter((e) => e.errorFingerprint === lastErr).length;
+      if (sameErrCount >= this.repeatThreshold) {
+        return {
+          isLoop: true,
+          count: sameErrCount,
+          lastError: lastErr,
+        };
+      }
     }
-    const lastErr = failingMatches[failingMatches.length - 1]!.errorFingerprint!;
-    const sameErrCount = failingMatches.filter((e) => e.errorFingerprint === lastErr).length;
-    if (sameErrCount >= this.repeatThreshold) {
+    if (
+      signature.startsWith("bash:") &&
+      this.lastPersistentError !== null &&
+      this.persistentErrorCount >= this.persistentThreshold
+    ) {
+      const count = this.persistentErrorCount;
+      const err = `${this.lastPersistentError} (persisted across edits)`;
+      // Reset streak after firing once so the worker can execute its pivoted command after adjusting approach
+      this.persistentErrorCount = 0;
       return {
         isLoop: true,
-        count: sameErrCount,
-        lastError: lastErr,
+        count,
+        lastError: err,
       };
     }
-    return { isLoop: false, count: sameErrCount };
+    return { isLoop: false, count: failingMatches.length };
   }
 
   recordOutcome(
@@ -436,6 +463,17 @@ export class SemanticLoopTracker {
     this.history.push({ signature, errorFingerprint });
     if (this.history.length > 30) {
       this.history.shift();
+    }
+    if (toolName !== "write" && toolName !== "edit") {
+      if (errorFingerprint === null) {
+        this.lastPersistentError = null;
+        this.persistentErrorCount = 0;
+      } else if (errorFingerprint === this.lastPersistentError) {
+        this.persistentErrorCount += 1;
+      } else {
+        this.lastPersistentError = errorFingerprint;
+        this.persistentErrorCount = 1;
+      }
     }
   }
 }

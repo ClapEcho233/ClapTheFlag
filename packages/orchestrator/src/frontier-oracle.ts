@@ -74,6 +74,8 @@ export interface FrontierOracleOptions {
 
 export interface FrontierOracleResult {
   brief?: FrontierOracleBrief;
+  /** Compact original challenge source snippets cached from Oracle #1 for 0ms reuse by Mid-Race Micro-Oracle */
+  originalSourceSnippets?: string;
   costUsd: number;
   inputTokens: number;
   outputTokens: number;
@@ -91,15 +93,15 @@ function capOracleThinkingLevel(level: ThinkingLevel): ThinkingLevel {
 
 async function harvestWorkspaceSourceSnippets(
   sandbox: SandboxHandle | undefined,
-  maxTotalBytes = 11_000,
-): Promise<string> {
-  if (!sandbox) return "";
+  maxTotalBytes = 12_500,
+): Promise<{ combined: string; originalOnly: string }> {
+  if (!sandbox) return { combined: "", originalOnly: "" };
   try {
     const cmd = [
       "python3 - <<'PY'",
       "import os, re, tarfile, zipfile",
       `MAX_TOTAL = ${maxTotalBytes}`,
-      "MAX_PER_FILE = 3000",
+      "MAX_PER_FILE = 4200",
       "CODE_EXTS = {'.py','.js','.ts','.mjs','.cjs','.java','.kt','.c','.cc','.cpp','.h','.hpp','.go','.rs','.php','.rb','.sh','.sage','.sol'}",
       "TMPL_EXTS = {'.jsp','.ejs','.hbs','.j2','.jinja2','.vm','.twig','.ftl','.properties','.gradle','.kts'}",
       "CFG_EXTS = {'.sql','.yml','.yaml','.json','.xml','.toml','.cfg','.ini','.conf','.txt','.md','.html'}",
@@ -108,8 +110,9 @@ async function harvestWorkspaceSourceSnippets(
       "NESTED_BUILD_DIRS = {'dist','build','target'}",
       "BUILD_MARKERS = ('package.json','Cargo.toml','pom.xml','build.gradle','build.gradle.kts','node_modules')",
       "SKIP_FILES = {'package-lock.json','yarn.lock','pnpm-lock.yaml','cargo.lock','poetry.lock','composer.lock','gradlew','gradlew.bat'}",
-      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|middleware|proxy|sandbox|jail|eval|bypass|exploit|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
+      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|middleware|proxy|sandbox|jail|eval|bypass|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
       "TIER1_NAMES = {'pom.xml','build.gradle','build.gradle.kts','package.json','requirements.txt','pyproject.toml','go.mod','cargo.toml','composer.json','makefile','gemfile'}",
+      "has_orig_dir = os.path.isdir('/work/.orig')",
       "all_files = []",
       "cands = []",
       "arch_paths = []",
@@ -135,6 +138,8 @@ async function harvestWorkspaceSourceSnippets(
       "            continue",
       "        if sz == 0:",
       "            continue",
+      "        is_orig = (not has_orig_dir) or os.path.exists(os.path.join('/work/.orig', rel))",
+      "        orig_rank = 0 if is_orig else 1",
       "        if TIER0_RE.search(low) or low.startswith('dockerfile') or low == 'caddyfile':",
       "            tier = 0",
       "        elif low in TIER1_NAMES or ext in TMPL_EXTS:",
@@ -143,17 +148,16 @@ async function harvestWorkspaceSourceSnippets(
       "            tier = 2",
       "        else:",
       "            tier = 3",
-      "        # Prefer informative medium files (120B..16KB) over tiny boilerplate stubs (<120B) or huge dumps",
       "        stub_pen = 1 if sz < 120 else (2 if sz > 64000 else 0)",
-      "        cands.append((tier, stub_pen, -min(sz, 4000), rel, p, sz, None))",
-      "# If /work shipped zipped/tarred sources with few loose source files, inspect unencrypted archive members read-only!",
-      "if len(cands) < 3 and arch_paths:",
+      "        cands.append((orig_rank, tier, stub_pen, -min(sz, 4800), rel, p, sz, None))",
+      "orig_cand_count = sum(1 for c in cands if c[0] == 0)",
+      "if orig_cand_count < 3 and arch_paths:",
       "    for arel, ap in arch_paths[:2]:",
       "        if arel.lower().endswith('.zip'):",
       "            try:",
       "                with zipfile.ZipFile(ap, 'r') as zf:",
       "                    for info in zf.infolist()[:120]:",
-      "                        if info.is_dir() or (info.flag_bits & 0x1) or info.file_size == 0 or info.file_size > 65536:",
+      "                        if info.is_dir() or (info.flag_bits & 0x1) or info.file_size == 0 or info.file_size > 131072:",
       "                            continue",
       "                        bn = os.path.basename(info.filename).lower()",
       "                        if not bn or bn in SKIP_FILES or bn.endswith(('.min.js','.min.css','.map','.lock')):",
@@ -163,17 +167,17 @@ async function harvestWorkspaceSourceSnippets(
       "                        if not is_sp and ext not in ALL_EXTS:",
       "                            continue",
       "                        tier = 0 if (TIER0_RE.search(bn) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
-      "                        raw = zf.read(info)[:MAX_PER_FILE + 256]",
-      "                        if b'\\x00' in raw:",
+      "                        raw = zf.read(info)",
+      "                        if b'\\x00' in raw[:4096]:",
       "                            continue",
-      "                        cands.append((tier, 1 if info.file_size < 120 else 0, -min(info.file_size, 4000), f'{arel}!{info.filename}', None, info.file_size, raw))",
+      "                        cands.append((0, tier, 1 if info.file_size < 120 else 0, -min(info.file_size, 4800), f'{arel}!{info.filename}', None, info.file_size, raw))",
       "            except Exception:",
       "                pass",
       "        else:",
       "            try:",
       "                with tarfile.open(ap, 'r:*') as tf:",
       "                    for m in tf.getmembers()[:120]:",
-      "                        if not m.isfile() or m.size == 0 or m.size > 65536:",
+      "                        if not m.isfile() or m.size == 0 or m.size > 131072:",
       "                            continue",
       "                        bn = os.path.basename(m.name).lower()",
       "                        if not bn or bn in SKIP_FILES or bn.endswith(('.min.js','.min.css','.map','.lock')):",
@@ -184,57 +188,177 @@ async function harvestWorkspaceSourceSnippets(
       "                            continue",
       "                        tier = 0 if (TIER0_RE.search(bn) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
       "                        ef = tf.extractfile(m)",
-      "                        raw = ef.read(MAX_PER_FILE + 256) if ef else b''",
-      "                        if not raw or b'\\x00' in raw:",
+      "                        raw = ef.read(131072) if ef else b''",
+      "                        if not raw or b'\\x00' in raw[:4096]:",
       "                            continue",
-      "                        cands.append((tier, 1 if m.size < 120 else 0, -min(m.size, 4000), f'{arel}!{m.name}', None, m.size, raw))",
+      "                        cands.append((0, tier, 1 if m.size < 120 else 0, -min(m.size, 4800), f'{arel}!{m.name}', None, m.size, raw))",
       "            except Exception:",
       "                pass",
-      "cands.sort(key=lambda x: x[:4])",
-      "out = []",
+      "def slice_head_tail(txt, cap):",
+      "    if len(txt) <= cap:",
+      "        return txt",
+      "    h = int(cap * 0.65)",
+      "    t = max(400, cap - h - 60)",
+      "    return txt[:h] + f'\\n... [omitted {len(txt) - h - t} chars] ...\\n' + txt[-t:]",
+      "cands.sort(key=lambda x: x[:5])",
+      "orig_out = []",
+      "extra_out = []",
       "used = 0",
       "if all_files:",
       "    tree_block = '=== Workspace Files ===\\n' + ', '.join(all_files[:60]) + (f' (+{len(all_files)-60} more)' if len(all_files)>60 else '') + '\\n'",
-      "    out.append(tree_block[:1500])",
-      "    used += len(out[-1])",
-      "for _, _, _, rel, p, sz, inline_raw in cands:",
+      "    orig_out.append(tree_block[:1500])",
+      "    used += len(orig_out[-1])",
+      "for orig_rank, _, _, _, rel, p, sz, inline_raw in cands:",
       "    if used >= MAX_TOTAL:",
       "        break",
       "    try:",
       "        if inline_raw is not None:",
-      "            txt = inline_raw.decode('utf-8', errors='replace')",
-      "            if len(txt) > MAX_PER_FILE:",
-      "                txt = txt[:MAX_PER_FILE] + '\\n... [truncated]'",
+      "            txt = slice_head_tail(inline_raw.decode('utf-8', errors='replace'), MAX_PER_FILE)",
       "        else:",
       "            with open(p, 'rb') as fp:",
-      "                if sz > 64000:",
-      "                    head = fp.read(1800)",
-      "                    fp.seek(max(0, sz - 800))",
-      "                    tail = fp.read(800)",
+      "                if sz > 131072:",
+      "                    head = fp.read(int(MAX_PER_FILE * 0.65))",
+      "                    fp.seek(max(0, sz - int(MAX_PER_FILE * 0.35)))",
+      "                    tail = fp.read(int(MAX_PER_FILE * 0.35))",
       "                    if b'\\x00' in head:",
       "                        continue",
-      "                    txt = head.decode('utf-8', errors='replace') + '\\n... [large file head+tail slice] ...\\n' + tail.decode('utf-8', errors='replace')",
+      "                    txt = head.decode('utf-8', errors='replace') + f'\\n... [large file {sz}B head+tail slice] ...\\n' + tail.decode('utf-8', errors='replace')",
       "                else:",
-      "                    raw = fp.read(MAX_PER_FILE + 256)",
-      "                    if b'\\x00' in raw:",
+      "                    raw = fp.read()",
+      "                    if b'\\x00' in raw[:4096]:",
       "                        continue",
-      "                    txt = raw.decode('utf-8', errors='replace')",
-      "                    if len(txt) > MAX_PER_FILE:",
-      "                        txt = txt[:MAX_PER_FILE] + '\\n... [truncated]'",
+      "                    txt = slice_head_tail(raw.decode('utf-8', errors='replace'), MAX_PER_FILE)",
       "    except OSError:",
       "        continue",
-      "    block = f'=== /work/{rel} ===\\n{txt}\\n'",
-      "    if used + len(block) > MAX_TOTAL and len(out) > 1:",
+      "    tag = '/work/' + rel if orig_rank == 0 else '/work/' + rel + ' [solver-created]'",
+      "    block = f'=== {tag} ===\\n{txt}\\n'",
+      "    if used + len(block) > MAX_TOTAL and (len(orig_out) + len(extra_out)) > 1:",
       "        if MAX_TOTAL - used < 400:",
       "            break",
       "        block = block[:MAX_TOTAL - used]",
-      "    out.append(block)",
+      "    if orig_rank == 0:",
+      "        orig_out.append(block)",
+      "    else:",
+      "        extra_out.append(block)",
       "    used += len(block)",
-      "print(''.join(out))",
+      "print(''.join(orig_out) + '<<<CTF_ORIG_SPLIT>>>' + ''.join(extra_out))",
       "PY",
     ].join("\n");
     const res = await sandbox.exec(cmd, { timeoutMs: 8_000 });
-    return (res.stdout ?? "").trim();
+    const raw = (res.stdout ?? "").trim();
+    if (!raw) return { combined: "", originalOnly: "" };
+    const [origPart, extraPart] = raw.split("<<<CTF_ORIG_SPLIT>>>");
+    const originalOnly = (origPart ?? "").trim();
+    const extra = (extraPart ?? "").trim();
+    const combined = extra ? `${originalOnly}\n${extra}`.trim() : originalOnly;
+    return { combined, originalOnly };
+  } catch {
+    return { combined: "", originalOnly: "" };
+  }
+}
+
+/**
+ * Pure 0ms SQLite reconstructor of workers' latest written/edited exploit & analysis scripts
+ * from `tool_traces.argsJson`. Gives Oracle #1 and Mid-Race Micro-Oracle direct code-level
+ * visibility into the exact script causing WRONG_FLAG or errors without extra container execs.
+ */
+export function harvestWorkerLatestScripts(
+  repos: Repositories,
+  jobId: string,
+  focusWorkerId?: string,
+  maxTotalChars = 4_200,
+): string {
+  try {
+    const traces = repos.toolTraces.listRecentByJob(jobId, 120);
+    const scripts = new Map<
+      string,
+      { workerId: string; path: string; content: string; lastOrder: number }
+    >();
+
+    traces.forEach((t, idx) => {
+      if (t.toolName !== "write" && t.toolName !== "edit") return;
+      if (t.exitCode !== 0 && t.exitCode !== undefined) return;
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(t.argsJson ?? "{}") as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const filePath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+      if (!filePath) return;
+      const key = `${t.workerId}::${filePath}`;
+
+      if (t.toolName === "write" && typeof parsed.content === "string") {
+        scripts.set(key, {
+          workerId: t.workerId,
+          path: filePath,
+          content: parsed.content,
+          lastOrder: idx,
+        });
+      } else if (t.toolName === "edit") {
+        const cur = scripts.get(key);
+        const edits = Array.isArray(parsed.edits)
+          ? (parsed.edits as Array<{ oldText?: unknown; newText?: unknown }>)
+          : typeof parsed.oldText === "string" && typeof parsed.newText === "string"
+            ? [{ oldText: parsed.oldText, newText: parsed.newText }]
+            : [];
+        if (cur) {
+          let updated = cur.content;
+          for (const e of edits) {
+            if (typeof e?.oldText === "string" && typeof e?.newText === "string" && e.oldText.length > 0) {
+              updated = updated.replace(e.oldText, e.newText);
+            }
+          }
+          cur.content = updated;
+          cur.lastOrder = idx;
+        } else if (edits.length > 0) {
+          const patchSummary = edits
+            .map((e) => `--- old\n${String(e.oldText ?? "").slice(0, 400)}\n+++ new\n${String(e.newText ?? "").slice(0, 400)}`)
+            .join("\n");
+          scripts.set(key, {
+            workerId: t.workerId,
+            path: filePath,
+            content: `[recent edit patch]\n${patchSummary}`,
+            lastOrder: idx,
+          });
+        }
+      }
+    });
+
+    if (scripts.size === 0) return "";
+
+    // Prioritize focus worker's latest scripts first, then most recently touched scripts across peers
+    const ranked = [...scripts.values()].sort((a, b) => {
+      const aFocus = focusWorkerId && a.workerId === focusWorkerId ? 1 : 0;
+      const bFocus = focusWorkerId && b.workerId === focusWorkerId ? 1 : 0;
+      if (aFocus !== bFocus) return bFocus - aFocus;
+      return b.lastOrder - a.lastOrder;
+    });
+
+    const blocks: string[] = [];
+    let used = 0;
+    const perScriptCap = 2_000;
+    for (const s of ranked.slice(0, 3)) {
+      const trimmed = s.content.trim();
+      if (!trimmed) continue;
+      let body = trimmed;
+      if (body.length > perScriptCap) {
+        const head = Math.floor(perScriptCap * 0.65);
+        const tail = perScriptCap - head - 45;
+        body = `${body.slice(0, head)}\n... [omitted ${body.length - head - tail} chars] ...\n${body.slice(-tail)}`;
+      }
+      const tag = focusWorkerId && s.workerId === focusWorkerId ? ` worker=${s.workerId}*` : ` worker=${s.workerId}`;
+      const block = `=== Script ${s.path} (${tag.trim()}) ===\n${body}`;
+      if (used + block.length > maxTotalChars && blocks.length > 0) {
+        if (maxTotalChars - used < 300) break;
+        blocks.push(block.slice(0, maxTotalChars - used));
+        break;
+      }
+      blocks.push(block.slice(0, Math.max(300, maxTotalChars - used)));
+      used += blocks[blocks.length - 1]!.length + 2;
+    }
+
+    return blocks.join("\n\n");
   } catch {
     return "";
   }
@@ -295,10 +419,14 @@ export function harvestRecentTraces(
     let used = 0;
     for (const t of picked) {
       const raw = (t.rawOutput ?? "").trim();
-      const perTraceCap = 1_600;
+      const isRichInspect =
+        t.toolName === "ghidra_decompile" || t.toolName === "browser_eval" || t.toolName === "read";
+      const perTraceCap = isRichInspect ? 2_600 : 1_600;
+      const headCap = isRichInspect ? 1_550 : 950;
+      const tailCap = isRichInspect ? 950 : 550;
       const snippet =
         raw.length > perTraceCap
-          ? `${raw.slice(0, 950)}\n...\n${raw.slice(-550)}`
+          ? `${raw.slice(0, headCap)}\n...\n${raw.slice(-tailCap)}`
           : raw;
       const argsPreview = (t.argsJson ?? "").slice(0, 150);
       const workerTag = focusWorkerId && t.workerId === focusWorkerId ? ` worker=${t.workerId}*` : ` worker=${t.workerId}`;
@@ -703,10 +831,13 @@ export async function consultFrontierOracle(
     ...priorWorkerScopes,
   ];
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
-  const [sourceSnippets, recentTraces] = await Promise.all([
-    harvestWorkspaceSourceSnippets(opts.sandbox, 11_000),
+  const [harvestedSources, recentTraces, workerScripts] = await Promise.all([
+    harvestWorkspaceSourceSnippets(opts.sandbox, 12_500),
     Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 9_000)),
+    Promise.resolve(harvestWorkerLatestScripts(opts.repos, opts.jobId, opts.workerId, 3_000)),
   ]);
+  const sourceSnippets = harvestedSources.combined;
+  const originalSourceSnippets = harvestedSources.originalOnly;
 
   const userPrompt = [
     `# Challenge Context`,
@@ -718,6 +849,7 @@ export async function consultFrontierOracle(
     `\n## Phase 0 Recon Summary\n${opts.reconReport.summary.slice(0, 3500)}`,
     ledgerBrief ? `\n## Verified Ground Truth & Prior Attempts\n${ledgerBrief}` : "",
     sourceSnippets ? `\n## Workspace Source Snippets\n${sourceSnippets}` : "",
+    workerScripts ? `\n## Latest Solver Script(s)\n${workerScripts}` : "",
     recentTraces ? `\n## Most Recent Tool Outputs\n${recentTraces}` : "",
     `\nReturn ONLY the valid JSON object with "diagnosis", "deadEnds", and ${desiredPlans} genuinely orthogonal, concrete "plans" for parallel execution workers.`,
   ]
@@ -961,12 +1093,17 @@ export async function consultFrontierOracle(
         ? [
             `# Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
             `Requested Orthogonal Blueprints: ${desiredPlans}`,
+            opts.spec.description ? `Description: ${opts.spec.description.slice(0, 400)}` : "",
+            opts.reconReport.summary ? `\n## Key Recon Facts\n${opts.reconReport.summary.slice(0, 1000)}` : "",
+            ledgerBrief ? `\n## Verified Ground Truth\n${ledgerBrief.slice(0, 900)}` : "",
             ``,
             `## Draft Senior Architect Analysis (from ${frontierSel.label} before output cap)`,
             salvagedDraft.slice(-4500),
             ``,
             `Distill the Senior Architect analysis above IMMEDIATELY into ONLY the required valid JSON object ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans"). Preserve all specific offsets, payloads, keys, and equations verbatim; escape backslashes properly.`,
-          ].join("\n")
+          ]
+            .filter(Boolean)
+            .join("\n")
         : userPrompt;
 
       // Run Flash distiller with thinking="low" (empirically fastest & cleanest on BigModel glm-5.3-flash)
@@ -1030,6 +1167,7 @@ export async function consultFrontierOracle(
 
   return {
     brief: brief ?? undefined,
+    originalSourceSnippets: originalSourceSnippets || undefined,
     costUsd: totalCostUsd,
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,
@@ -1051,6 +1189,8 @@ export interface MidRaceMicroOracleOptions {
   modelPool: ModelPool;
   triggerReason: string;
   priorDiagnosis?: string;
+  /** Compact original challenge source snippets cached from Oracle #1 (0ms reuse) */
+  sourceSnippets?: string;
   rejectedFlags: string[];
   focusWorkerId?: string;
   wrongFlagExplanation?: string;
@@ -1094,6 +1234,7 @@ export async function consultMidRaceMicroOracle(
   }
 
   const recentTraces = harvestRecentTraces(opts.repos, opts.jobId, 8_000, opts.focusWorkerId);
+  const latestScripts = harvestWorkerLatestScripts(opts.repos, opts.jobId, opts.focusWorkerId, 4_200);
   const sharedBrief = opts.memory.ledger.renderDeterministicBrief(
     opts.jobId,
     ["shared_ground_truth"],
@@ -1111,6 +1252,8 @@ export async function consultMidRaceMicroOracle(
       : "",
     opts.priorDiagnosis ? `- Earlier Oracle #1 Diagnosis: ${opts.priorDiagnosis.slice(0, 450)}` : "",
     sharedBrief ? `\n## Current Shared Ground Truth\n${sharedBrief}` : "",
+    opts.sourceSnippets ? `\n## Original Challenge Source Snippets\n${opts.sourceSnippets.slice(0, 5_500)}` : "",
+    latestScripts ? `\n## Latest Worker Exploit/Solve Script(s)\n${latestScripts}` : "",
     recentTraces ? `\n## Latest Parallel Worker Tool Traces\n${recentTraces}` : "",
     `\nGive the exact surgical correction in <= 220 words so workers fix the bug and capture the authentic flag immediately.`,
   ]
@@ -1308,7 +1451,16 @@ export async function consultMidRaceMicroOracle(
     const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
     const hasDraft = first.thinkingText.trim().length >= 200;
     const distillPrompt = hasDraft
-      ? `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-4500)}`
+      ? [
+          `Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
+          `Trigger: ${opts.triggerReason}`,
+          opts.rejectedFlags.length > 0 ? `Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-3).join(", ")}` : "",
+          `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers (preserve exact offsets, keys, and code fixes verbatim):`,
+          ``,
+          first.thinkingText.slice(-4500),
+        ]
+          .filter(Boolean)
+          .join("\n")
       : prompt;
     const distill = await runOnce(stdSel, distillerThinking, 35_000, 14_000, distillPrompt);
     totalCost += distill.costUsd;

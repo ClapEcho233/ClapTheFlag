@@ -923,5 +923,27 @@ describe("@claptheflag/pi-extensions", () => {
       content: [{ type: "text", text: "Wrote /work/sub/pwn.py" }],
     });
     expect(nestedWrite).toBeUndefined();
+
+    // R23: Pi edit `edits[]` signature hashing & cross-mutation persistentErrorStreak
+    const eSig1 = normalizeCommandSignature("edit", {
+      path: "/work/exp.py",
+      edits: [{ oldText: "offset = 16", newText: "offset = 24" }],
+    });
+    const eSig2 = normalizeCommandSignature("edit", {
+      path: "/work/exp.py",
+      edits: [{ oldText: "offset = 24", newText: "offset = 32" }],
+    });
+    expect(eSig1).not.toBe(eSig2);
+
+    const pTracker = new SemanticLoopTracker(6, 4, 3);
+    for (let i = 0; i < 3; i++) {
+      pTracker.recordOutcome("bash:python3 exp.py", "ConnectionRefusedError: [Errno 111]", true, "bash");
+      pTracker.resetOnMutation();
+    }
+    const persisted = pTracker.wouldLoop("bash:python3 exp.py");
+    expect(persisted.isLoop).toBe(true);
+    expect(persisted.lastError).toContain("persisted across edits");
+    // Fires once as pivot signal, then unlocks next attempt cleanly
+    expect(pTracker.wouldLoop("bash:python3 exp.py").isLoop).toBe(false);
   });
 });

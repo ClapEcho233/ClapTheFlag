@@ -189,11 +189,13 @@ export class StallDetector {
       };
     }
 
-    // Any new observed/verified fact OR objective concrete tool progress resets the short-term
-    // no-progress clock (preventing false stalls caused solely by async Memory Agent latency),
-    // while still enforcing the per-branch wall-clock share ceiling.
-    if (input.observedVerifiedCount > this.lastObservedCount || input.hadConcreteProgress) {
-      if (input.observedVerifiedCount > this.lastObservedCount) {
+    // Any new observed/verified fact OR clean (error-free) objective tool progress resets the short-term
+    // no-progress clock (preventing false stalls from async Memory latency without letting [edit, failing-bash]
+    // spin loops mask stalls), while still enforcing per-branch time & budget share ceilings.
+    const hasNewObserved = input.observedVerifiedCount > this.lastObservedCount;
+    const hasCleanToolProgress = Boolean(input.hadConcreteProgress && !input.hadError);
+    if (hasNewObserved || hasCleanToolProgress) {
+      if (hasNewObserved) {
         this.lastObservedCount = input.observedVerifiedCount;
       }
       this.lastProgressTurn = input.turnIndex;
@@ -206,7 +208,21 @@ export class StallDetector {
         input.elapsedSec,
         input.maxDurationSec,
       );
-      return branchTimeHit ?? { stalled: false };
+      if (branchTimeHit) return branchTimeHit;
+      const branchCost = Math.max(0, input.totalCostUsd - this.branchBaseCostUsd);
+      if (
+        !hasNewObserved &&
+        input.maxJobCostUsd > 0 &&
+        branchTurns >= this.cfg.minTurnsForBudgetStall &&
+        branchCost >= input.maxJobCostUsd * this.cfg.branchBudgetRatio
+      ) {
+        return {
+          stalled: true,
+          trigger: "branch_budget_share",
+          reason: `Branch spent $${branchCost.toFixed(3)} (>= ${(this.cfg.branchBudgetRatio * 100).toFixed(0)}% of $${input.maxJobCostUsd} budget) without new verified facts`,
+        };
+      }
+      return { stalled: false };
     }
 
     this.windowEntries.push({
@@ -220,26 +236,7 @@ export class StallDetector {
 
     const turnsSinceProgress = input.turnIndex - this.lastProgressTurn;
 
-    // 1. Contested hallucination loop or repeated semantic loop blocks without progress
-    const newContested = input.contestedCount - this.branchBaseContested;
-    if (newContested >= this.cfg.contestedThreshold) {
-      return {
-        stalled: true,
-        trigger: "contested_hallucination_loop",
-        reason: `${newContested} contested Memory Agent hallucination alerts on this branch with no verified progress`,
-      };
-    }
-
-    const newSemanticLoops = input.semanticLoopBlocks - this.branchBaseSemanticLoops;
-    if (newSemanticLoops >= this.cfg.semanticLoopThreshold) {
-      return {
-        stalled: true,
-        trigger: "contested_hallucination_loop",
-        reason: `${newSemanticLoops} semantic dead-loop blocks on this branch without pivoting`,
-      };
-    }
-
-    // 2. Single branch consumed > 35% of total USD budget without new observed progress
+    // 1. Single branch consumed > 35% of total USD budget without new observed progress
     const branchCost = Math.max(0, input.totalCostUsd - this.branchBaseCostUsd);
     if (
       input.maxJobCostUsd > 0 &&
