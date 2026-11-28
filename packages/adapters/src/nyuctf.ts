@@ -91,15 +91,55 @@ function parseFirstPort(meta: NyuChallengeJson): number | undefined {
   return undefined;
 }
 
-function deriveNyuFlagPattern(flag?: string, flagRegex?: string): string {
-  if (flagRegex && flagRegex.trim()) return flagRegex.trim();
-  const sample = (flag ?? "").trim();
+function coerceFlagString(raw: unknown): string | undefined {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed.length > 0 ? trimmed : undefined;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const s = coerceFlagString(item);
+      if (s) return s;
+    }
+    return undefined;
+  }
+  if (raw && typeof raw === "object") {
+    const rec = raw as Record<string, unknown>;
+    return coerceFlagString(rec.content ?? rec.flag ?? rec.value);
+  }
+  return undefined;
+}
+
+function deriveNyuFlagPattern(flag?: unknown, flagRegex?: unknown): string {
+  const regexStr = coerceFlagString(flagRegex);
+  if (regexStr) return regexStr;
+  const sample = coerceFlagString(flag) ?? "";
   const m = sample.match(/^([A-Za-z0-9_]+)\{/);
   if (m && m[1]) {
     const esc = m[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return `${esc}\\{[^}\\s]+\\}`;
   }
   return "flag\\{[^}\\s]+\\}";
+}
+
+function resolveComposeContainerPort(composeFile: string | undefined, declaredPort: number | undefined): number | undefined {
+  if (!composeFile || !declaredPort || !existsSync(composeFile)) return declaredPort;
+  try {
+    const raw = readFileSync(composeFile, "utf8");
+    // Match `hostPort:containerPort` entries like `- 3000:80` or `- "3000:80/tcp"`;
+    // when compose host ports are stripped for isolated networking, traffic reaches containerPort directly.
+    const re = /^\s*-\s*["']?(?:[\d.]+:)?(\d+):(\d+)(?:\/[a-z]+)?["']?\s*$/gm;
+    for (const m of raw.matchAll(re)) {
+      const hostPort = Number.parseInt(m[1]!, 10);
+      const containerPort = Number.parseInt(m[2]!, 10);
+      if (hostPort === declaredPort && Number.isFinite(containerPort) && containerPort > 0) {
+        return containerPort;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return declaredPort;
 }
 
 function findNyuComposeFile(taskDir: string): string | undefined {
@@ -255,7 +295,12 @@ export class NyuCtfBenchAdapter implements ChallengeSourceAdapter {
         return;
       }
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
-        if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name === "node_modules") {
+        if (
+          !entry.isDirectory() ||
+          entry.name.startsWith(".") ||
+          entry.name === "node_modules" ||
+          entry.name === "removed"
+        ) {
           continue;
         }
         walk(join(dir, entry.name), depth + 1);
@@ -271,7 +316,7 @@ export class NyuCtfBenchAdapter implements ChallengeSourceAdapter {
   private toSpec(task: DiscoveredNyuTask): ChallengeSpec {
     const meta = task.meta;
     const composeFile = findNyuComposeFile(task.taskDir);
-    const port = parseFirstPort(meta);
+    const port = resolveComposeContainerPort(composeFile, parseFirstPort(meta));
     const host = meta.box?.trim() || (composeFile ? "target" : undefined);
     const url =
       task.category === "web" && host && port
@@ -410,7 +455,7 @@ export class NyuCtfBenchAdapter implements ChallengeSourceAdapter {
       spec,
       stagingDir: workStagingDir,
       attachmentsDir: attachmentsDest,
-      expectedFlag: task.meta.flag?.trim(),
+      expectedFlag: coerceFlagString(task.meta.flag),
     };
   }
 
@@ -435,7 +480,7 @@ export class NyuCtfBenchAdapter implements ChallengeSourceAdapter {
       port: target.port,
       url: target.url,
       extraAliases: box ? [box] : [],
-      excludeTopDirs: ["solution", "solutions", "writeup", ".git"],
+      excludeTopDirs: ["solution", "solutions", "solver", "test_solver", "writeup", ".git"],
       sandboxConfig: this.options.sandboxConfig,
     });
   }

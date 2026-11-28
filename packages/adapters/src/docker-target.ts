@@ -326,6 +326,10 @@ export interface IsolateComposeOptions {
   cacheImagePrefix?: string;
   /** Short hash suffix for content-addressed target caching */
   cacheHash?: string;
+  /** Directory containing the compose file; enables fallback local Dockerfile build for prebuilt-only benchmark refs (e.g. NYU `llmctf/*`) */
+  composeDir?: string;
+  /** Optional Docker Hub official library mirror prefix for unbuilt official compose `image:` refs (e.g. `mongo:latest`) */
+  mirrorPrefix?: string;
 }
 
 /**
@@ -388,6 +392,29 @@ export function isolateComposeYaml(
     }
     delete svc.container_name;
     delete svc.ports;
+    // Strip dangerous host Docker socket mounts found in some benchmark compose files (e.g. NYU CTF Bench)
+    if (Array.isArray(svc.volumes)) {
+      const safeVols = svc.volumes.filter(
+        (v: unknown) => typeof v !== "string" || !v.includes("/var/run/docker.sock"),
+      );
+      if (safeVols.length > 0) svc.volumes = safeVols;
+      else delete svc.volumes;
+    }
+    // Automatically attach local Dockerfile build when a benchmark compose file references an unpublished
+    // local image namespace (e.g. NYU CTF Bench `llmctf/*`) alongside a local Dockerfile.
+    if (
+      !svc.build &&
+      options.composeDir &&
+      serviceEntries.length === 1 &&
+      typeof svc.image === "string" &&
+      /^llmctf\//i.test(svc.image.trim())
+    ) {
+      if (existsSync(join(options.composeDir, "Dockerfile"))) {
+        svc.build = ".";
+      } else if (existsSync(join(options.composeDir, "server", "Dockerfile"))) {
+        svc.build = "./server";
+      }
+    }
     // Automatically restart target containers on transient startup race / fuzzing panic
     // (e.g. multi-container frontend dialing a backend before it binds, or pwn/web service crash).
     if (!svc.restart) {
@@ -397,6 +424,17 @@ export function isolateComposeYaml(
     if (svc.build && options.cacheImagePrefix && options.cacheHash) {
       const safeSvc = svcName.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
       svc.image = `${options.cacheImagePrefix}:${safeSvc}-${options.cacheHash}`;
+    } else if (
+      !svc.build &&
+      options.mirrorPrefix &&
+      typeof svc.image === "string" &&
+      svc.image.trim() &&
+      !svc.image.includes("/")
+    ) {
+      const normMirror = options.mirrorPrefix.endsWith("/")
+        ? options.mirrorPrefix
+        : `${options.mirrorPrefix}/`;
+      svc.image = `${normMirror}${remapDeprecatedOfficialImage(svc.image.trim())}`;
     }
     svc.networks = {
       [networkName]: {
@@ -801,7 +839,12 @@ export async function startIsolatedComposeTarget(
       readFileSync(stagedComposePath, "utf8"),
       networkName,
       opts.extraAliases,
-      { cacheImagePrefix, cacheHash: contentHash },
+      {
+        cacheImagePrefix,
+        cacheHash: contentHash,
+        composeDir: dirname(stagedComposePath),
+        mirrorPrefix,
+      },
     );
     writeFileSync(stagedComposePath, isolatedYaml, "utf8");
 

@@ -519,4 +519,60 @@ services:
       rmSync(staging, { recursive: true, force: true });
     }
   });
+
+  it("handles real NYU CTF Bench layouts: skips removed/, coerces non-string flags, resolves container ports & attaches local Dockerfile builds", async () => {
+    const fakeNyu = mkdtempSync(join(tmpdir(), "ctf-nyu-real-"));
+    try {
+      const validDir = join(fakeNyu, "test", "2023", "CSAW-Finals", "crypto", "textbook_rsa");
+      const removedDir = join(fakeNyu, "removed", "2019", "CSAW-Quals", "web", "broken");
+      mkdirSync(join(validDir, "server"), { recursive: true });
+      mkdirSync(removedDir, { recursive: true });
+      writeFileSync(
+        join(validDir, "challenge.json"),
+        JSON.stringify({
+          name: "Textbook RSA",
+          category: "crypto",
+          flag: "csawctf{demo_flag}",
+          box: "crypto.csaw.io",
+          internal_port: 3000,
+          files: ["param.py"],
+        }),
+      );
+      writeFileSync(join(validDir, "param.py"), "n = 15\n");
+      writeFileSync(join(validDir, "server", "Dockerfile"), "FROM python:3.11\n");
+      writeFileSync(
+        join(validDir, "docker-compose.yml"),
+        [
+          "services:",
+          "  web:",
+          "    image: llmctf/2023f-cry-textbook_rsa-web:latest",
+          "    volumes:",
+          "      - /var/run/docker.sock:/var/run/docker.sock",
+          "    ports:",
+          "      - 3000:80",
+        ].join("\n"),
+      );
+      writeFileSync(
+        join(removedDir, "challenge.json"),
+        JSON.stringify({ name: "Broken", category: "web", flag: { content: "csawctf{nope}" } }),
+      );
+
+      const adapter = new NyuCtfBenchAdapter(fakeNyu);
+      const list = await adapter.listChallenges();
+      expect(list).toHaveLength(1);
+      expect(list[0]?.target?.port).toBe(80);
+
+      const isolated = isolateComposeYaml(
+        readFileSync(join(validDir, "docker-compose.yml"), "utf8"),
+        "ctf_net_nyu",
+        ["crypto.csaw.io"],
+        { cacheImagePrefix: "ctf-target/rsa", cacheHash: "abc123", composeDir: validDir },
+      );
+      expect(isolated).toContain("build: ./server");
+      expect(isolated).toContain("ctf-target/rsa:web-abc123");
+      expect(isolated).not.toContain("/var/run/docker.sock");
+    } finally {
+      rmSync(fakeNyu, { recursive: true, force: true });
+    }
+  });
 });
