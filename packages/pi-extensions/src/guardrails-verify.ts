@@ -33,6 +33,32 @@ import {
 } from "./sanitizer.js";
 import { createSubagentSpawnerExtension } from "./subagent-spawner.js";
 
+const PYTHON_SHADOW_FILENAMES = new Set([
+  "pwn.py",
+  "requests.py",
+  "crypto.py",
+  "cryptography.py",
+  "jwt.py",
+  "flask.py",
+  "yaml.py",
+  "ecdsa.py",
+  "z3.py",
+  "sage.py",
+  "random.py",
+  "socket.py",
+  "http.py",
+  "urllib.py",
+  "ssl.py",
+  "json.py",
+  "struct.py",
+  "hashlib.py",
+  "base64.py",
+  "pickle.py",
+  "gmpy2.py",
+  "sympy.py",
+  "numpy.py",
+]);
+
 const UNTRUSTED_TOOLS = new Set([
   "bash",
   "read",
@@ -881,6 +907,28 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
       }
 
       if (!UNTRUSTED_TOOLS.has(event.toolName)) {
+        // Non-blocking warning when `write` creates a top-level Python script that shadows a stdlib/CTF library
+        if (!event.isError && event.toolName === "write") {
+          const writtenPath = String((event.input as { path?: string } | undefined)?.path ?? "").trim();
+          const normalized = writtenPath.replace(/\\/g, "/").replace(/^\.\//, "");
+          const isTopLevelWork =
+            /^\/work\/[^/]+\.py$/i.test(normalized) || /^[^/]+\.py$/i.test(normalized);
+          if (isTopLevelWork) {
+            const base = normalized.split("/").pop()?.toLowerCase() ?? "";
+            if (PYTHON_SHADOW_FILENAMES.has(base)) {
+              const modName = base.slice(0, -3);
+              const existingText = extractTextFromContent(event.content);
+              const warning =
+                `\n[WARNING] Creating '${writtenPath}' in /work shadows Python's '${modName}' module ` +
+                `(\`import ${modName}\` will import your script instead of the library!). ` +
+                `Rename it to e.g. /work/solve.py or /work/exploit.py before running python3.`;
+              const nonText = event.content.filter((c) => c.type !== "text");
+              return {
+                content: [{ type: "text", text: `${existingText}${warning}` }, ...nonText],
+              };
+            }
+          }
+        }
         return;
       }
 

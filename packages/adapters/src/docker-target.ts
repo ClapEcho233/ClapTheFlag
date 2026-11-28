@@ -470,11 +470,19 @@ export function isolateComposeYaml(
         }
       }
     }
-    svc.networks = {
-      [networkName]: {
-        aliases: [...aliases],
-      },
-    };
+    // Handle `network_mode` cleanly: `service:<other>` cannot coexist with `networks:` in Compose,
+    // while `host`/`bridge` must be removed before attaching the isolated per-job network.
+    const rawNetMode = typeof svc.network_mode === "string" ? svc.network_mode.trim() : "";
+    if (/^service:/i.test(rawNetMode)) {
+      delete svc.networks;
+    } else {
+      delete svc.network_mode;
+      svc.networks = {
+        [networkName]: {
+          aliases: [...aliases],
+        },
+      };
+    }
   });
 
   delete doc.version;

@@ -23,7 +23,10 @@ import {
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxHandle } from "@claptheflag/sandbox";
-import { createMemoryBridgeExtension } from "./guardrails-verify.js";
+import {
+  createGuardrailsVerifyExtension,
+  createMemoryBridgeExtension,
+} from "./guardrails-verify.js";
 import {
   checkBashPreflight,
   classifyErrorFingerprint,
@@ -872,5 +875,53 @@ describe("@claptheflag/pi-extensions", () => {
 
     // Multiline anchored flagPattern works across lines
     expect(sniffCandidateFlags("line1\nflag{multiline_ok_1}\nline3", "^flag\\{[^}]+\\}$")).toEqual(["flag{multiline_ok_1}"]);
+
+    // R21: Non-blocking warning when `write` creates a top-level Python script shadowing a stdlib/CTF module
+    let gvToolResult:
+      | ((ev: {
+          toolName: string;
+          toolCallId: string;
+          input: Record<string, unknown>;
+          isError: boolean;
+          content: Array<{ type: string; text?: string }>;
+        }) => Promise<{ content: Array<{ type: string; text?: string }> } | undefined>)
+      | undefined;
+    createGuardrailsVerifyExtension({
+      shared: createSharedExtensionState(),
+      depth: 1,
+      challenge: { flagPattern: "flag\\{[^}]+\\}" },
+    } as unknown as CtfExtensionContext)({
+      on(ev: string, fn: unknown) {
+        if (ev === "tool_result") gvToolResult = fn as typeof gvToolResult;
+      },
+      registerTool() {},
+    } as never);
+    const shadowWarn = await gvToolResult!({
+      toolName: "write",
+      toolCallId: "c1",
+      input: { path: "/work/pwn.py", content: "from pwn import *\n" },
+      isError: false,
+      content: [{ type: "text", text: "Wrote /work/pwn.py" }],
+    });
+    expect(shadowWarn?.content[0]?.text).toContain("[WARNING]");
+    expect(shadowWarn?.content[0]?.text).toContain("shadows Python's 'pwn' module");
+
+    const safeWrite = await gvToolResult!({
+      toolName: "write",
+      toolCallId: "c2",
+      input: { path: "/work/solve.py", content: "from pwn import *\n" },
+      isError: false,
+      content: [{ type: "text", text: "Wrote /work/solve.py" }],
+    });
+    expect(safeWrite).toBeUndefined();
+
+    const nestedWrite = await gvToolResult!({
+      toolName: "write",
+      toolCallId: "c3",
+      input: { path: "/work/sub/pwn.py", content: "x = 1\n" },
+      isError: false,
+      content: [{ type: "text", text: "Wrote /work/sub/pwn.py" }],
+    });
+    expect(nestedWrite).toBeUndefined();
   });
 });

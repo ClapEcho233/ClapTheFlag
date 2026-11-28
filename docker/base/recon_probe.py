@@ -471,18 +471,66 @@ def build_workspace_map(files: list[dict]) -> dict | None:
     }
 
 
+def iter_archive_text_members(files: list[dict], name_predicate, max_member_bytes: int = 128_000):
+    """Read-only in-memory iterator over small unencrypted manifest/config files inside .zip/.tar* handouts."""
+    seen_archives = 0
+    for f in files:
+        if seen_archives >= 3:
+            break
+        p = Path(f["path"])
+        lower = p.name.lower()
+        if lower.endswith((".zip", ".jar", ".war")) and f["sizeBytes"] <= 30_000_000:
+            seen_archives += 1
+            try:
+                with zipfile.ZipFile(p, "r") as zf:
+                    for info in zf.infolist()[:300]:
+                        if info.is_dir() or (info.flag_bits & 0x1) or info.file_size == 0 or info.file_size > max_member_bytes:
+                            continue
+                        bname = Path(info.filename).name.lower()
+                        if not name_predicate(bname):
+                            continue
+                        try:
+                            text = zf.read(info).decode("utf-8", errors="ignore")
+                            yield f"{f['path']}!{info.filename}", bname, text
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        elif re.search(r"\.(?:tar|tar\.gz|tgz|tar\.xz|tar\.bz2)$", lower) and f["sizeBytes"] <= 30_000_000:
+            seen_archives += 1
+            try:
+                with tarfile.open(p, "r:*") as tf:
+                    for m in tf.getmembers()[:300]:
+                        if not m.isfile() or m.size == 0 or m.size > max_member_bytes:
+                            continue
+                        bname = Path(m.name).name.lower()
+                        if not name_predicate(bname):
+                            continue
+                        try:
+                            ef = tf.extractfile(m)
+                            if ef:
+                                text = ef.read(max_member_bytes).decode("utf-8", errors="ignore")
+                                yield f"{f['path']}!{m.name}", bname, text
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+
+
 def extract_web_topology(files: list[dict]) -> dict | None:
     compose_services: list[str] = []
     proxy_routes: list[str] = []
-    for f in files:
-        if f["sizeBytes"] > 256_000:
-            continue
-        p = Path(f["path"])
-        name = p.name.lower()
-        try:
-            text = p.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+
+    def is_topo_name(name: str) -> bool:
+        return bool(
+            re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name)
+            or "nginx" in name
+            or name.endswith((".conf", ".cfg"))
+            or "haproxy" in name
+            or name == "caddyfile"
+        )
+
+    def parse_topo_doc(src_path: str, name: str, text: str) -> None:
         if re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
             parsed_yaml = False
             try:
@@ -504,7 +552,7 @@ def extract_web_topology(files: list[dict]) -> dict | None:
                                 if dep_names:
                                     meta.append(f"deps={','.join(str(d) for d in dep_names[:4])}")
                         suffix = f" [{'; '.join(meta)}]" if meta else ""
-                        compose_services.append(f"{sname}{suffix} ({f['path']})")
+                        compose_services.append(f"{sname}{suffix} ({src_path})")
             except Exception:
                 parsed_yaml = False
             if not parsed_yaml:
@@ -518,8 +566,8 @@ def extract_web_topology(files: list[dict]) -> dict | None:
                     if in_svc:
                         sm = re.match(r"^\s{2,4}([a-zA-Z0-9_.-]+):\s*$", line)
                         if sm and len(compose_services) < 12:
-                            compose_services.append(f"{sm.group(1)} ({f['path']})")
-        elif "nginx" in name or name.endswith(".conf") or "haproxy" in name or name == "caddyfile":
+                            compose_services.append(f"{sm.group(1)} ({src_path})")
+        elif "nginx" in name or name.endswith((".conf", ".cfg")) or "haproxy" in name or name == "caddyfile":
             uncommented = "\n".join(
                 line for line in text.splitlines() if not line.lstrip().startswith("#")
             )
@@ -531,7 +579,23 @@ def extract_web_topology(files: list[dict]) -> dict | None:
             ):
                 frag = lm.group(0).strip()
                 if frag and len(proxy_routes) < 20:
-                    proxy_routes.append(f"{p.name}: {frag[:90]}")
+                    proxy_routes.append(f"{Path(src_path).name}: {frag[:90]}")
+
+    for f in files:
+        if f["sizeBytes"] > 256_000:
+            continue
+        p = Path(f["path"])
+        name = p.name.lower()
+        if not is_topo_name(name):
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        parse_topo_doc(f["path"], name, text)
+    if not compose_services and not proxy_routes:
+        for src_path, name, text in iter_archive_text_members(files, is_topo_name):
+            parse_topo_doc(src_path, name, text)
     if not compose_services and not proxy_routes:
         return None
     out: dict = {}
@@ -787,16 +851,16 @@ def extract_components(files: list[dict]) -> list[dict]:
         seen.add((p, v))
         comps.append({"product": p, "version": v, "sourceFile": source_file})
 
-    for f in files:
-        path = Path(f["path"])
-        name = path.name.lower()
-        if f["sizeBytes"] > 512_000:
-            continue
-        try:
-            text = path.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
+    def is_manifest_name(name: str) -> bool:
+        return bool(
+            name in ("package.json", "go.mod", "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "cargo.toml")
+            or re.match(r"^requirements.*\.txt$", name)
+            or name == "dockerfile"
+            or name.startswith("dockerfile.")
+            or re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name)
+        )
 
+    def parse_manifest(src_path: str, name: str, text: str) -> None:
         if name == "package.json":
             try:
                 pkg = json.loads(text)
@@ -805,7 +869,7 @@ def extract_components(files: list[dict]) -> list[dict]:
                     if isinstance(deps, dict):
                         for k, v in deps.items():
                             if isinstance(v, str):
-                                add(k, v, f["path"])
+                                add(k, v, src_path)
             except Exception:
                 pass
         elif re.match(r"^requirements.*\.txt$", name):
@@ -815,19 +879,19 @@ def extract_components(files: list[dict]) -> list[dict]:
                     continue
                 m = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", line)
                 if m:
-                    add(m.group(1), m.group(2), f["path"])
+                    add(m.group(1), m.group(2), src_path)
         elif name == "dockerfile" or name.startswith("dockerfile."):
             for m in re.finditer(r"^FROM\s+(?:--[a-z0-9_-]+=\S+\s+)*([^\s:@]+):([^\s@]+)", text, re.MULTILINE | re.IGNORECASE):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
             for m in re.finditer(r"pip3?\s+install\b[^\n]*", text):
                 for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:===|==|>=|<=|~=)([0-9][A-Za-z0-9._-]*)", m.group(0)):
-                    add(pm.group(1), pm.group(2), f["path"])
+                    add(pm.group(1), pm.group(2), src_path)
         elif re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
             for m in re.finditer(r"^\s*image\s*:\s*['\"]?([^\s:@'\"]+):([^\s@'\"]+)['\"]?", text, re.MULTILINE):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
         elif name == "go.mod":
             for m in re.finditer(r"^\s*([a-zA-Z0-9._/-]+)\s+v([0-9][^\s]+)", text, re.MULTILINE):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
         elif name == "composer.json":
             try:
                 pkg = json.loads(text)
@@ -835,7 +899,7 @@ def extract_components(files: list[dict]) -> list[dict]:
                 if isinstance(req, dict):
                     for k, v in req.items():
                         if isinstance(v, str):
-                            add(k, v, f["path"])
+                            add(k, v, src_path)
             except Exception:
                 pass
         elif name == "pom.xml":
@@ -851,21 +915,35 @@ def extract_components(files: list[dict]) -> list[dict]:
                 if art and ver:
                     vr = ver.group(1).strip()
                     vm = re.match(r"^\$\{([^}]+)\}$", vr)
-                    add(art.group(1), props.get(vm.group(1), vr) if vm else vr, f["path"])
+                    add(art.group(1), props.get(vm.group(1), vr) if vm else vr, src_path)
         elif name in ("build.gradle", "build.gradle.kts"):
             for m in re.finditer(r"\bid\s*\(?\s*['\"]([A-Za-z0-9._-]+)['\"]\s*\)?\s+version\s+['\"]([0-9][A-Za-z0-9._-]*)['\"]", text):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
             for m in re.finditer(r"['\"]([A-Za-z0-9._-]+):([A-Za-z0-9._-]+):([0-9][A-Za-z0-9._-]*)['\"]", text):
-                add(m.group(2), m.group(3), f["path"])
+                add(m.group(2), m.group(3), src_path)
             sb_m = re.search(r"springBootVersion\s*=\s*['\"]([0-9][A-Za-z0-9._-]*)['\"]", text)
             if sb_m:
-                add("spring-boot", sb_m.group(1), f["path"])
+                add("spring-boot", sb_m.group(1), src_path)
         elif name == "pyproject.toml":
             for m in re.finditer(r"['\"]([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)['\"]", text):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
         elif name == "cargo.toml":
             for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=\s*(?:\{\s*version\s*=\s*)?\"([0-9][^\"]*)\"", text, re.MULTILINE):
-                add(m.group(1), m.group(2), f["path"])
+                add(m.group(1), m.group(2), src_path)
+
+    for f in files:
+        path = Path(f["path"])
+        name = path.name.lower()
+        if f["sizeBytes"] > 512_000 or not is_manifest_name(name):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        parse_manifest(f["path"], name, text)
+    if not comps:
+        for src_path, name, text in iter_archive_text_members(files, is_manifest_name):
+            parse_manifest(src_path, name, text)
     return comps
 
 

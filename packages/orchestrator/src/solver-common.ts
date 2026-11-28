@@ -95,7 +95,9 @@ export function buildInitialUserPrompt(
     `- **Category**: ${spec.category}`,
     spec.difficulty ? `- **Difficulty**: ${spec.difficulty}` : undefined,
     `- **Expected Flag Pattern**: \`/${spec.flagPattern}/\``,
-    targetLines.length > 0 ? `- **Target**: ${targetLines.join(" | ")}` : undefined,
+    targetLines.length > 0
+      ? `- **Live Target Endpoint**: ${targetLines.join(" | ")} (USE THIS isolated container endpoint — env vars \`TARGET_HOST\`/\`TARGET_PORT\`/\`TARGET_URL\` are set; ignore any legacy external hostnames/ports printed in the original competition description below)`
+      : undefined,
     ``,
     `## Challenge Description`,
     spec.description || "(No description provided — inspect files in /work.)",

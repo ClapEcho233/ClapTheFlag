@@ -138,6 +138,28 @@ networks:
     expect(isolated).toContain("ctf_net_job1");
     expect(isolated).toContain("web_flag");
     expect(isolated).toContain("web.chal.csaw.io");
+
+    // R21: Compose `network_mode: service:<x>` must keep network_mode without conflicting `networks:`,
+    // while `network_mode: host` must be stripped and attached to the isolated per-job network.
+    const composeNetMode = `
+services:
+  app:
+    image: nginx:alpine
+    network_mode: host
+  iptables:
+    image: alpine:latest
+    network_mode: service:app
+    networks:
+      - default
+`;
+    const isoNetMode = isolateComposeYaml(composeNetMode, "ctf_net_job2", ["app.local"]);
+    expect(isoNetMode).not.toContain("network_mode: host");
+    expect(isoNetMode).toContain("network_mode: service:app");
+    expect(isoNetMode).toContain("ctf_net_job2");
+    // Verify `iptables` block has network_mode: service:app and NO `networks:` under it
+    const iptablesBlock = isoNetMode.split("iptables:")[1]?.split("\nnetworks:")[0] ?? "";
+    expect(iptablesBlock).toContain("network_mode: service:app");
+    expect(iptablesBlock).not.toContain("networks:");
   });
 
   it("never leaks server-side challenge/ files on pure-network Cybench tasks when init_script does not copy player files", async () => {
