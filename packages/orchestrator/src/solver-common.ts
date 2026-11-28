@@ -384,25 +384,34 @@ export function attachLlmTurnWatchdog(params: {
       messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
       assistantMessageEvent?: { type?: string; delta?: string };
     };
-    if (ev.type === "tool_execution_start") {
+    if (ev.type === "turn_start") {
+      promptStartedAtMs = Date.now();
+    } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
       turnSawToolCall = true;
       llmTurnActive = false;
     } else if (ev.type === "tool_execution_end") {
       inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
+      promptStartedAtMs = Date.now();
     } else if (ev.type === "auto_retry_start") {
       isRetrying = true;
       llmTurnActive = false;
     } else if (ev.type === "auto_retry_end") {
       isRetrying = false;
+      promptStartedAtMs = Date.now();
     } else if (ev.type === "compaction_start") {
       isCompacting = true;
       llmTurnActive = false;
     } else if (ev.type === "compaction_end") {
       isCompacting = false;
+      promptStartedAtMs = Date.now();
     } else if (ev.type === "message_start" && ev.message?.role === "assistant") {
+      // Clear `isRetrying` when the retried assistant message actually begins streaming
+      // (Pi emits `auto_retry_end` only after `message_end`, which previously left retried turns unmonitored!).
+      isRetrying = false;
       llmTurnActive = true;
       llmTurnStartedAtMs = Date.now();
+      promptStartedAtMs = Date.now();
       turnSawToolCall = false;
       turnThinkingChars = 0;
     } else if (ev.type === "message_update") {

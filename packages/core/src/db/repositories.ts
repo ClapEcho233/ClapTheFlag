@@ -235,6 +235,7 @@ export interface Repositories {
     getById(id: string): ToolTraceRecord | undefined;
     listUncurated(jobId: string, limit?: number): ToolTraceRecord[];
     countUncurated(jobId: string): number;
+    countByJob(jobId: string): number;
     markCurated(traceIds: string[], curatedAt?: string): void;
     updateInjectionRisk(id: string, risk: InjectionRisk, detailJson?: string): void;
     listByJob(jobId: string, limit?: number, offset?: number): ToolTraceRecord[];
@@ -300,16 +301,20 @@ export interface Repositories {
   };
 }
 
-/** Sanitizes arbitrary free-text into safe FTS5 prefix/token terms. */
-function toSafeFtsQuery(raw: string): string {
-  const tokens = raw
+/** Sanitizes arbitrary free-text into safe FTS5 quoted tokens. */
+function tokenizeForFts(raw: string): string[] {
+  return raw
     .replace(/[^\p{L}\p{N}_./:-]+/gu, " ")
     .trim()
     .split(/\s+/)
     .filter((t) => t.length >= 2)
     .slice(0, 12);
+}
+
+function toSafeFtsQuery(raw: string, joiner: "AND" | "OR" = "OR"): string {
+  const tokens = tokenizeForFts(raw);
   if (tokens.length === 0) return "";
-  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
+  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(` ${joiner} `);
 }
 
 export function createRepositories(db: SqliteDatabase): Repositories {
@@ -649,6 +654,12 @@ export function createRepositories(db: SqliteDatabase): Repositories {
           .get(jobId) as { cnt: number };
         return row.cnt;
       },
+      countByJob(jobId) {
+        const row = db
+          .prepare(`SELECT COUNT(*) AS cnt FROM tool_traces WHERE job_id = ?`)
+          .get(jobId) as { cnt: number };
+        return row.cnt;
+      },
       markCurated(traceIds, curatedAt = nowIso()) {
         if (traceIds.length === 0) return;
         const stmt = db.prepare(`UPDATE tool_traces SET curated_at = ? WHERE id = ?`);
@@ -687,19 +698,23 @@ export function createRepositories(db: SqliteDatabase): Repositories {
         return rows.map(mapTraceRow);
       },
       searchFts(jobId, query, limit = 10) {
-        const safe = toSafeFtsQuery(query);
-        if (!safe) return [];
-        const rows = db
-          .prepare(`
+        const tokens = tokenizeForFts(query);
+        if (tokens.length === 0) return [];
+        const stmt = db.prepare(`
             SELECT t.*
             FROM tool_traces_fts f
             JOIN tool_traces t ON t.rowid = f.rowid
             WHERE tool_traces_fts MATCH ? AND t.job_id = ?
             ORDER BY bm25(tool_traces_fts)
             LIMIT ?
-          `)
-          .all(safe, jobId, limit) as Record<string, unknown>[];
-        return rows.map(mapTraceRow);
+          `);
+        // Prefer high-precision AND query first when multiple terms are supplied; fall back to OR if empty
+        if (tokens.length > 1) {
+          const andRows = stmt.all(toSafeFtsQuery(query, "AND"), jobId, limit) as Record<string, unknown>[];
+          if (andRows.length > 0) return andRows.map(mapTraceRow);
+        }
+        const orRows = stmt.all(toSafeFtsQuery(query, "OR"), jobId, limit) as Record<string, unknown>[];
+        return orRows.map(mapTraceRow);
       },
       findContainingText(jobId, needle, limit = 50) {
         if (!needle) return [];

@@ -298,7 +298,8 @@ export class ProgressiveSolverRunner {
               },
         initialObservedCount,
       );
-      let escalationLevel = 0; // 0 = initial, 1 = clean-room rollback done, 2 = frontier model active, 3 = racing
+      let escalationLevel = 0; // 0 = initial, 1 = clean-room rollback done, 2 = post-oracle/upgraded, 3 = racing
+      let isRunningOnFrontier = isFrontierFirst;
       let consecutiveWatchdogAborts = 0;
       let l0WrongFlags = 0;
       let pendingL0WrongFlagReason: string | undefined;
@@ -369,8 +370,13 @@ export class ProgressiveSolverRunner {
           repos.jobs.update(jobId, { status: "solved", acceptedFlag: flag });
           memory?.dispose();
         },
-        onWrongFlag: ({ flag, reason }) => {
+        onWrongFlag: ({ flag, reason, hasCloseSelfObservedFlag }) => {
           l0WrongFlags += 1;
+          // Give L0 a 1-turn grace period whenever submit_flag found a close self-observed clean candidate
+          // (e.g. 1-char transcription typo) so it can read the diff hint and submit verbatim!
+          if (hasCloseSelfObservedFlag && l0WrongFlags === 1) {
+            return;
+          }
           const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
           if (
             !isFrontierFirst &&
@@ -435,7 +441,7 @@ export class ProgressiveSolverRunner {
             const hadRecentProgress = recentConcreteProgress.some(Boolean);
             const hadVeryRecentProgress = recentConcreteProgress.slice(-2).some(Boolean);
             if (
-              (isFrontierFirst || escalationLevel >= 2) &&
+              isRunningOnFrontier &&
               hadRecentProgress &&
               (evalRes.trigger === "branch_time_share" || evalRes.trigger === "no_progress_time")
             ) {
@@ -488,9 +494,9 @@ export class ProgressiveSolverRunner {
           retry: {
             enabled: true,
             maxRetries: 8,
-            baseDelayMs: 3000,
-            maxAgentDelayMs: 30_000,
-            provider: { maxRetries: 4, maxRetryDelayMs: 20_000 },
+            baseDelayMs: 2500,
+            maxAgentDelayMs: 25_000,
+            provider: { maxRetries: 0, maxRetryDelayMs: 0 },
           },
         }),
       });
@@ -522,9 +528,14 @@ export class ProgressiveSolverRunner {
         },
       });
 
-      const isCryptoSolver = spec.category === "crypto" || sandbox.imageProfile === "ctf-crypto";
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isCryptoSolver ? 65_000 : 55_000);
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isCryptoSolver ? 11_500 : 8_500);
+      const isHeavyReasoningTask =
+        spec.category === "crypto" ||
+        spec.category === "pwn" ||
+        spec.category === "rev" ||
+        sandbox.imageProfile === "ctf-crypto" ||
+        sandbox.imageProfile === "ctf-rev-pwn";
+      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 100_000 : 85_000);
+      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 22_000 : 18_000);
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       const watchdog = attachLlmTurnWatchdog({
@@ -567,6 +578,7 @@ export class ProgressiveSolverRunner {
           await session.setModel(frontierSel.model);
           session.setThinkingLevel(frontierSel.thinkingLevel);
           currentModelLabel = frontierSel.label;
+          isRunningOnFrontier = true;
           repos.workers.update(workerId, { modelId: frontierSel.label });
         }
         stallDetector.resetBranchBaseline({
@@ -686,6 +698,8 @@ export class ProgressiveSolverRunner {
         nextPrompt = oracleBrief
           ? `${formatOraclePlanForRacer(oracleBrief, 0)}\n\nExecute Plan #1 empirically right now and submit the verified flag.`
           : `[PROGRESS CHECK] ${reasonText}. Step back, check verified observations via \`ask_memory\`, and execute your highest-leverage exploit path decisively.`;
+        // Mark oracle:diagnosis seen for this worker so before_agent_start does not duplicate it next turn
+        memory.markCurrentAlertsSeen(workerId);
         return false;
       };
 
@@ -700,29 +714,32 @@ export class ProgressiveSolverRunner {
 
           const msgCountBefore = session.state.messages.length;
           // Adaptive watchdog ceilings:
-          // - Standard (`glm-5.3-flash`): tight 55s / 9k chars (escalates in-place to Frontier after 2 aborts)
-          // - Frontier (`glm-5.3`, either via Frontier-First or after L2 upgrade): generous 75s / 13.5k chars on turn 1,
-          //   escalating to 95s / 20k chars on recovery; during a 1-turn fast action-unlock keep tight 35s / 6k chars.
-          const onFrontier = (isFrontierFirst || escalationLevel >= 2) && !pendingRestoreModelAfterUnlock;
+          // Give reasoning models realistic space for hard math/heap/jail derivations instead of aborting mid-thought!
+          const onFrontier = isRunningOnFrontier && !pendingRestoreModelAfterUnlock;
           const promptLimits = pendingRestoreModelAfterUnlock
             ? {
-                maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 35_000),
-                maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 6_000),
+                maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 75_000),
+                maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 16_000),
               }
             : onFrontier
               ? consecutiveWatchdogAborts >= 1
                 ? {
-                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 95_000),
-                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 20_000),
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 130_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 32_000),
                   }
                 : {
-                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 75_000),
-                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 13_500),
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 110_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 26_000),
                   }
-              : {
-                  maxSingleTurnNoToolMs,
-                  maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 9_000),
-                };
+              : consecutiveWatchdogAborts >= 1
+                ? {
+                    maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 115_000),
+                    maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 28_000),
+                  }
+                : {
+                    maxSingleTurnNoToolMs,
+                    maxThinkingCharsNoTool,
+                  };
           const promptGuard = watchdog.beginPrompt(promptLimits);
 
           try {
@@ -739,11 +756,12 @@ export class ProgressiveSolverRunner {
               !sharedState.stallInterruptReason
             ) {
               // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard
-              if (escalationLevel >= 2 && frontierErrorFallbacksUsed < 2) {
+              if (isRunningOnFrontier && frontierErrorFallbacksUsed < 2) {
                 frontierErrorFallbacksUsed += 1;
                 await session.setModel(solverModelSel.model);
                 session.setThinkingLevel(solverModelSel.thinkingLevel);
                 currentModelLabel = solverModelSel.label;
+                isRunningOnFrontier = false;
                 repos.workers.update(workerId, { modelId: solverModelSel.label });
                 nextPrompt =
                   `Frontier model encountered an API error (${err instanceof Error ? err.message.slice(0, 120) : "error"}); ` +
@@ -1018,7 +1036,7 @@ export class ProgressiveSolverRunner {
             //   whereas the lightweight `fast` model obeys `thinking="off"` immediately (~2s).
             //   Run ONE fast action-unlock turn (thinking=off) to execute an empirical probe tool call,
             //   then immediately restore full flagship Frontier model + reasoning on `turn_end`!
-            if ((isFrontierFirst || escalationLevel >= 2) && consecutiveWatchdogAborts >= 2) {
+            if (isRunningOnFrontier && consecutiveWatchdogAborts >= 2) {
               const targetFrontier = primaryFrontierSel ?? solverModelSel;
               const fastSel = modelPool.getTier("fast");
               if (fastSel.label !== targetFrontier.label && !pendingRestoreModelAfterUnlock) {
@@ -1030,7 +1048,7 @@ export class ProgressiveSolverRunner {
                 try {
                   sharedState.stripThinkingNextTurn = true;
                   await session.setModel(fastSel.model);
-                  session.setThinkingLevel(fastSel.thinkingLevel === "off" ? "off" : "minimal");
+                  session.setThinkingLevel(fastSel.thinkingLevel === "off" ? "off" : "low");
                   currentModelLabel = `${fastSel.label} (unlock)`;
                 } catch {
                   pendingRestoreModelAfterUnlock = undefined;
@@ -1041,7 +1059,7 @@ export class ProgressiveSolverRunner {
                 }
                 try {
                   sharedState.stripThinkingNextTurn = true;
-                  session.setThinkingLevel(targetFrontier.thinkingLevel === "off" ? "off" : "minimal");
+                  session.setThinkingLevel(targetFrontier.thinkingLevel === "off" ? "off" : "low");
                 } catch {
                   // ignore
                 }

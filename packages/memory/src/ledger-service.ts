@@ -120,7 +120,32 @@ export class MemoryLedgerService {
     }
 
     const now = nowIso();
-    const existing = input.id ? this.repos.memory.getLedgerById(input.id) : undefined;
+    let existing = input.id ? this.repos.memory.getLedgerById(input.id) : undefined;
+    // Deduplicate repeating singleton/topic rows when caller omits explicit `id`
+    // so repeated `sniffed_flag`, `workspace_files`, `target_probe`, or `oracle:*` updates never evict earlier ground truth.
+    if (
+      !existing &&
+      !input.id &&
+      (input.topic === "sniffed_flag" ||
+        input.topic === "workspace_files" ||
+        input.topic === "target_probe" ||
+        input.topic.startsWith("oracle:") ||
+        input.topic.startsWith("wrong_flag:") ||
+        input.kind === "environment")
+    ) {
+      const sameScope = this.repos.memory.listLedgerByJob(input.jobId, { scopes: [input.scope] });
+      for (let i = sameScope.length - 1; i >= 0; i--) {
+        const row = sameScope[i]!;
+        if (
+          row.epistemicStatus !== "superseded" &&
+          row.topic === input.topic &&
+          (input.topic !== "sniffed_flag" || row.sourceWorkerId === input.sourceWorkerId)
+        ) {
+          existing = row;
+          break;
+        }
+      }
+    }
 
     // 4. Taint overwrite guard: never allow purely tainted citations to overwrite an existing untainted ground-truth entry
     if (

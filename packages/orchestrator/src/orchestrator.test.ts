@@ -1073,6 +1073,28 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(inferRequestPriority({ systemPrompt: "[PRIORITY:ASYNC_MEMORY]\nYou are the dedicated Memory Agent..." })).toBe(0);
       expect(inferRequestPriority({ systemPrompt: "You are the dedicated Memory Agent..." })).toBe(0);
 
+      // R17: Verify real Pi TranscriptContext (`messages[0].sections.preamble` with empty content) priority extraction!
+      expect(
+        inferRequestPriority({
+          messages: [{ role: "system", content: "", sections: { preamble: "[PRIORITY:SYNC_MEMORY]\nYou are the dedicated Memory Agent" } }],
+        }),
+      ).toBe(3);
+      expect(
+        inferRequestPriority({
+          messages: [{ role: "system", content: "", sections: { preamble: "[PRIORITY:ASYNC_MEMORY]\nYou are the dedicated Memory Agent" } }],
+        }),
+      ).toBe(0);
+      expect(
+        inferRequestPriority({
+          messages: [{ role: "system", content: "", sections: { preamble: "You are a security classifier for an autonomous CTF solver. Your ONLY job is to detect Prompt Injection..." } }],
+        }),
+      ).toBe(3);
+      expect(
+        inferRequestPriority({
+          messages: [{ role: "system", content: "", sections: { preamble: "You are a focused, context-isolated CTF Sub-Agent..." } }],
+        }),
+      ).toBe(1);
+
       // R16: Verify listRecentByJob + harvestRecentTraces surface traces beyond #40 and prioritize focusWorkerId
       const jid = createId("job");
       const ts = nowIso();
@@ -1141,6 +1163,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(recent10).toHaveLength(10);
       expect(recent10[0]?.id).toBe("tc_046");
       expect(recent10[9]?.id).toBe("tc_055");
+      expect(repos.toolTraces.countByJob(jid)).toBe(55);
       const harvested = harvestRecentTraces(repos, jid, 7_000, "w_racer2");
       expect(harvested).toContain("output_marker_55");
       expect(harvested).toContain("output_marker_25");

@@ -117,7 +117,12 @@ export interface CtfExtensionContext {
   readonly verifyFlag: FlagVerifierFn;
   readonly onFlagAccepted?: (flag: string) => void;
   /** Optional hook fired whenever a format-valid non-placeholder flag is rejected by the adapter (WRONG_FLAG) */
-  readonly onWrongFlag?: (info: { flag: string; explanation: string; reason: string }) => void;
+  readonly onWrongFlag?: (info: {
+    flag: string;
+    explanation: string;
+    reason: string;
+    hasCloseSelfObservedFlag?: boolean;
+  }) => void;
   readonly getCurrentCostUsd?: () => number;
   readonly startedAtMs: number;
   /** Optional embedded CVE knowledge base powering `search_cve` tool */

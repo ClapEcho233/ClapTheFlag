@@ -76,6 +76,34 @@ HARD RULES:
 8. Keep the Living Brief tightly focused (<= 1200 tokens), adapt sections freely to the challenge type, and clearly mark [OBSERVED/VERIFIED], [INFERRED], [CONTESTED], and [ATTEMPTED - FAILED].
 9. Be concise and batch your tool calls in parallel when possible. After updating the ledger and living brief, conclude with a short 1-sentence confirmation.`;
 
+function extractMatchCenteredSnippet(rawOutput: string, query: string, maxLen = 2200): string {
+  if (rawOutput.length <= maxLen) return rawOutput;
+  const terms = query
+    .replace(/[^\p{L}\p{N}_./:-]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .sort((a, b) => b.length - a.length);
+  const lower = rawOutput.toLowerCase();
+  let bestIdx = -1;
+  for (const term of terms) {
+    const idx = lower.indexOf(term.toLowerCase());
+    if (idx >= 0) {
+      bestIdx = idx;
+      break;
+    }
+  }
+  if (bestIdx < 0 || bestIdx < Math.floor(maxLen * 0.6)) {
+    return `${rawOutput.slice(0, maxLen)}... [total=${rawOutput.length} chars; use read_trace for offset=${maxLen}+]`;
+  }
+  const half = Math.floor(maxLen / 2);
+  const start = Math.max(0, bestIdx - half);
+  const end = Math.min(rawOutput.length, start + maxLen);
+  const prefix = start > 0 ? `...[skipped ${start} chars]...\n` : "";
+  const suffix = end < rawOutput.length ? `\n...[truncated; ${rawOutput.length - end} chars remaining, total=${rawOutput.length}]` : "";
+  return `${prefix}${rawOutput.slice(start, end)}${suffix}`;
+}
+
 export class MemoryAgentRuntime {
   readonly ledger: MemoryLedgerService;
   private readonly pendingProposals: SolverProposal[] = [];
@@ -89,6 +117,7 @@ export class MemoryAgentRuntime {
   private idleCurateTimer: NodeJS.Timeout | null = null;
   private lastCuratedAt = Date.now();
   private cumulativeCostUsd = 0;
+  private asyncCostUsd = 0;
   private curationPassCount = 0;
   private disposed = false;
 
@@ -109,8 +138,8 @@ export class MemoryAgentRuntime {
     this.minCurateIntervalMs = opts.minCurateIntervalMs ?? 18_000;
     this.highSignalThreshold = opts.highSignalThreshold ?? 8;
     this.maxAsyncCostUsd = opts.maxAsyncCostUsd ?? 0.35;
-    this.syncFlushTimeoutMs = opts.syncFlushTimeoutMs ?? 8_000;
-    this.askMemoryTimeoutMs = opts.askMemoryTimeoutMs ?? 10_000;
+    this.syncFlushTimeoutMs = opts.syncFlushTimeoutMs ?? 14_000;
+    this.askMemoryTimeoutMs = opts.askMemoryTimeoutMs ?? 12_000;
   }
 
   private resolveTraceId(raw: string, aliasMap?: Map<string, string>): string {
@@ -145,11 +174,42 @@ export class MemoryAgentRuntime {
         }
         const text = hits
           .map((t) => {
-            const snippet = t.rawOutput.length > 1500 ? `${t.rawOutput.slice(0, 1500)}...` : t.rawOutput;
-            return `[${t.id}] tool=${t.toolName} turn=${t.turnIndex} risk=${t.injectionRisk}\nargs=${t.argsJson}\noutput:\n${snippet}`;
+            const snippet = extractMatchCenteredSnippet(t.rawOutput, params.query, 2200);
+            return `[${t.id}] tool=${t.toolName} turn=${t.turnIndex} risk=${t.injectionRisk} len=${t.rawOutput.length}\nargs=${t.argsJson}\noutput:\n${snippet}`;
           })
           .join("\n\n---\n\n");
         return { content: [{ type: "text", text }], details: { count: hits.length } };
+      },
+    });
+
+    const readTrace = defineTool({
+      name: "read_trace",
+      label: "Read raw trace slice",
+      description:
+        "Read an exact character slice of a stored raw tool trace (accepts tc_... ID or short alias T1..T16) when match-centered excerpts are truncated.",
+      parameters: Type.Object({
+        traceId: Type.String({ minLength: 2 }),
+        offset: Type.Optional(Type.Number({ minimum: 0 })),
+        length: Type.Optional(Type.Number({ minimum: 100, maximum: 12000 })),
+      }),
+      execute: async (_id, params) => {
+        const tid = this.resolveTraceId(params.traceId, aliasMap);
+        const trace = batchTraces?.find((t) => t.id === tid) ?? repos.toolTraces.getById(tid);
+        if (!trace || trace.jobId !== jobId) {
+          return { content: [{ type: "text", text: `Trace '${params.traceId}' not found.` }], details: { found: false, totalLength: 0 } };
+        }
+        const offset = Math.max(0, Math.floor(params.offset ?? 0));
+        const length = Math.min(12_000, Math.max(100, Math.floor(params.length ?? 4_000)));
+        const slice = trace.rawOutput.slice(offset, offset + length);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `[${trace.id}] tool=${trace.toolName} chars=${offset}..${offset + slice.length}/${trace.rawOutput.length}\n${slice}`,
+            },
+          ],
+          details: { found: true, totalLength: trace.rawOutput.length },
+        };
       },
     });
 
@@ -354,7 +414,7 @@ export class MemoryAgentRuntime {
       },
     });
 
-    return [searchTraces, readLedger, ledgerUpsert, ledgerContest, updateLivingBrief];
+    return [searchTraces, readTrace, readLedger, ledgerUpsert, ledgerContest, updateLivingBrief];
   }
 
   /**
@@ -392,10 +452,10 @@ export class MemoryAgentRuntime {
         compaction: { enabled: false, reserveTokens: 8192, keepRecentTokens: 8192 },
         retry: {
           enabled: true,
-          maxRetries: 5,
-          baseDelayMs: 3000,
-          maxAgentDelayMs: 20_000,
-          provider: { maxRetries: 3, maxRetryDelayMs: 15_000 },
+          maxRetries: 4,
+          baseDelayMs: 2500,
+          maxAgentDelayMs: 15_000,
+          provider: { maxRetries: 0, maxRetryDelayMs: 0 },
         },
       }),
     });
@@ -403,11 +463,14 @@ export class MemoryAgentRuntime {
     return session;
   }
 
-  private recordEphemeralCost(session: AgentSession): void {
+  private recordEphemeralCost(session: AgentSession, isAsync = true): void {
     const stats = session.getSessionStats();
     const cost = stats.cost ?? 0;
     if (cost > 0) {
       this.cumulativeCostUsd += cost;
+      if (isAsync) {
+        this.asyncCostUsd += cost;
+      }
       this.opts.repos.jobs.addCost(this.opts.jobId, {
         costUsd: cost,
         memoryCostUsd: cost,
@@ -479,15 +542,15 @@ export class MemoryAgentRuntime {
   }
 
   private hasAsyncBudgetRemaining(): boolean {
-    if (this.cumulativeCostUsd >= this.maxAsyncCostUsd) {
+    if (this.asyncCostUsd >= this.maxAsyncCostUsd) {
       return false;
     }
     if (this.opts.getSolverCostUsd) {
       const solverCost = Math.max(0, this.opts.getSolverCostUsd());
-      // Keep background memory spend proportional (~25% of solver+oracle+racer spend) after a $0.025 seed floor
-      // so cheap Flash Swarm races never starve peer-broadcast curation mid-race (bounded by maxAsyncCostUsd).
-      const dynamicCap = Math.max(0.025, solverCost * 0.25);
-      if (this.cumulativeCostUsd >= dynamicCap) {
+      // Keep background async memory proportional (~30% of solver+oracle+racer spend) after an $0.08 floor
+      // (sync-gate / ask_memory spend is tracked separately so it never starves peer-broadcast curation mid-race).
+      const dynamicCap = Math.min(this.maxAsyncCostUsd, Math.max(0.08, solverCost * 0.3));
+      if (this.asyncCostUsd >= dynamicCap) {
         return false;
       }
     }
@@ -652,7 +715,7 @@ export class MemoryAgentRuntime {
     if (this.disposed) return;
     const deadline = Date.now() + Math.max(500, timeoutMs);
 
-    // Wait briefly if an async pass is already running, but never block past half the sync budget
+    // Wait briefly if another curation pass is already running, but never block past half the sync budget
     const currentInFlight = this.inFlightCuration;
     if (currentInFlight) {
       const waitBudget = Math.max(250, Math.floor(timeoutMs * 0.5));
@@ -660,8 +723,8 @@ export class MemoryAgentRuntime {
         currentInFlight.catch(() => {}),
         new Promise<void>((r) => setTimeout(r, waitBudget)),
       ]);
-      if (this.inFlightCuration === currentInFlight) {
-        // Still running — skip straight to deterministic fallback
+      if (this.inFlightCuration !== null) {
+        // Still running — skip straight to deterministic fallback instead of running a racing pass
         return;
       }
     }
@@ -669,7 +732,14 @@ export class MemoryAgentRuntime {
     const remainingMs = deadline - Date.now();
     if (remainingMs < 500) return;
 
-    await this.runCurationPass(reason, remainingMs);
+    // Serialize through `this.inFlightCuration` so no concurrent async or sync flush can overlap
+    const syncPass = this.runCurationPass(reason, remainingMs).finally(() => {
+      if (this.inFlightCuration === syncPass) {
+        this.inFlightCuration = null;
+      }
+    });
+    this.inFlightCuration = syncPass;
+    await syncPass;
   }
 
   private async runCurationPass(reason: string, timeoutMs?: number): Promise<void> {
@@ -747,7 +817,7 @@ export class MemoryAgentRuntime {
     } finally {
       if (timer) clearTimeout(timer);
       // Always record cost BEFORE dispose so aborted/timed-out passes are accurately accounted
-      this.recordEphemeralCost(session);
+      this.recordEphemeralCost(session, !isSyncGate);
       if (this.activeSession === session) {
         this.activeSession = undefined;
       }
@@ -760,7 +830,7 @@ export class MemoryAgentRuntime {
         this.lastCuratedAt = Date.now();
       } else {
         // Prevent timed-out / partially completed curation passes from pinning `listUncurated(..., 16)`
-        // permanently on old traces: mark any already-cited traces curated, and retire traces stuck >= 2 attempts.
+        // permanently on old traces: mark any already-cited traces curated, and retire traces stuck >= 3 attempts.
         const toMark = new Set<string>();
         for (const id of citedTraceIds) {
           if (traceIds.includes(id)) toMark.add(id);
@@ -768,7 +838,7 @@ export class MemoryAgentRuntime {
         for (const id of traceIds) {
           const attempts = (this.curationAttemptsByTrace.get(id) ?? 0) + 1;
           this.curationAttemptsByTrace.set(id, attempts);
-          if (timedOut && attempts >= 2) {
+          if (timedOut && attempts >= 3) {
             toMark.add(id);
             this.curationAttemptsByTrace.delete(id);
           }
@@ -818,7 +888,10 @@ export class MemoryAgentRuntime {
    * Synchronous gate for `session_before_compact`: flushes pending curation (bounded timeout)
    * and returns a deduplicated continuation brief anchored on verified/observed ground truth.
    */
-  async flushAndRenderCompaction(workerId: string): Promise<string> {
+  async flushAndRenderCompaction(
+    workerId: string,
+    fileOps?: { read?: Set<string> | string[]; written?: Set<string> | string[]; edited?: Set<string> | string[] },
+  ): Promise<string> {
     try {
       await this.flushCuration(`compact:${workerId}`, this.syncFlushTimeoutMs);
     } catch {
@@ -827,9 +900,16 @@ export class MemoryAgentRuntime {
     const workerScope: MemoryScope = `worker:${workerId}`;
     const workerBrief = this.opts.repos.memory.getBrief(this.opts.jobId, workerScope);
     const sharedBrief = this.opts.repos.memory.getBrief(this.opts.jobId, "shared_ground_truth");
+    const targetInfo = this.opts.challenge.target?.url
+      ? this.opts.challenge.target.url
+      : this.opts.challenge.target?.host && this.opts.challenge.target?.port
+        ? `${this.opts.challenge.target.host}:${this.opts.challenge.target.port}`
+        : undefined;
 
     const parts: string[] = [
       `# CTF Compaction Handoff — ${this.opts.challenge.name} (${this.opts.challenge.category})`,
+      `- **Expected Flag Pattern**: \`${this.opts.challenge.flagPattern}\`${targetInfo ? ` | **Target**: \`${targetInfo}\`` : ""}`,
+      `- **Challenge Prompt**: ${this.opts.challenge.description.slice(0, 500)}`,
     ];
     if (sharedBrief?.markdown) {
       parts.push(`\n## Curated Living Brief (shared_ground_truth, rev=${sharedBrief.revision})\n${sharedBrief.markdown}`);
@@ -843,6 +923,28 @@ export class MemoryAgentRuntime {
     }
     if (workerBrief?.markdown) {
       parts.push(`\n## Worker Working Notes (${workerScope}, rev=${workerBrief.revision})\n${workerBrief.markdown}`);
+    } else {
+      // Always preserve worker-private failed attempts & working hypotheses so compaction never causes amnesia!
+      const workerLedgerMd = this.ledger.renderDeterministicBrief(
+        this.opts.jobId,
+        [workerScope],
+        Math.min(500, Math.floor(this.maxBriefTokens * 0.45)),
+      );
+      if (workerLedgerMd && !workerLedgerMd.includes("No ledger entries recorded yet")) {
+        parts.push(`\n## Worker-Private Ledger (${workerScope})\n${workerLedgerMd}`);
+      }
+    }
+    if (fileOps) {
+      const toArr = (s?: Set<string> | string[]) => (s ? [...s].slice(0, 20) : []);
+      const written = [...new Set([...toArr(fileOps.written), ...toArr(fileOps.edited)])];
+      const read = toArr(fileOps.read);
+      if (written.length > 0 || read.length > 0) {
+        parts.push(
+          `\n## Workspace Files Touched` +
+            (written.length > 0 ? `\n- Modified/Created: ${written.join(", ")}` : "") +
+            (read.length > 0 ? `\n- Read: ${read.join(", ")}` : ""),
+        );
+      }
     }
     parts.push(
       `\n_Tip: Call \`read_trace(traceId)\` for full raw output of any #tc_... citation, or \`ask_memory(question)\` to search earlier turns._`,
@@ -1055,7 +1157,7 @@ export class MemoryAgentRuntime {
     }
 
     const tools = this.buildCuratorTools().filter(
-      (t) => t.name === "search_traces" || t.name === "read_ledger",
+      (t) => t.name === "search_traces" || t.name === "read_trace" || t.name === "read_ledger",
     );
     const session = await this.createEphemeralSession(tools, "sync");
     let aborted = false;
@@ -1074,7 +1176,7 @@ export class MemoryAgentRuntime {
       await session.prompt(
         `${this.formatCompactStateContext()}\n\n` +
           `The solver (${workerId}) asks: "${question}". ` +
-          `Use search_traces if exact raw details are not already in the brief/ledger above. ` +
+          `Use search_traces (and read_trace if a trace excerpt is truncated) if exact raw details are not already in the brief/ledger above. ` +
           `Answer concisely (<250 words), cite exact trace IDs (#tc_...), and flag if unverified/missing.`,
       );
       const text = session.getLastAssistantText()?.trim();
@@ -1084,7 +1186,7 @@ export class MemoryAgentRuntime {
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", abortSession);
-      this.recordEphemeralCost(session);
+      this.recordEphemeralCost(session, false);
       session.dispose();
     }
 

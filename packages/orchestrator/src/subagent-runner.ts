@@ -226,9 +226,9 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         retry: {
           enabled: true,
           maxRetries: 6,
-          baseDelayMs: 3000,
-          maxAgentDelayMs: 25_000,
-          provider: { maxRetries: 3, maxRetryDelayMs: 15_000 },
+          baseDelayMs: 2500,
+          maxAgentDelayMs: 20_000,
+          provider: { maxRetries: 0, maxRetryDelayMs: 0 },
         },
       }),
     });
@@ -252,8 +252,8 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
 
     const watchdog = attachLlmTurnWatchdog({
       session,
-      maxSingleTurnNoToolMs: Math.min(35_000, Math.floor(subWallCapMs * 0.6)),
-      maxThinkingCharsNoTool: 6_500,
+      maxSingleTurnNoToolMs: Math.min(60_000, Math.floor(subWallCapMs * 0.7)),
+      maxThinkingCharsNoTool: 16_000,
       shouldSuppress: () => inWrapUp || timedOut || parentAborted,
     });
     const timer = setTimeout(() => {
@@ -314,7 +314,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
           await session.waitForIdle().catch(() => {});
           sharedState.stripThinkingNextTurn = true;
           try {
-            session.setThinkingLevel("off");
+            session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
           } catch {
             // ignore
           }

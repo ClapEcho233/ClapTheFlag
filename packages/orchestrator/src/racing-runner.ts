@@ -225,7 +225,7 @@ export class RacingSolverRunner {
     let swarmConsecutiveErrors = 0;
     let swarmSemanticLoopBlocks = 0;
     let reusedSandboxClaimed = false;
-    const raceStartTraceCount = repos.toolTraces.listByJob(jobId, 500, 0).length;
+    const raceStartTraceCount = repos.toolTraces.countByJob(jobId);
     const minMicroOracleRemainingSec = Math.min(60, budget.maxDurationSec * 0.22);
 
     const totalRacerAndMicroOracleCost = () => {
@@ -332,7 +332,7 @@ export class RacingSolverRunner {
         const elapsedSec = (Date.now() - startedAtMs) / 1000;
         const remainingSec = budget.maxDurationSec - elapsedSec;
         if (elapsedSec >= budget.maxDurationSec * 0.62 && remainingSec >= minMicroOracleRemainingSec) {
-          const curTraceCount = repos.toolTraces.listByJob(jobId, 500, 0).length;
+          const curTraceCount = repos.toolTraces.countByJob(jobId);
           if (curTraceCount - raceStartTraceCount >= 6) {
             void maybeTriggerMidRaceOracle(
               `Mid-race checkpoint (${Math.round(elapsedSec)}s / ${budget.maxDurationSec}s, ${curTraceCount - raceStartTraceCount} racer traces) without accepted flag`,
@@ -474,11 +474,19 @@ export class RacingSolverRunner {
         let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
         let consecutiveRacerWatchdogs = 0;
         let prevSemanticLoopBlocks = 0;
-        const isCryptoTask = spec.category === "crypto" || imageProfile === "ctf-crypto";
-        const racerWatchdogMs = racerMode === "flash_swarm" ? (isCryptoTask ? 65_000 : 55_000) : 70_000;
-        const racerWatchdogChars = racerMode === "flash_swarm" ? (isCryptoTask ? 11_500 : 9_000) : 13_000;
-        const racerRecoveryMs = racerMode === "flash_swarm" ? 80_000 : 95_000;
-        const racerRecoveryChars = racerMode === "flash_swarm" ? (isCryptoTask ? 15_000 : 13_000) : 20_000;
+        const isHeavyReasoningTask =
+          spec.category === "crypto" ||
+          spec.category === "pwn" ||
+          spec.category === "rev" ||
+          imageProfile === "ctf-crypto" ||
+          imageProfile === "ctf-rev-pwn";
+        const racerWatchdogMs =
+          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 100_000 : 85_000) : 110_000;
+        const racerWatchdogChars =
+          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 22_000 : 18_000) : 26_000;
+        const racerRecoveryMs = racerMode === "flash_swarm" ? 120_000 : 130_000;
+        const racerRecoveryChars =
+          racerMode === "flash_swarm" ? (isHeavyReasoningTask ? 28_000 : 24_000) : 32_000;
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -601,9 +609,9 @@ export class RacingSolverRunner {
             retry: {
               enabled: true,
               maxRetries: 8,
-              baseDelayMs: 3000,
-              maxAgentDelayMs: 30_000,
-              provider: { maxRetries: 4, maxRetryDelayMs: 20_000 },
+              baseDelayMs: 2500,
+              maxAgentDelayMs: 25_000,
+              provider: { maxRetries: 0, maxRetryDelayMs: 0 },
             },
           }),
         });
@@ -719,7 +727,7 @@ export class RacingSolverRunner {
             const msgCountBefore = session.state.messages.length;
             const promptGuard = watchdog.beginPrompt(
               sharedState.stripThinkingNextTurn
-                ? { maxSingleTurnNoToolMs: 35_000, maxThinkingCharsNoTool: 6_500 }
+                ? { maxSingleTurnNoToolMs: 75_000, maxThinkingCharsNoTool: 16_000 }
                 : consecutiveRacerWatchdogs >= 1
                   ? { maxSingleTurnNoToolMs: racerRecoveryMs, maxThinkingCharsNoTool: racerRecoveryChars }
                   : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
@@ -801,11 +809,11 @@ export class RacingSolverRunner {
               if (consecutiveRacerWatchdogs >= 2) {
                 if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
                 unlockToolTurnsRemaining = 2;
-                // Strip prior assistant thinking blocks and switch to `minimal` thinking (BigModel obeys
-                // `thinking: { type: "enabled" }, reasoning_effort: "minimal"` cleanly without spiraling).
+                // Strip prior assistant thinking blocks and use `low` thinking (empirically fastest on BigModel
+                // with ~200 reasoning chars, avoiding `minimal`/`off` overshoot spirals).
                 sharedState.stripThinkingNextTurn = true;
                 try {
-                  session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "minimal");
+                  session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
                 } catch {
                   // ignore
                 }

@@ -25,6 +25,9 @@ interface ProviderBucket {
   peakActive: number;
   totalAcquired: number;
   lastLaunchAt: number;
+  cooldownUntil: number;
+  consecutiveRateLimits: number;
+  lastRateLimitAt: number;
   spacingTimer: NodeJS.Timeout | null;
   queue: QueuedWaiter[];
 }
@@ -64,6 +67,9 @@ export class ProviderConcurrencyLimiter {
       peakActive: 0,
       totalAcquired: 0,
       lastLaunchAt: 0,
+      cooldownUntil: 0,
+      consecutiveRateLimits: 0,
+      lastRateLimitAt: 0,
       spacingTimer: null,
       queue: [],
     });
@@ -150,11 +156,13 @@ export class ProviderConcurrencyLimiter {
     while (bucket.active < bucket.maxConcurrent && bucket.queue.length > 0) {
       const now = Date.now();
       const waitForSpacing = bucket.minIntervalMs > 0 ? bucket.lastLaunchAt + bucket.minIntervalMs - now : 0;
-      if (waitForSpacing > 0) {
+      const waitForCooldown = bucket.cooldownUntil - now;
+      const waitMs = Math.max(waitForSpacing, waitForCooldown);
+      if (waitMs > 0) {
         bucket.spacingTimer = setTimeout(() => {
           bucket.spacingTimer = null;
           this.drain(bucket);
-        }, waitForSpacing);
+        }, waitMs);
         bucket.spacingTimer.unref?.();
         return;
       }
@@ -185,7 +193,8 @@ export class ProviderConcurrencyLimiter {
 
     const now = Date.now();
     const spacingReady =
-      bucket.minIntervalMs === 0 || now - bucket.lastLaunchAt >= bucket.minIntervalMs;
+      (bucket.minIntervalMs === 0 || now - bucket.lastLaunchAt >= bucket.minIntervalMs) &&
+      now >= bucket.cooldownUntil;
 
     if (bucket.active < bucket.maxConcurrent && bucket.queue.length === 0 && spacingReady) {
       bucket.active += 1;
@@ -229,12 +238,24 @@ export class ProviderConcurrencyLimiter {
     };
   }
 
-  notifyRateLimit(key: string, cooldownMs = 1800): void {
+  notifyRateLimit(key: string, baseCooldownMs = 1800): void {
     const bucket = this.buckets.get(key);
     if (!bucket) return;
-    const until = Date.now() + Math.max(250, cooldownMs);
-    if (until > bucket.lastLaunchAt) {
-      bucket.lastLaunchAt = until;
+    const now = Date.now();
+    // Exponential cooldown on clustered 429s, resetting after 30s of clean traffic
+    if (now - bucket.lastRateLimitAt > 30_000) {
+      bucket.consecutiveRateLimits = 1;
+    } else {
+      bucket.consecutiveRateLimits = Math.min(4, bucket.consecutiveRateLimits + 1);
+    }
+    bucket.lastRateLimitAt = now;
+    const scaledCooldown = Math.min(
+      12_000,
+      Math.max(250, baseCooldownMs) * 2 ** (bucket.consecutiveRateLimits - 1),
+    );
+    const until = now + scaledCooldown;
+    if (until > bucket.cooldownUntil) {
+      bucket.cooldownUntil = until;
     }
   }
 
@@ -259,11 +280,50 @@ export class ProviderConcurrencyLimiter {
   }
 }
 
+function extractSystemPromptFromContext(context: unknown): string {
+  if (!context || typeof context !== "object") return "";
+  const ctxObj = context as {
+    systemPrompt?: unknown;
+    messages?: Array<{
+      role?: unknown;
+      content?: unknown;
+      sections?: Record<string, unknown>;
+    }>;
+  };
+  if (typeof ctxObj.systemPrompt === "string" && ctxObj.systemPrompt.length > 0) {
+    return ctxObj.systemPrompt;
+  }
+  // Pi runtime passes normalized TranscriptContext (`{ messages }`) where custom system prompts live
+  // in `messages[0]` with `role === "system"` and either string/array `content` or `sections.preamble`.
+  if (Array.isArray(ctxObj.messages)) {
+    for (const msg of ctxObj.messages) {
+      if (!msg || msg.role !== "system") continue;
+      if (typeof msg.content === "string" && msg.content.length > 0) {
+        return msg.content;
+      }
+      if (Array.isArray(msg.content)) {
+        const joined = msg.content
+          .map((p) => (p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string" ? (p as { text: string }).text : ""))
+          .filter(Boolean)
+          .join("\n");
+        if (joined.length > 0) return joined;
+      }
+      if (msg.sections && typeof msg.sections === "object") {
+        if (typeof msg.sections.preamble === "string" && msg.sections.preamble.length > 0) {
+          return msg.sections.preamble;
+        }
+        const secJoined = Object.values(msg.sections)
+          .filter((v): v is string => typeof v === "string" && v.length > 0)
+          .join("\n");
+        if (secJoined.length > 0) return secJoined;
+      }
+    }
+  }
+  return "";
+}
+
 export function inferRequestPriority(context: unknown): number {
-  const sys =
-    context && typeof context === "object" && typeof (context as { systemPrompt?: unknown }).systemPrompt === "string"
-      ? (context as { systemPrompt: string }).systemPrompt
-      : "";
+  const sys = extractSystemPromptFromContext(context).trimStart();
   // 4-tier priority hierarchy preventing priority inversion on constrained Flash concurrency caps:
   //   3 = Urgent blocking single-shot calls (Oracle, Mid-Race Micro-Oracle, Stage-2 Classifier, Sync Memory gates)
   //   2 = Foreground interactive workers (Primary L0 Solver & Swarm Racers)
@@ -273,7 +333,8 @@ export function inferRequestPriority(context: unknown): number {
     sys.startsWith("You are the Senior CTF Architect Oracle") ||
     sys.startsWith("You are a concise Senior CTF Debugger") ||
     sys.startsWith("[PRIORITY:SYNC_MEMORY]") ||
-    sys.slice(0, 140).toLowerCase().includes("prompt injection")
+    sys.startsWith("You are a security classifier") ||
+    sys.slice(0, 400).toLowerCase().includes("prompt injection")
   ) {
     return 3;
   }
@@ -310,8 +371,13 @@ function attachProviderConcurrencyLimiter(
       typeof msg.errorMessage === "string" &&
       /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(msg.errorMessage)
     ) {
-      limiter.notifyRateLimit(provider, 1800);
-      limiter.notifyRateLimit(modelKey, 1800);
+      // Cool down ONLY the offending per-model bucket when configured so a Flash 429
+      // never unnecessarily stalls independent Frontier (`glm-5.3`) slots!
+      if (limiter.hasExplicitPolicy(modelKey)) {
+        limiter.notifyRateLimit(modelKey, 1800);
+      } else {
+        limiter.notifyRateLimit(provider, 1800);
+      }
     }
   };
 

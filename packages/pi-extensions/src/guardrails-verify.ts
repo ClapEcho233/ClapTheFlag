@@ -369,6 +369,17 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
     });
 
     pi.on("turn_end", async (event, extCtx) => {
+      // Ignore watchdog-aborted or provider-errored turns so they never burn maxTurnsPerWorker,
+      // corrupt lastCleanLeafId onto an aborted leaf, or pollute StallDetector/Memory with truncated output.
+      const stopReason = (event.message as { stopReason?: string } | undefined)?.stopReason;
+      if (stopReason === "aborted" || stopReason === "error") {
+        ctx.shared.turnToolSignatures.length = 0;
+        ctx.shared.turnHadError = false;
+        ctx.shared.turnHadConcreteProgress = false;
+        ctx.shared.hadTaintThisTurn = false;
+        return;
+      }
+
       // Cumulative monotonic turn count across multi-prompt rollbacks/escalations
       ctx.shared.turnIndex += 1;
       const cumulativeTurn = ctx.shared.turnIndex;
@@ -458,7 +469,12 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
     });
 
     pi.on("session_before_compact", async (event) => {
-      const summary = await ctx.memory.flushAndRenderCompaction(ctx.workerId);
+      const prepFileOps = (
+        event.preparation as {
+          fileOps?: { read?: Set<string> | string[]; written?: Set<string> | string[]; edited?: Set<string> | string[] };
+        }
+      )?.fileOps;
+      const summary = await ctx.memory.flushAndRenderCompaction(ctx.workerId, prepFileOps);
       ctx.repos.sessionTree.insertNode({
         nodeId: `compact_${ctx.workerId}_${Date.now()}`,
         workerId: ctx.workerId,
@@ -1107,12 +1123,8 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             } catch {
               // Non-fatal
             }
-            ctx.onWrongFlag?.({
-              flag,
-              explanation: params.explanation,
-              reason: verdict.reason,
-            });
             let wrongExtra = "";
+            let hasCloseSelfObservedFlag = false;
             if (provenanceTraces.length === 0) {
               const closeObs = findClosestSelfObservedFlag(
                 flag,
@@ -1121,6 +1133,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 ctx.shared.honeypotFlags,
               );
               if (closeObs) {
+                hasCloseSelfObservedFlag = true;
                 wrongExtra =
                   `\nNote: '${flag}' was never observed verbatim in your tool outputs. ` +
                   `A close clean candidate '${closeObs.flag}' (edit distance ${closeObs.distance}, ${closeObs.diffHint}) ` +
@@ -1129,6 +1142,12 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 wrongExtra = `\nNote: '${flag}' did not appear verbatim in any raw tool trace — double-check transcription/decoding.`;
               }
             }
+            ctx.onWrongFlag?.({
+              flag,
+              explanation: params.explanation,
+              reason: verdict.reason,
+              hasCloseSelfObservedFlag,
+            });
             return {
               content: [{ type: "text", text: `REJECTED [WRONG_FLAG]: ${verdict.reason}${wrongExtra}` }],
               details: { accepted: false, code: "WRONG_FLAG" } as unknown,

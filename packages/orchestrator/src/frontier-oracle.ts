@@ -698,7 +698,13 @@ export async function consultFrontierOracle(
       sessionManager: SessionManager.inMemory(),
       settingsManager: SettingsManager.inMemory({
         compaction: { enabled: false, reserveTokens: 4096, keepRecentTokens: 4096 },
-        retry: { enabled: true, maxRetries: 3, baseDelayMs: 2500, maxAgentDelayMs: 12_000 },
+        retry: {
+          enabled: true,
+          maxRetries: 3,
+          baseDelayMs: 2500,
+          maxAgentDelayMs: 12_000,
+          provider: { maxRetries: 0, maxRetryDelayMs: 0 },
+        },
       }),
     });
 
@@ -877,15 +883,15 @@ export async function consultFrontierOracle(
           ].join("\n")
         : userPrompt;
 
-      // Run Flash distiller with thinking="minimal" (on BigModel glm-5.3-flash, "minimal" enforces tight
-      // reasoning_effort cap cleanly whereas "off" can spiral unpredictably; honor "off" in unit tests).
-      const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "minimal";
+      // Run Flash distiller with thinking="low" (empirically fastest & cleanest on BigModel glm-5.3-flash)
+      // and a realistic 14k thinking ceiling so valid JSON distillation isn't prematurely aborted.
+      const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
       const fallback = await runOracleAttempt(
         stdSel,
         distillerThinking,
-        30_000,
+        40_000,
         24_000,
-        6_500,
+        14_000,
         distillPrompt,
       );
       totalCostUsd += fallback.costUsd;
@@ -1052,7 +1058,13 @@ export async function consultMidRaceMicroOracle(
       sessionManager: SessionManager.inMemory(),
       settingsManager: SettingsManager.inMemory({
         compaction: { enabled: false, reserveTokens: 4096, keepRecentTokens: 4096 },
-        retry: { enabled: true, maxRetries: 2, baseDelayMs: 2500, maxAgentDelayMs: 10_000 },
+        retry: {
+          enabled: true,
+          maxRetries: 2,
+          baseDelayMs: 2500,
+          maxAgentDelayMs: 10_000,
+          provider: { maxRetries: 0, maxRetryDelayMs: 0 },
+        },
       }),
     });
 
@@ -1158,8 +1170,8 @@ export async function consultMidRaceMicroOracle(
   let first = await runOnce(
     frontierSel,
     frontierThinking,
-    opts.timeoutMs ?? 28_000,
-    6_500,
+    opts.timeoutMs ?? 40_000,
+    12_000,
     prompt,
   );
   totalCost += first.costUsd;
@@ -1172,8 +1184,8 @@ export async function consultMidRaceMicroOracle(
     const retry = await runOnce(
       frontierSel,
       frontierThinking,
-      opts.timeoutMs ?? 28_000,
-      6_500,
+      opts.timeoutMs ?? 40_000,
+      12_000,
       prompt,
     );
     totalCost += retry.costUsd;
@@ -1187,12 +1199,12 @@ export async function consultMidRaceMicroOracle(
   }
 
   if (!correction) {
-    const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "minimal";
+    const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
     const hasDraft = first.thinkingText.trim().length >= 200;
     const distillPrompt = hasDraft
       ? `Distill this Senior Debugger analysis into 4-6 crisp actionable bullet points (<= 220 words) for active CTF workers:\n\n${first.thinkingText.slice(-3800)}`
       : prompt;
-    const distill = await runOnce(stdSel, distillerThinking, 22_000, 5_000, distillPrompt);
+    const distill = await runOnce(stdSel, distillerThinking, 30_000, 12_000, distillPrompt);
     totalCost += distill.costUsd;
     totalIn += distill.inputTokens;
     totalOut += distill.outputTokens;
