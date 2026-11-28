@@ -678,7 +678,9 @@ export class ProgressiveSolverRunner {
           return false;
         }
 
-        await memory.flushSharedGroundTruth("frontier_oracle");
+        // Refresh deterministic brief in 0ms; Oracle #1 already reads raw tool traces,
+        // solver scripts, and workspace sources directly without paying a blocking 5-14s LLM flush.
+        memory.refreshDeterministicBriefs();
 
         // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
         if (!oracleConsulted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {

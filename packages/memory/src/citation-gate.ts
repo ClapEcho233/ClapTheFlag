@@ -156,11 +156,16 @@ export function traceContainsCitationQuote(
     return true;
   }
 
-  // For file-mutation & command tools (`write`, `edit`, `bash`), also permit verbatim quotes
-  // grounded directly in the recorded unescaped tool arguments (`argsJson`), e.g. citing an
-  // attempted bash command or written file content without fabricating outputs.
+  // For file/command/inspection tools (`write`, `edit`, `bash`, `read`, `ghidra_decompile`, `browser_eval`),
+  // also permit verbatim quotes grounded directly in the recorded unescaped tool arguments (`argsJson`),
+  // e.g. citing an inspected file path, decompiled function/address, target URL, or attempted command.
   if (
-    (trace.toolName === "write" || trace.toolName === "edit" || trace.toolName === "bash") &&
+    (trace.toolName === "write" ||
+      trace.toolName === "edit" ||
+      trace.toolName === "bash" ||
+      trace.toolName === "read" ||
+      trace.toolName === "ghidra_decompile" ||
+      trace.toolName === "browser_eval") &&
     trace.argsJson
   ) {
     const normArgs = normalizeForCitation(trace.argsJson);
@@ -168,7 +173,19 @@ export function traceContainsCitationQuote(
     try {
       const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
       const argTexts: string[] = [];
-      for (const key of ["command", "content", "path", "newText", "oldText"]) {
+      for (const key of [
+        "command",
+        "content",
+        "path",
+        "newText",
+        "oldText",
+        "binary_path",
+        "function_name",
+        "address",
+        "url",
+        "action",
+        "selector",
+      ]) {
         if (typeof parsed[key] === "string") argTexts.push(parsed[key] as string);
       }
       if (Array.isArray(parsed.edits)) {

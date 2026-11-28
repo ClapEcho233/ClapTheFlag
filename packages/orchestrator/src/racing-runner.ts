@@ -339,8 +339,10 @@ export class RacingSolverRunner {
         midRaceOracleAttempts += 1;
       }
       try {
+        // Refresh deterministic brief in 0ms; Micro-Oracle already reads raw tool traces,
+        // latest worker scripts, and source snippets directly without a blocking LLM flush.
         if (!triggerOpts?.skipFlush) {
-          await memory.flushSharedGroundTruth("mid_race_oracle");
+          memory.refreshDeterministicBriefs();
         }
         if (raceAbort.signal.aborted || acceptedFlag) return;
         const res = await consultMidRaceMicroOracle({

@@ -296,8 +296,134 @@ export class MemoryLedgerService {
   }
 
   /**
-   * Builds a deterministic, citation-grounded brief straight from SQLite ledger entries.
-   * Used immediately after Phase 0 Recon or as a guaranteed fallback if LLM curation is unavailable.
+   * Deterministically renders and persists `memory_briefs` for `scope` straight from SQLite
+   * ledger entries at zero LLM cost.
+   */
+  refreshDeterministicBrief(
+    jobId: string,
+    scope: MemoryScope,
+    maxTokens = 1200,
+  ): LivingBriefDoc {
+    const markdown = this.renderDeterministicBrief(jobId, [scope], maxTokens);
+    const existing = this.repos.memory.getBrief(jobId, scope);
+    const entries = this.repos.memory.listLedgerByJob(jobId, { scopes: [scope] });
+    const brief: LivingBriefDoc = {
+      jobId,
+      scope,
+      revision: (existing?.revision ?? 0) + 1,
+      tokenCount: estimateMarkdownTokens(markdown),
+      maxTokens,
+      markdown: markdown.trim(),
+      referencedLedgerIds: entries.filter((e) => e.epistemicStatus !== "superseded").map((e) => e.id),
+      updatedAt: nowIso(),
+    };
+    this.repos.memory.upsertBrief(brief);
+    return brief;
+  }
+
+  private renderBudgetedSections(
+    headerLines: string[],
+    sections: Array<{ title: string; weight: number; items: MemoryLedgerEntry[] }>,
+    maxChars: number,
+    footerLine?: string,
+    truncationLabel = "brief truncated to token cap",
+  ): string {
+    const formatEntryLine = (item: MemoryLedgerEntry): string => {
+      const refs = item.citations.map((c) => `#${c.traceId}`).join(", ");
+      const suffix = refs ? ` (${refs})` : "";
+      const falsify = item.falsifiableBy ? ` | reopen if: ${item.falsifiableBy}` : "";
+      return `- **${item.topic}** [${item.kind}]: ${item.claim}${suffix}${falsify}`;
+    };
+
+    const nonEmpty = sections.filter((s) => s.items.length > 0);
+    const headerBlock = headerLines.join("\n");
+    const footerBlock = footerLine ? `\n${footerLine}` : "";
+    if (nonEmpty.length === 0) {
+      return `${headerBlock}${footerBlock}`;
+    }
+
+    // Fast path: everything fits under maxChars without trimming
+    const fullParts = [headerBlock];
+    for (const sec of nonEmpty) {
+      fullParts.push(`\n### ${sec.title}`);
+      for (const item of sec.items) {
+        fullParts.push(formatEntryLine(item));
+      }
+    }
+    if (footerLine) fullParts.push(footerLine);
+    const full = fullParts.join("\n");
+    if (full.length <= maxChars) {
+      return full;
+    }
+
+    // Budgeted path: allocate proportional budgets per section and redistribute surplus
+    // so later sections ([RULED OUT], [ATTEMPTED — FAILED]) and newest facts are preserved.
+    const reserve = headerBlock.length + footerBlock.length + 64;
+    const bodyBudget = Math.max(240, maxChars - reserve);
+    const sectionBlocks = nonEmpty.map((sec) => {
+      const heading = `\n### ${sec.title}`;
+      const lines = sec.items.map(formatEntryLine);
+      const naturalLen = heading.length + lines.reduce((sum, l) => sum + l.length + 1, 0);
+      return { sec, heading, lines, naturalLen, alloc: 0 };
+    });
+
+    // Pass 1: proportional initial allocation
+    const totalWeight = sectionBlocks.reduce((sum, b) => sum + b.sec.weight, 0) || 1;
+    let surplus = 0;
+    const hungry: typeof sectionBlocks = [];
+    for (const b of sectionBlocks) {
+      const share = Math.floor((bodyBudget * b.sec.weight) / totalWeight);
+      if (b.naturalLen <= share) {
+        b.alloc = b.naturalLen;
+        surplus += share - b.naturalLen;
+      } else {
+        b.alloc = share;
+        hungry.push(b);
+      }
+    }
+    // Pass 2: distribute surplus from short/empty sections across hungry sections
+    if (surplus > 0 && hungry.length > 0) {
+      const hungryWeight = hungry.reduce((sum, b) => sum + b.sec.weight, 0) || 1;
+      for (const b of hungry) {
+        const extra = Math.floor((surplus * b.sec.weight) / hungryWeight);
+        b.alloc = Math.min(b.naturalLen, b.alloc + extra);
+      }
+    }
+
+    const out: string[] = [headerBlock];
+    let omittedTotal = 0;
+    for (const b of sectionBlocks) {
+      const secBudget = Math.max(b.heading.length + 40, b.alloc);
+      out.push(b.heading);
+      let used = b.heading.length;
+      let included = 0;
+      for (const line of b.lines) {
+        const need = line.length + 1;
+        if (used + need <= secBudget) {
+          out.push(line);
+          used += need;
+          included += 1;
+        } else if (included === 0 && secBudget - used >= 48) {
+          out.push(`${line.slice(0, Math.max(24, secBudget - used - 4))}...`);
+          used = secBudget;
+          included += 1;
+        } else {
+          omittedTotal += 1;
+        }
+      }
+    }
+    if (omittedTotal > 0) {
+      out.push(`\n_(${omittedTotal} older/lower-priority entries omitted — ${truncationLabel})_`);
+    }
+    if (footerLine) out.push(footerLine);
+    const assembled = out.join("\n");
+    if (assembled.length <= maxChars) return assembled;
+    return `${assembled.slice(0, maxChars - 40)}\n\n_(${truncationLabel})_`;
+  }
+
+  /**
+   * Builds a deterministic, citation-grounded brief straight from SQLite ledger entries
+   * using per-section token budgets and recency-first ordering.
    */
   renderDeterministicBrief(
     jobId: string,
@@ -313,6 +439,9 @@ export class MemoryLedgerService {
       return "## Living Memory Brief\n\n_No curated findings yet._";
     }
 
+    const byNewest = (a: MemoryLedgerEntry, b: MemoryLedgerEntry): number =>
+      b.updatedAt.localeCompare(a.updatedAt) || b.revision - a.revision;
+
     const groundTruthPriority = (e: MemoryLedgerEntry): number => {
       if (e.topic === "target_probe") return 0;
       if (e.kind === "cve_lead" || e.topic.startsWith("cve:")) return 1;
@@ -323,17 +452,20 @@ export class MemoryLedgerService {
       return 5;
     };
 
-    const sections: Array<{ title: string; items: MemoryLedgerEntry[] }> = [
+    const sections: Array<{ title: string; weight: number; items: MemoryLedgerEntry[] }> = [
       {
         title: "[CONTESTED / CORRECTION ALERTS]",
-        items: entries.filter((e) => e.epistemicStatus === "contested"),
+        weight: 0.15,
+        items: entries.filter((e) => e.epistemicStatus === "contested").sort(byNewest),
       },
       {
         title: "[HINTS]",
-        items: entries.filter((e) => e.kind === "hint" && e.epistemicStatus !== "superseded"),
+        weight: 0.15,
+        items: entries.filter((e) => e.kind === "hint" && e.epistemicStatus !== "superseded").sort(byNewest),
       },
       {
         title: "[OBSERVED / VERIFIED GROUND TRUTH]",
+        weight: 0.45,
         items: entries
           .filter(
             (e) =>
@@ -342,48 +474,40 @@ export class MemoryLedgerService {
               e.kind !== "hint" &&
               e.kind !== "attempt_failed",
           )
-          .sort((a, b) => groundTruthPriority(a) - groundTruthPriority(b)),
+          .sort((a, b) => groundTruthPriority(a) - groundTruthPriority(b) || byNewest(a, b)),
       },
       {
         title: "[RULED OUT — PROVEN]",
-        items: entries.filter(
-          (e) =>
-            e.kind === "ruled_out" &&
-            (e.epistemicStatus === "observed" || e.epistemicStatus === "verified"),
-        ),
+        weight: 0.10,
+        items: entries
+          .filter(
+            (e) =>
+              e.kind === "ruled_out" &&
+              (e.epistemicStatus === "observed" || e.epistemicStatus === "verified"),
+          )
+          .sort(byNewest),
       },
       {
         title: "[ATTEMPTED — FAILED (NOT GLOBALLY RULED OUT)]",
-        items: entries.filter((e) => e.kind === "attempt_failed" && e.epistemicStatus !== "superseded"),
+        weight: 0.10,
+        items: entries.filter((e) => e.kind === "attempt_failed" && e.epistemicStatus !== "superseded").sort(byNewest),
       },
       ...(options?.excludeInferred
         ? []
         : [
             {
               title: "[INFERRED — UNVERIFIED]",
-              items: entries.filter(
-                (e) => e.epistemicStatus === "inferred" && e.kind !== "attempt_failed" && e.kind !== "hint",
-              ),
+              weight: 0.05,
+              items: entries
+                .filter(
+                  (e) => e.epistemicStatus === "inferred" && e.kind !== "attempt_failed" && e.kind !== "hint",
+                )
+                .sort(byNewest),
             },
           ]),
     ];
 
-    const lines: string[] = ["## Living Memory Brief"];
-    for (const sec of sections) {
-      if (sec.items.length === 0) continue;
-      lines.push(`\n### ${sec.title}`);
-      for (const item of sec.items) {
-        const refs = item.citations.map((c) => `#${c.traceId}`).join(", ");
-        const suffix = refs ? ` (${refs})` : "";
-        const falsify = item.falsifiableBy ? ` | reopen if: ${item.falsifiableBy}` : "";
-        lines.push(`- **${item.topic}** [${item.kind}]: ${item.claim}${suffix}${falsify}`);
-      }
-    }
-
-    const full = lines.join("\n");
-    const maxChars = maxTokens * 4;
-    if (full.length <= maxChars) return full;
-    return `${full.slice(0, maxChars - 40)}\n\n_(brief truncated to token cap)_`;
+    return this.renderBudgetedSections(["## Living Memory Brief"], sections, maxTokens * 4);
   }
 
   /**
@@ -496,36 +620,25 @@ export class MemoryLedgerService {
     );
     const contested = entries.filter((e) => e.epistemicStatus === "contested");
 
-    const lines: string[] = [
-      `## [CLEAN-ROOM ROLLBACK BRIEF]`,
-      `Previous branch abandoned (${failureReason}). All unverified hypotheses (\`inferred\`) from the abandoned branch have been purged to prevent hallucination carry-over.`,
-    ];
+    const byNewest = (a: MemoryLedgerEntry, b: MemoryLedgerEntry): number =>
+      b.updatedAt.localeCompare(a.updatedAt) || b.revision - a.revision;
 
-    const appendSection = (title: string, items: MemoryLedgerEntry[]) => {
-      if (items.length === 0) return;
-      lines.push(`\n### ${title}`);
-      for (const item of items) {
-        const refs = item.citations.map((c) => `#${c.traceId}`).join(", ");
-        const suffix = refs ? ` (${refs})` : "";
-        const falsify = item.falsifiableBy ? ` | reopen if: ${item.falsifiableBy}` : "";
-        lines.push(`- **${item.topic}** [${item.kind}]: ${item.claim}${suffix}${falsify}`);
-      }
-    };
-
-    appendSection("[CONTESTED / DO NOT REPEAT]", contested);
-    appendSection("[HINTS]", hints);
-    appendSection("[OBSERVED / VERIFIED GROUND TRUTH]", groundTruth);
-    appendSection("[RULED OUT — PROVEN]", ruledOut);
-    appendSection("[ATTEMPTED — FAILED (OBJECTIVE LOG)]", failedAttempts);
-
-    lines.push(
+    return this.renderBudgetedSections(
+      [
+        `## [CLEAN-ROOM ROLLBACK BRIEF]`,
+        `Previous branch abandoned (${failureReason}). All unverified hypotheses (\`inferred\`) from the abandoned branch have been purged to prevent hallucination carry-over.`,
+      ],
+      [
+        { title: "[CONTESTED / DO NOT REPEAT]", weight: 0.15, items: contested.sort(byNewest) },
+        { title: "[HINTS]", weight: 0.15, items: hints.sort(byNewest) },
+        { title: "[OBSERVED / VERIFIED GROUND TRUTH]", weight: 0.45, items: groundTruth.sort(byNewest) },
+        { title: "[RULED OUT — PROVEN]", weight: 0.12, items: ruledOut.sort(byNewest) },
+        { title: "[ATTEMPTED — FAILED (OBJECTIVE LOG)]", weight: 0.13, items: failedAttempts.sort(byNewest) },
+      ],
+      maxTokens * 4,
       `\nStart a genuinely different angle anchored strictly on the verified facts above. Use \`ask_memory(question)\` for any earlier exact trace outputs.`,
+      "clean-room brief truncated to token cap",
     );
-
-    const full = lines.join("\n");
-    const maxChars = maxTokens * 4;
-    if (full.length <= maxChars) return full;
-    return `${full.slice(0, maxChars - 40)}\n\n_(clean-room brief truncated to token cap)_`;
   }
 
   /**

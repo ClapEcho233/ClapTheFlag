@@ -85,7 +85,7 @@ export function createFastInjectionClassifier(
       cwd: process.cwd(),
       modelRuntime: opts.modelPool.runtime,
       model: fastSel.model,
-      thinkingLevel: "off",
+      thinkingLevel: fastSel.thinkingLevel === "off" ? "off" : "low",
       noTools: "builtin",
       customTools: [],
       resourceLoader: loader,

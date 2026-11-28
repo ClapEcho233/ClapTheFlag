@@ -201,8 +201,9 @@ describe("@claptheflag/memory", () => {
     modelRuntime.registerNativeProvider(faux.provider);
 
     // Stateless curation receives raw traces inline in the prompt (no extra read_uncurated_traces turn!)
+    // and Living Brief is refreshed deterministically at zero LLM cost (no update_living_brief tool call!).
     faux.setResponses([
-      // Curation step 1: direct ledger_upsert + update_living_brief in parallel
+      // Curation step 1: direct ledger_upsert (brief auto-refreshes deterministically)
       fauxAssistantMessage([
         fauxToolCall("ledger_upsert", {
           scope: "shared_ground_truth",
@@ -213,17 +214,10 @@ describe("@claptheflag/memory", () => {
           citations: [{ traceId, exactQuote: "0000000000401234 <win>:" }],
           sourceWorkerId: workerId,
         }),
-        fauxToolCall("update_living_brief", {
-          scope: "shared_ground_truth",
-          markdown: "## Status\n- [OBSERVED] `win()` is at `0x401234` (#" + traceId + ")",
-          referencedLedgerIds: [],
-        }),
       ]),
       // Curation step 2: finish curation pass
-      fauxAssistantMessage("Curated 1 trace and updated shared living brief."),
-      // ask_memory step 1: search traces
-      fauxAssistantMessage([fauxToolCall("search_traces", { query: "win" })]),
-      // ask_memory step 2: concise grounded answer
+      fauxAssistantMessage("Curated 1 trace."),
+      // ask_memory: single tool-less synthesis turn using 0ms SQLite pre-fetched ledger & FTS5 traces!
       fauxAssistantMessage(`win() is at 0x401234 (verified in #${traceId}).`),
     ]);
 
@@ -743,6 +737,191 @@ describe("@claptheflag/memory", () => {
     const workerC = createId("wrk");
     memory.markCurrentAlertsSeen(workerC);
     expect(memory.consumePendingAlerts(workerC)).toBeUndefined();
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("enforces per-section brief budgets, direct 0ms askMemory trace lookup, args citations for read/ghidra/browser, and ledger_contest batch rebinding", async () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const t1 = createId("tc");
+    const t2 = createId("tc");
+    const tRead = createId("tc");
+    const tGhidra = createId("tc");
+    const tBrowser = createId("tc");
+
+    repos.toolTraces.insert({
+      id: t1,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "echo first" }),
+      rawOutput: "FIRST_OUTPUT_ALPHA",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: "2026-01-01T00:00:01.000Z",
+    });
+    repos.toolTraces.insert({
+      id: t2,
+      jobId,
+      workerId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "echo second" }),
+      rawOutput: "CONTRADICTING_PROOF_BETA",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: "2026-01-01T00:00:02.000Z",
+    });
+    repos.toolTraces.insert({
+      id: tRead,
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "read",
+      argsJson: JSON.stringify({ path: "/work/app/secret_router.py" }),
+      rawOutput: "def route(): return 200",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      curatedAt: "2026-01-01T00:00:03.000Z",
+      createdAt: "2026-01-01T00:00:03.000Z",
+    });
+    repos.toolTraces.insert({
+      id: tGhidra,
+      jobId,
+      workerId,
+      turnIndex: 4,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/chall", function_name: "decrypt_flag" }),
+      rawOutput: "void decrypt_flag(void) { return; }",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      curatedAt: "2026-01-01T00:00:04.000Z",
+      createdAt: "2026-01-01T00:00:04.000Z",
+    });
+    repos.toolTraces.insert({
+      id: tBrowser,
+      jobId,
+      workerId,
+      turnIndex: 5,
+      toolName: "browser_eval",
+      argsJson: JSON.stringify({ action: "goto", url: "http://target:8080/admin/panel" }),
+      rawOutput: "title: Admin Login",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      curatedAt: "2026-01-01T00:00:05.000Z",
+      createdAt: "2026-01-01T00:00:05.000Z",
+    });
+
+    // 1. Args-grounded citations for read, ghidra_decompile, browser_eval succeed
+    expect(validateCitations(repos, jobId, [{ traceId: tRead, exactQuote: "/work/app/secret_router.py" }]).ok).toBe(true);
+    expect(validateCitations(repos, jobId, [{ traceId: tGhidra, exactQuote: "/work/chall" }]).ok).toBe(true);
+    expect(validateCitations(repos, jobId, [{ traceId: tBrowser, exactQuote: "http://target:8080/admin/panel" }]).ok).toBe(true);
+
+    const faux = fauxProvider({
+      provider: "faux-r25",
+      models: [{ id: "m-r25", contextWindow: 128_000, maxTokens: 4096 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+    });
+
+    // 2. Direct #tc_... lookup returns in 0ms without invoking faux LLM
+    const directOut = await memory.askMemory(`show #${t2}`, workerId);
+    expect(directOut).toContain("CONTRADICTING_PROOF_BETA");
+    expect(directOut).toContain(t2);
+
+    // 3. Seed an entry, then contest it using wrong batch alias T1 for a quote in T2 (must rebind to T2!)
+    const seeded = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "claim_to_contest",
+      claim: "Initial observation FIRST_OUTPUT_ALPHA",
+      citations: [{ traceId: t1, exactQuote: "FIRST_OUTPUT_ALPHA" }],
+      sourceWorkerId: workerId,
+    });
+    expect(seeded.ok).toBe(true);
+    const seededId = seeded.ok ? seeded.entry.id : "";
+
+    faux.setResponses([
+      fauxAssistantMessage([
+        fauxToolCall("ledger_contest", {
+          entryId: seededId,
+          reason: "Contradicted by newer output",
+          citation: { traceId: "T1", exactQuote: "CONTRADICTING_PROOF_BETA" },
+        }),
+      ]),
+      fauxAssistantMessage("Contested."),
+    ]);
+
+    await memory.flushCuration("contest-rebind-test");
+    const contested = repos.memory.getLedgerById(seededId);
+    expect(contested?.epistemicStatus).toBe("contested");
+
+    // 4. Per-section budget preserves [RULED OUT] and [ATTEMPTED — FAILED] even when ground truth is large
+    for (let i = 0; i < 15; i++) {
+      memory.ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: `bulk_fact_${i}`,
+        claim: `Long verified artifact detail #${i} ` + "x".repeat(160),
+        citations: [{ traceId: t1, exactQuote: "FIRST_OUTPUT_ALPHA" }],
+      });
+    }
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "ruled_out",
+      topic: "impossible_sqli",
+      claim: "Static query proven parameterized",
+      citations: [{ traceId: t1, exactQuote: "FIRST_OUTPUT_ALPHA" }],
+    });
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: `worker:${workerId}`,
+      epistemicStatus: "inferred",
+      kind: "attempt_failed",
+      topic: "rop_attempt_99",
+      claim: "Payload failed alignment check",
+    });
+
+    const budgeted = memory.ledger.renderDeterministicBrief(
+      jobId,
+      ["shared_ground_truth", `worker:${workerId}`],
+      350,
+    );
+    expect(budgeted).toContain("[RULED OUT — PROVEN]");
+    expect(budgeted).toContain("impossible_sqli");
+    expect(budgeted).toContain("[ATTEMPTED — FAILED");
+    expect(budgeted).toContain("rop_attempt_99");
+
+    // 5. Compaction handoff omits empty worker-private ledger section when worker has no entries
+    const emptyWorker = createId("wrk");
+    const handoff = await memory.flushAndRenderCompaction(emptyWorker);
+    expect(handoff).not.toContain("## Worker-Private Ledger");
 
     memory.dispose();
     db.close();
