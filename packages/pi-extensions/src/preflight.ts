@@ -366,11 +366,24 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
       .slice(0, 10);
     return `browser_eval:${String(input.url ?? "").slice(0, 80)}#${hash}`;
   }
+  if (toolName === "http_probe") {
+    const hash = createHash("sha1")
+      .update(
+        JSON.stringify({
+          base_url: input.base_url ?? null,
+          session_name: input.session_name ?? null,
+          requests: input.requests ?? null,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 10);
+    return `http_probe:${String(input.base_url ?? "").slice(0, 60)}#${hash}`;
+  }
   const keys = Object.keys(input).sort().join(",");
   return `${toolName}(${keys})`;
 }
 
-const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "gdb_probe", "browser_eval"]);
+const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "gdb_probe", "browser_eval", "http_probe"]);
 
 const RUNTIME_ERROR_ZERO_EXIT_RE =
   /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;

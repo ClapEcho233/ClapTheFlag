@@ -243,6 +243,7 @@ function parseProbeJson(stdout: string): ReconProbeResult {
           pwnEnv: parsed.pwnEnv,
           workspaceMap: parsed.workspaceMap,
           webTopology: parsed.webTopology,
+          webRoutes: Array.isArray(parsed.webRoutes) ? parsed.webRoutes : undefined,
           archives: Array.isArray(parsed.archives) ? parsed.archives : undefined,
           pcaps: Array.isArray(parsed.pcaps) ? parsed.pcaps : undefined,
           cryptoSummary: Array.isArray(parsed.cryptoSummary) ? parsed.cryptoSummary : undefined,
@@ -522,12 +523,12 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       parts.push(`services=[${probe.webTopology.composeServices.join(", ")}]`);
     }
     if (probe.webTopology.proxyRoutes?.length) {
-      parts.push(`proxy=[${probe.webTopology.proxyRoutes.slice(0, 8).join("; ")}]`);
+      parts.push(`proxy=[${probe.webTopology.proxyRoutes.slice(0, 14).join("; ")}]`);
     }
     const quoteAnchor = probe.webTopology.composeServices?.[0] ?? probe.webTopology.proxyRoutes?.[0];
     if (parts.length > 0 && quoteAnchor) {
-      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 400)}`;
-      keyObservations.push(claim.slice(0, 220));
+      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 750)}`;
+      keyObservations.push(claim.slice(0, 260));
       memory.ledger.upsertEntry({
         jobId,
         scope: "shared_ground_truth",
@@ -542,6 +543,31 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     }
   }
 
+  if (probe.webRoutes && probe.webRoutes.length > 0) {
+    const firstR = probe.webRoutes[0]!;
+    const routeDesc = probe.webRoutes
+      .slice(0, 10)
+      .map((wr) => {
+        const bits: string[] = [];
+        if (wr.routes.length > 0) bits.push(`routes=[${wr.routes.slice(0, 8).join(", ")}]`);
+        if (wr.guards?.length) bits.push(`guards=[${wr.guards.slice(0, 6).join(", ")}]`);
+        return `${wr.path} (${bits.join("; ")})`;
+      })
+      .join("; ");
+    keyObservations.push(`Web Routes/Guards: ${routeDesc.slice(0, 260)}`);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "web_routes",
+      claim: `Backend routes & security guards: ${routeDesc.slice(0, 720)}`,
+      citations: [{ traceId, exactQuote: firstR.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
   if (probe.cryptoSummary && probe.cryptoSummary.length > 0) {
     const firstC = probe.cryptoSummary[0]!;
     const cDesc = probe.cryptoSummary
@@ -549,6 +575,8 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         const bits: string[] = [];
         if (c.primitives?.length) bits.push(`prims=${c.primitives.join(",")}`);
         if (c.sandboxPrimitives?.length) bits.push(`jail=${c.sandboxPrimitives.join(",")}`);
+        if (c.params?.length) bits.push(`params=${c.params.slice(0, 6).join(",")}`);
+        if (c.framing?.length) bits.push(`wire=${c.framing.join(",")}`);
         if (c.imports?.length) bits.push(`imports=${c.imports.slice(0, 6).join(",")}`);
         if (c.defs?.length) bits.push(`defs=${c.defs.slice(0, 6).join(",")}`);
         if (c.vars?.length) bits.push(`vars=${c.vars.slice(0, 8).join(",")}`);
@@ -562,7 +590,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       epistemicStatus: "observed",
       kind: "environment",
       topic: "crypto_overview",
-      claim: `Crypto/script summary: ${cDesc.slice(0, 560)}`,
+      claim: `Crypto/script summary: ${cDesc.slice(0, 640)}`,
       citations: [{ traceId, exactQuote: firstC.path }],
       sourceWorkerId: workerId,
       actor: "recon",

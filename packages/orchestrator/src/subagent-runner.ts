@@ -35,6 +35,7 @@ const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agen
 RULES:
 - Container has NO external internet access (apt/pip/npm installs fail); use pre-installed tools and stdlib.
 - Place any helper scripts or temporary outputs you write inside your assigned working directory under /work/.sub/<id>.
+- Use specialized tools when mounted (\`gdb_probe\` for 1s GDB crash/cyclic/breakpoint triage, \`ghidra_decompile\` for cached decompilation/disasm, \`http_probe\` for raw non-normalizing batched HTTP diffing, \`browser_eval\` for JS/DOM targets).
 - NEVER modify /work/.orig or overwrite original challenge artifacts.
 - Reason empirically from tool outputs. Never fabricate offsets, addresses, or conclusions.
 - Do NOT attempt to submit flags directly; instead return a concise, factual summary of your findings, exact verified values, and paths to any scripts/artifacts you created.

@@ -962,6 +962,9 @@ describe("@claptheflag/pi-extensions", () => {
       if (cmd.includes("fpylll")) {
         return { stdout: "", stderr: "ModuleNotFoundError: No module named 'fpylll'\n", exitCode: 1 };
       }
+      if (cmd.includes("sage") && cmd.includes("pwn")) {
+        return { stdout: "", stderr: "ModuleNotFoundError: No module named 'pwn'\n", exitCode: 1 };
+      }
       return { stdout: "ok\n", exitCode: 0 };
     });
     await sbx.writeFile("/work/bin.elf", Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x01, 0x02]));
@@ -975,6 +978,23 @@ describe("@claptheflag/pi-extensions", () => {
     const bashTxt = (bashRes.content[0] as { text: string }).text;
     expect(bashTxt).toContain("[TOOLCHAIN HINT]");
     expect(bashTxt).toContain("sage");
+
+    // R28: reverse missing-module hint inside ctf-crypto when sage imports ctf-venv packages like pwn/Crypto
+    const sagePwnRes = await bashT.execute("call1b", { command: "sage -c 'import pwn'" } as never, undefined, undefined, undefined as never);
+    const sagePwnTxt = (sagePwnRes.content[0] as { text: string }).text;
+    expect(sagePwnTxt).toContain("[TOOLCHAIN HINT]");
+    expect(sagePwnTxt).toContain("/opt/ctf-venv");
+
+    // R28: distinct http_probe batch payloads produce distinct loop signatures
+    const hpSig1 = normalizeCommandSignature("http_probe", {
+      base_url: "http://target:8080",
+      requests: [{ label: "a", path: "/admin" }],
+    });
+    const hpSig2 = normalizeCommandSignature("http_probe", {
+      base_url: "http://target:8080",
+      requests: [{ label: "b", path: "/..;/admin" }],
+    });
+    expect(hpSig1).not.toBe(hpSig2);
 
     const editT = tools.find((t) => t.name === "edit")!;
     await expect(

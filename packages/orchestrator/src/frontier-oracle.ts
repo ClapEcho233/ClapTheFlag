@@ -20,7 +20,7 @@ Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
 - Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
-- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`) — NOT vague advice like "analyze the binary more carefully".
+- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`; for crash/cyclic/alignment/PIE-breakpoint verification recommend \`gdb_probe\`; for raw non-normalizing HTTP or batched diff probing recommend \`http_probe\`) — NOT vague advice like "analyze the binary more carefully".
 - Keep internal reasoning brief and direct — emit the compact JSON object immediately without exhaustive step-by-step mental enumeration.
 - Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) using strictly valid JSON escaping (always double backslashes like "\\\\x41", "\\\\d+", "C:\\\\path") matching this exact schema:
 {
@@ -133,7 +133,7 @@ async function harvestWorkspaceSourceSnippets(
       "NESTED_BUILD_DIRS = {'dist','build','target'}",
       "BUILD_MARKERS = ('package.json','Cargo.toml','pom.xml','build.gradle','build.gradle.kts','node_modules')",
       "SKIP_FILES = {'package-lock.json','yarn.lock','pnpm-lock.yaml','cargo.lock','poetry.lock','composer.lock','gradlew','gradlew.bat'}",
-      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|middleware|proxy|sandbox|jail|eval|bypass|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
+      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|constraint|interceptor|advice|aspect|parser|serializer|resolver|config|token|jwt|acl|rbac|session|cookie|template|deserial|unpickl|middleware|proxy|sandbox|jail|eval|bypass|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
       "TIER1_NAMES = {'pom.xml','build.gradle','build.gradle.kts','package.json','requirements.txt','pyproject.toml','go.mod','cargo.toml','composer.json','makefile','gemfile'}",
       "has_orig_dir = os.path.isdir('/work/.orig')",
       "all_files = []",
@@ -173,8 +173,8 @@ async function harvestWorkspaceSourceSnippets(
       "            tier = 3",
       "        stub_pen = 1 if sz < 120 else (2 if sz > 64000 else 0)",
       "        cands.append((orig_rank, tier, stub_pen, -min(sz, 4800), rel, p, sz, None))",
-      "orig_cand_count = sum(1 for c in cands if c[0] == 0)",
-      "if orig_cand_count < 3 and arch_paths:",
+      "orig_code_count = sum(1 for c in cands if c[0] == 0 and c[1] <= 2)",
+      "if orig_code_count < 2 and arch_paths:",
       "    for arel, ap in arch_paths[:2]:",
       "        if arel.lower().endswith('.zip'):",
       "            try:",
@@ -445,6 +445,7 @@ export function harvestRecentTraces(
       const isRichInspect =
         t.toolName === "ghidra_decompile" ||
         t.toolName === "gdb_probe" ||
+        t.toolName === "http_probe" ||
         t.toolName === "browser_eval" ||
         t.toolName === "read";
       const perTraceCap = isRichInspect ? 2_600 : 1_600;

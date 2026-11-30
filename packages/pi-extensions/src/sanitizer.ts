@@ -275,6 +275,7 @@ export function computeSignalScore(
     toolName === "ghidra_decompile" ||
     toolName === "gdb_probe" ||
     toolName === "browser_eval" ||
+    toolName === "http_probe" ||
     (toolName === "read" && rawText.length >= 250)
   ) {
     score += 2;

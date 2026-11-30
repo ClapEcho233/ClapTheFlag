@@ -38,6 +38,7 @@ const GHIDRA_HOST_CACHE_VERSION = "v6";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
+const HTTP_PROBE_STAGE_PY = "/tmp/_ctf_web/http_probe.py";
 const GDB_STAGE_PY = "/tmp/_ctf_pwn/gdb_probe.py";
 
 let hostGhidraAssets: { py: Buffer; java: Buffer; fastJava?: Buffer } | null | undefined;
@@ -78,6 +79,49 @@ async function withHostJobBinaryLock<T>(key: string, fn: () => Promise<T>): Prom
 
 let hostBrowserEvalAsset: Buffer | null | undefined;
 const stagedWebContainers = new Map<string, Promise<boolean>>();
+let hostHttpProbeAsset: Buffer | null | undefined;
+const stagedHttpProbeContainers = new Map<string, Promise<boolean>>();
+
+function loadHostHttpProbeAsset(): Buffer | null {
+  if (hostHttpProbeAsset !== undefined) return hostHttpProbeAsset;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../../docker/web/http_probe.py"),
+    resolve(process.cwd(), "docker/web/http_probe.py"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      hostHttpProbeAsset = readFileSync(p);
+      return hostHttpProbeAsset;
+    }
+  }
+  hostHttpProbeAsset = null;
+  return null;
+}
+
+async function ensureHttpProbeStaged(sandbox: CtfExtensionContext["sandbox"]): Promise<boolean> {
+  const asset = loadHostHttpProbeAsset();
+  if (!asset) return false;
+  const cid = sandbox.containerId;
+  const existing = stagedHttpProbeContainers.get(cid);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      await sandbox.writeFile(HTTP_PROBE_STAGE_PY, asset);
+      return true;
+    } catch {
+      stagedHttpProbeContainers.delete(cid);
+      return false;
+    }
+  })();
+  if (stagedHttpProbeContainers.size >= 64) {
+    const oldest = stagedHttpProbeContainers.keys().next().value;
+    if (oldest) stagedHttpProbeContainers.delete(oldest);
+  }
+  stagedHttpProbeContainers.set(cid, task);
+  return task;
+}
 
 function loadHostBrowserEvalAsset(): Buffer | null {
   if (hostBrowserEvalAsset !== undefined) return hostBrowserEvalAsset;
@@ -800,6 +844,81 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 `python3 /opt/claptheflag/browser_eval.py --payload-b64 ${shellQuote(payloadB64)}`;
             const res = await ctx.sandbox.exec(browserCmd, { timeoutMs, maxOutputBytes: 32_768 });
             const text = res.stdout.trim() || res.combined.trim() || "(empty browser_eval output)";
+            const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+            return {
+              content: [{ type: "text", text }],
+              details: { exitCode: res.exitCode, timedOut: res.timedOut },
+              ...(failed ? { isError: true } : {}),
+            };
+          },
+        }),
+      );
+
+      pi.registerTool(
+        defineTool({
+          name: "http_probe",
+          label: "Raw non-normalizing batched HTTP probe & response differ",
+          description:
+            "Send 1-30 HTTP requests in one fast stdlib call (works in ANY container profile). " +
+            "Preserves raw paths verbatim by default (`preserve_path=true` — never normalizes `/../`, `/..;/`, `%2f`, `//`), " +
+            "supports raw wire HTTP (`raw_http`) for smuggling/duplicate headers, persistent cookie jars (`session_name`), and automatic status/length/body diffing (`baseline_label` or `diff_from_first=true`).",
+          promptSnippet:
+            "Batched raw non-normalizing HTTP prober with persistent cookie jars, raw wire HTTP, and baseline response diffing",
+          parameters: Type.Object({
+            base_url: Type.Optional(
+              Type.String({ description: "Optional base URL (defaults to TARGET_URL env var if omitted)" }),
+            ),
+            session_name: Type.Optional(
+              Type.String({ description: "Optional persistent cookie jar name under /tmp/_ctf_web_http_sessions/<name>.json" }),
+            ),
+            baseline_label: Type.Optional(
+              Type.String({ description: "Label of baseline request to diff all other responses against" }),
+            ),
+            diff_from_first: Type.Optional(
+              Type.Boolean({ description: "If true, diff all subsequent requests against the first request" }),
+            ),
+            max_body_chars: Type.Optional(Type.Number({ minimum: 80, maximum: 4000 })),
+            timeout_sec: Type.Optional(Type.Number({ minimum: 1, maximum: 20 })),
+            requests: Type.Array(
+              Type.Object({
+                label: Type.Optional(Type.String()),
+                method: Type.Optional(Type.String({ description: "HTTP method (default GET)" })),
+                path: Type.Optional(Type.String({ description: "Raw request path (e.g. '/..;/admin') or full http(s):// URL" })),
+                headers: Type.Optional(Type.Record(Type.String(), Type.String())),
+                extra_headers: Type.Optional(
+                  Type.Array(Type.String(), { maxItems: 16, description: "Raw 'Name: Value' headers (allows duplicates)" }),
+                ),
+                body: Type.Optional(Type.String()),
+                body_b64: Type.Optional(Type.String()),
+                raw_http: Type.Optional(
+                  Type.String({ description: "Raw wire HTTP request sent directly over TCP/TLS socket" }),
+                ),
+                preserve_path: Type.Optional(
+                  Type.Boolean({ description: "Default true: send exact raw path without dot-segment normalization" }),
+                ),
+                follow_redirects: Type.Optional(Type.Boolean({ description: "Default false" })),
+                timeout_sec: Type.Optional(Type.Number({ minimum: 1, maximum: 20 })),
+              }),
+              { minItems: 1, maxItems: 30 },
+            ),
+          }),
+          execute: async (_id, params) => {
+            const staged = await ensureHttpProbeStaged(ctx.sandbox);
+            if (!staged) {
+              return {
+                content: [{ type: "text", text: "ERROR: Failed to stage http_probe.py into container." }],
+                details: { exitCode: 1, timedOut: false },
+                isError: true,
+              };
+            }
+            const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
+            const perReq = params.timeout_sec ?? 8;
+            const totalTimeoutMs = Math.min(45_000, Math.max(15_000, Math.ceil(perReq * Math.min(params.requests.length, 6) * 1000) + 5_000));
+            const res = await ctx.sandbox.exec(
+              `python3 ${shellQuote(HTTP_PROBE_STAGE_PY)} --payload-b64 ${shellQuote(payloadB64)}`,
+              { timeoutMs: totalTimeoutMs, maxOutputBytes: 32_768 },
+            );
+            const text = res.stdout.trim() || res.combined.trim() || "(empty http_probe output)";
             const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
             return {
               content: [{ type: "text", text }],

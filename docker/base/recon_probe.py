@@ -648,7 +648,7 @@ def build_workspace_map(files: list[dict]) -> dict | None:
         r"(?:^|/)(?:docker-compose[^/]*|compose\.ya?ml|dockerfile[^/]*|nginx[^/]*\.conf|haproxy[^/]*\.cfg|caddyfile|"
         r"package\.json|requirements[^/]*\.txt|pyproject\.toml|pom\.xml|build\.gradle(?:\.kts)?|go\.mod|cargo\.toml|composer\.json|"
         r"application\.(?:properties|ya?ml)|"
-        r"[^/]*(?:controller|filter|waf|security|servlet|router|handler|validator|sandbox|jail|middleware|proxy)[^/]*\.(?:py|js|ts|go|java|kt|php|rb|rs)|"
+        r"[^/]*(?:controller|filter|waf|security|servlet|router|handler|validator|constraint|interceptor|advice|aspect|parser|serializer|resolver|sandbox|jail|middleware|proxy|token|jwt|acl|rbac|session|cookie|template|deserial|unpickl)[^/]*\.(?:py|js|ts|go|java|kt|php|rb|rs)|"
         r"(?:app|server|main|index|run|routes|views|auth|config|settings|flag|chall|challenge|vuln|eval|bot)[^/]*\.(?:py|js|ts|go|java|php|rb|rs|c|cpp|sage|sh))$",
         re.IGNORECASE,
     )
@@ -768,15 +768,35 @@ def extract_web_topology(files: list[dict]) -> dict | None:
             uncommented = "\n".join(
                 line for line in text.splitlines() if not line.lstrip().startswith("#")
             )
+            high_pri: list[str] = []
+            low_pri: list[str] = []
+            sec_re = re.compile(
+                r"^(?:deny\b|allow\b|return\s+\d{3}|acl\b|http-request\b|rewrite\b|rewriterule\b|rewritecond\b|auth_basic\b|location\b|proxy_pass\b|proxypass|alias\b|use_backend\b|handle)",
+                re.IGNORECASE,
+            )
             for lm in re.finditer(
-                r"(?:location\s+[^\s{]+|proxy_pass\s+[^;\s]+|upstream\s+[^\s{]+|rewrite\s+[^;\n]{1,70}|alias\s+[^;\n]{1,60}|"
-                r"frontend\s+\S+|backend\s+\S+|use_backend\s+[^\n]{1,70}|default_backend\s+\S+|server\s+\S+\s+\S+|"
-                r"acl\s+[^\n]{1,70}|http-request\s+[^\n]{1,70}|reverse_proxy\s+[^\n]{1,70}|handle(?:_path)?\s+[^\n{]{1,60})",
+                r"(?:location[ \t]+(?:(?:=|~\*|~|\^~)[ \t]+)?[^\s{]+|"
+                r"proxy_pass[ \t]+[^;\s]+|upstream[ \t]+[^\s{]+|rewrite[ \t]+[^;\n]{1,75}|alias[ \t]+[^;\n]{1,60}|"
+                r"deny[ \t]+[^;\n]{1,40}|allow[ \t]+[^;\n]{1,40}|return[ \t]+\d{3}[^;\n]{0,60}|auth_basic[^;\n]{0,40}|"
+                r"ProxyPass(?:Match)?[ \t]+[^\n]{1,75}|RewriteRule[ \t]+[^\n]{1,75}|RewriteCond[ \t]+[^\n]{1,75}|"
+                r"frontend[ \t]+[^\s{]+|backend[ \t]+[^\s{]+|use_backend[ \t]+[^\n]{1,75}|default_backend[ \t]+[^\s{]+|server[ \t]+[A-Za-z0-9_.-]+[ \t]+[^\s{;]+|"
+                r"acl[ \t]+[^\n]{1,75}|http-request[ \t]+[^\n]{1,75}|reverse_proxy[ \t]+[^\n]{1,75}|handle(?:_path)?[ \t]+[^\n{]{1,65})",
                 uncommented,
+                re.IGNORECASE,
             ):
-                frag = lm.group(0).strip()
-                if frag and len(proxy_routes) < 20:
-                    proxy_routes.append(f"{Path(src_path).name}: {frag[:90]}")
+                frag = re.sub(r"\s+", " ", lm.group(0)).strip()
+                if not frag:
+                    continue
+                entry = f"{Path(src_path).name}: {frag[:100]}"
+                if sec_re.match(frag):
+                    high_pri.append(entry)
+                else:
+                    low_pri.append(entry)
+            for entry in high_pri + low_pri:
+                if len(proxy_routes) >= 28:
+                    break
+                if entry not in proxy_routes:
+                    proxy_routes.append(entry)
 
     for f in files:
         if f["sizeBytes"] > 256_000:
@@ -790,7 +810,7 @@ def extract_web_topology(files: list[dict]) -> dict | None:
         except OSError:
             continue
         parse_topo_doc(f["path"], name, text)
-    if not compose_services and not proxy_routes:
+    if not compose_services or not proxy_routes:
         for src_path, name, text in iter_archive_text_members(files, is_topo_name):
             parse_topo_doc(src_path, name, text)
     if not compose_services and not proxy_routes:
@@ -801,6 +821,114 @@ def extract_web_topology(files: list[dict]) -> dict | None:
     if proxy_routes:
         out["proxyRoutes"] = proxy_routes
     return out
+
+
+def extract_web_routes(files: list[dict]) -> list[dict]:
+    """Fast (<25ms) multi-language route & security validator/filter extractor."""
+    route_exts = (".java", ".kt", ".py", ".js", ".ts", ".mjs", ".cjs", ".go", ".php", ".rb")
+    results: list[dict] = []
+
+    spring_map_re = re.compile(
+        r"@(Request|Get|Post|Put|Delete|Patch)Mapping\s*(?:\(\s*([^)]{0,100})\))?",
+    )
+    py_route_re = re.compile(
+        r"@\w+\.(route|get|post|put|delete|patch)\s*\(\s*['\"]([^'\"]{1,90})['\"]",
+        re.IGNORECASE,
+    )
+    django_path_re = re.compile(r"\b(?:re_)?path\s*\(\s*r?['\"]([^'\"]{1,90})['\"]")
+    js_route_re = re.compile(
+        r"\b(?:app|router|server|fastify)\.(get|post|put|delete|patch|all|use)\s*\(\s*['\"]([^'\"]{1,90})['\"]",
+        re.IGNORECASE,
+    )
+    go_route_re = re.compile(
+        r"\.(?:HandleFunc|Handle|GET|POST|PUT|DELETE|PATCH|Any|Use)\s*\(\s*\"([^\"]{1,90})\""
+    )
+    php_rb_re = re.compile(
+        r"(?:Route::(get|post|put|delete|any)\s*\(\s*['\"]([^'\"]{1,90})['\"]|^\s*(get|post|put|delete)\s+['\"]([^'\"]{1,90})['\"]\s+do)",
+        re.MULTILINE,
+    )
+    guard_re = re.compile(
+        r"\b(ConstraintValidator|OncePerRequestFilter|WebSecurityConfigurerAdapter|SecurityFilterChain|"
+        r"HandlerInterceptor|ControllerAdvice|ExceptionHandler|before_request|after_request|"
+        r"csrf|sanitiz\w*|blacklist|blocklist|allowlist|waf|ExpressionParser|SpelExpressionParser|"
+        r"VelocityEngine|TemplateEngine|render_template_string|eval\(|pickle\.loads)\b",
+        re.IGNORECASE,
+    )
+
+    def scan_doc(src_path: str, ext: str, text: str) -> None:
+        if len(results) >= 12:
+            return
+        routes: list[str] = []
+        if ext in (".java", ".kt"):
+            for m in spring_map_re.finditer(text):
+                verb = m.group(1).upper()
+                inner = (m.group(2) or "").strip()
+                pm = re.search(r"['\"]([^'\"]{1,90})['\"]", inner)
+                path_s = pm.group(1) if pm else (inner[:50] or "/")
+                tag = f"{verb} {path_s}" if verb != "REQUEST" else path_s
+                if tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+        elif ext == ".py":
+            for m in py_route_re.finditer(text):
+                tag = f"{m.group(1).upper()} {m.group(2)}"
+                if tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+            for m in django_path_re.finditer(text):
+                tag = m.group(1)
+                if tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+        elif ext in (".js", ".ts", ".mjs", ".cjs"):
+            for m in js_route_re.finditer(text):
+                tag = f"{m.group(1).upper()} {m.group(2)}"
+                if tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+        elif ext == ".go":
+            for m in go_route_re.finditer(text):
+                tag = m.group(1)
+                if tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+        elif ext in (".php", ".rb"):
+            for m in php_rb_re.finditer(text):
+                verb = (m.group(1) or m.group(3) or "").upper()
+                rp = m.group(2) or m.group(4) or ""
+                tag = f"{verb} {rp}".strip()
+                if tag and tag not in routes and len(routes) < 12:
+                    routes.append(tag)
+
+        guards = sorted(set(guard_re.findall(text)))[:8]
+        if routes or (guards and re.search(r"(?:controller|filter|waf|security|validator|constraint|interceptor|middleware|auth|handler|servlet|route|app|server|index|main)", Path(src_path).name, re.IGNORECASE)):
+            item: dict = {"path": src_path, "routes": routes}
+            if guards:
+                item["guards"] = guards
+            results.append(item)
+
+    scanned = 0
+    for f in files:
+        if scanned >= 45 or len(results) >= 12:
+            break
+        if f["sizeBytes"] == 0 or f["sizeBytes"] > 256_000:
+            continue
+        p = Path(f["path"])
+        ext = p.suffix.lower()
+        if ext not in route_exts or p.name.lower().endswith((".min.js", ".d.ts")):
+            continue
+        scanned += 1
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")[:65_536]
+        except OSError:
+            continue
+        scan_doc(f["path"], ext, text)
+
+    if not results:
+        for src_path, bname, text in iter_archive_text_members(
+            files,
+            lambda n: any(n.endswith(e) for e in route_exts) and not n.endswith((".min.js", ".d.ts")),
+        ):
+            ext = Path(bname).suffix.lower()
+            scan_doc(src_path, ext, text[:65_536])
+            if len(results) >= 12:
+                break
+    return results
 
 
 def inspect_archives(files: list[dict]) -> list[dict]:
@@ -976,11 +1104,39 @@ def summarize_crypto(files: list[dict]) -> list[dict]:
             if not imports and not jails and not prims and not lower.endswith(".sage"):
                 continue
             defs = re.findall(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:12]
+            params_found: list[str] = []
+            for pm in re.finditer(
+                r"^([A-Z][A-Z0-9_]{0,18})\s*=\s*(0x[0-9a-fA-F]+|\d{1,12})\b",
+                text,
+                re.MULTILINE,
+            ):
+                k_name, k_val = pm.group(1), pm.group(2)
+                if k_name in ("BITS", "KEY_SIZE", "KEY_BITS", "ROUNDS", "MAX_QUERIES", "N_QUERIES", "QUERIES", "LIMIT", "DEGREE", "DIM", "MODULUS", "E", "P", "Q", "N", "B", "K", "T", "M", "L", "BLOCK_SIZE") or any(tok in k_name for tok in ("BIT", "ROUND", "QUERY", "QUERIES", "LIMIT", "MAX", "SIZE", "MOD", "DIM")):
+                    tag = f"{k_name}={k_val}"
+                    if tag not in params_found and len(params_found) < 8:
+                        params_found.append(tag)
+            al_m = re.search(r"signal\.alarm\(\s*(\d+)\s*\)", text)
+            if al_m and len(params_found) < 8:
+                params_found.append(f"alarm={al_m.group(1)}s")
+            framing_cues: list[str] = []
+            for ftag, fpat in (
+                ("json", r"\bjson\.(?:loads|dumps)\b"),
+                ("hex", r"(?:\.hex\(\)|bytes\.fromhex|unhexlify|hexlify)"),
+                ("base64", r"\b(?:b64decode|b64encode|base64\.)"),
+                ("pickle", r"\b(?:pickle|marshal)\.(?:loads|dumps)\b"),
+                ("struct", r"\bstruct\.(?:pack|unpack)\b"),
+            ):
+                if re.search(fpat, text):
+                    framing_cues.append(ftag)
             item: dict = {"path": f["path"], "imports": imports, "defs": defs}
             if prims:
                 item["primitives"] = prims
             if jails:
                 item["sandboxPrimitives"] = jails
+            if params_found:
+                item["params"] = params_found
+            if framing_cues:
+                item["framing"] = framing_cues
             summaries.append(item)
         elif lower.endswith((".pem", ".pub", ".key")) and 0 < f["sizeBytes"] <= 65_536:
             pem_info = run_cmd(["openssl", "pkey", "-pubin", "-in", str(p), "-text", "-noout"], timeout=3)
@@ -1002,7 +1158,14 @@ def summarize_crypto(files: list[dict]) -> list[dict]:
                         summaries.append({"path": f["path"], "vars": var_notes})
             except Exception:
                 pass
-        elif (lower.endswith((".txt", ".out", ".log", ".dat")) or ("ASCII text" in f["fileType"] and "." not in p.name)) and 0 < f["sizeBytes"] <= 2_000_000:
+        elif (
+            lower.endswith((".txt", ".out", ".log", ".dat"))
+            or (
+                "ASCII text" in f["fileType"]
+                and "." not in p.name
+                and lower not in ("gradlew", "mvnw", "makefile", "dockerfile", "caddyfile", "license", "readme", "procfile")
+            )
+        ) and 0 < f["sizeBytes"] <= 2_000_000:
             try:
                 with p.open("rb") as fp:
                     raw = fp.read(65_536)
@@ -1187,12 +1350,17 @@ def parse_html_hints(body: str) -> dict:
 def probe_target(url: str | None, host: str | None, port: int | None) -> dict | None:
     if url:
         redirects: list[dict] = []
+        redirect_cookies: list[str] = []
         jar = http.cookiejar.CookieJar()
 
         class RecordingRedirectHandler(urllib.request.HTTPRedirectHandler):
             def redirect_request(self, req, fp, code, msg, headers, newurl):
                 if len(redirects) < 5:
                     redirects.append({"status": code, "location": str(headers.get("Location", newurl))[:200]})
+                if headers is not None:
+                    for sc in headers.get_all("Set-Cookie") or []:
+                        if len(redirect_cookies) < 12:
+                            redirect_cookies.append(str(sc))
                 return super().redirect_request(req, fp, code, msg, headers, newurl)
 
         handlers: list = [urllib.request.HTTPCookieProcessor(jar), RecordingRedirectHandler()]
@@ -1206,10 +1374,21 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
         last_err = ""
         for attempt in range(3):
             redirects.clear()
+            redirect_cookies.clear()
             try:
                 with opener.open(req, timeout=5) as resp:
                     raw_body = resp.read(8192).decode("utf-8", errors="replace")
-                    set_cookies = resp.headers.get_all("Set-Cookie") or []
+                    set_cookies = list(resp.headers.get_all("Set-Cookie") or [])
+                    seen_ck = {c.split("=", 1)[0].strip() for c in set_cookies if "=" in c}
+                    for sc in redirect_cookies:
+                        k = sc.split("=", 1)[0].strip()
+                        if k and k not in seen_ck:
+                            seen_ck.add(k)
+                            set_cookies.append(sc)
+                    for ck in jar:
+                        if ck.name not in seen_ck:
+                            seen_ck.add(ck.name)
+                            set_cookies.append(f"{ck.name}={ck.value}")
                     res: dict = {
                         "reachable": True,
                         "httpStatus": resp.status,
@@ -1229,7 +1408,17 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                     raw_body = e.read(4096).decode("utf-8", errors="replace")
                 except Exception:
                     pass
-                set_cookies = (e.headers.get_all("Set-Cookie") or []) if e.headers else []
+                set_cookies = list((e.headers.get_all("Set-Cookie") or []) if e.headers else [])
+                seen_ck = {c.split("=", 1)[0].strip() for c in set_cookies if "=" in c}
+                for sc in redirect_cookies:
+                    k = sc.split("=", 1)[0].strip()
+                    if k and k not in seen_ck:
+                        seen_ck.add(k)
+                        set_cookies.append(sc)
+                for ck in jar:
+                    if ck.name not in seen_ck:
+                        seen_ck.add(ck.name)
+                        set_cookies.append(f"{ck.name}={ck.value}")
                 res = {
                     "reachable": True,
                     "httpStatus": e.code,
@@ -1368,6 +1557,7 @@ def main() -> None:
     pwn_env = prepare_pwn_env(binaries, bundled_libs)
     workspace_map = build_workspace_map(files)
     web_topology = extract_web_topology(files)
+    web_routes = extract_web_routes(files)
     archives = inspect_archives(files)
     pcaps = inspect_pcaps(files)
     crypto_summary = summarize_crypto(files)
@@ -1405,6 +1595,8 @@ def main() -> None:
         result["workspaceMap"] = workspace_map
     if web_topology:
         result["webTopology"] = web_topology
+    if web_routes:
+        result["webRoutes"] = web_routes
     if archives:
         result["archives"] = archives
     if pcaps:

@@ -446,7 +446,15 @@ export class MemoryLedgerService {
       if (e.topic === "target_probe") return 0;
       if (e.kind === "cve_lead" || e.topic.startsWith("cve:")) return 1;
       if (e.kind === "vulnerability" || e.epistemicStatus === "verified") return 2;
-      if (e.topic.startsWith("binary:") || e.topic === "bundled_libs" || e.topic === "pwn_env" || e.topic === "web_topology") return 3;
+      if (
+        e.topic.startsWith("binary:") ||
+        e.topic === "bundled_libs" ||
+        e.topic === "pwn_env" ||
+        e.topic === "web_topology" ||
+        e.topic === "web_routes"
+      ) {
+        return 3;
+      }
       if (e.topic === "crypto_overview" || e.topic === "pcap_summary" || e.topic === "archive_contents") return 4;
       if (e.topic === "workspace_files") return 8;
       return 5;

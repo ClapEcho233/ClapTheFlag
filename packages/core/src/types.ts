@@ -153,6 +153,11 @@ export interface ReconProbeResult {
     composeServices?: string[];
     proxyRoutes?: string[];
   };
+  webRoutes?: Array<{
+    path: string;
+    routes: string[];
+    guards?: string[];
+  }>;
   archives?: Array<{
     path: string;
     memberCount: number;
@@ -174,6 +179,8 @@ export interface ReconProbeResult {
     vars?: string[];
     primitives?: string[];
     sandboxPrimitives?: string[];
+    params?: string[];
+    framing?: string[];
   }>;
   gitRepos?: Array<{
     path: string;

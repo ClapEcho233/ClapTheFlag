@@ -1669,6 +1669,21 @@ describe("@claptheflag/orchestrator end-to-end", () => {
                 parity: "exact_patched",
                 note: "Patched with bundled ld+libc",
               },
+              webRoutes: [
+                {
+                  path: "/work/src/ContactController.java",
+                  routes: ["POST /addContact", "GET /admin"],
+                  guards: ["ConstraintValidator", "SpelExpressionParser"],
+                },
+              ],
+              cryptoSummary: [
+                {
+                  path: "/work/chall.py",
+                  primitives: ["RSA"],
+                  params: ["BITS=1024", "MAX_QUERIES=64", "alarm=120s"],
+                  framing: ["json", "hex"],
+                },
+              ],
               components: [],
               targetProbe: {
                 reachable: true,
@@ -1708,6 +1723,10 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(brief).toContain("pop_rdi=0x401234");
       expect(brief).toContain("one_gadgets=[0xe6aee,0xe6af1]");
       expect(brief).toContain("framing(bytes=9,eof=waiting_input,nl=false");
+      expect(brief).toContain("POST /addContact");
+      expect(brief).toContain("ConstraintValidator");
+      expect(brief).toContain("params=BITS=1024,MAX_QUERIES=64,alarm=120s");
+      expect(brief).toContain("wire=json,hex");
       await sandbox.destroy();
     } finally {
       db.close();

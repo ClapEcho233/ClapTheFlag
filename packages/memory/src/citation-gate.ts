@@ -166,6 +166,7 @@ export function traceContainsCitationQuote(
       trace.toolName === "read" ||
       trace.toolName === "ghidra_decompile" ||
       trace.toolName === "gdb_probe" ||
+      trace.toolName === "http_probe" ||
       trace.toolName === "browser_eval") &&
     trace.argsJson
   ) {
@@ -184,10 +185,22 @@ export function traceContainsCitationQuote(
         "function_name",
         "address",
         "url",
+        "base_url",
+        "session_name",
         "action",
         "selector",
       ]) {
         if (typeof parsed[key] === "string") argTexts.push(parsed[key] as string);
+      }
+      if (Array.isArray(parsed.requests)) {
+        for (const r of parsed.requests) {
+          if (r && typeof r === "object") {
+            const rq = r as { path?: unknown; label?: unknown; raw_http?: unknown };
+            if (typeof rq.path === "string") argTexts.push(rq.path);
+            if (typeof rq.label === "string") argTexts.push(rq.label);
+            if (typeof rq.raw_http === "string") argTexts.push(rq.raw_http);
+          }
+        }
       }
       if (Array.isArray(parsed.edits)) {
         for (const ed of parsed.edits) {

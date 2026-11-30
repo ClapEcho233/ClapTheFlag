@@ -304,6 +304,16 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
     }
   }
   if (
+    currentProfile === "ctf-crypto" &&
+    /No module named ['"](?:pwn|pwnlib|Crypto|Cryptodome|z3|gmpy2|ecdsa|fastecdsa|requests|sympy|jwt|cryptography|httpx)['"]/i.test(
+      output,
+    )
+  ) {
+    hints.push(
+      "Note: In `ctf-crypto`, `sage` uses `/opt/sage-env` (SageMath/fpylll/FLINT), whereas `pwntools`/`pycryptodome`/`z3`/`gmpy2`/`sympy`/`requests` live in `/opt/ctf-venv` (`python3`). Keep network/crypto I/O in `python3` and call `sage` via subprocess (or use stdlib `socket`/`hashlib` inside `sage`).",
+    );
+  }
+  if (
     currentProfile !== "ctf-rev-pwn" &&
     /(?:No module named ['"](?:angr|capstone|keystone|unicorn|ropper|xdis)|(?:r2|radare2|upx|monodis|pycdc|pycdas|pyinstxtractor|one_gadget|seccomp-tools|qemu-):\s*(?:command )?not found)/i.test(
       output,

@@ -66,6 +66,7 @@ const UNTRUSTED_TOOLS = new Set([
   "tty_send",
   "tty_read",
   "browser_eval",
+  "http_probe",
   "ghidra_decompile",
   "gdb_probe",
 ]);
@@ -83,6 +84,7 @@ const LLM_TOOL_OUTPUT_CHAR_LIMITS: Record<string, number> = {
   ghidra_decompile: 24_000,
   gdb_probe: 14_000,
   browser_eval: 14_000,
+  http_probe: 14_000,
   tty_open: 8_000,
   tty_send: 8_000,
   tty_read: 8_000,
@@ -897,6 +899,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           event.toolName === "ghidra_decompile" ||
           event.toolName === "gdb_probe" ||
           event.toolName === "browser_eval" ||
+          event.toolName === "http_probe" ||
           event.toolName === "upgrade_sandbox" ||
           event.toolName === "spawn_subagent"
         ) {
