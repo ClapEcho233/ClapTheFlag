@@ -634,12 +634,36 @@ function buildSshBaseArgs(sandbox: SandboxConfig): { args: string[]; target: str
       "-o",
       "BatchMode=yes",
       "-o",
-      "ServerAliveInterval=30",
+      "ConnectTimeout=15",
       "-o",
-      "ServerAliveCountMax=6",
+      "ConnectionAttempts=3",
+      "-o",
+      "TCPKeepAlive=yes",
+      "-o",
+      "ServerAliveInterval=15",
+      "-o",
+      "ServerAliveCountMax=4",
     ],
     target: `${username}@${host}`,
   };
+}
+
+const TRANSIENT_SSH_ERR_RE =
+  /Connection closed|Connection reset|Connection timed out|kex_exchange_identification|Operation timed out|Broken pipe|exit code 255|code=255/i;
+
+let sshUploadQueue: Promise<unknown> = Promise.resolve();
+async function withSshUploadLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = sshUploadQueue;
+  let release!: () => void;
+  sshUploadQueue = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
 }
 
 async function runRemoteSsh(
@@ -648,11 +672,26 @@ async function runRemoteSsh(
   timeoutMs = 180_000,
 ): Promise<string> {
   const ssh = buildSshBaseArgs(sandbox);
-  const { stdout } = await execFileAsync("ssh", [...ssh.args, ssh.target, command], {
-    timeout: timeoutMs,
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  return stdout;
+  const maxAttempts = 3;
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { stdout } = await execFileAsync("ssh", [...ssh.args, ssh.target, command], {
+        timeout: timeoutMs,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      return stdout;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts && TRANSIENT_SSH_ERR_RE.test(msg)) {
+        await new Promise((r) => setTimeout(r, attempt * 1_500));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
 }
 
 async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
@@ -708,75 +747,86 @@ async function uploadDirOverSsh(
 ): Promise<void> {
   const ssh = buildSshBaseArgs(sandbox);
   const remoteCmd = `mkdir -p '${remoteDir}' && tar -xzf - -C '${remoteDir}'`;
-  const maxAttempts = 3;
+  const maxAttempts = 4;
+  const attemptTimeoutMs = 45_000;
   let lastErr: Error | undefined;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      await new Promise<void>((resolveDone, rejectDone) => {
-        let settled = false;
-        const fail = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          try {
-            tarProc.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          try {
-            sshProc.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          rejectDone(err);
-        };
-        const succeed = () => {
-          if (settled) return;
-          settled = true;
-          resolveDone();
-        };
+      await withSshUploadLock(
+        () =>
+          new Promise<void>((resolveDone, rejectDone) => {
+            let settled = false;
+            const timer = setTimeout(() => {
+              fail(new Error(`SSH target upload timed out after ${attemptTimeoutMs}ms`));
+            }, attemptTimeoutMs);
+            const cleanupTimer = () => clearTimeout(timer);
+            const fail = (err: Error) => {
+              if (settled) return;
+              settled = true;
+              cleanupTimer();
+              try {
+                tarProc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              try {
+                sshProc.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              rejectDone(err);
+            };
+            const succeed = () => {
+              if (settled) return;
+              settled = true;
+              cleanupTimer();
+              resolveDone();
+            };
 
-        // Strip macOS AppleDouble (`._*`) & extended attributes and gzip-compress over SSH
-        const tarArgs = [
-          ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
-          "--exclude=._*",
-          "--exclude=.DS_Store",
-          "-C",
-          localDir,
-          "-czf",
-          "-",
-          ".",
-        ];
-        const tarProc = spawn("tar", tarArgs, {
-          stdio: ["ignore", "pipe", "pipe"],
-          env: { ...process.env, COPYFILE_DISABLE: "1" },
-        });
-        const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        let stderr = "";
-        tarProc.stderr.on("data", (d) => {
-          stderr += String(d);
-        });
-        sshProc.stderr.on("data", (d) => {
-          stderr += String(d);
-        });
-        // Guard pipe endpoints against unhandled EPIPE socket errors when ssh exits early
-        sshProc.stdin.on("error", () => {});
-        tarProc.stdout.on("error", () => {});
-        tarProc.stdout.pipe(sshProc.stdin);
-        tarProc.on("error", fail);
-        sshProc.on("error", fail);
-        sshProc.on("close", (code) => {
-          if (code === 0) succeed();
-          else fail(new Error(`SSH target upload failed (code=${code}): ${stderr.trim()}`));
-        });
-      });
+            // Strip macOS AppleDouble (`._*`) & extended attributes and gzip-compress over SSH
+            const tarArgs = [
+              ...(process.platform === "darwin" ? ["--no-xattrs", "--no-mac-metadata"] : []),
+              "--exclude=._*",
+              "--exclude=.DS_Store",
+              "-C",
+              localDir,
+              "-czf",
+              "-",
+              ".",
+            ];
+            const tarProc = spawn("tar", tarArgs, {
+              stdio: ["ignore", "pipe", "pipe"],
+              env: { ...process.env, COPYFILE_DISABLE: "1" },
+            });
+            const sshProc = spawn("ssh", [...ssh.args, ssh.target, remoteCmd], {
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let stderr = "";
+            tarProc.stderr.on("data", (d) => {
+              stderr += String(d);
+            });
+            sshProc.stderr.on("data", (d) => {
+              stderr += String(d);
+            });
+            // Guard pipe endpoints against unhandled EPIPE socket errors when ssh exits early
+            sshProc.stdin.on("error", () => {});
+            tarProc.stdout.on("error", () => {});
+            tarProc.stdout.pipe(sshProc.stdin);
+            tarProc.on("error", fail);
+            sshProc.on("error", fail);
+            sshProc.on("close", (code) => {
+              if (code === 0) succeed();
+              else fail(new Error(`SSH target upload failed (code=${code}): ${stderr.trim()}`));
+            });
+          }),
+      );
       return;
     } catch (err) {
       lastErr = err instanceof Error ? err : new Error(String(err));
       if (attempt < maxAttempts) {
-        await new Promise((r) => setTimeout(r, attempt * 1_000));
+        const backoffMs = Math.min(8_000, 1_500 * Math.pow(2, attempt - 1));
+        await new Promise((r) => setTimeout(r, backoffMs));
       }
     }
   }

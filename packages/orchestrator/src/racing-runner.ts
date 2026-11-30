@@ -681,17 +681,12 @@ export class RacingSolverRunner {
             }
             if (turnInfo.toolCount > 0) {
               // Any turn executing a real tool clears consecutive watchdog streaks;
-              // keep thinking-strip unlock active for 2 consecutive tool turns (or permanently if sticky).
+              // always restore `thinkingLevel` once unlock completes (independently of `keepThinkingStripped`).
               consecutiveRacerWatchdogs = 0;
               if (unlockToolTurnsRemaining > 0) {
                 unlockToolTurnsRemaining -= 1;
               }
-              if (unlockToolTurnsRemaining === 0 && !keepThinkingStripped) {
-                sharedState.stripThinkingNextTurn = false;
-                racerWatchdogRef?.updateLimits({
-                  maxSingleTurnNoToolMs: racerWatchdogMs,
-                  maxThinkingCharsNoTool: racerWatchdogChars,
-                });
+              if (unlockToolTurnsRemaining === 0) {
                 if (restoreRacerThinking && racerSessionRef) {
                   try {
                     racerSessionRef.setThinkingLevel(restoreRacerThinking);
@@ -699,6 +694,13 @@ export class RacingSolverRunner {
                     // ignore
                   }
                   restoreRacerThinking = undefined;
+                }
+                if (!keepThinkingStripped) {
+                  sharedState.stripThinkingNextTurn = false;
+                  racerWatchdogRef?.updateLimits({
+                    maxSingleTurnNoToolMs: racerWatchdogMs,
+                    maxThinkingCharsNoTool: racerWatchdogChars,
+                  });
                 }
               }
             }
@@ -1017,8 +1019,7 @@ export class RacingSolverRunner {
               continue;
             }
             consecutiveRacerWatchdogs = 0;
-            if (!keepThinkingStripped && unlockToolTurnsRemaining === 0) {
-              sharedState.stripThinkingNextTurn = false;
+            if (unlockToolTurnsRemaining === 0) {
               if (restoreRacerThinking) {
                 try {
                   session.setThinkingLevel(restoreRacerThinking);
@@ -1026,6 +1027,9 @@ export class RacingSolverRunner {
                   // ignore
                 }
                 restoreRacerThinking = undefined;
+              }
+              if (!keepThinkingStripped) {
+                sharedState.stripThinkingNextTurn = false;
               }
             }
 
