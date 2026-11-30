@@ -443,7 +443,10 @@ export function harvestRecentTraces(
     for (const t of picked) {
       const raw = (t.rawOutput ?? "").trim();
       const isRichInspect =
-        t.toolName === "ghidra_decompile" || t.toolName === "browser_eval" || t.toolName === "read";
+        t.toolName === "ghidra_decompile" ||
+        t.toolName === "gdb_probe" ||
+        t.toolName === "browser_eval" ||
+        t.toolName === "read";
       const perTraceCap = isRichInspect ? 2_600 : 1_600;
       const headCap = isRichInspect ? 1_550 : 950;
       const tailCap = isRichInspect ? 950 : 550;

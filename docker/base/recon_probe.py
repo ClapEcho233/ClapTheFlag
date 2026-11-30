@@ -11,6 +11,7 @@ import http.cookiejar
 import json
 import os
 import re
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -137,8 +138,10 @@ def file_offset_to_elf_vaddr(path: str, file_off: int) -> int | None:
 def extract_libc_offsets(path: str) -> dict[str, str]:
     offsets: dict[str, str] = {}
     targets = {
-        "system", "puts", "printf", "environ",
+        "system", "puts", "printf", "environ", "__libc_start_main",
+        "read", "write", "open", "execve", "mprotect", "exit", "setcontext",
         "__free_hook", "__malloc_hook", "_IO_2_1_stdout_", "_IO_2_1_stdin_",
+        "_IO_wfile_jumps", "_IO_list_all",
     }
     syms_out = run_cmd(["readelf", "-Ws", path], timeout=4)
     for line in syms_out.splitlines():
@@ -162,6 +165,172 @@ def extract_libc_offsets(path: str) -> dict[str, str]:
     except OSError:
         pass
     return offsets
+
+
+def extract_one_gadgets(path: str) -> list[str]:
+    if not shutil.which("one_gadget"):
+        return []
+    out = run_cmd(["one_gadget", "--raw", path], timeout=4).strip()
+    if not out:
+        out = run_cmd(["one_gadget", path], timeout=4)
+        offs = re.findall(r"^(0x[0-9a-fA-F]+)\s", out, re.MULTILINE)
+        return offs[:6]
+    hex_offs: list[str] = []
+    for tok in out.split():
+        if re.match(r"^(?:0x[0-9a-fA-F]+|\d+)$", tok):
+            try:
+                hex_offs.append(f"0x{int(tok, 0):x}")
+            except ValueError:
+                pass
+    return hex_offs[:6]
+
+
+def scan_elf_rop_gadgets(path: str, arch: str | None) -> dict[str, str]:
+    """Fast (<5ms) pure-Python PT_LOAD executable byte scan for canonical x86_64/i386 ROP gadgets."""
+    if arch not in ("amd64", "i386"):
+        return {}
+    try:
+        st = Path(path).stat()
+        if st.st_size > 20_000_000:
+            return {}
+        raw = Path(path).read_bytes()
+    except OSError:
+        return {}
+    ph_out = run_cmd(["readelf", "-lW", path], timeout=3)
+    exec_segs: list[tuple[int, int, int]] = []
+    for line in ph_out.splitlines():
+        m = re.match(
+            r"^\s*LOAD\s+0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+0x([0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+([RWE ]{1,3})\s",
+            line,
+        )
+        if not m:
+            continue
+        if "E" not in m.group(4):
+            continue
+        p_off, p_vaddr, p_filesz = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
+        if p_filesz > 0:
+            exec_segs.append((p_off, p_vaddr, p_filesz))
+    if not exec_segs:
+        return {}
+    patterns = (
+        [
+            ("ret", b"\xc3"),
+            ("pop_rdi", b"\x5f\xc3"),
+            ("pop_rsi_r15", b"\x5e\x41\x5f\xc3"),
+            ("pop_rsi", b"\x5e\xc3"),
+            ("pop_rdx", b"\x5a\xc3"),
+            ("pop_rax", b"\x58\xc3"),
+            ("pop_rbp", b"\x5d\xc3"),
+            ("leave_ret", b"\xc9\xc3"),
+            ("syscall_ret", b"\x0f\x05\xc3"),
+            ("jmp_rsp", b"\xff\xe4"),
+        ]
+        if arch == "amd64"
+        else [
+            ("ret", b"\xc3"),
+            ("pop_ebx", b"\x5b\xc3"),
+            ("pop_ebp", b"\x5d\xc3"),
+            ("leave_ret", b"\xc9\xc3"),
+            ("int80_ret", b"\xcd\x80\xc3"),
+            ("jmp_esp", b"\xff\xe4"),
+        ]
+    )
+    found: dict[str, str] = {}
+    for p_off, p_vaddr, p_filesz in exec_segs:
+        seg = raw[p_off : p_off + p_filesz]
+        for name, pat in patterns:
+            if name in found:
+                continue
+            idx = seg.find(pat)
+            if idx >= 0:
+                found[name] = f"0x{p_vaddr + idx:x}"
+    return found
+
+
+def detect_container_glibc() -> str | None:
+    out = run_cmd(["ldd", "--version"], timeout=2)
+    m = re.search(r"(?:GLIBC|GNU libc)[^\n]*?(\d+\.\d+)", out, re.IGNORECASE)
+    return m.group(1) if m else None
+
+
+def prepare_pwn_env(binaries: list[dict], bundled_libs: list[dict]) -> dict | None:
+    """Auto-stage `/tmp/pwn_env/<bin>` with bundled libc/ld so local GDB matches target glibc without mutating /work."""
+    if not binaries or not bundled_libs:
+        return None
+    elf_bins = [b for b in binaries if b.get("elfType") in ("ET_EXEC", "ET_DYN") and not b.get("static")]
+    libc_entry = next((l for l in bundled_libs if l.get("role") == "libc"), None)
+    if not elf_bins or not libc_entry:
+        return None
+    target_bin = Path(elf_bins[0]["path"])
+    ld_entry = next((l for l in bundled_libs if l.get("role") == "ld"), None)
+    container_glibc = detect_container_glibc()
+    target_glibc = libc_entry.get("glibcSemver")
+
+    if not ld_entry:
+        if container_glibc and target_glibc and container_glibc == target_glibc:
+            return {
+                "containerGlibc": container_glibc,
+                "targetGlibc": target_glibc,
+                "parity": "same_glibc",
+                "note": f"Container glibc ({container_glibc}) matches bundled libc ({target_glibc}).",
+            }
+        return {
+            "containerGlibc": container_glibc,
+            "targetGlibc": target_glibc,
+            "parity": "mismatch_no_ld",
+            "note": f"WARNING: Bundled libc is glibc {target_glibc or '?'} with NO bundled ld-linux, while container is glibc {container_glibc or '?'}. Do NOT rely on local glibc-internal offsets/hooks; derive offsets strictly from bundled {libc_entry['path']}.",
+        }
+
+    if not shutil.which("patchelf"):
+        return {
+            "containerGlibc": container_glibc,
+            "targetGlibc": target_glibc,
+            "parity": "mismatch_no_ld",
+            "note": "patchelf not available in current profile; upgrade_sandbox('ctf-rev-pwn') to patch bundled libc/ld.",
+        }
+
+    pwn_dir = Path("/tmp/pwn_env")
+    try:
+        pwn_dir.mkdir(parents=True, exist_ok=True)
+        dst_bin = pwn_dir / target_bin.name
+        shutil.copy2(target_bin, dst_bin)
+        os.chmod(dst_bin, 0o755)
+        for l in bundled_libs:
+            lp = Path(l["path"])
+            if lp.is_file():
+                dst_l = pwn_dir / lp.name
+                shutil.copy2(lp, dst_l)
+                os.chmod(dst_l, 0o755)
+        libc_name = Path(libc_entry["path"]).name
+        canon_libc = pwn_dir / "libc.so.6"
+        if libc_name != "libc.so.6" and not canon_libc.exists():
+            canon_libc.symlink_to(libc_name)
+        dst_ld = pwn_dir / Path(ld_entry["path"]).name
+        res = subprocess.run(
+            ["patchelf", "--set-interpreter", str(dst_ld), "--set-rpath", str(pwn_dir), str(dst_bin)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            env = dict(os.environ, LD_TRACE_LOADED_OBJECTS="1")
+            chk = subprocess.run([str(dst_bin)], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2)
+            if str(pwn_dir) in (chk.stdout + chk.stderr):
+                return {
+                    "readyBinary": str(dst_bin),
+                    "containerGlibc": container_glibc,
+                    "targetGlibc": target_glibc,
+                    "parity": "exact_patched",
+                    "note": f"Patched {dst_bin} with bundled {libc_name} + {dst_ld.name} (original /work binary untouched).",
+                }
+    except Exception:
+        pass
+    return {
+        "containerGlibc": container_glibc,
+        "targetGlibc": target_glibc,
+        "parity": "mismatch_no_ld",
+        "note": f"Bundled libc ({target_glibc or '?'}) vs container ({container_glibc or '?'}); manual patchelf into /tmp/pwn_env may be needed.",
+    }
 
 
 def inspect_pe_or_dotnet(path: str, ft: str) -> dict:
@@ -262,6 +431,9 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
                 offs = extract_libc_offsets(path)
                 if offs:
                     entry["libcOffsets"] = offs
+                ogs = extract_one_gadgets(path)
+                if ogs:
+                    entry["oneGadgets"] = ogs
             bundled_libs.append(entry)
             continue
 
@@ -304,6 +476,8 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
         has_debug_info = False
         modinfo = None
         seccomp_syms: list[str] = []
+        vuln_syms: list[str] = []
+        rop_gadgets: dict[str, str] = {}
         is_static = "statically linked" in ft.lower()
         is_stripped = "stripped" in ft.lower() and "not stripped" not in ft.lower()
 
@@ -392,12 +566,28 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             for sym in ("seccomp_init", "seccomp_load", "prctl", "ptrace", "mprotect", "system", "execve"):
                 if re.search(rf"\b{sym}(?:@|\b)", dyns):
                     seccomp_syms.append(sym)
+            for vsym in (
+                "gets", "strcpy", "sprintf", "scanf", "__isoc99_scanf", "fgets",
+                "read", "printf", "puts", "malloc", "free", "calloc", "realloc", "mmap", "openat", "sendfile",
+            ):
+                if re.search(rf"\b{vsym}(?:@|\b)", dyns):
+                    vuln_syms.append(vsym)
+            if not lang_hint:
+                if any("libstdc++" in lb for lb in libs) or "_ZN" in dyns:
+                    lang_hint = "cpp"
+                elif "rust_eh_personality" in dyns or "_ZN4core" in dyns:
+                    lang_hint = "rust"
+            if elf_type in ("ET_EXEC", "ET_DYN"):
+                rop_gadgets = scan_elf_rop_gadgets(path, arch)
 
         if not lang_hint and f["sizeBytes"] <= 20_000_000:
             try:
                 head_tail = b""
                 with Path(path).open("rb") as fp:
                     head_tail = fp.read(65536)
+                    if f["sizeBytes"] > 131072:
+                        fp.seek(f["sizeBytes"] // 2)
+                        head_tail += fp.read(65536)
                     if f["sizeBytes"] > 65536:
                         fp.seek(max(0, f["sizeBytes"] - 65536))
                         head_tail += fp.read(65536)
@@ -405,7 +595,7 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
                     lang_hint = "pyinstaller"
                 elif b"UPX!" in head_tail:
                     lang_hint = "upx"
-                elif b"rustc/" in head_tail:
+                elif b"rustc/" in head_tail or b"panicked at" in head_tail:
                     lang_hint = "rust"
             except OSError:
                 pass
@@ -440,6 +630,10 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             b_entry["modinfo"] = modinfo
         if seccomp_syms:
             b_entry["seccompSyms"] = seccomp_syms
+        if vuln_syms:
+            b_entry["vulnSyms"] = vuln_syms[:12]
+        if rop_gadgets:
+            b_entry["ropGadgets"] = rop_gadgets
         binaries.append(b_entry)
 
     return binaries, bundled_libs
@@ -1063,18 +1257,31 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                     sock.settimeout(1.8)
                     chunks: list[bytes] = []
                     total = 0
+                    closed_by_peer = False
                     while total < 8192:
                         try:
                             chunk = sock.recv(4096)
                             if not chunk:
+                                closed_by_peer = True
                                 break
                             chunks.append(chunk)
                             total += len(chunk)
                             sock.settimeout(0.35)
                         except socket.timeout:
                             break
-                    data = b"".join(chunks).decode("utf-8", errors="replace")
-                    return {"reachable": True, "banner": data}
+                    raw_b = b"".join(chunks)
+                    data = raw_b.decode("utf-8", errors="replace")
+                    out_tcp: dict = {
+                        "reachable": True,
+                        "banner": data,
+                        "bannerBytes": len(raw_b),
+                        "closedByPeer": closed_by_peer,
+                    }
+                    if raw_b:
+                        out_tcp["endsWithNewline"] = raw_b.endswith(b"\n")
+                        tail_slice = raw_b[-48:] if len(raw_b) > 48 else raw_b
+                        out_tcp["promptTailRepr"] = repr(tail_slice.decode("utf-8", errors="replace"))
+                    return out_tcp
             except Exception as e:
                 last_err = str(e)
                 if attempt < 2:
@@ -1158,6 +1365,7 @@ def main() -> None:
     root = Path(args.work_dir)
     files = collect_files(root) if root.exists() else []
     binaries, bundled_libs = inspect_binaries_and_libs(files)
+    pwn_env = prepare_pwn_env(binaries, bundled_libs)
     workspace_map = build_workspace_map(files)
     web_topology = extract_web_topology(files)
     archives = inspect_archives(files)
@@ -1191,6 +1399,8 @@ def main() -> None:
     }
     if bundled_libs:
         result["bundledLibs"] = bundled_libs
+    if pwn_env:
+        result["pwnEnv"] = pwn_env
     if workspace_map:
         result["workspaceMap"] = workspace_map
     if web_topology:

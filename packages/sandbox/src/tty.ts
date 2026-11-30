@@ -25,13 +25,14 @@ export class TmuxTtyManager {
     const gdbRe =
       /(^|(?:&&|;)\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env|timeout\s+(?:-[ks]\s+\S+\s+)?\S+)\s+)*(?:\/usr\/bin\/)?gdb(?:-multiarch)?\b/;
     const isGdb = gdbRe.test(command);
-    const maxPolls = isGdb ? 15 : 8; // up to ~2.25s for GEF/gdb startup, ~1.2s normal (exits early once settled!)
-    // Disable GDB pagination & confirmation prompts automatically so long backtraces/disasm never stall on "--Type <RET>--"
+    const maxPolls = isGdb ? 25 : 8; // up to ~3.75s for GEF/gdb startup on large binaries, ~1.2s normal (exits early once settled!)
+    // Disable GDB pagination, confirmation prompts, debuginfod network stalls, and ASLR toggle failures automatically
     let launchCmd = command;
     if (isGdb && !/set\s+pagination\s+off/.test(command)) {
       launchCmd = command.replace(
         gdbRe,
-        (m) => `${m} -ex 'set pagination off' -ex 'set confirm off'`,
+        (m) =>
+          `${m} -ex 'set pagination off' -ex 'set confirm off' -ex 'set debuginfod enabled off' -ex 'set disable-randomization off'`,
       );
     }
     // Set remain-on-exit atomically via `; set-option` chained inside the single tmux invocation
@@ -40,7 +41,7 @@ export class TmuxTtyManager {
     const pollWait =
       `_prev=""; _st=0; for _i in $(seq 1 ${maxPolls}); do sleep 0.15; ` +
       `_d="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}' 2>/dev/null || echo 1)"; ` +
-      `_cur="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -60 2>/dev/null)"; ` +
+      `_cur="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -120 2>/dev/null)"; ` +
       `[ "$_d" = "1" ] && break; ` +
       `if [ -n "$_cur" ] && [ "$_cur" = "$_prev" ]; then _st=$((_st+1)); [ $_st -ge 2 ] && break; else _st=0; fi; ` +
       `_prev="$_cur"; done`;
@@ -49,7 +50,7 @@ export class TmuxTtyManager {
       `tmux new-session -d -s ${shellQuote(session)} -x 160 -y 48 -c /work ${shellQuote(wrappedShellCmd)} \\; set-option -t ${shellQuote(session)} remain-on-exit on`,
       pollWait,
       `printf '__CTF_PANE_META__=%s\\n' "$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}:#{pane_dead_status}' 2>/dev/null || echo '0:0')"`,
-      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -60`,
+      `tmux capture-pane -p -J -t ${shellQuote(session)} -S -120`,
     ].join(" && ");
 
     const res = await this.execFn(cmd, { timeoutMs: 15_000 });
@@ -63,7 +64,7 @@ export class TmuxTtyManager {
     const session = sanitizeSessionName(name);
     const waitMs = Math.min(Math.max(options?.waitMs ?? 1200, 100), 10_000);
     const maxPolls = Math.max(1, Math.min(65, Math.ceil(waitMs / 150)));
-    const lines = Math.min(Math.max(options?.lines ?? 60, 10), 400);
+    const lines = Math.min(Math.max(options?.lines ?? 120, 10), 400);
 
     // Emit literal `input` BEFORE `specialKey` when BOTH are provided (never silently drop `input`!)
     const sendParts: string[] = [];

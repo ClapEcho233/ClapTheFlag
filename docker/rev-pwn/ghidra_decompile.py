@@ -21,9 +21,9 @@ from typing import Any
 
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HOME", "/opt/ghidra")) / "support" / "analyzeHeadless"
 CACHE_ROOT = Path(os.environ.get("GHIDRA_CACHE_DIR", "/tmp/ghidra_cache"))
-CACHE_SCHEMA_VERSION = "v5"
+CACHE_SCHEMA_VERSION = "v6"
 CANONICAL_PROG_NAME = "program_bin"
-VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm"}
+VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm", "search_strings"}
 
 
 def resolve_script_dir() -> str:
@@ -197,6 +197,13 @@ def run_ghidra_batch(
                     "-overwrite",
                     "-analysisTimeoutPerFile", str(max(10, analysis_timeout_sec)),
                 ])
+                # Large binaries (>1.5MB, e.g. Rust/C++) often time out in O(N^2) Ghidra analyzers;
+                # apply FastAnalysisPreset.java to keep disassembly/functions/strings/xrefs fast (~15-30s).
+                try:
+                    if bin_path.stat().st_size > 1_500_000 and (Path(script_dir) / "FastAnalysisPreset.java").is_file():
+                        cmd.extend(["-scriptPath", script_dir, "-preScript", "FastAnalysisPreset.java"])
+                except OSError:
+                    pass
 
             cmd.extend([
                 "-scriptPath", script_dir,

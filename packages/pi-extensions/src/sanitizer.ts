@@ -273,6 +273,7 @@ export function computeSignalScore(
   // in handoff/Oracle trace harvesting instead of letting crash tracebacks crowd them out.
   if (
     toolName === "ghidra_decompile" ||
+    toolName === "gdb_probe" ||
     toolName === "browser_eval" ||
     (toolName === "read" && rawText.length >= 250)
   ) {

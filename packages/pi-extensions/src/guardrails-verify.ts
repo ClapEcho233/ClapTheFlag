@@ -67,6 +67,7 @@ const UNTRUSTED_TOOLS = new Set([
   "tty_read",
   "browser_eval",
   "ghidra_decompile",
+  "gdb_probe",
 ]);
 
 const SKIP_MEMORY_CURATION_TOOLS = new Set([
@@ -80,6 +81,7 @@ const LLM_TOOL_OUTPUT_CHAR_LIMITS: Record<string, number> = {
   bash: 14_000,
   read: 18_000,
   ghidra_decompile: 24_000,
+  gdb_probe: 14_000,
   browser_eval: 14_000,
   tty_open: 8_000,
   tty_send: 8_000,
@@ -893,6 +895,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
           ctx.shared.turnHadConcreteProgress = true;
         } else if (
           event.toolName === "ghidra_decompile" ||
+          event.toolName === "gdb_probe" ||
           event.toolName === "browser_eval" ||
           event.toolName === "upgrade_sandbox" ||
           event.toolName === "spawn_subagent"

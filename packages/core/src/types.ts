@@ -124,6 +124,8 @@ export interface ReconProbeResult {
     hasDebugInfo?: boolean;
     modinfo?: string;
     seccompSyms?: string[];
+    vulnSyms?: string[];
+    ropGadgets?: Record<string, string>;
     linkedLibs?: string[];
   }>;
   bundledLibs?: Array<{
@@ -134,7 +136,15 @@ export interface ReconProbeResult {
     buildId?: string;
     stripped?: boolean;
     libcOffsets?: Record<string, string>;
+    oneGadgets?: string[];
   }>;
+  pwnEnv?: {
+    readyBinary?: string;
+    containerGlibc?: string;
+    targetGlibc?: string;
+    parity: "exact_patched" | "same_glibc" | "mismatch_no_ld";
+    note?: string;
+  };
   workspaceMap?: {
     dirCounts: Record<string, number>;
     priorityFiles: string[];
@@ -187,6 +197,10 @@ export interface ReconProbeResult {
     scripts?: string[];
     bodySnippet?: string;
     banner?: string;
+    bannerBytes?: number;
+    closedByPeer?: boolean;
+    endsWithNewline?: boolean;
+    promptTailRepr?: string;
   };
   rawSummary: string;
 }

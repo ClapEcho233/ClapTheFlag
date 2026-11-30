@@ -18,9 +18,11 @@ import {
 } from "@claptheflag/core";
 import { LocalManifestAdapter } from "@claptheflag/adapters";
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
+import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import { harvestRecentTraces, harvestWorkerLatestScripts } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
+import { runPhase0Recon } from "./recon.js";
 import {
   diffEvalRuns,
   EvalRunner,
@@ -1572,5 +1574,143 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       semanticLoopBlocks: 0,
     });
     expect(stalled.stalled).toBe(true);
+  });
+
+  it("runPhase0Recon preserves pwnEnv, ropGadgets, oneGadgets, and TCP framing in ledger & Living Brief", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    try {
+      const jobId = createId("job");
+      const workerId = createId("wrk");
+      const ts = nowIso();
+      const challengeSpec = {
+        id: "test:pwn-env",
+        source: "local" as const,
+        name: "pwn-env-test",
+        category: "unknown" as const,
+        description: "exploit me",
+        flagPattern: "flag\\{[^}]+\\}",
+        metadata: {},
+      };
+      repos.jobs.create({
+        id: jobId,
+        challengeId: challengeSpec.id,
+        challenge: challengeSpec,
+        status: "recon",
+        strategyMode: "progressive",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.workers.create({
+        id: workerId,
+        jobId,
+        role: "recon",
+        modelId: "deterministic",
+        piSessionFile: "/tmp/recon.jsonl",
+        status: "running",
+        costUsd: 0,
+        turns: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      const runtime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      const fauxMem = fauxProvider({
+        provider: "faux-recon-mem",
+        models: [{ id: "m-fast", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      runtime.registerNativeProvider(fauxMem.provider);
+      const memory = new MemoryAgentRuntime({
+        jobId,
+        challenge: challengeSpec,
+        repos,
+        eventBus,
+        modelRuntime: runtime,
+        model: fauxMem.getModel(),
+      });
+      const mockProv = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("recon_probe.py")) {
+          return {
+            stdout: JSON.stringify({
+              files: [
+                { path: "/work/chall", sizeBytes: 16384, fileType: "ELF 64-bit LSB executable" },
+                { path: "/work/libc.so.6", sizeBytes: 1800000, fileType: "ELF 64-bit LSB shared object" },
+              ],
+              binaries: [
+                {
+                  path: "/work/chall",
+                  arch: "amd64",
+                  checksec: "PIE=No PIE, Canary=No canary found",
+                  ropGadgets: { pop_rdi: "0x401234", ret: "0x401016" },
+                },
+              ],
+              bundledLibs: [
+                {
+                  path: "/work/libc.so.6",
+                  role: "libc",
+                  glibcSemver: "2.31",
+                  oneGadgets: ["0xe6aee", "0xe6af1"],
+                  libcOffsets: { system: "0x55410", puts: "0x875a0" },
+                },
+              ],
+              pwnEnv: {
+                readyBinary: "/tmp/pwn_env/chall",
+                containerGlibc: "2.39",
+                targetGlibc: "2.31",
+                parity: "exact_patched",
+                note: "Patched with bundled ld+libc",
+              },
+              components: [],
+              targetProbe: {
+                reachable: true,
+                banner: "Welcome> ",
+                bannerBytes: 9,
+                closedByPeer: false,
+                endsWithNewline: false,
+                promptTailRepr: "'Welcome> '",
+              },
+              rawSummary: "files=2, binaries=1, components=0",
+            }),
+            exitCode: 0,
+          };
+        }
+        return { stdout: "", exitCode: 0 };
+      });
+      const sandbox = await mockProv.create({ jobId, workerId, imageProfile: "ctf-rev-pwn" });
+      const report = await runPhase0Recon({
+        jobId,
+        workerId,
+        challenge: challengeSpec,
+        sandbox,
+        target: { host: "127.0.0.1", port: 9999, cleanup: async () => {} },
+        repos,
+        memory,
+        eventBus,
+      });
+
+      expect(report.inferredCategory).toBe("pwn");
+      const ledger = repos.memory.listLedgerByJob(jobId);
+      const pwnEntry = ledger.find((e) => e.topic === "pwn_env");
+      expect(pwnEntry).toBeDefined();
+      expect(pwnEntry!.claim).toContain("exact_patched");
+      expect(pwnEntry!.claim).toContain("/tmp/pwn_env/chall");
+      const brief = memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
+      expect(brief).toContain("Local Pwn Parity (exact_patched)");
+      expect(brief).toContain("pop_rdi=0x401234");
+      expect(brief).toContain("one_gadgets=[0xe6aee,0xe6af1]");
+      expect(brief).toContain("framing(bytes=9,eof=waiting_input,nl=false");
+      await sandbox.destroy();
+    } finally {
+      db.close();
+    }
   });
 });

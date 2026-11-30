@@ -165,6 +165,7 @@ export function traceContainsCitationQuote(
       trace.toolName === "bash" ||
       trace.toolName === "read" ||
       trace.toolName === "ghidra_decompile" ||
+      trace.toolName === "gdb_probe" ||
       trace.toolName === "browser_eval") &&
     trace.argsJson
   ) {

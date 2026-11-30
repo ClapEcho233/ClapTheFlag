@@ -334,6 +334,24 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
     const targetStr = [String(input.target ?? ""), batchTargets, String(input.filter ?? ""), String(input.offset ?? "")].filter(Boolean).join(",");
     return `ghidra_decompile:${String(input.binary_path ?? "")}:${String(input.action ?? "")}:${targetStr}`;
   }
+  if (toolName === "gdb_probe") {
+    const hash = createHash("sha1")
+      .update(
+        JSON.stringify({
+          action: input.action ?? "crash_triage",
+          cyclic_len: input.cyclic_len ?? null,
+          stdin_text: input.stdin_text ?? null,
+          stdin_b64: input.stdin_b64 ?? null,
+          stdin_file: input.stdin_file ?? null,
+          breakpoints: input.breakpoints ?? null,
+          inspect_cmds: input.inspect_cmds ?? null,
+          args: input.args ?? null,
+        }),
+      )
+      .digest("hex")
+      .slice(0, 10);
+    return `gdb_probe:${String(input.binary_path ?? "")}#${hash}`;
+  }
   if (toolName === "browser_eval") {
     const hash = createHash("sha1")
       .update(
@@ -352,13 +370,13 @@ export function normalizeCommandSignature(toolName: string, input: Record<string
   return `${toolName}(${keys})`;
 }
 
-const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "browser_eval"]);
+const CONTENT_READ_TOOLS = new Set(["read", "tty_read", "tty_open", "tty_send", "ghidra_decompile", "gdb_probe", "browser_eval"]);
 
 const RUNTIME_ERROR_ZERO_EXIT_RE =
-  /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
+  /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
 
 const SPECIFIC_ERROR_LINE_RE =
-  /(?:\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError|AssertionError|KeyError|IndexError|OSError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s|\bKilled\b)/i;
+  /(?:\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError|AssertionError|KeyError|IndexError|OSError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s|\bKilled\b)/i;
 
 const REMOTE_NET_PROBE_RE = /^\s*(?:timeout\s+\S+\s+)?(?:curl|wget)\b|\|\s*(?:nc|ncat|netcat|socat)\b/;
 

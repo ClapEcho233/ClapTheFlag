@@ -152,7 +152,10 @@ function inferCategoryDeterministically(
   if (challenge.category !== "unknown") return challenge.category;
   if (probe.binaries.length > 0) {
     const desc = challenge.description.toLowerCase();
-    return desc.includes("overflow") || desc.includes("pwn") || Boolean(challenge.target?.port)
+    const hasTcpTarget =
+      Boolean(challenge.target?.port) ||
+      Boolean(probe.targetProbe && probe.targetProbe.httpStatus === undefined);
+    return desc.includes("overflow") || desc.includes("pwn") || hasTcpTarget
       ? "pwn"
       : "rev";
   }
@@ -237,6 +240,7 @@ function parseProbeJson(stdout: string): ReconProbeResult {
           files: parsed.files,
           binaries: Array.isArray(parsed.binaries) ? parsed.binaries : [],
           bundledLibs: Array.isArray(parsed.bundledLibs) ? parsed.bundledLibs : undefined,
+          pwnEnv: parsed.pwnEnv,
           workspaceMap: parsed.workspaceMap,
           webTopology: parsed.webTopology,
           archives: Array.isArray(parsed.archives) ? parsed.archives : undefined,
@@ -385,15 +389,23 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     if (bin.interp) metaTags.push(`interp=${bin.interp}`);
     if (bin.rpath) metaTags.push(`rpath=${bin.rpath}`);
     if (bin.seccompSyms && bin.seccompSyms.length > 0) metaTags.push(`syms=${bin.seccompSyms.join(",")}`);
+    if (bin.vulnSyms && bin.vulnSyms.length > 0) metaTags.push(`io/heap=${bin.vulnSyms.slice(0, 10).join(",")}`);
+    if (bin.ropGadgets && Object.keys(bin.ropGadgets).length > 0) {
+      const gStr = Object.entries(bin.ropGadgets)
+        .slice(0, 6)
+        .map(([k, v]) => `${k}=${v}`)
+        .join(",");
+      metaTags.push(`gadgets={${gStr}}`);
+    }
     const desc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
-    keyObservations.push(`Binary: ${desc.slice(0, 240)}`);
+    keyObservations.push(`Binary: ${desc.slice(0, 280)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: `binary:${bin.path}`,
-      claim: desc.slice(0, 480),
+      claim: desc.slice(0, 560),
       citations: [{ traceId, exactQuote: bin.path }],
       sourceWorkerId: workerId,
       actor: "recon",
@@ -412,23 +424,45 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         if (l.buildId) tags.push(`buildId=${l.buildId.slice(0, 12)}`);
         if (l.libcOffsets && Object.keys(l.libcOffsets).length > 0) {
           const offs = Object.entries(l.libcOffsets)
-            .slice(0, 8)
+            .slice(0, 10)
             .map(([k, v]) => `${k}=${v}`)
             .join(",");
           tags.push(`offs={${offs}}`);
         }
+        if (l.oneGadgets && l.oneGadgets.length > 0) {
+          tags.push(`one_gadgets=[${l.oneGadgets.slice(0, 4).join(",")}]`);
+        }
         return `${l.path}${tags.length > 0 ? ` [${tags.join(" ")}]` : ""}`;
       })
       .join("; ");
-    keyObservations.push(`Bundled Libs: ${libDesc.slice(0, 260)}`);
+    keyObservations.push(`Bundled Libs: ${libDesc.slice(0, 280)}`);
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: "bundled_libs",
-      claim: `Bundled shared libraries: ${libDesc.slice(0, 520)}`,
+      claim: `Bundled shared libraries: ${libDesc.slice(0, 600)}`,
       citations: [{ traceId, exactQuote: firstLib.path }],
+      sourceWorkerId: workerId,
+      actor: "recon",
+    });
+  }
+
+  if (probe.pwnEnv) {
+    const pe = probe.pwnEnv;
+    const pwnMsg = pe.readyBinary
+      ? `Local Pwn Parity (${pe.parity}): ${pe.readyBinary} (target glibc=${pe.targetGlibc ?? "?"}, container=${pe.containerGlibc ?? "?"}). ${pe.note ?? ""}`
+      : `Local Pwn Parity (${pe.parity}): ${pe.note ?? `target glibc=${pe.targetGlibc ?? "?"} vs container=${pe.containerGlibc ?? "?"}`}`;
+    keyObservations.push(pwnMsg.slice(0, 260));
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "pwn_env",
+      claim: pwnMsg.slice(0, 480),
+      citations: [{ traceId, exactQuote: pe.parity }],
       sourceWorkerId: workerId,
       actor: "recon",
     });
@@ -679,6 +713,13 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     } else {
       if (tp.banner && tp.banner.trim()) {
         parts.push(`banner=${JSON.stringify(tp.banner.trim().slice(0, 480))}`);
+      }
+      if (tp.httpStatus === undefined && tp.bannerBytes !== undefined) {
+        const frameBits = [`bytes=${tp.bannerBytes}`];
+        if (tp.closedByPeer !== undefined) frameBits.push(tp.closedByPeer ? "eof=closed" : "eof=waiting_input");
+        if (tp.endsWithNewline !== undefined) frameBits.push(`nl=${tp.endsWithNewline}`);
+        if (tp.promptTailRepr) frameBits.push(`tail=${tp.promptTailRepr}`);
+        parts.push(`framing(${frameBits.join(",")})`);
       }
       if (tp.bodySnippet && tp.bodySnippet.trim()) {
         parts.push(`body=${JSON.stringify(tp.bodySnippet.replace(/\s+/g, " ").trim().slice(0, 280))}`);

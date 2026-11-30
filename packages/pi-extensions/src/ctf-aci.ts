@@ -13,7 +13,7 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
-type GhidraAction = "overview" | "list_functions" | "decompile" | "xrefs" | "disasm";
+type GhidraAction = "overview" | "list_functions" | "decompile" | "xrefs" | "disasm" | "search_strings";
 
 interface GhidraQueryItem {
   key: string;
@@ -31,15 +31,19 @@ interface GhidraToolResult {
 const GHIDRA_STAGE_DIR = "/tmp/_ctf_ghidra";
 const GHIDRA_STAGED_PY = `${GHIDRA_STAGE_DIR}/ghidra_decompile.py`;
 const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
+const GHIDRA_STAGED_FAST_JAVA = `${GHIDRA_STAGE_DIR}/FastAnalysisPreset.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v5";
+const GHIDRA_HOST_CACHE_VERSION = "v6";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
+const GDB_STAGE_PY = "/tmp/_ctf_pwn/gdb_probe.py";
 
-let hostGhidraAssets: { py: Buffer; java: Buffer } | null | undefined;
+let hostGhidraAssets: { py: Buffer; java: Buffer; fastJava?: Buffer } | null | undefined;
 const stagedGhidraContainers = new Map<string, Promise<boolean>>();
+let hostGdbProbeAsset: Buffer | null | undefined;
+const stagedGdbContainers = new Map<string, Promise<boolean>>();
 /**
  * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v5::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
@@ -116,7 +120,48 @@ async function ensureBrowserEvalStaged(sandbox: CtfExtensionContext["sandbox"]):
   return task;
 }
 
-function loadHostGhidraAssets(): { py: Buffer; java: Buffer } | null {
+function loadHostGdbProbeAsset(): Buffer | null {
+  if (hostGdbProbeAsset !== undefined) return hostGdbProbeAsset;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, "../../../docker/rev-pwn/gdb_probe.py"),
+    resolve(process.cwd(), "docker/rev-pwn/gdb_probe.py"),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      hostGdbProbeAsset = readFileSync(p);
+      return hostGdbProbeAsset;
+    }
+  }
+  hostGdbProbeAsset = null;
+  return null;
+}
+
+async function ensureGdbProbeStaged(sandbox: CtfExtensionContext["sandbox"]): Promise<boolean> {
+  const asset = loadHostGdbProbeAsset();
+  if (!asset) return false;
+  const cid = sandbox.containerId;
+  const existing = stagedGdbContainers.get(cid);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      await sandbox.writeFile(GDB_STAGE_PY, asset);
+      return true;
+    } catch {
+      stagedGdbContainers.delete(cid);
+      return false;
+    }
+  })();
+  if (stagedGdbContainers.size >= 64) {
+    const oldest = stagedGdbContainers.keys().next().value;
+    if (oldest) stagedGdbContainers.delete(oldest);
+  }
+  stagedGdbContainers.set(cid, task);
+  return task;
+}
+
+function loadHostGhidraAssets(): { py: Buffer; java: Buffer; fastJava?: Buffer } | null {
   if (hostGhidraAssets !== undefined) return hostGhidraAssets;
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -126,8 +171,13 @@ function loadHostGhidraAssets(): { py: Buffer; java: Buffer } | null {
   for (const dir of candidates) {
     const pyPath = resolve(dir, "ghidra_decompile.py");
     const javaPath = resolve(dir, "DecompileQuery.java");
+    const fastJavaPath = resolve(dir, "FastAnalysisPreset.java");
     if (existsSync(pyPath) && existsSync(javaPath)) {
-      hostGhidraAssets = { py: readFileSync(pyPath), java: readFileSync(javaPath) };
+      hostGhidraAssets = {
+        py: readFileSync(pyPath),
+        java: readFileSync(javaPath),
+        ...(existsSync(fastJavaPath) ? { fastJava: readFileSync(fastJavaPath) } : {}),
+      };
       return hostGhidraAssets;
     }
   }
@@ -146,6 +196,9 @@ async function ensureGhidraScriptsStaged(sandbox: CtfExtensionContext["sandbox"]
     try {
       await sandbox.writeFile(GHIDRA_STAGED_PY, assets.py);
       await sandbox.writeFile(GHIDRA_STAGED_JAVA, assets.java);
+      if (assets.fastJava) {
+        await sandbox.writeFile(GHIDRA_STAGED_FAST_JAVA, assets.fastJava);
+      }
       return true;
     } catch {
       stagedGhidraContainers.delete(cid);
@@ -202,18 +255,18 @@ function normalizeGhidraItems(params: {
       items: [{ key: `${params.action}|-|${limit}`, action: params.action, target: "-", limit }],
     };
   }
-  if (params.action === "list_functions") {
-    const filter = (params.filter ?? "").trim().replace(/[\t\r\n]/g, " ");
+  if (params.action === "list_functions" || params.action === "search_strings") {
+    const rawFilter = (params.filter ?? params.target ?? "").trim().replace(/[\t\r\n]/g, " ");
     const offset = Math.max(0, Math.floor(params.offset ?? 0));
     const encodedTarget =
-      filter || offset > 0
-        ? `filter=${filter};offset=${offset}`
+      rawFilter || offset > 0
+        ? `filter=${rawFilter};offset=${offset}`
         : "-";
     return {
       items: [
         {
-          key: `list_functions|${encodedTarget}|${limit}`,
-          action: "list_functions",
+          key: `${params.action}|${encodedTarget}|${limit}`,
+          action: params.action,
           target: encodedTarget,
           limit,
         },
@@ -778,9 +831,10 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               Type.Literal("decompile"),
               Type.Literal("xrefs"),
               Type.Literal("disasm"),
+              Type.Literal("search_strings"),
             ]),
             target: Type.Optional(
-              Type.String({ description: "Function/data symbol name, Ghidra VA or ELF offset (0x...), or comma-separated list (e.g. 'main,check,DAT_001eb7a0')" }),
+              Type.String({ description: "Function/data symbol name, Ghidra VA or ELF offset (0x...), comma-separated list, or substring for search_strings" }),
             ),
             targets: Type.Optional(
               Type.Array(Type.String({ minLength: 1 }), {
@@ -789,7 +843,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               }),
             ),
             filter: Type.Optional(
-              Type.String({ description: "Optional case-insensitive substring filter for action='list_functions'" }),
+              Type.String({ description: "Optional case-insensitive substring filter for action='list_functions' or 'search_strings'" }),
             ),
             offset: Type.Optional(
               Type.Number({ minimum: 0, description: "Optional pagination start offset for action='list_functions'" }),
@@ -839,6 +893,76 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 void flushGhidraBatch(batchKey);
               }
             });
+          },
+        }),
+      );
+
+      pi.registerTool(
+        defineTool({
+          name: "gdb_probe",
+          label: "Deterministic GDB crash triage & breakpoint probe",
+          description:
+            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, and custom inspect commands. " +
+            "Automatically runs `/tmp/pwn_env/<bin>` when Phase 0 staged bundled libc/ld (set use_pwn_env=false to override). " +
+            "Breakpoints accept symbol names, absolute `*0x...`, or PIE-relative `*+0x1234` offsets.",
+          promptSnippet:
+            "Deterministic 1s GDB crash triage (auto cyclic offset, PIE/libc/heap bases, rsp%16 alignment, PIE-relative `*+0x...` breakpoints, stack annotations)",
+          parameters: Type.Object({
+            binary_path: Type.String({ minLength: 1, description: "Path to ELF binary inside container, e.g. /work/vuln" }),
+            action: Type.Optional(
+              Type.Union([
+                Type.Literal("crash_triage"),
+                Type.Literal("breakpoints"),
+                Type.Literal("script"),
+              ]),
+            ),
+            cyclic_len: Type.Optional(
+              Type.Number({ minimum: 8, maximum: 16384, description: "Auto-generate a cyclic De Bruijn stdin pattern of this length and resolve exact crash register/stack offsets" }),
+            ),
+            stdin_text: Type.Optional(Type.String({ description: "UTF-8 stdin text to feed to the binary" })),
+            stdin_b64: Type.Optional(Type.String({ description: "Base64-encoded raw binary stdin payload" })),
+            stdin_file: Type.Optional(Type.String({ description: "Path to file inside container to pass as stdin" })),
+            args: Type.Optional(Type.Array(Type.String(), { maxItems: 16 })),
+            env: Type.Optional(Type.Record(Type.String(), Type.String())),
+            breakpoints: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 8,
+                description: "Breakpoints: symbol name (e.g. 'main'), absolute ('*0x401234'), or PIE-relative ('*+0x1234')",
+              }),
+            ),
+            inspect_cmds: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 10,
+                description: "Extra GDB commands to run at stop (e.g. ['x/16gx $rsp', 'x/s $rdi'])",
+              }),
+            ),
+            use_pwn_env: Type.Optional(
+              Type.Boolean({ description: "Default true: auto-use patched /tmp/pwn_env/<bin> for target glibc/ld parity when present" }),
+            ),
+            timeout_sec: Type.Optional(Type.Number({ minimum: 3, maximum: 30 })),
+          }),
+          execute: async (_id, params) => {
+            const staged = await ensureGdbProbeStaged(ctx.sandbox);
+            if (!staged) {
+              return {
+                content: [{ type: "text", text: "ERROR: Failed to stage gdb_probe.py into container." }],
+                details: { exitCode: 1, timedOut: false },
+                isError: true,
+              };
+            }
+            const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
+            const timeoutMs = ((params.timeout_sec ?? 12) + 5) * 1000;
+            const res = await ctx.sandbox.exec(
+              `python3 ${shellQuote(GDB_STAGE_PY)} --payload-b64 ${shellQuote(payloadB64)}`,
+              { timeoutMs, maxOutputBytes: 24_576 },
+            );
+            const text = res.stdout.trim() || res.combined.trim() || "(empty gdb_probe output)";
+            const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
+            return {
+              content: [{ type: "text", text }],
+              details: { exitCode: res.exitCode, timedOut: res.timedOut },
+              ...(failed ? { isError: true } : {}),
+            };
           },
         }),
       );
