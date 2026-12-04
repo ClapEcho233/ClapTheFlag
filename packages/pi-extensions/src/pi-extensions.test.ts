@@ -1058,4 +1058,40 @@ describe("@claptheflag/pi-extensions", () => {
       ),
     ).rejects.toThrow(/Closest lines in file[\s\S]*2: key = 0x1234/);
   });
+
+  it("emits exact /opt/sage-env C/C++ math library hints on g++/ld exitCode=1 failures (r32)", async () => {
+    const cryptoSb = new MockSandboxHandle("ctf-crypto", async () => ({
+      stdout: "",
+      stderr: "solve.cpp:1:10: fatal error: NTL/ZZ.h: No such file or directory\ncompilation terminated.\n",
+      exitCode: 1,
+    }));
+    const cryptoBash = createSandboxTools(cryptoSb).find((t) => t.name === "bash")!;
+    const cryptoRes = await cryptoBash.execute(
+      "call_ntl",
+      { command: "g++ -O3 solve.cpp -lntl" } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const cryptoOut = (cryptoRes.content[0] as { text: string }).text;
+    expect(cryptoOut).toContain(
+      "-I/opt/sage-env/include -I/opt/sage-env/include/flint -L/opt/sage-env/lib -Wl,-rpath,/opt/sage-env/lib",
+    );
+
+    const baseSb = new MockSandboxHandle("ctf-base", async () => ({
+      stdout: "",
+      stderr: "/usr/bin/ld: cannot find -lflint\ncollect2: error: ld returned 1 exit status\n",
+      exitCode: 1,
+    }));
+    const baseBash = createSandboxTools(baseSb).find((t) => t.name === "bash")!;
+    const baseRes = await baseBash.execute(
+      "call_flint",
+      { command: "g++ -O3 solve.cpp -lflint" } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    const baseOut = (baseRes.content[0] as { text: string }).text;
+    expect(baseOut).toContain('upgrade_sandbox("ctf-crypto"');
+  });
 });

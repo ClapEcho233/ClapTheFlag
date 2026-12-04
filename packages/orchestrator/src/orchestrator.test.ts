@@ -1031,8 +1031,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(res.flag).toBe("flag{clap_misc_base64_ok}");
       expect(escalations).toEqual([
         { level: 1, action: "clean_room_rollback" },
-        { level: 2, action: "frontier_oracle" },
         { level: 3, action: "escalate_racing" },
+        { level: 2, action: "frontier_oracle" },
       ]);
       // Verify ALL parallel racers ran on the low-cost standard Flash model (zero full-loop flagship takeover!)
       const racers = repos.workers.listByJob(res.job.id).filter((w) => w.role === "racer");
@@ -2063,5 +2063,637 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(abortCount).toBe(0);
     g2.stopTimer();
     wd.dispose();
+  });
+
+  it("pipelines async Oracle #1 (Option B2), aborts on early win, respects sync fallback, and evicts spiraling non-lead Flash racer (r32)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r32-async-"));
+    const prevAsyncEnv = process.env.CLAPTHEFLAG_ASYNC_ORACLE;
+    try {
+      const fixtureRoot = resolve(process.cwd(), "tests/fixtures/local-ctf");
+      const adapter = new LocalManifestAdapter(fixtureRoot);
+      const appConfig = loadAppConfig(process.cwd());
+      appConfig.maxConcurrentSandboxes = 4;
+      appConfig.models.defaults.frontierPolicy = "oracle_plus_flash_swarm";
+      appConfig.models.defaults.racingWorkers = 2;
+
+      const r32Budget = {
+        maxCostUsd: 1.0,
+        maxDurationSec: 300,
+        maxTurnsPerWorker: 10,
+        memoryBudgetRatio: 0.15,
+        maxSubagentCalls: 2,
+        subagentMaxCostUsd: 0.1,
+      };
+      const makeOracleBrief = () => ({
+        diagnosis: "Root cause: double-reversed base64",
+        deadEnds: ["raw cat"],
+        plans: [
+          {
+            title: "PLAN_ALPHA_WARM",
+            angle: "Warm script patch",
+            steps: ["Patch /work/solve.py"],
+            verifyCheck: "flag{...}",
+          },
+          {
+            title: "PLAN_BETA_CLEAN",
+            angle: "Fresh clean-room decode",
+            steps: ["Decode /work/secret.txt fresh"],
+            verifyCheck: "submit_flag",
+          },
+        ],
+        modelLabel: "faux-oracle/flagship-1",
+      });
+
+      // 1. Option B2: Warm Racer #1 launches Turn-0 immediately with provisional note while Oracle #1 is delayed;
+      //    Clean-room Racer #2 waits (pre-booted!) and receives PLAN_BETA_CLEAN directly in Turn-0;
+      //    Micro-Oracle is suppressed while oracle1InFlight; Oracle #1 cost counted exactly once.
+      {
+        const db = openDatabase(join(tmp, "b2.db"));
+        const repos = createRepositories(db);
+        const eventBus = new ClapEventBus();
+        const jobId = createId("job");
+        const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "stage-b2"));
+        repos.jobs.create({
+          id: jobId,
+          challengeId: prepared.spec.id,
+          challenge: prepared.spec,
+          status: "solving",
+          strategyMode: "progressive",
+          totalCostUsd: 0,
+          memoryCostUsd: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          durationMs: 0,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+        const stdFaux = fauxProvider({
+          provider: "faux-flash-r32",
+          models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const oracleFaux = fauxProvider({
+          provider: "faux-oracle-r32",
+          models: [{ id: "flagship-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        runtime.registerNativeProvider(stdFaux.provider);
+        runtime.registerNativeProvider(oracleFaux.provider);
+        const memory = new MemoryAgentRuntime({
+          jobId,
+          challenge: prepared.spec,
+          repos,
+          eventBus,
+          model: stdFaux.getModel(),
+          modelRuntime: runtime,
+          maxAsyncCostUsd: 0.05,
+        });
+
+        let resolveOracle!: (val: {
+          brief: ReturnType<typeof makeOracleBrief>;
+          costUsd: number;
+          inputTokens: number;
+          outputTokens: number;
+          modelLabel: string;
+          elapsedMs: number;
+        }) => void;
+        const oraclePromise = new Promise<{
+          brief: ReturnType<typeof makeOracleBrief>;
+          costUsd: number;
+          inputTokens: number;
+          outputTokens: number;
+          modelLabel: string;
+          elapsedMs: number;
+        }>((r) => {
+          resolveOracle = r;
+        });
+
+        let microOracleCalls = 0;
+        const capturedUserTexts: string[] = [];
+        oracleFaux.setResponses([
+          () => {
+            microOracleCalls += 1;
+            return fauxAssistantMessage("unexpected micro oracle");
+          },
+        ]);
+
+        let flashCall = 0;
+        stdFaux.setResponses([
+          (ctx) => {
+            flashCall += 1;
+            const txt = JSON.stringify(ctx.messages);
+            capturedUserTexts.push(txt);
+            // Call 1 MUST be warm Racer #1 running BEFORE Oracle #1 resolved, with provisional note!
+            // Submit a WRONG_FLAG while oracle1InFlight to verify Micro-Oracle is suppressed.
+            return fauxAssistantMessage([
+              fauxToolCall("submit_flag", { flag: "flag{wrong_during_oracle}", explanation: "wrong probe during async oracle" }),
+            ]);
+          },
+          (ctx) => {
+            flashCall += 1;
+            const txt = JSON.stringify(ctx.messages);
+            capturedUserTexts.push(txt);
+            // Resolve delayed Oracle #1 right during Racer #1's second turn
+            resolveOracle({
+              brief: makeOracleBrief(),
+              costUsd: 0.0123,
+              inputTokens: 500,
+              outputTokens: 120,
+              modelLabel: "faux-oracle/flagship-1",
+              elapsedMs: 40,
+            });
+            return fauxAssistantMessage([fauxToolCall("bash", { command: "echo waiting_steer" })]);
+          },
+          (ctx) => {
+            flashCall += 1;
+            const txt = JSON.stringify(ctx.messages);
+            capturedUserTexts.push(txt);
+            if (txt.includes("PLAN_BETA_CLEAN")) {
+              return fauxAssistantMessage([
+                fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "clean room won" }),
+              ]);
+            }
+            return fauxAssistantMessage("ack warm steer");
+          },
+          (ctx) => {
+            flashCall += 1;
+            const txt = JSON.stringify(ctx.messages);
+            capturedUserTexts.push(txt);
+            return fauxAssistantMessage([
+              fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "solved after async oracle" }),
+            ]);
+          },
+        ]);
+
+        const modelPool = await ModelPool.create(appConfig.models, {
+          modelRuntime: runtime,
+          fast: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-r32/flash-1" },
+          memory: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-r32/flash-1" },
+          standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-r32/flash-1" },
+          frontier: [{ model: oracleFaux.getModel(), thinkingLevel: "low", label: "faux-oracle-r32/flagship-1" }],
+        });
+        const sandboxProvider = new MockSandboxProvider(async () => ({ stdout: "ok\n", exitCode: 0 }));
+        const escalations: Array<{ level: number; action: string }> = [];
+        eventBus.on("worker.escalated", (e) => escalations.push({ level: e.level, action: e.action }));
+
+        const racer = new RacingSolverRunner();
+        const out = await racer.runRace({
+          jobId,
+          prepared,
+          reconReport: {
+            inferredCategory: "misc",
+            recommendedImage: "ctf-base",
+            summary: "Recon complete (misc, image=ctf-base): files=1",
+            keyObservations: [],
+            detectedComponents: [],
+            probeTraceId: "tc_recon",
+          },
+          imageProfile: "ctf-base",
+          networkMode: "airgapped",
+          adapter,
+          sandboxProvider,
+          modelPool,
+          repos,
+          eventBus,
+          appConfig,
+          memory,
+          budget: r32Budget,
+          startedAtMs: Date.now(),
+          sessionDir: join(tmp, "sess-b2"),
+          racerMode: "flash_swarm",
+          racingWorkers: 2,
+          pendingOracle: {
+            promise: oraclePromise,
+            abort: () => {},
+            waitForBeforeTurn0: false,
+            waitCleanRacersForOracle: true,
+          },
+          oracleWorkerId: "wrk_l0",
+        });
+
+        expect(out.solved).toBe(true);
+        expect(flashCall).toBeGreaterThanOrEqual(3);
+        expect(capturedUserTexts[0]).toContain("Senior Architect Oracle #1 is streaming an orthogonal blueprint");
+        expect(capturedUserTexts[0]).not.toContain("PLAN_ALPHA_WARM");
+        expect(capturedUserTexts.some((t) => t.includes("PLAN_BETA_CLEAN"))).toBe(true);
+        expect(capturedUserTexts.every((t) => !t.includes("oracle:diagnosis"))).toBe(true);
+        expect(microOracleCalls).toBe(0);
+        expect(out.racerCostUsd).toBeCloseTo(0.0123, 4);
+        expect(out.racerInputTokens).toBeGreaterThanOrEqual(500);
+        expect(out.racerOutputTokens).toBeGreaterThanOrEqual(120);
+        expect(escalations).toContainEqual({ level: 2, action: "frontier_oracle" });
+        memory.dispose();
+        db.close();
+      }
+
+      // 2. Early-win abort: warm Racer #1 wins while Oracle #1 is still pending -> abort() fires immediately
+      {
+        const db = openDatabase(join(tmp, "abort.db"));
+        const repos = createRepositories(db);
+        const eventBus = new ClapEventBus();
+        const jobId = createId("job");
+        const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "stage-abort"));
+        repos.jobs.create({
+          id: jobId,
+          challengeId: prepared.spec.id,
+          challenge: prepared.spec,
+          status: "solving",
+          strategyMode: "progressive",
+          totalCostUsd: 0,
+          memoryCostUsd: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          durationMs: 0,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+        const stdFaux = fauxProvider({
+          provider: "faux-flash-ab",
+          models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        runtime.registerNativeProvider(stdFaux.provider);
+        const memory = new MemoryAgentRuntime({
+          jobId,
+          challenge: prepared.spec,
+          repos,
+          eventBus,
+          model: stdFaux.getModel(),
+          modelRuntime: runtime,
+          maxAsyncCostUsd: 0.05,
+        });
+
+        let oracleAborted = false;
+        let resolveAbortedOracle!: () => void;
+        const slowOracle = new Promise<{
+          costUsd: number;
+          inputTokens: number;
+          outputTokens: number;
+          elapsedMs: number;
+          skippedReason: string;
+        }>((resolve) => {
+          resolveAbortedOracle = () =>
+            resolve({ costUsd: 0.002, inputTokens: 100, outputTokens: 0, elapsedMs: 5, skippedReason: "oracle_aborted" });
+        });
+        stdFaux.setResponses([
+          fauxAssistantMessage([
+            fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "instant win" }),
+          ]),
+        ]);
+        const modelPool = await ModelPool.create(appConfig.models, {
+          modelRuntime: runtime,
+          fast: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ab/flash-1" },
+          memory: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ab/flash-1" },
+          standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ab/flash-1" },
+          frontier: [{ model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ab/flash-1" }],
+        });
+        const sandboxProvider = new MockSandboxProvider(async () => ({ stdout: "ok\n", exitCode: 0 }));
+        const out = await new RacingSolverRunner().runRace({
+          jobId,
+          prepared,
+          reconReport: {
+            inferredCategory: "misc",
+            recommendedImage: "ctf-base",
+            summary: "Recon",
+            keyObservations: [],
+            detectedComponents: [],
+            probeTraceId: "tc_r",
+          },
+          imageProfile: "ctf-base",
+          networkMode: "airgapped",
+          adapter,
+          sandboxProvider,
+          modelPool,
+          repos,
+          eventBus,
+          appConfig,
+          memory,
+          budget: r32Budget,
+          startedAtMs: Date.now(),
+          sessionDir: join(tmp, "sess-ab"),
+          racerMode: "flash_swarm",
+          racingWorkers: 2,
+          pendingOracle: {
+            promise: slowOracle,
+            abort: () => {
+              oracleAborted = true;
+              resolveAbortedOracle();
+            },
+            waitForBeforeTurn0: false,
+          },
+        });
+        expect(out.solved).toBe(true);
+        expect(oracleAborted).toBe(true);
+        expect(out.racerCostUsd).toBeCloseTo(0.002, 4);
+        memory.dispose();
+        db.close();
+      }
+
+      // 3. Low-code watchdog gating (`waitForBeforeTurn0: true`): even Racer #1 waits for Oracle #1 before Turn-0
+      {
+        const db = openDatabase(join(tmp, "gate.db"));
+        const repos = createRepositories(db);
+        const eventBus = new ClapEventBus();
+        const jobId = createId("job");
+        const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "stage-gate"));
+        repos.jobs.create({
+          id: jobId,
+          challengeId: prepared.spec.id,
+          challenge: prepared.spec,
+          status: "solving",
+          strategyMode: "progressive",
+          totalCostUsd: 0,
+          memoryCostUsd: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          durationMs: 0,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+        const stdFaux = fauxProvider({
+          provider: "faux-flash-gate",
+          models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        runtime.registerNativeProvider(stdFaux.provider);
+        const memory = new MemoryAgentRuntime({
+          jobId,
+          challenge: prepared.spec,
+          repos,
+          eventBus,
+          model: stdFaux.getModel(),
+          modelRuntime: runtime,
+          maxAsyncCostUsd: 0.05,
+        });
+
+        let oracleResolved = false;
+        const delayedOracle = new Promise<{
+          brief: ReturnType<typeof makeOracleBrief>;
+          costUsd: number;
+          inputTokens: number;
+          outputTokens: number;
+          modelLabel: string;
+          elapsedMs: number;
+        }>((resolve) => {
+          setTimeout(() => {
+            oracleResolved = true;
+            resolve({
+              brief: makeOracleBrief(),
+              costUsd: 0.005,
+              inputTokens: 100,
+              outputTokens: 50,
+              modelLabel: "faux-oracle/flagship-1",
+              elapsedMs: 35,
+            });
+          }, 35);
+        });
+        let sawBeforeResolve = false;
+        stdFaux.setResponses([
+          () => {
+            if (!oracleResolved) sawBeforeResolve = true;
+            return fauxAssistantMessage([
+              fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "gated turn-0 solve verified" }),
+            ]);
+          },
+          fauxAssistantMessage("noop"),
+        ]);
+        const modelPool = await ModelPool.create(appConfig.models, {
+          modelRuntime: runtime,
+          fast: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-gate/flash-1" },
+          memory: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-gate/flash-1" },
+          standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-gate/flash-1" },
+          frontier: [{ model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-gate/flash-1" }],
+        });
+        const sandboxProvider = new MockSandboxProvider(async () => ({ stdout: "ok\n", exitCode: 0 }));
+        const out = await new RacingSolverRunner().runRace({
+          jobId,
+          prepared,
+          reconReport: {
+            inferredCategory: "misc",
+            recommendedImage: "ctf-base",
+            summary: "Recon",
+            keyObservations: [],
+            detectedComponents: [],
+            probeTraceId: "tc_r",
+          },
+          imageProfile: "ctf-base",
+          networkMode: "airgapped",
+          adapter,
+          sandboxProvider,
+          modelPool,
+          repos,
+          eventBus,
+          appConfig,
+          memory,
+          budget: r32Budget,
+          startedAtMs: Date.now(),
+          sessionDir: join(tmp, "sess-gate"),
+          racerMode: "flash_swarm",
+          racingWorkers: 2,
+          pendingOracle: {
+            promise: delayedOracle,
+            abort: () => {},
+            waitForBeforeTurn0: true,
+          },
+        });
+        expect(out.solved).toBe(true);
+        expect(sawBeforeResolve).toBe(false);
+        memory.dispose();
+        db.close();
+      }
+
+      // 4. CLAPTHEFLAG_ASYNC_ORACLE=0 restores synchronous [L1, L2, L3] escalation ordering
+      {
+        process.env.CLAPTHEFLAG_ASYNC_ORACLE = "0";
+        const db = openDatabase(join(tmp, "sync.db"));
+        const repos = createRepositories(db);
+        const eventBus = new ClapEventBus();
+        const stdFaux = fauxProvider({
+          provider: "faux-flash-sync",
+          models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const oracleFaux = fauxProvider({
+          provider: "faux-oracle-sync",
+          models: [{ id: "flagship-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const memFaux = fauxProvider({
+          provider: "faux-mem-sync",
+          models: [{ id: "mem", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        memFaux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("ok")));
+        stdFaux.setResponses([
+          fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+          fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+          fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+          fauxAssistantMessage([fauxToolCall("bash", { command: "false" })]),
+          fauxAssistantMessage("Plan A"),
+          fauxAssistantMessage([
+            fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "sync oracle fallback win" }),
+          ]),
+        ]);
+        oracleFaux.setResponses([fauxAssistantMessage(JSON.stringify(makeOracleBrief()))]);
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        runtime.registerNativeProvider(stdFaux.provider);
+        runtime.registerNativeProvider(oracleFaux.provider);
+        runtime.registerNativeProvider(memFaux.provider);
+        const modelPool = await ModelPool.create(appConfig.models, {
+          modelRuntime: runtime,
+          fast: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sync/mem" },
+          memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sync/mem" },
+          standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-sync/flash-1" },
+          frontier: [{ model: oracleFaux.getModel(), thinkingLevel: "low", label: "faux-oracle-sync/flagship-1" }],
+        });
+        const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+          if (cmd.includes("recon_probe.py")) {
+            return { stdout: JSON.stringify({ files: [], binaries: [], components: [], rawSummary: "files=0" }), exitCode: 0 };
+          }
+          if (cmd === "false") return { stdout: "", stderr: "fail", exitCode: 1 };
+          return { stdout: "ok\n", exitCode: 0 };
+        });
+        const escalations: Array<{ level: number; action: string }> = [];
+        eventBus.on("worker.escalated", (e) => escalations.push({ level: e.level, action: e.action }));
+        const res = await new ProgressiveSolverRunner().solve({
+          challengeId: "01-misc-encoding",
+          adapter,
+          sandboxProvider,
+          modelPool,
+          repos,
+          eventBus,
+          appConfig,
+          stallConfig: { noProgressTurns: 2, repetitionOrErrorRatio: 0.4 },
+          sessionsRootDir: join(tmp, "sess-sync"),
+        });
+        expect(res.solved).toBe(true);
+        expect(escalations).toEqual([
+          { level: 1, action: "clean_room_rollback" },
+          { level: 2, action: "frontier_oracle" },
+          { level: 3, action: "escalate_racing" },
+        ]);
+        db.close();
+      }
+
+      // 5. Non-lead Flash racer eviction after 3 consecutive length/watchdog spirals even when turnIndex >= 1
+      {
+        delete process.env.CLAPTHEFLAG_ASYNC_ORACLE;
+        const db = openDatabase(join(tmp, "evict.db"));
+        const repos = createRepositories(db);
+        const eventBus = new ClapEventBus();
+        const jobId = createId("job");
+        const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "stage-evict"));
+        repos.jobs.create({
+          id: jobId,
+          challengeId: prepared.spec.id,
+          challenge: prepared.spec,
+          status: "solving",
+          strategyMode: "progressive",
+          totalCostUsd: 0,
+          memoryCostUsd: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          durationMs: 0,
+          createdAt: nowIso(),
+          updatedAt: nowIso(),
+        });
+        const stdFaux = fauxProvider({
+          provider: "faux-flash-ev",
+          models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+        });
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+        runtime.registerNativeProvider(stdFaux.provider);
+        const memory = new MemoryAgentRuntime({
+          jobId,
+          challenge: prepared.spec,
+          repos,
+          eventBus,
+          model: stdFaux.getModel(),
+          modelRuntime: runtime,
+          maxAsyncCostUsd: 0.05,
+        });
+
+        let r2LengthCalls = 0;
+        let r1Finish!: () => void;
+        const r1Hold = new Promise<void>((r) => {
+          r1Finish = r;
+        });
+        const makeTrunc = () => fauxAssistantMessage("spinning without tools...", { stopReason: "length" });
+        let r2DidTrivialTurn = false;
+        let r1HeldOnce = false;
+        const respondEvict = (ctx: { messages: unknown[] }) => {
+          const s = JSON.stringify(ctx.messages);
+          if (s.includes("Swarm Worker #2")) {
+            if (!r2DidTrivialTurn) {
+              r2DidTrivialTurn = true;
+              return fauxAssistantMessage([fauxToolCall("bash", { command: "echo trivial_turn1" })]);
+            }
+            r2LengthCalls += 1;
+            if (r2LengthCalls === 3) {
+              setTimeout(() => r1Finish(), 40);
+            }
+            return makeTrunc();
+          }
+          if (!r1HeldOnce) {
+            r1HeldOnce = true;
+            return fauxAssistantMessage([fauxToolCall("bash", { command: "echo r1_hold" })]);
+          }
+          return fauxAssistantMessage([
+            fauxToolCall("submit_flag", { flag: "flag{clap_misc_base64_ok}", explanation: "r1 solved after r2 evicted" }),
+          ]);
+        };
+        stdFaux.setResponses(Array.from({ length: 10 }, () => respondEvict));
+        const modelPool = await ModelPool.create(appConfig.models, {
+          modelRuntime: runtime,
+          fast: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ev/flash-1" },
+          memory: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ev/flash-1" },
+          standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ev/flash-1" },
+          frontier: [{ model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-ev/flash-1" }],
+        });
+        const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+          if (cmd.includes("r1_hold")) {
+            await r1Hold;
+          }
+          return { stdout: "ok\n", exitCode: 0 };
+        });
+        const out = await new RacingSolverRunner().runRace({
+          jobId,
+          prepared,
+          reconReport: {
+            inferredCategory: "misc",
+            recommendedImage: "ctf-base",
+            summary: "Recon",
+            keyObservations: [],
+            detectedComponents: [],
+            probeTraceId: "tc_r",
+          },
+          imageProfile: "ctf-base",
+          networkMode: "airgapped",
+          adapter,
+          sandboxProvider,
+          modelPool,
+          repos,
+          eventBus,
+          appConfig,
+          memory,
+          budget: r32Budget,
+          startedAtMs: Date.now(),
+          sessionDir: join(tmp, "sess-ev"),
+          racerMode: "flash_swarm",
+          racingWorkers: 2,
+          oracleBrief: makeOracleBrief(),
+        });
+        expect(out.solved).toBe(true);
+        // Evicted right on the 3rd consecutive length spiral even though Racer #2 completed turnIndex=1 first!
+        expect(r2LengthCalls).toBe(3);
+        const workers = repos.workers.listByJob(jobId).filter((w) => w.role === "racer");
+        expect(workers.some((w) => w.status === "failed" && w.turns === 1)).toBe(true);
+        memory.dispose();
+        db.close();
+      }
+    } finally {
+      if (prevAsyncEnv === undefined) {
+        delete process.env.CLAPTHEFLAG_ASYNC_ORACLE;
+      } else {
+        process.env.CLAPTHEFLAG_ASYNC_ORACLE = prevAsyncEnv;
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

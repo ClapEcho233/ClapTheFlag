@@ -926,4 +926,206 @@ describe("@claptheflag/memory", () => {
     memory.dispose();
     db.close();
   });
+
+  it("handles double-escaped literal \\n/\\t citations safely and excludes oracle:diagnosis from pending hint alerts (r32)", async () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const workerB = createId("wrk");
+    repos.workers.create({
+      id: workerB,
+      jobId,
+      role: "racer",
+      modelId: "mock/flash",
+      piSessionFile: "/tmp/mock-racer-b.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    });
+    const traceId = createId("tc");
+    const ts = nowIso();
+    repos.toolTraces.insert({
+      id: traceId,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "objdump -s /work/bin" }),
+      rawOutput:
+        "header_magic: 0xdeadbeef\nsection_key:\talpha_beta_gamma\nfooter_path: C:\\\\notes\\\\dump.txt\nfinal_status: VERIFIED_OK",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+
+    const ledger = new MemoryLedgerService(repos);
+
+    // 1. Valid double-escaped literal `\n` and `\t` against real-newline/tab rawOutput (>= 12 chars)
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "lit_newline_tab",
+        claim: "Observed header magic and section key",
+        citations: [{ traceId, exactQuote: "header_magic: 0xdeadbeef\\nsection_key:\\talpha_beta_gamma" }],
+      }).ok,
+    ).toBe(true);
+
+    // 2. Non-adjacent lines joined with literal `\n` pass ordered-line matching
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "lit_ordered_lines",
+        claim: "Observed header and final status",
+        citations: [{ traceId, exactQuote: "header_magic: 0xdeadbeef\\nfinal_status: VERIFIED_OK" }],
+      }).ok,
+    ).toBe(true);
+
+    // 3. Literal `\n` with ellipsis also passes
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "lit_ellipsis",
+        claim: "Observed magic through final status",
+        citations: [{ traceId, exactQuote: "header_magic: 0xdeadbeef\\n...\\nVERIFIED_OK" }],
+      }).ok,
+    ).toBe(true);
+
+    // 4. Escaped backslash (`C:\\notes`) is NOT falsely turned into a newline (`C: otes`)
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "win_path_preserved",
+        claim: "Bad path rewrite must fail",
+        citations: [{ traceId, exactQuote: "footer_path: C:\\notes\\dump.txt" }],
+      }).ok,
+    ).toBe(false);
+
+    // 5. Anti-hallucination: reversed lines, unexpanded `\x41`, short `<12c`, and wrong tokens remain rejected
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "bad_reversed",
+        claim: "Reversed order",
+        citations: [{ traceId, exactQuote: "final_status: VERIFIED_OK\\nheader_magic: 0xdeadbeef" }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "bad_hex_escape",
+        claim: "Must not unescape \\xNN",
+        citations: [{ traceId, exactQuote: "final_status: \\x56ERIFIED_OK" }],
+      }).ok,
+    ).toBe(false);
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "bad_short",
+        claim: "Short quote below 12 chars",
+        citations: [{ traceId, exactQuote: "beef\\nsect" }],
+      }).ok,
+    ).toBe(false);
+
+    // 6. Python repr tab in rawOutput (`\\t`) accepted via repr unescape branch
+    const reprTrace = createId("tc");
+    repos.toolTraces.insert({
+      id: reprTrace,
+      jobId,
+      workerId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 probe.py" }),
+      rawOutput: "col_alpha\\tcol_beta_value_12345",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      curatedAt: ts,
+      createdAt: ts,
+    });
+    expect(
+      ledger.upsertEntry({
+        jobId,
+        scope: "shared_ground_truth",
+        epistemicStatus: "observed",
+        kind: "artifact",
+        topic: "repr_tab",
+        claim: "Repr tab output",
+        citations: [{ traceId: reprTrace, exactQuote: "col_alpha col_beta_value_12345" }],
+      }).ok,
+    ).toBe(true);
+
+    // 7. `oracle:diagnosis` hint entries are NOT emitted via `consumePendingAlerts` (delivered via direct Oracle steer)
+    const faux = fauxProvider({
+      provider: "faux-mem-r32",
+      models: [{ id: "mem", contextWindow: 128_000, maxTokens: 1024 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+      maxAsyncCostUsd: 0.05,
+    });
+    memory.markCurrentAlertsSeen(workerB);
+    ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "inferred",
+      kind: "hint",
+      topic: "oracle:diagnosis",
+      claim: "[Oracle flagship] Root cause is weak PRNG seed",
+      sourceWorkerId: workerId,
+      actor: "memory_agent",
+    });
+    expect(memory.consumePendingAlerts(workerB)).toBeUndefined();
+
+    // Non-oracle hints still deliver normally
+    ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "inferred",
+      kind: "hint",
+      topic: "wrong_flag:attempt_1",
+      claim: "Rejected flag{bad}",
+      sourceWorkerId: workerId,
+      actor: "memory_agent",
+    });
+    const alerts = memory.consumePendingAlerts(workerB);
+    expect(alerts).toContain("wrong_flag:attempt_1");
+    expect(alerts).not.toContain("oracle:diagnosis");
+
+    memory.dispose();
+    db.close();
+  });
 });

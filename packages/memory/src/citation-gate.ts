@@ -82,6 +82,14 @@ function matchesOrderedLines(normOutput: string, rawQuote: string): boolean {
   return true;
 }
 
+function unescapeLiteralWhitespace(text: string): string {
+  // Single-pass left-to-right unescape of double-escaped whitespace (`\r\n`, `\n`, `\r`, `\t`) while leaving
+  // escaped backslashes (`\\n`, e.g. Windows paths `C:\\notes`), `\xNN`, and hex/digits untouched.
+  return text.replace(/\\(\\|r\\n|n|r|t)/g, (_m, seq: string) =>
+    seq === "\\" ? "\\\\" : seq === "t" ? " " : "\n",
+  );
+}
+
 function unescapePythonBytesRepr(text: string): string {
   // Safely unescape standard Python bytes/string repr sequences (`\\n`, `\\r`, `\\t`, `\\\\`, `\\'`, `\\"`)
   // ONLY for matching multi-char verbatim quotes (>= 12 chars) copied from Python `b'...'` dumps.
@@ -117,8 +125,30 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
       if (matchesOrderedEllipsis(tightOutput, tightQuote)) return true;
     }
   }
+  // Double-escaped literal `\n`/`\r`/`\t` tolerance for substantial quotes (>= 12 chars) against real-newline outputs
+  if (cleanedQuote.length >= 12) {
+    const sourceForLines = rawQuote
+      ? stripAnsiAndControl(rawQuote).replace(TRUNCATION_MARKER_RE, "\n")
+      : cleanedQuote;
+    const unescRaw = unescapeLiteralWhitespace(sourceForLines);
+    const unescCleaned = unescapeLiteralWhitespace(cleanedQuote);
+    if (unescCleaned !== cleanedQuote || unescRaw !== sourceForLines) {
+      const unescFlat = unescCleaned.replace(/\s+/g, " ").trim();
+      if (
+        unescFlat.length >= 12 &&
+        (normOutput.includes(unescFlat) ||
+          matchesOrderedEllipsis(normOutput, unescFlat) ||
+          matchesOrderedLines(normOutput, unescRaw))
+      ) {
+        return true;
+      }
+    }
+  }
   // Safe Python `b'...'` repr escape tolerance for substantial quotes (>= 12 chars)
-  if (cleanedQuote.length >= 12 && (normOutput.includes("\\n") || normOutput.includes("\\\\") || /\bb['"]/.test(normOutput))) {
+  if (
+    cleanedQuote.length >= 12 &&
+    (normOutput.includes("\\n") || normOutput.includes("\\t") || normOutput.includes("\\\\") || /\bb['"]/.test(normOutput))
+  ) {
     const unescOut = unescapePythonBytesRepr(normOutput);
     const unescQuote = unescapePythonBytesRepr(cleanedQuote);
     if (unescQuote.length >= 12 && (unescOut.includes(unescQuote) || matchesOrderedEllipsis(unescOut, unescQuote))) {

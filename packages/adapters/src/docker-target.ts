@@ -216,7 +216,13 @@ export function rewriteDockerfileMirrors(
     },
   );
 
-  // Build per-stage ENV directives (non-interactive APT + resilient PyPI mirror/wheels)
+  const mirrorOrigin = extractMirrorOrigin(aptMirror);
+  const isChinaMirror = Boolean(
+    (mirrorOrigin && /\.(cn|edu\.cn)\b/i.test(mirrorOrigin)) ||
+      (pipIndexUrl && /\.(cn|edu\.cn)\b/i.test(pipIndexUrl)),
+  );
+
+  // Build per-stage ENV directives (non-interactive APT + resilient PyPI/npm mirror & retries)
   const stageEnvs: string[] = [];
   if (/\bapt(?:-get)?\b/i.test(out) && !/DEBIAN_FRONTEND=/i.test(out)) {
     stageEnvs.push(`DEBIAN_FRONTEND=noninteractive`);
@@ -233,6 +239,24 @@ export function rewriteDockerfileMirrors(
     }
     if (!/PIP_RETRIES=/i.test(out)) {
       stageEnvs.push(`PIP_RETRIES=5`);
+    }
+  }
+  let injectedNpmMirror = false;
+  if (/\bnpm\s+(?:i|install|ci)\b/.test(out)) {
+    const hasCustomNpmRegistry =
+      /\bnpm_config_registry(?:\s*=|\s+\S)|npm\s+config\s+set\s+registry\b/i.test(out);
+    if (isChinaMirror && !hasCustomNpmRegistry) {
+      stageEnvs.push(`npm_config_registry="https://registry.npmmirror.com"`);
+      injectedNpmMirror = true;
+    }
+    if (!/npm_config_fetch_retries(?:\s*=|\s+\S)/i.test(out)) {
+      stageEnvs.push(`npm_config_fetch_retries=5`);
+    }
+    if (!/npm_config_fetch_retry_mintimeout(?:\s*=|\s+\S)/i.test(out)) {
+      stageEnvs.push(`npm_config_fetch_retry_mintimeout=10000`);
+    }
+    if (!/npm_config_fetch_retry_maxtimeout(?:\s*=|\s+\S)/i.test(out)) {
+      stageEnvs.push(`npm_config_fetch_retry_maxtimeout=60000`);
     }
   }
   if (stageEnvs.length > 0) {
@@ -261,12 +285,12 @@ export function rewriteDockerfileMirrors(
   );
 
   // Because `99ctf-resilience` disables `APT::Install-Recommends`, minimal Ubuntu/Debian images skip
-  // `ca-certificates` (a Recommends of wget/curl), breaking subsequent `wget`/`curl https://...` (exit 5).
-  // Inject `ca-certificates` directly into any `apt(-get) install` clause requesting `wget` or `curl`.
+  // `ca-certificates` (a Recommends of wget/curl/npm), breaking subsequent HTTPS fetches.
+  // Inject `ca-certificates` directly into any `apt(-get) install` clause requesting `wget`, `curl`, or `npm`.
   out = out.replace(
     /\b(apt(?:-get)?\s+(?:-[a-zA-Z0-9=]+\s+)*install\b)((?:\\\n|[^;&|\n])*)/gi,
     (full, head: string, tail: string) => {
-      if (/\b(?:wget|curl)\b/i.test(tail) && !/\bca-certificates\b/i.test(tail)) {
+      if (/\b(?:wget|curl|npm)\b/i.test(tail) && !/\bca-certificates\b/i.test(tail)) {
         return `${head} ca-certificates${tail}`;
       }
       return full;
@@ -276,7 +300,6 @@ export function rewriteDockerfileMirrors(
   // Accelerate Alpine `apk` builds via configured mirror origin with automatic fallback
   // (configured mirror -> Aliyun mirror -> upstream dl-cdn.alpinelinux.org) on single-line RUN apk commands,
   // while keeping backslash-continued multi-line RUN apk blocks syntactically safe.
-  const mirrorOrigin = extractMirrorOrigin(aptMirror);
   if (mirrorOrigin && /\bapk\s+(?:update|add)\b/i.test(out) && !/\/etc\/apk\/repositories/.test(out)) {
     const alpineMirror = `${mirrorOrigin}/alpine`;
     const aliyunAlpine = "http://mirrors.aliyun.com/alpine";
@@ -326,6 +349,32 @@ export function rewriteDockerfileMirrors(
       /^(\s*RUN\s+)([^\n]*\bmvn\s+[^\n]*)$/gim,
       (_full, runLead: string, cmd: string) =>
         `${runLead}( mkdir -p ~/.m2 && printf '<settings><mirrors><mirror><id>aliyun</id><mirrorOf>central</mirrorOf><url>https://maven.aliyun.com/repository/public</url></mirror></mirrors></settings>\\n' > ~/.m2/settings.xml ) && ${cmd}`,
+    );
+  }
+
+  // Wrap single-line shell `RUN npm (i|install|ci)` with automatic fallback to `registry.npmjs.org`
+  // ONLY when we injected `npm_config_registry="https://registry.npmmirror.com"`.
+  // Skip JSON exec form, line continuations, unparsed BuildKit flags, inline `#` comments, heredocs,
+  // `set -e` (where `||` disables errexit inside the left subshell), already-wrapped apt/apk lines, or explicit registries.
+  if (injectedNpmMirror) {
+    out = out.replace(
+      /^(\s*RUN\s+(?:--[a-z-]+=\S+\s+)*)([^\n]*\bnpm\s+(?:i|install|ci)\b(?![-\w])[^\n]*)$/gm,
+      (full, runLead: string, cmd: string) => {
+        const trimmedCmd = cmd.trim();
+        if (
+          trimmedCmd.startsWith("[") ||
+          trimmedCmd.startsWith("--") ||
+          trimmedCmd.endsWith("\\") ||
+          /(?:^|[\s;|&(])#/.test(trimmedCmd) ||
+          /<<-?\s*['"]?[A-Za-z0-9_]+/.test(trimmedCmd) ||
+          /\bset\s+-[a-zA-Z]*e\b/.test(trimmedCmd) ||
+          /99ctf-resilience|\.apk_repos\.orig/.test(trimmedCmd) ||
+          /--registry\b|registry\.npmjs\.org/i.test(trimmedCmd)
+        ) {
+          return full;
+        }
+        return `${runLead}( ( ${cmd} ) || ( export npm_config_registry=https://registry.npmjs.org; ${cmd} ) )`;
+      },
     );
   }
 
@@ -583,22 +632,78 @@ function sanitizeSlug(raw: string): string {
     .slice(0, 48) || "target";
 }
 
+const TRANSIENT_BUILD_TEXT_RE =
+  /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|Connection closed by|Broken pipe|kex_exchange_identification|\bunexpected EOF\b|:\s*EOF\b|429 Too Many Requests|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded|ETIMEDOUT|ESOCKETTIMEDOUT|ECONNRESET|ECONNREFUSED|ECONNABORTED|ERR_SOCKET_TIMEOUT|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|npm (?:ERR!|error\b) network)/i;
+
+/**
+ * Formats a compact, high-signal Docker/BuildKit failure tail preserving key diagnostic lines
+ * (`npm ERR!`, `npm error`, `ERROR:`, transient network errors, `failed to solve`) alongside the trailing build output.
+ */
+export function formatBuildFailureTail(combined: string, maxChars = 2400): string {
+  if (maxChars <= 0) return "";
+  const normalized = combined.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return "";
+  if (normalized.length <= maxChars) return normalized;
+
+  const plainTrunc = () => {
+    const prefix = "...[truncated]...\n";
+    if (maxChars <= prefix.length) return normalized.slice(-maxChars);
+    return `${prefix}${normalized.slice(-(maxChars - prefix.length)).trimStart()}`;
+  };
+
+  const lines = normalized.split("\n");
+  const diagLines: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    if (
+      /(?:\bnpm\s+(?:ERR!|error\b)|^#\d+\s+.*(?:ERROR:|fatal error:)|^ERROR:\s|failed to solve)/i.test(line) ||
+      TRANSIENT_BUILD_TEXT_RE.test(line)
+    ) {
+      if (!seen.has(line)) {
+        seen.add(line);
+        diagLines.push(line);
+      }
+    }
+  }
+  if (diagLines.length === 0) return plainTrunc();
+
+  const header = "[key errors]\n";
+  const sep = "\n...[tail]...\n";
+  const tailBudget = Math.max(1, Math.floor(maxChars * 0.6));
+  const tail = normalized.slice(-tailBudget).trimStart();
+  const missingDiag = diagLines.filter((l) => !tail.includes(l));
+  if (missingDiag.length === 0) return plainTrunc();
+
+  const diagBudget = maxChars - tail.length - header.length - sep.length;
+  if (diagBudget < 40) return plainTrunc();
+  const diagBlock = missingDiag.slice(-24).join("\n").slice(-diagBudget);
+  const out = `${header}${diagBlock}${sep}${tail}`;
+  return out.length <= maxChars ? out : out.slice(-maxChars);
+}
+
 export function isTransientBuildError(errOrMsg: unknown): boolean {
-  const msg = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg);
+  const parts: string[] = [errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg)];
   if (errOrMsg && typeof errOrMsg === "object") {
-    const e = errOrMsg as { code?: unknown; killed?: unknown; signal?: unknown };
+    const e = errOrMsg as {
+      code?: unknown;
+      killed?: unknown;
+      signal?: unknown;
+      stderr?: unknown;
+      stdout?: unknown;
+    };
     if (e.killed === true || e.signal === "SIGTERM" || e.signal === "SIGKILL") {
       return true;
     }
     if (e.code === 124 || e.code === 137 || e.code === 255) {
       return true;
     }
+    if (typeof e.stderr === "string" && e.stderr) parts.push(e.stderr);
+    if (typeof e.stdout === "string" && e.stdout) parts.push(e.stdout);
   }
-  if (
-    /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|Connection closed by|Broken pipe|kex_exchange_identification|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
-      msg,
-    )
-  ) {
+  const msg = parts.join("\n");
+  if (TRANSIENT_BUILD_TEXT_RE.test(msg)) {
     return true;
   }
   // BuildKit's truncated summary stderr often omits `Unable to connect` and only shows `apt-get install ... exit code: 100`
@@ -707,6 +812,7 @@ async function runRemoteSsh(
   sandbox: SandboxConfig,
   command: string,
   timeoutMs = 180_000,
+  options?: { retryOnlySshTransport?: boolean },
 ): Promise<string> {
   const ssh = buildSshBaseArgs(sandbox);
   const maxAttempts = 3;
@@ -721,7 +827,11 @@ async function runRemoteSsh(
     } catch (err) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (attempt < maxAttempts && TRANSIENT_SSH_ERR_RE.test(msg)) {
+      const code = err && typeof err === "object" ? (err as { code?: unknown }).code : undefined;
+      const shouldRetry = options?.retryOnlySshTransport
+        ? code === 255
+        : TRANSIENT_SSH_ERR_RE.test(msg);
+      if (attempt < maxAttempts && shouldRetry) {
         await new Promise((r) => setTimeout(r, attempt * 1_500));
         continue;
       }
@@ -990,13 +1100,14 @@ export async function startIsolatedComposeTarget(
     const sandboxCfg = opts.sandboxConfig;
     if (sandboxCfg?.backend === "remote_ssh") {
       const remoteDir = `/tmp/claptheflag-targets/${safeJob}`;
+      const buildLog = `/tmp/claptheflag-build-${safeJob}.log`;
       const cleanupRemote = async () => {
         try {
           await runRemoteSsh(
             sandboxCfg,
             `docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' down -v --remove-orphans >/dev/null 2>&1 || true; ` +
               `docker network rm '${networkName}' >/dev/null 2>&1 || true; ` +
-              `rm -rf '${remoteDir}'`,
+              `rm -rf '${remoteDir}' '${buildLog}'`,
             60_000,
           );
         } catch {
@@ -1064,15 +1175,55 @@ export async function startIsolatedComposeTarget(
         try {
           // Release `withRemoteBuildSlot` across retry backoff so a failing/timed-out cold build
           // never head-of-line blocks fast sibling builds behind it.
+          // Redirect BuildKit plain output into a remote log file and dump its last 160 lines to stderr on failure
+          // so Compose/Buildx stdout step diagnostics (e.g. `npm ERR!`) are never lost by execFile error formatting.
+          const runRemoteBuild = async (): Promise<void> => {
+            try {
+              await runRemoteSsh(
+                sandboxCfg,
+                `flock -w 660 '${lockFile}' sh -c "${inspectCheck}( rm -f '${buildLog}'; timeout -k 15 660 env DOCKER_BUILDKIT=1 BUILDKIT_PROGRESS=plain docker compose --progress=plain -p '${projectName}' -f '${remoteDir}/${composeRelPath.replace(/[\\"$`']/g, "")}' build >'${buildLog}' 2>&1; rc=\\$?; if [ \\$rc -ne 0 ]; then tail -n 160 '${buildLog}' | tail -c 65536 >&2; rm -f '${buildLog}'; exit \\$rc; fi; rm -f '${buildLog}' )"`,
+                720_000,
+                { retryOnlySshTransport: true },
+              );
+            } catch (err) {
+              if (err && typeof err === "object") {
+                const e = err as Error & {
+                  code?: unknown;
+                  killed?: unknown;
+                  signal?: unknown;
+                  stdout?: unknown;
+                  stderr?: unknown;
+                };
+                const combined = [
+                  typeof e.stderr === "string" ? e.stderr : "",
+                  typeof e.stdout === "string" ? e.stdout : "",
+                ]
+                  .filter(Boolean)
+                  .join("\n");
+                const tail = formatBuildFailureTail(combined, 2400);
+                if (tail) {
+                  const baseMsg =
+                    (e.message ?? String(err)).split("\n", 1)[0] ?? "Remote docker compose build failed";
+                  const enriched = new Error(`${baseMsg}\n${tail}`) as Error & {
+                    code?: unknown;
+                    killed?: unknown;
+                    signal?: unknown;
+                    stdout?: unknown;
+                    stderr?: unknown;
+                  };
+                  enriched.code = e.code;
+                  enriched.killed = e.killed;
+                  enriched.signal = e.signal;
+                  enriched.stdout = e.stdout;
+                  enriched.stderr = e.stderr;
+                  throw enriched;
+                }
+              }
+              throw err;
+            }
+          };
           await runWithTransientRetry(
-            () =>
-              withRemoteBuildSlot(() =>
-                runRemoteSsh(
-                  sandboxCfg,
-                  `flock -w 660 '${lockFile}' sh -c "${inspectCheck}timeout -k 15 660 env DOCKER_BUILDKIT=1 docker compose --progress=plain -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
-                  720_000,
-                ),
-              ),
+            () => withRemoteBuildSlot(runRemoteBuild),
             3,
           );
           await runWithTransientRetry(

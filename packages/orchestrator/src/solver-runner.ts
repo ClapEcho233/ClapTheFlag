@@ -31,10 +31,12 @@ import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
   consultFrontierOracle,
   formatOraclePlanForRacer,
+  harvestWorkspaceSourceSnippets,
   type FrontierOracleBrief,
+  type FrontierOracleResult,
 } from "./frontier-oracle.js";
 import { attachSessionStreamEvents } from "./job-control.js";
-import { RacingSolverRunner } from "./racing-runner.js";
+import { RacingSolverRunner, type PendingFrontierOracleHandle } from "./racing-runner.js";
 import { runPhase0Recon, selectInitialImageProfile } from "./recon.js";
 import {
   attachLlmTurnWatchdog,
@@ -259,6 +261,14 @@ export class ProgressiveSolverRunner {
       let oracleBrief: FrontierOracleBrief | undefined;
       let oracleSourceSnippets: string | undefined;
       let oracleConsulted = false;
+      let pendingOraclePlan:
+        | {
+            stallReason: string;
+            desiredPlans: number;
+            hardBudgetMs: number;
+            waitForBeforeTurn0: boolean;
+          }
+        | undefined;
 
       const getCurrentCostUsd = () =>
         latestSessionCost + subagentCostUsd + oracleCostUsd + (memory?.getCostUsd() ?? 0);
@@ -649,6 +659,7 @@ export class ProgressiveSolverRunner {
         reasonText: string,
         remainingCostRatio: number,
         remainingTimeRatio: number,
+        callOpts?: { fromWatchdog?: boolean },
       ): Promise<boolean> => {
         if (!memory) return false;
         const desiredSwarmWorkers = Math.max(
@@ -704,6 +715,50 @@ export class ProgressiveSolverRunner {
         // Refresh deterministic brief in 0ms; Oracle #1 already reads raw tool traces,
         // solver scripts, and workspace sources directly without paying a blocking 5-14s LLM flush.
         memory.refreshDeterministicBriefs();
+
+        // Adaptive Async / Pipelined Oracle #1 (Option B2):
+        // When ample budget/time remain and Frontier is distinct from Flash (no same-model slot contention),
+        // defer Oracle #1 execution across the Racing handoff so warm Racer #1 iterates immediately while
+        // Racer #2 pre-boots its clean container in parallel and awaits Plan #2 before Turn-0.
+        // Tight remaining budgets (<28% cost or <25% time) or CLAPTHEFLAG_ASYNC_ORACLE=0 use the sync path.
+        const asyncOracleEnabled = process.env.CLAPTHEFLAG_ASYNC_ORACLE !== "0";
+        const hasDistinctFrontier = Boolean(
+          primaryFrontierSel && primaryFrontierSel.label !== solverModelSel.label,
+        );
+        if (
+          asyncOracleEnabled &&
+          hasDistinctFrontier &&
+          !oracleConsulted &&
+          !timedOut &&
+          !solverWallAbort.signal.aborted &&
+          remainingCostRatio >= 0.28 &&
+          remainingTimeRatio >= 0.25
+        ) {
+          oracleConsulted = true;
+          const remMsNow = Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
+          const oracleStallReason =
+            lastL0SalvagedTail.length >= 80
+              ? `${reasonText}\nL0 Partial Analysis Tail: ${lastL0SalvagedTail.slice(-600)}`
+              : reasonText;
+          const oracleHardBudgetMs = Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
+          const waitForBeforeTurn0 = Boolean(callOpts?.fromWatchdog && l0CodeExecTurns < 5);
+          pendingOraclePlan = {
+            stallReason: oracleStallReason,
+            desiredPlans: desiredSwarmWorkers,
+            hardBudgetMs: oracleHardBudgetMs,
+            waitForBeforeTurn0,
+          };
+          escalationLevel = 3;
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId,
+            level: 3,
+            action: "escalate_racing",
+            detail: `Scaling to ${desiredSwarmWorkers}x parallel low-cost Flash Swarm (${solverModelSel.label}, ${(remainingTimeRatio * 100).toFixed(0)}% time left; async Oracle #1 pipelined${waitForBeforeTurn0 ? ", gated Turn-0" : ""})`,
+          });
+          escalatedToRacing = true;
+          return true;
+        }
 
         // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
         if (!oracleConsulted && !timedOut && !solverWallAbort.signal.aborted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {
@@ -1152,6 +1207,7 @@ export class ProgressiveSolverRunner {
                     `L0 reached ${watchdogRecoveriesUsed} watchdog aborts`,
                     remC,
                     remT,
+                    { fromWatchdog: true },
                   );
                 }
               }
@@ -1190,6 +1246,7 @@ export class ProgressiveSolverRunner {
                   `Flash thinking/length spiral (${watchdogRecoveriesUsed}x at ${Math.round(l0ElapsedSec)}s, codeTurns=${l0CodeExecTurns})`,
                   remC,
                   remT,
+                  { fromWatchdog: true },
                 );
                 if (shouldBreakToSwarm) break;
                 continue;
@@ -1583,11 +1640,197 @@ export class ProgressiveSolverRunner {
               : "heterogeneous";
         let priorWorkTar: Buffer | undefined;
         let reuseSandboxForFirstRacer: SwappableSandboxHandle | undefined;
+        let pendingOracleHandle: PendingFrontierOracleHandle | undefined;
 
-        // Pack L0 delta files (new/modified vs /work/.orig, including /work/.sub/ artifacts & /tmp scripts)
-        // in BOTH modes so Racer #2+ in flash_swarm also mounts `/work/.prior_solver/` read-only in 0s!
+        // Scoped handoff abort controller: L0's wallTimer & control.signal listener were cleaned up when
+        // exiting the L0 loop, so re-arm a live deadline + cancel signal across harvest & deltaPack.
+        const handoffAbort = new AbortController();
+        let handoffWallTimer: NodeJS.Timeout | undefined;
+        const armHandoffWallTimer = () => {
+          if (handoffWallTimer) clearTimeout(handoffWallTimer);
+          const remMs = solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now();
+          if (remMs <= 0) {
+            timedOut = true;
+            handoffAbort.abort();
+            return;
+          }
+          handoffWallTimer = setTimeout(() => {
+            timedOut = true;
+            handoffAbort.abort();
+          }, remMs);
+        };
+        const onControlCancelHandoff = () => handoffAbort.abort();
+        if (control?.cancelled || solverWallAbort.signal.aborted) {
+          handoffAbort.abort();
+        } else {
+          control?.signal.addEventListener("abort", onControlCancelHandoff, { once: true });
+          armHandoffWallTimer();
+        }
+        const unsubHandoffBudget = control?.onBudgetUpdated(() => armHandoffWallTimer());
+        const disposeHandoffTimer = () => {
+          if (handoffWallTimer) {
+            clearTimeout(handoffWallTimer);
+            handoffWallTimer = undefined;
+          }
+          unsubHandoffBudget?.();
+          control?.signal.removeEventListener("abort", onControlCancelHandoff);
+        };
+        const abortHandoffAndReturn = async (): Promise<SolveChallengeResult> => {
+          let partialCost = 0;
+          let partialIn = 0;
+          let partialOut = 0;
+          if (pendingOracleHandle) {
+            pendingOracleHandle.abort();
+            const settled = await Promise.race([
+              pendingOracleHandle.promise.catch(() => undefined),
+              new Promise<undefined>((resolve) => {
+                const t = setTimeout(() => resolve(undefined), 1_500);
+                t.unref?.();
+              }),
+            ]);
+            if (settled) {
+              partialCost = settled.costUsd;
+              partialIn = settled.inputTokens;
+              partialOut = settled.outputTokens;
+            }
+          }
+          const memoryCost = memory?.getCostUsd() ?? 0;
+          const totalCost = solverCost + partialCost + memoryCost;
+          const durationMs = Date.now() - startedAtMs;
+          if (control?.cancelled) {
+            const cancelReason = control.cancelReason ?? "cancelled";
+            repos.jobs.update(jobId, {
+              status: "cancelled",
+              failureReason: cancelReason,
+              totalCostUsd: totalCost,
+              memoryCostUsd: memoryCost,
+              totalInputTokens: solverInTokens + partialIn,
+              totalOutputTokens: solverOutTokens + partialOut,
+              durationMs,
+            });
+            return {
+              job: repos.jobs.getById(jobId)!,
+              solved: false,
+              failureReason: cancelReason,
+            };
+          }
+          const failureReason = "timeout";
+          repos.jobs.update(jobId, {
+            status: "failed",
+            failureReason,
+            totalCostUsd: totalCost,
+            memoryCostUsd: memoryCost,
+            totalInputTokens: solverInTokens + partialIn,
+            totalOutputTokens: solverOutTokens + partialOut,
+            durationMs,
+          });
+          eventBus.emit("job.failed", { jobId, reason: failureReason, costUsd: totalCost });
+          return {
+            job: repos.jobs.getById(jobId)!,
+            solved: false,
+            failureReason,
+          };
+        };
+
+        let raceOutcome: Awaited<ReturnType<RacingSolverRunner["runRace"]>>;
         try {
-          const deltaPackCmd = [
+          // Harvest workspace source snippets synchronously BEFORE handing off/destroying sandbox, then launch
+          // async Oracle #1 BEFORE `deltaPack` (~0.9s P3 head start, zero live container access during Racing!).
+          if (pendingOraclePlan && sandbox && memory) {
+            const plan = pendingOraclePlan;
+            pendingOraclePlan = undefined;
+            const harvested = await harvestWorkspaceSourceSnippets(sandbox, 16_000, handoffAbort.signal).catch(
+              () => ({ combined: "", originalOnly: "" }),
+            );
+            if (
+              timedOut ||
+              handoffAbort.signal.aborted ||
+              control?.cancelled ||
+              Date.now() >= solveStartedAtMs + budget.maxDurationSec * 1000
+            ) {
+              return await abortHandoffAndReturn();
+            }
+            if (harvested.originalOnly) {
+              oracleSourceSnippets = harvested.originalOnly;
+            }
+            const oracleAbort = new AbortController();
+            let externalOracleAbort = false;
+            const onExternalOracleAbort = () => {
+              externalOracleAbort = true;
+              oracleAbort.abort();
+            };
+            handoffAbort.signal.addEventListener("abort", onExternalOracleAbort, { once: true });
+            control?.signal.addEventListener("abort", onExternalOracleAbort, { once: true });
+            const oraclePromise: Promise<FrontierOracleResult> = (async () => {
+              try {
+                const race = await raceWithHardAbort(
+                  consultFrontierOracle({
+                    jobId,
+                    workerId,
+                    spec,
+                    reconReport,
+                    sandbox: undefined,
+                    preHarvestedSources: harvested,
+                    memory,
+                    repos,
+                    modelPool,
+                    stallReason: plan.stallReason,
+                    desiredPlans: plan.desiredPlans,
+                    maxTotalMs: plan.hardBudgetMs,
+                    signal: oracleAbort.signal,
+                  }),
+                  {
+                    signal: oracleAbort.signal,
+                    hardTimeoutMs: plan.hardBudgetMs + 14_000,
+                    abortGraceMs: 6_000,
+                    onAbort: () => oracleAbort.abort(),
+                  },
+                );
+                return race.forcedAbort
+                  ? {
+                      originalSourceSnippets: harvested.originalOnly || undefined,
+                      costUsd: 0,
+                      inputTokens: 0,
+                      outputTokens: 0,
+                      elapsedMs: plan.hardBudgetMs,
+                      skippedReason: externalOracleAbort ? "oracle_aborted" : "oracle_hard_timeout",
+                    }
+                  : race.value;
+              } catch (err) {
+                return {
+                  originalSourceSnippets: harvested.originalOnly || undefined,
+                  costUsd: 0,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  elapsedMs: 0,
+                  skippedReason: `oracle_error:${err instanceof Error ? err.message.slice(0, 60) : String(err).slice(0, 60)}`,
+                };
+              } finally {
+                handoffAbort.signal.removeEventListener("abort", onExternalOracleAbort);
+                control?.signal.removeEventListener("abort", onExternalOracleAbort);
+              }
+            })();
+            pendingOracleHandle = {
+              promise: oraclePromise,
+              abort: onExternalOracleAbort,
+              waitForBeforeTurn0: plan.waitForBeforeTurn0,
+              waitCleanRacersForOracle: true,
+            };
+          }
+
+          if (
+            timedOut ||
+            handoffAbort.signal.aborted ||
+            control?.cancelled ||
+            Date.now() >= solveStartedAtMs + budget.maxDurationSec * 1000
+          ) {
+            return await abortHandoffAndReturn();
+          }
+
+          // Pack L0 delta files (new/modified vs /work/.orig, including /work/.sub/ artifacts & /tmp scripts)
+          // in BOTH modes so Racer #2+ in flash_swarm also mounts `/work/.prior_solver/` read-only in 0s!
+          try {
+            const deltaPackCmd = [
             "python3 - <<'PY'",
             "import os, tarfile",
             "SKIP_TOP = {'.orig', '.logs', '.prior_solver', 'node_modules', '__pycache__', '.git'}",
@@ -1648,7 +1891,7 @@ export class ProgressiveSolverRunner {
             "print(f'delta_files={added} bytes={total}')",
             "PY",
           ].join("\n");
-          const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000, signal: solverWallAbort.signal });
+          const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000, signal: handoffAbort.signal });
           if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
             const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
             if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
@@ -1660,53 +1903,71 @@ export class ProgressiveSolverRunner {
           priorWorkTar = undefined;
         }
 
-        if (targetRacerMode === "flash_swarm" || targetRacerMode === "hybrid_frontier") {
-          // Transfer ownership of L0's live warm sandbox straight to Racer #1 (0s boot, preserves /work, /tmp & Ghidra cache!)
-          reuseSandboxForFirstRacer = swappableSandbox;
-          sandbox = undefined;
-        } else {
-          await sandbox.destroy();
-          sandbox = undefined;
-        }
+          if (
+            timedOut ||
+            handoffAbort.signal.aborted ||
+            control?.cancelled ||
+            Date.now() >= solveStartedAtMs + budget.maxDurationSec * 1000
+          ) {
+            return await abortHandoffAndReturn();
+          }
 
-        const raceOutcome = await this.racer.runRace({
-          jobId,
-          control,
-          prepared,
-          targetHandle,
-          reconReport,
-          imageProfile: currentProfile,
-          networkMode,
-          adapter,
-          sandboxProvider,
-          modelPool,
-          repos,
-          eventBus,
-          appConfig,
-          memory,
-          cveKb,
-          budget,
-          startedAtMs: solveStartedAtMs,
-          sessionDir,
-          racingWorkers: racingWorkersOverride,
-          racerMode: targetRacerMode,
-          enableAdaptiveFrontierPromotion:
-            targetRacerMode === "flash_swarm" &&
-            (process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER === "1" ||
-              (appConfig.models.defaults.adaptiveFrontierPromotion ?? false)) &&
-            process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER !== "0",
-          oracleBrief,
-          oracleSourceSnippets,
-          reuseSandboxForFirstRacer,
-          sharedRejectedFlags,
-          priorWorkTar,
-          priorCostUsd: solverCost,
-          priorInputTokens: solverInTokens,
-          priorOutputTokens: solverOutTokens,
-          onRacerCostUpdate: (totalRacerCost) => {
-            racerCostAcc = totalRacerCost;
-          },
-        });
+          // Hand wall-clock & cancel ownership cleanly over to RacingSolverRunner.runRace()
+          disposeHandoffTimer();
+
+          if (targetRacerMode === "flash_swarm" || targetRacerMode === "hybrid_frontier") {
+            // Transfer ownership of L0's live warm sandbox straight to Racer #1 (0s boot, preserves /work, /tmp & Ghidra cache!)
+            reuseSandboxForFirstRacer = swappableSandbox;
+            sandbox = undefined;
+          } else {
+            await sandbox.destroy();
+            sandbox = undefined;
+          }
+
+          raceOutcome = await this.racer.runRace({
+            jobId,
+            control,
+            prepared,
+            targetHandle,
+            reconReport,
+            imageProfile: currentProfile,
+            networkMode,
+            adapter,
+            sandboxProvider,
+            modelPool,
+            repos,
+            eventBus,
+            appConfig,
+            memory,
+            cveKb,
+            budget,
+            startedAtMs: solveStartedAtMs,
+            sessionDir,
+            racingWorkers: racingWorkersOverride,
+            racerMode: targetRacerMode,
+            enableAdaptiveFrontierPromotion:
+              targetRacerMode === "flash_swarm" &&
+              (process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER === "1" ||
+                (appConfig.models.defaults.adaptiveFrontierPromotion ?? false)) &&
+              process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER !== "0",
+            oracleBrief,
+            oracleSourceSnippets,
+            pendingOracle: pendingOracleHandle,
+            oracleWorkerId: workerId,
+            reuseSandboxForFirstRacer,
+            sharedRejectedFlags,
+            priorWorkTar,
+            priorCostUsd: solverCost,
+            priorInputTokens: solverInTokens,
+            priorOutputTokens: solverOutTokens,
+            onRacerCostUpdate: (totalRacerCost) => {
+              racerCostAcc = totalRacerCost;
+            },
+          });
+        } finally {
+          disposeHandoffTimer();
+          pendingOracleHandle?.abort();
+        }
 
         const memoryCost = memory.getCostUsd();
         const totalCost = solverCost + raceOutcome.racerCostUsd + memoryCost;

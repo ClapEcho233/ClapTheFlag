@@ -1138,6 +1138,7 @@ export class MemoryAgentRuntime {
       const isContested = entry.epistemicStatus === "contested";
       const isHint =
         entry.kind === "hint" &&
+        entry.topic !== "oracle:diagnosis" &&
         !(entry.topic.startsWith("wrong_flag:") && entry.sourceWorkerId === workerId);
       const isExternalSharedFact =
         !options?.skipExternalSharedFacts &&

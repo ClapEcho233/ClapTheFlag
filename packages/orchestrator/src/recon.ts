@@ -831,10 +831,14 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     repos.memory.listLedgerByJob(jobId).map((e) => e.id),
   );
 
+  const cryptoToolchainNote =
+    recommendedImage === "ctf-crypto"
+      ? " [toolchain: /usr/local/bin/sage (sage -python in /opt/sage-env); C/C++ math headers/libs: -I/opt/sage-env/include -I/opt/sage-env/include/flint -L/opt/sage-env/lib -Wl,-rpath,/opt/sage-env/lib]"
+      : "";
   const report: ReconReport = {
     inferredCategory,
     recommendedImage,
-    summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}`,
+    summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}${cryptoToolchainNote}`,
     keyObservations,
     detectedComponents: allComponents,
     probeTraceId: traceId,

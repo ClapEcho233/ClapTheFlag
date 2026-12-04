@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import {
   CTFdAdapter,
   CybenchAdapter,
+  formatBuildFailureTail,
   GZCTFAdapter,
   isTransientBuildError,
   isolateComposeYaml,
@@ -627,5 +628,85 @@ services:
     } finally {
       rmSync(fakeNyu, { recursive: true, force: true });
     }
+  });
+
+  it("rewrites npm mirror/retries with single-line fallback, injects ca-certificates for npm, and formats BuildKit error tails (r32)", () => {
+    const df = [
+      "FROM node:18-slim",
+      "RUN apt-get update && apt-get install -y nodejs npm",
+      "RUN cd /app && npm install --omit=dev",
+      "RUN --mount=type=cache,target=/root/.npm npm ci",
+      "RUN npm install \\",
+      "  express",
+      'RUN ["npm", "install"]',
+      "RUN npm install --registry=https://custom.example.com",
+      "RUN npm install # inline comment",
+      "RUN set -e; npm install; echo done",
+    ].join("\n");
+
+    const cn = rewriteDockerfileMirrors(
+      df,
+      "m.daocloud.io/docker.io/library/",
+      "https://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+    );
+    expect(cn).toContain('npm_config_registry="https://registry.npmmirror.com"');
+    expect(cn).toContain("npm_config_fetch_retries=5");
+    expect(cn).toContain("npm_config_fetch_retry_mintimeout=10000");
+    expect(cn).toContain("npm_config_fetch_retry_maxtimeout=60000");
+    expect(cn).toContain("apt-get install ca-certificates -y nodejs npm");
+    expect(cn).toContain(
+      "RUN ( ( cd /app && npm install --omit=dev ) || ( export npm_config_registry=https://registry.npmjs.org; cd /app && npm install --omit=dev ) )",
+    );
+    expect(cn).toContain(
+      "RUN --mount=type=cache,target=/root/.npm ( ( npm ci ) || ( export npm_config_registry=https://registry.npmjs.org; npm ci ) )",
+    );
+    // Multi-line continuation, JSON exec form, explicit --registry, inline # comments, and set -e remain unwrapped
+    expect(cn).toContain("RUN npm install \\\n  express");
+    expect(cn).toContain('RUN ["npm", "install"]');
+    expect(cn).toContain("RUN npm install --registry=https://custom.example.com");
+    expect(cn).toContain("RUN npm install # inline comment");
+    expect(cn).toContain("RUN set -e; npm install; echo done");
+
+    // Non-China mirror still gets retries without npmmirror rewrite
+    const nonCn = rewriteDockerfileMirrors(df, "", "http://archive.ubuntu.com/ubuntu");
+    expect(nonCn).not.toContain("registry.npmmirror.com");
+    expect(nonCn).toContain("npm_config_fetch_retries=5");
+    expect(nonCn).toContain("RUN cd /app && npm install --omit=dev");
+
+    // Custom ENV npm_config_registry is NOT overridden or wrapped
+    const customReg = rewriteDockerfileMirrors(
+      "FROM node:18\nENV npm_config_registry https://corp.example.com\nRUN npm install\n",
+      "",
+      "https://mirrors.tuna.tsinghua.edu.cn/ubuntu",
+    );
+    expect(customReg).not.toContain("registry.npmmirror.com");
+    expect(customReg).toContain("\nRUN npm install\n");
+
+    // Transient network error classifications (no false positives on sizeof/typeof/EOFError)
+    expect(isTransientBuildError("npm ERR! code ETIMEDOUT")).toBe(true);
+    expect(isTransientBuildError("npm ERR! network request failed: ESOCKETTIMEDOUT")).toBe(true);
+    expect(isTransientBuildError("getaddrinfo EAI_AGAIN registry.npmjs.org")).toBe(true);
+    expect(isTransientBuildError("proxy error: unexpected EOF")).toBe(true);
+    expect(isTransientBuildError({ message: "build failed", stderr: "TLS handshake timeout" })).toBe(true);
+    expect(isTransientBuildError("npm ERR! 404 Not Found - package missing")).toBe(false);
+    expect(isTransientBuildError("error: invalid application of sizeof to incomplete type")).toBe(false);
+    expect(isTransientBuildError("EOFError: Ran out of input")).toBe(false);
+
+    // formatBuildFailureTail preserves earlier npm ERR! lines alongside the build tail within maxChars
+    const filler = Array.from({ length: 120 }, (_, i) => `#12 0.${i} noise line ${"x".repeat(30)}`).join("\n");
+    const combined = [
+      "#12 1.0 npm ERR! code E404",
+      "#12 1.1 npm ERR! 404 Not Found - GET https://registry.npmmirror.com/badpkg",
+      filler,
+      "Dockerfile:28 failed to solve: exit code: 1",
+    ].join("\n");
+    const formatted = formatBuildFailureTail(combined, 1200);
+    expect(formatted.length).toBeLessThanOrEqual(1200);
+    expect(formatted).toContain("npm ERR! code E404");
+    expect(formatted).toContain("failed to solve: exit code: 1");
+    const compact = formatBuildFailureTail(combined, 500);
+    expect(compact.length).toBeLessThanOrEqual(500);
+    expect(compact).toContain("failed to solve: exit code: 1");
+    expect(formatBuildFailureTail(combined, 0)).toBe("");
   });
 });

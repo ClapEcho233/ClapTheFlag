@@ -94,12 +94,16 @@ export interface FrontierOracleOptions {
   maxThinkingChars?: number;
   /** Optional abort signal (e.g. job wall-clock timeout or cancellation) to cancel in-flight Oracle streams immediately */
   signal?: AbortSignal;
+  /** Optional pre-harvested workspace source snippets (avoids live container access after handoff to Racing). */
+  preHarvestedSources?: { combined: string; originalOnly: string };
 }
 
 export interface FrontierOracleResult {
   brief?: FrontierOracleBrief;
   /** Compact original challenge source snippets cached from Oracle #1 for 0ms reuse by Mid-Race Micro-Oracle */
   originalSourceSnippets?: string;
+  /** Persisted `oracle:diagnosis` ledger entry metadata so async steering can mark it seen per worker. */
+  ledgerEntry?: { id: string; revision: number; epistemicStatus: "inferred" };
   costUsd: number;
   inputTokens: number;
   outputTokens: number;
@@ -117,7 +121,7 @@ function capOracleThinkingLevel(sel: ResolvedModelSelection): ThinkingLevel {
   return level;
 }
 
-async function harvestWorkspaceSourceSnippets(
+export async function harvestWorkspaceSourceSnippets(
   sandbox: SandboxHandle | undefined,
   maxTotalBytes = 16_000,
   signal?: AbortSignal,
@@ -235,7 +239,7 @@ async function harvestWorkspaceSourceSnippets(
       "used = 0",
       "if all_files:",
       "    tree_block = '=== Workspace Files ===\\n' + ', '.join(all_files[:60]) + (f' (+{len(all_files)-60} more)' if len(all_files)>60 else '') + '\\n'",
-      "    orig_out.append(tree_block[:1500])",
+      "    orig_out.append(tree_block if len(tree_block) <= 1500 else tree_block[:1499].rstrip() + '\\n')",
       "    used += len(orig_out[-1])",
       "for orig_rank, _, _, _, rel, p, sz, inline_raw in cands:",
       "    if used >= MAX_TOTAL:",
@@ -867,7 +871,9 @@ export async function consultFrontierOracle(
   ];
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
   const [harvestedSources, recentTraces, workerScripts] = await Promise.all([
-    harvestWorkspaceSourceSnippets(opts.sandbox, 16_000, opts.signal),
+    opts.preHarvestedSources
+      ? Promise.resolve(opts.preHarvestedSources)
+      : harvestWorkspaceSourceSnippets(opts.sandbox, 16_000, opts.signal),
     Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 9_000)),
     Promise.resolve(harvestWorkerLatestScripts(opts.repos, opts.jobId, opts.workerId, 3_000)),
   ]);
@@ -1131,7 +1137,21 @@ export async function consultFrontierOracle(
   const remainingOracleMs = () => oracleDeadlineMs - Date.now();
   if ((!brief || brief.plans.length === 0) && !opts.signal?.aborted) {
     if (first.isRateLimit && remainingOracleMs() >= 12_000) {
-      await new Promise((r) => setTimeout(r, 3_000));
+      await new Promise<void>((resolve) => {
+        if (opts.signal?.aborted) {
+          resolve();
+          return;
+        }
+        const t = setTimeout(() => {
+          opts.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, 3_000);
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        opts.signal?.addEventListener("abort", onAbort, { once: true });
+      });
       const remAfterCooldown = remainingOracleMs();
       if (!opts.signal?.aborted && remAfterCooldown >= 8_000) {
         const retry = await runOracleAttempt(
@@ -1246,10 +1266,11 @@ export async function consultFrontierOracle(
     usedModelLabel = salvageLabel;
   }
 
-  if (brief) {
+  let ledgerEntry: { id: string; revision: number; epistemicStatus: "inferred" } | undefined;
+  if (brief && !opts.signal?.aborted) {
     // Persist diagnosis as an unverified inferred lead in Memory Ledger for auditability
     try {
-      opts.memory.ledger.upsertEntry({
+      const upserted = opts.memory.ledger.upsertEntry({
         jobId: opts.jobId,
         scope: "shared_ground_truth",
         epistemicStatus: "inferred",
@@ -1260,6 +1281,13 @@ export async function consultFrontierOracle(
         sourceWorkerId: opts.workerId,
         actor: "memory_agent",
       });
+      if (upserted.ok && upserted.entry) {
+        ledgerEntry = {
+          id: upserted.entry.id,
+          revision: upserted.entry.revision,
+          epistemicStatus: "inferred",
+        };
+      }
     } catch {
       // Non-fatal
     }
@@ -1276,6 +1304,7 @@ export async function consultFrontierOracle(
   return {
     brief: brief ?? undefined,
     originalSourceSnippets: originalSourceSnippets || undefined,
+    ledgerEntry,
     costUsd: totalCostUsd,
     inputTokens: totalInputTokens,
     outputTokens: totalOutputTokens,

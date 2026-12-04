@@ -289,9 +289,26 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
   const isNotFound =
     exitCode === 127 ||
     /command not found|ModuleNotFoundError:\s*No module named/i.test(output);
-  if (!isNotFound) return "";
+  const isCryptoCLibMissing =
+    exitCode !== null &&
+    exitCode !== 0 &&
+    /(?:fatal error:\s*['"]?(?:NTL\/|flint\/|fplll\/|pari\/|gmp\.h|gmpxx\.h|mpfr\.h)[^\n]*(?:No such file or directory|file not found)|cannot find -l(?:ntl|flint|fplll|pari|gmp|gmpxx|mpfr)\b|error while loading shared libraries:\s*lib(?:ntl|flint|fplll|pari(?:-gmp(?:-tls)?)?|gmp|gmpxx|mpfr)\.so)/i.test(
+      output,
+    );
+  if (!isNotFound && !isCryptoCLibMissing) return "";
 
   const hints: string[] = [];
+  if (isCryptoCLibMissing) {
+    if (currentProfile === "ctf-crypto") {
+      hints.push(
+        "Note: In `ctf-crypto`, NTL/FLINT/fplll/PARI headers and libs are pre-installed in `/opt/sage-env`. Compile with `-I/opt/sage-env/include -I/opt/sage-env/include/flint -L/opt/sage-env/lib -Wl,-rpath,/opt/sage-env/lib` (keeps headers/libs ABI-matched; skip `find /`).",
+      );
+    } else {
+      hints.push(
+        `Note: NTL/FLINT/fplll/PARI C/C++ headers and libs are pre-installed in \`ctf-crypto\` (current profile='${currentProfile}'). Call \`upgrade_sandbox("ctf-crypto", ...)\` to switch while preserving /work.`,
+      );
+    }
+  }
   if (/(?:No module named ['"](?:fpylll|flint|cypari|sage)|sage:\s*command not found|fpylll)/i.test(output)) {
     if (currentProfile === "ctf-crypto") {
       hints.push(
