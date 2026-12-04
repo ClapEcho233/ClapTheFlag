@@ -397,12 +397,46 @@ function extractSystemPromptFromContext(context: unknown): string {
   return "";
 }
 
+function isWatchdogRecoveryTurn(context: unknown): boolean {
+  if (!context || typeof context !== "object") return false;
+  const msgs = (context as { messages?: Array<{ role?: unknown; content?: unknown }> }).messages;
+  if (!Array.isArray(msgs)) return false;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || m.role === "system") continue;
+    // Stop at the first assistant/toolResult message: once a worker recovers and executes a tool
+    // inside the same `session.prompt()` run, subsequent follow-up turns return immediately to P2!
+    if (m.role !== "user") return false;
+    let firstText = "";
+    if (typeof m.content === "string") {
+      firstText = m.content;
+    } else if (Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (
+          part &&
+          typeof part === "object" &&
+          (part as { type?: unknown }).type !== "image" &&
+          typeof (part as { text?: unknown }).text === "string"
+        ) {
+          const txt = (part as { text: string }).text;
+          if (txt.trim().length > 0) {
+            firstText = txt;
+            break;
+          }
+        }
+      }
+    }
+    return firstText.trimStart().startsWith("[TURN WATCHDOG]");
+  }
+  return false;
+}
+
 export function inferRequestPriority(context: unknown): number {
   const sys = extractSystemPromptFromContext(context).trimStart();
   // 4-tier priority hierarchy preventing priority inversion on constrained Flash concurrency caps:
   //   3 = Urgent blocking single-shot calls (Oracle, Mid-Race Micro-Oracle, Stage-2 Classifier, Sync Memory gates)
-  //   2 = Foreground interactive workers (Primary L0 Solver & Swarm Racers)
-  //   1 = Delegated Sub-Agents
+  //   2 = Healthy foreground interactive workers (Primary L0 Solver & Swarm Racers)
+  //   1 = Delegated Sub-Agents & `[TURN WATCHDOG]` post-spiral recovery turns (so repeat spirals never starve healthy sibling jobs)
   //   0 = Background async Memory Agent curation (fills idle slots during bash/ghidra, never delays foreground turns)
   if (
     sys.startsWith("You are the Senior CTF Architect Oracle") ||
@@ -422,6 +456,9 @@ export function inferRequestPriority(context: unknown): number {
   }
   if (sys.startsWith("You are the dedicated Memory Agent")) {
     return 0;
+  }
+  if (isWatchdogRecoveryTurn(context)) {
+    return 1;
   }
   return 2;
 }

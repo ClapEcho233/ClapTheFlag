@@ -305,9 +305,25 @@ export class RacingSolverRunner {
     const workerCosts = new Map<string, number>();
     const activeRacerSessions = new Map<string, AgentSession>();
     const activeRacerIndex = new Map<string, number>();
+    const activeRacerIsFrontier = new Map<string, boolean>();
+    const activeRacerWatchdogs = new Map<
+      string,
+      {
+        didFire: () => boolean;
+        getCurrentTurnStats: () => {
+          active: boolean;
+          elapsedMs: number;
+          thinkingChars: number;
+          hasToolCall: boolean;
+          inFlightToolCalls: number;
+        };
+      }
+    >();
+    const racerWatchdogStreaks = new Map<string, number>();
     const racerInPromptCall = new Map<string, boolean>();
     const oracle1DeliveredWorkers = new Set<string>();
     const pendingIdleOraclePrompt = new Map<string, string>();
+    const preemptedForOracleWorkers = new Set<string>();
     const inFlightOracleSteers = new Map<string, Promise<void>>();
     const parkedAwaitingOracleWorkers = new Set<string>();
     let pendingWrongFlagTrigger:
@@ -378,6 +394,82 @@ export class RacingSolverRunner {
       (opts.priorCostUsd ?? 0) + totalRacerAndMicroOracleCost() + memory.getCostUsd();
     control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: totalCurrentCost });
 
+    const appendPendingIdleOracle = (racerId: string, text: string) => {
+      const existing = pendingIdleOraclePrompt.get(racerId);
+      pendingIdleOraclePrompt.set(racerId, existing ? `${existing}\n\n${text}` : text);
+    };
+
+    const deliverOrPreemptOracleText = (
+      racerId: string,
+      racerSession: AgentSession,
+      steerText: string,
+      markOracle1Delivered = false,
+    ) => {
+      if (markOracle1Delivered) {
+        oracle1DeliveredWorkers.add(racerId);
+      }
+      if (!racerInPromptCall.get(racerId)) {
+        appendPendingIdleOracle(racerId, steerText);
+        return;
+      }
+      // If a Flash racer is already deep in a pure-thinking turn (>=18s or >=5.5k thinking chars, 0 tool calls),
+      // preempt it without watchdog penalty so Oracle guidance lands in ~1s instead of waiting 32-50s behind a spiral!
+      const isFrontier = activeRacerIsFrontier.get(racerId) ?? false;
+      const stats = activeRacerWatchdogs.get(racerId)?.getCurrentTurnStats();
+      if (
+        !isFrontier &&
+        stats?.active &&
+        !stats.hasToolCall &&
+        stats.inFlightToolCalls === 0 &&
+        (stats.elapsedMs >= 18_000 || stats.thinkingChars >= 5_500)
+      ) {
+        appendPendingIdleOracle(racerId, steerText);
+        preemptedForOracleWorkers.add(racerId);
+        try {
+          void racerSession.abort();
+        } catch {
+          // ignore if session just disposed
+        }
+        return;
+      }
+      // AgentSession.steer() always awaits input handlers before mutating steeringQueue;
+      // track the promise chain so loop boundaries never race past it into `break` / `dispose()`.
+      const prev = inFlightOracleSteers.get(racerId);
+      const steerPromise: Promise<void> = (prev ? prev.catch(() => {}) : Promise.resolve())
+        .then(() => {
+          if (
+            raceExited ||
+            raceAbort.signal.aborted ||
+            acceptedFlag ||
+            activeRacerSessions.get(racerId) !== racerSession
+          ) {
+            return undefined;
+          }
+          if (!racerInPromptCall.get(racerId)) {
+            appendPendingIdleOracle(racerId, steerText);
+            return undefined;
+          }
+          return Promise.resolve(racerSession.steer(steerText)).then(() => undefined);
+        })
+        .catch(() => {
+          if (
+            !raceExited &&
+            !raceAbort.signal.aborted &&
+            !acceptedFlag &&
+            activeRacerSessions.has(racerId)
+          ) {
+            if (markOracle1Delivered) oracle1DeliveredWorkers.delete(racerId);
+            appendPendingIdleOracle(racerId, steerText);
+          }
+        })
+        .finally(() => {
+          if (inFlightOracleSteers.get(racerId) === steerPromise) {
+            inFlightOracleSteers.delete(racerId);
+          }
+        });
+      inFlightOracleSteers.set(racerId, steerPromise);
+    };
+
     const formatAsyncOracleSteer = (brief: FrontierOracleBrief, rIdx: number): string =>
       `[ASYNC ORACLE #1 BLUEPRINT ARRIVED]\n` +
       `${formatOraclePlanForRacer(brief, rIdx)}\n` +
@@ -426,37 +518,7 @@ export class RacingSolverRunner {
                     memory.markAlertEntrySeen(racerId, consultRes.ledgerEntry);
                   }
                   const steerText = formatAsyncOracleSteer(consultRes.brief, rIdx);
-                  if (racerInPromptCall.get(racerId)) {
-                    oracle1DeliveredWorkers.add(racerId);
-                    try {
-                      // AgentSession.steer() always awaits input handlers before mutating steeringQueue;
-                      // track the promise so loop boundaries never race past it into `break` / `dispose()`.
-                      const steerPromise: Promise<void> = Promise.resolve(racerSession.steer(steerText))
-                        .then(() => undefined)
-                        .catch(() => {
-                          if (
-                            !raceExited &&
-                            !raceAbort.signal.aborted &&
-                            !acceptedFlag &&
-                            activeRacerSessions.has(racerId)
-                          ) {
-                            oracle1DeliveredWorkers.delete(racerId);
-                            pendingIdleOraclePrompt.set(racerId, steerText);
-                          }
-                        })
-                        .finally(() => {
-                          if (inFlightOracleSteers.get(racerId) === steerPromise) {
-                            inFlightOracleSteers.delete(racerId);
-                          }
-                        });
-                      inFlightOracleSteers.set(racerId, steerPromise);
-                    } catch {
-                      oracle1DeliveredWorkers.delete(racerId);
-                      pendingIdleOraclePrompt.set(racerId, steerText);
-                    }
-                  } else {
-                    pendingIdleOraclePrompt.set(racerId, steerText);
-                  }
+                  deliverOrPreemptOracleText(racerId, racerSession, steerText, true);
                 }
               } else if (
                 !consultRes.brief &&
@@ -629,7 +691,7 @@ export class RacingSolverRunner {
               if (res.ledgerEntry) {
                 memory.markAlertEntrySeen(racerId, res.ledgerEntry);
               }
-              void racerSession.steer(steerText);
+              deliverOrPreemptOracleText(racerId, racerSession, steerText, false);
             } catch {
               // ignore if session just disposed
             }
@@ -969,6 +1031,7 @@ export class RacingSolverRunner {
               // Any turn executing a real tool clears consecutive watchdog & Frontier error streaks;
               // always restore `thinkingLevel` once unlock completes (independently of `keepThinkingStripped`).
               consecutiveRacerWatchdogs = 0;
+              racerWatchdogStreaks.set(workerId, 0);
               frontierConsecutiveErrors = 0;
               if (unlockToolTurnsRemaining > 0) {
                 unlockToolTurnsRemaining -= 1;
@@ -1127,6 +1190,8 @@ export class RacingSolverRunner {
             maxTimeoutSec: Math.max(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
             getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
+            // Keep warm Racer #1 responsive while async Oracle #1 streams so an 85s script never blocks blueprint delivery
+            getDynamicMaxTimeoutSec: () => (racerIdx === 0 && oracle1InFlight ? 25 : undefined),
           }),
           resourceLoader: loader,
           sessionManager,
@@ -1249,10 +1314,12 @@ export class RacingSolverRunner {
           };
           currentModelLabel = frontierCandidate.label;
           isFrontierRacer = true;
+          activeRacerIsFrontier.set(workerId, true);
           promotedToFrontier = true;
           effectiveBaselineThinking = safeLevel;
           restoreRacerThinking = undefined;
           consecutiveRacerWatchdogs = 0;
+          racerWatchdogStreaks.set(workerId, 0);
           frontierWatchdogAborts = 0;
           frontierConsecutiveErrors = 0;
           frontierPromotedBaseCostUsd = workerCosts.get(workerId) ?? 0;
@@ -1306,6 +1373,7 @@ export class RacingSolverRunner {
           };
           currentModelLabel = stdTierSel.label;
           isFrontierRacer = false;
+          activeRacerIsFrontier.set(workerId, false);
           promotedToFrontier = false;
           frontierPromotedInRace = true;
           // Keep `hasInteractiveFrontierRacer = true` so we never trigger redundant Micro-Oracle right after demotion
@@ -1313,6 +1381,7 @@ export class RacingSolverRunner {
           effectiveBaselineThinking = safeFlashLevel;
           restoreRacerThinking = undefined;
           consecutiveRacerWatchdogs = 0;
+          racerWatchdogStreaks.set(workerId, 0);
           frontierConsecutiveErrors = 0;
           syncWatchdogLimitsForRole(false);
           modelPool.releaseFrontierRacerLease(jobId);
@@ -1476,6 +1545,9 @@ export class RacingSolverRunner {
           // never fires prematurely before Turn-0 or double-delivers a blueprint already embedded above.
           activeRacerSessions.set(workerId, session);
           activeRacerIndex.set(workerId, racerIdx);
+          activeRacerIsFrontier.set(workerId, isFrontierRacer);
+          activeRacerWatchdogs.set(workerId, watchdog);
+          racerWatchdogStreaks.set(workerId, 0);
           racerInPromptCall.set(workerId, false);
 
           while (!raceAbort.signal.aborted && !acceptedFlag && !sharedState.acceptedFlag) {
@@ -1547,6 +1619,7 @@ export class RacingSolverRunner {
               if (
                 !raceAbort.signal.aborted &&
                 !acceptedFlag &&
+                !preemptedForOracleWorkers.has(workerId) &&
                 !watchdog.didFire() &&
                 !sharedState.pendingRollback &&
                 !sharedState.stallInterruptReason &&
@@ -1572,6 +1645,25 @@ export class RacingSolverRunner {
 
             if (raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag) {
               break;
+            }
+
+            // Non-penalizing preemption: Oracle #1 or Micro-Oracle interrupted a stuck pure-thinking turn early
+            // (defer to actionable tainted rollback first if a hostile injection fired on the same turn; idle prompt remains queued).
+            const wasPreemptedForOracle = preemptedForOracleWorkers.delete(workerId);
+            const hasActionableRollback = Boolean(sharedState.pendingRollback && rollbacks < 3);
+            if (wasPreemptedForOracle && !hasActionableRollback) {
+              await session.waitForIdle().catch(() => {});
+              sharedState.stallInterruptReason = undefined;
+              sharedState.stallInterruptTrigger = undefined;
+              const arrivedOracle = pendingIdleOraclePrompt.get(workerId);
+              if (arrivedOracle) {
+                pendingIdleOraclePrompt.delete(workerId);
+                const salvagedBlock = formatThinkingSalvageBlock(
+                  watchdog.getLastThinkingTail(1_200, msgCountBefore),
+                );
+                nextPrompt = `${arrivedOracle}${salvagedBlock}\nAct on this guidance immediately with ONE concise tool call.`;
+                continue;
+              }
             }
 
             const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
@@ -1632,15 +1724,20 @@ export class RacingSolverRunner {
 
             const racerLengthNoTool =
               !watchdog.didFire() && watchdog.wasLengthTruncatedNoTool(msgCountBefore);
-            const racerWatchdogTripped = watchdog.didFire() || racerLengthNoTool;
+            const racerWatchdogTripped =
+              !wasPreemptedForOracle &&
+              !hasActionableRollback &&
+              (watchdog.didFire() || racerLengthNoTool);
             if (racerWatchdogTripped) {
+              // Update streak synchronously BEFORE `await session.waitForIdle()` so peers never observe a stale 0-streak
+              watchdogRecoveries += 1;
+              consecutiveRacerWatchdogs += 1;
+              racerWatchdogStreaks.set(workerId, consecutiveRacerWatchdogs);
+              swarmWatchdogAborts += 1;
               await session.waitForIdle().catch(() => {});
               sharedState.stallInterruptReason = undefined;
               sharedState.stallInterruptTrigger = undefined;
               sharedState.pendingRollback = undefined;
-              watchdogRecoveries += 1;
-              consecutiveRacerWatchdogs += 1;
-              swarmWatchdogAborts += 1;
               const salvagedBlock = formatThinkingSalvageBlock(
                 watchdog.getLastThinkingTail(2_400, msgCountBefore),
               );
@@ -1678,19 +1775,23 @@ export class RacingSolverRunner {
                     void maybeTriggerMidRaceOracle(spiralReason, { focusWorkerId: workerId });
                   }
                 }
-                // Evict chronically spiraling non-lead Flash racer so it frees the shared Flash slot
-                // (catches both Turn-0 spirals and post-trivial-turn chained spirals like 1 bash -> 3x49s WD aborts;
-                // exclude peers parked waiting for async Oracle #1 so a 0-brief outcome never leaves 0 active racers)
-                const unparkedActiveCount = [...activeRacerSessions.keys()].filter(
-                  (id) => !parkedAwaitingOracleWorkers.has(id),
-                ).length;
-                if (
-                  racerIdx > 0 &&
+                // Evict chronically spiraling Flash racer so it frees the shared Flash slot:
+                // - Non-lead (`racerIdx > 0`): evict at >= 3 consecutive spirals if another unparked peer is active
+                // - Lead (`racerIdx === 0`): evict at >= 4 consecutive spirals ONLY if another unparked peer is healthy (0-streak)
+                const otherUnparkedIds = [...activeRacerSessions.keys()].filter(
+                  (id) => id !== workerId && !parkedAwaitingOracleWorkers.has(id),
+                );
+                const hasHealthyPeer = otherUnparkedIds.some(
+                  (id) =>
+                    (racerWatchdogStreaks.get(id) ?? 0) === 0 &&
+                    !activeRacerWatchdogs.get(id)?.didFire(),
+                );
+                const shouldEvictFlashSpiral =
                   !isFrontierRacer &&
-                  consecutiveRacerWatchdogs >= 3 &&
-                  unparkedActiveCount > 1 &&
-                  !isTargetOfPendingPromotion()
-                ) {
+                  !isTargetOfPendingPromotion() &&
+                  ((racerIdx > 0 && consecutiveRacerWatchdogs >= 3 && otherUnparkedIds.length >= 1) ||
+                    (racerIdx === 0 && consecutiveRacerWatchdogs >= 4 && hasHealthyPeer));
+                if (shouldEvictFlashSpiral) {
                   break;
                 }
               }
@@ -1733,6 +1834,7 @@ export class RacingSolverRunner {
               continue;
             }
             consecutiveRacerWatchdogs = 0;
+            racerWatchdogStreaks.set(workerId, 0);
             if (unlockToolTurnsRemaining === 0) {
               if (restoreRacerThinking) {
                 try {
@@ -1788,6 +1890,7 @@ export class RacingSolverRunner {
                 activeModelSel = { ...pendingAction.selection, thinkingLevel: safeOpThinking };
                 currentModelLabel = pendingAction.selection.label;
                 isFrontierRacer = pendingAction.selection.label !== stdLabel;
+                activeRacerIsFrontier.set(workerId, isFrontierRacer);
                 if (isFrontierRacer) {
                   hasInteractiveFrontierRacer = true;
                 } else if (promotedToFrontier) {
@@ -1943,8 +2046,12 @@ export class RacingSolverRunner {
         } finally {
           activeRacerSessions.delete(workerId);
           activeRacerIndex.delete(workerId);
+          activeRacerIsFrontier.delete(workerId);
+          activeRacerWatchdogs.delete(workerId);
+          racerWatchdogStreaks.delete(workerId);
           racerInPromptCall.delete(workerId);
           pendingIdleOraclePrompt.delete(workerId);
+          preemptedForOracleWorkers.delete(workerId);
           inFlightOracleSteers.delete(workerId);
           parkedAwaitingOracleWorkers.delete(workerId);
           oracle1DeliveredWorkers.delete(workerId);

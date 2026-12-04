@@ -678,7 +678,54 @@ export function formatBuildFailureTail(combined: string, maxChars = 2400): strin
 
   const diagBudget = maxChars - tail.length - header.length - sep.length;
   if (diagBudget < 40) return plainTrunc();
-  const diagBlock = missingDiag.slice(-24).join("\n").slice(-diagBudget);
+  // Preserve leading diagnostic lines (e.g. primary `npm ERR! typeerror TypeError: ...`) + trailing lines on line boundaries
+  const recentDiag =
+    missingDiag.length > 24
+      ? [...missingDiag.slice(0, 12), ...missingDiag.slice(-12)]
+      : missingDiag;
+  const fullDiag = recentDiag.join("\n");
+  let diagBlock = fullDiag;
+  if (fullDiag.length > diagBudget) {
+    const firstLines: string[] = [];
+    const lastLines: string[] = [];
+    const headCap = Math.floor(diagBudget * 0.45);
+    let hUsed = 0;
+    let firstIdx = 0;
+    while (firstIdx < recentDiag.length) {
+      const ln = recentDiag[firstIdx]!;
+      const add = ln.length + (firstLines.length > 0 ? 1 : 0);
+      if (hUsed + add > headCap) break;
+      firstLines.push(ln);
+      hUsed += add;
+      firstIdx += 1;
+    }
+    if (firstLines.length === 0 && recentDiag.length > 1 && headCap >= 16) {
+      const clippedFirst = `${recentDiag[0]!.slice(0, headCap - 3)}...`;
+      firstLines.push(clippedFirst);
+      hUsed = clippedFirst.length;
+      firstIdx = 1;
+    }
+    const tailCap = firstLines.length > 0 ? Math.max(0, diagBudget - hUsed - 5) : diagBudget;
+    let tUsed = 0;
+    let lastIdx = recentDiag.length - 1;
+    while (lastIdx >= firstIdx) {
+      const ln = recentDiag[lastIdx]!;
+      const add = ln.length + (lastLines.length > 0 ? 1 : 0);
+      if (tUsed + add > tailCap) break;
+      lastLines.unshift(ln);
+      tUsed += add;
+      lastIdx -= 1;
+    }
+    if (firstLines.length > 0 && lastLines.length > 0) {
+      diagBlock = `${firstLines.join("\n")}\n...\n${lastLines.join("\n")}`;
+    } else if (lastLines.length > 0) {
+      diagBlock = lastLines.join("\n");
+    } else if (firstLines.length > 0) {
+      diagBlock = firstLines.join("\n");
+    } else {
+      diagBlock = recentDiag[0]!.slice(0, diagBudget);
+    }
+  }
   const out = `${header}${diagBlock}${sep}${tail}`;
   return out.length <= maxChars ? out : out.slice(-maxChars);
 }

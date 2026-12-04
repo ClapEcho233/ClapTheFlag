@@ -1094,4 +1094,73 @@ describe("@claptheflag/pi-extensions", () => {
     const baseOut = (baseRes.content[0] as { text: string }).text;
     expect(baseOut).toContain('upgrade_sandbox("ctf-crypto"');
   });
+
+  it("detects silent exit=0 which/command -v cross-profile probes and enforces getDynamicMaxTimeoutSec (r33)", async () => {
+    const silentSb = new MockSandboxHandle("ctf-base", async () => ({
+      stdout: "",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const silentBash = createSandboxTools(silentSb).find((t) => t.name === "bash")!;
+    const monoRes = await silentBash.execute(
+      "call_which_mono",
+      { command: "which monodis ilspycmd 2>/dev/null || true" } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((monoRes.content[0] as { text: string }).text).toContain('upgrade_sandbox("ctf-rev-pwn"');
+
+    // Present binary returning resolved `/usr/bin/monodis` must NOT emit a false upgrade hint
+    const foundSb = new MockSandboxHandle("ctf-base", async () => ({
+      stdout: "/usr/bin/monodis\n",
+      stderr: "",
+      exitCode: 0,
+    }));
+    const foundBash = createSandboxTools(foundSb).find((t) => t.name === "bash")!;
+    const foundRes = await foundBash.execute(
+      "call_which_found",
+      { command: "which monodis" } as never,
+      undefined,
+      undefined,
+      undefined as never,
+    );
+    expect((foundRes.content[0] as { text: string }).text).not.toContain("[TOOLCHAIN HINT]");
+
+    // Prose inside quotes, redirect filenames, and stdout-redirected probes on exit=0 must NOT emit false hints
+    for (const benignCmd of [
+      'echo "which sage"',
+      'python3 -c "# find which node has root"',
+      "which foo > node",
+      "command -v monodis >/dev/null && echo ok",
+    ]) {
+      const r = await silentBash.execute(
+        "call_benign",
+        { command: benignCmd } as never,
+        undefined,
+        undefined,
+        undefined as never,
+      );
+      expect((r.content[0] as { text: string }).text).not.toContain("[TOOLCHAIN HINT]");
+    }
+
+    // Dynamic upper bound clamps explicit bash timeout (e.g. warm Racer #1 while async Oracle #1 streams)
+    const seenTimeouts: number[] = [];
+    const dynSb = new MockSandboxHandle("ctf-base", async () => ({ stdout: "ok\n", exitCode: 0 }));
+    const origExec = dynSb.exec.bind(dynSb);
+    dynSb.exec = async (cmd, opts) => {
+      if (opts?.timeoutMs !== undefined) seenTimeouts.push(opts.timeoutMs);
+      return origExec(cmd, opts);
+    };
+    let inFlight = true;
+    const dynOps = createSandboxOperations(dynSb, {
+      defaultTimeoutSec: 30,
+      maxTimeoutSec: 90,
+      getDynamicMaxTimeoutSec: () => (inFlight ? 25 : undefined),
+    });
+    await dynOps.bash.exec("python3 heavy.py", "/work", { timeout: 85, onData: () => {} });
+    inFlight = false;
+    await dynOps.bash.exec("python3 heavy.py", "/work", { timeout: 85, onData: () => {} });
+    expect(seenTimeouts).toEqual([25_000, 85_000]);
+  });
 });

@@ -295,6 +295,71 @@ export async function harvestWorkspaceSourceSnippets(
  * from `tool_traces.argsJson`. Gives Oracle #1 and Mid-Race Micro-Oracle direct code-level
  * visibility into the exact script causing WRONG_FLAG or errors without extra container execs.
  */
+function extractBashHeredocScripts(
+  command: string,
+): Array<{ path: string; content: string; isFileTarget: boolean; append: boolean }> {
+  if (!command.includes("<<")) return [];
+  const results: Array<{ path: string; content: string; isFileTarget: boolean; append: boolean }> = [];
+  const lines = command.replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const header = lines[i]!;
+    // Reject `<<<` here-strings and require valid POSIX delimiter boundary (handles `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-EOF`)
+    const hdMatch = header.match(
+      /(?<!<)<<(?!<)(-?)[ \t]*\\?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[ \t;&|><)#])/,
+    );
+    if (!hdMatch) {
+      i += 1;
+      continue;
+    }
+    const stripTabs = hdMatch[1] === "-";
+    const delim = hdMatch[3]!;
+    // Find closing delimiter line (POSIX sh: exact line match, allowing leading tabs for `<<-`)
+    const bodyLines: string[] = [];
+    let closed = false;
+    let j = i + 1;
+    for (; j < lines.length; j += 1) {
+      const ln = lines[j]!;
+      const candidate = stripTabs ? ln.replace(/^\t+/, "") : ln;
+      if (candidate.trimEnd() === delim && !/^\s/.test(candidate)) {
+        closed = true;
+        break;
+      }
+      bodyLines.push(stripTabs ? candidate : ln);
+    }
+    if (!closed) {
+      // Unclosed `<<` (e.g. bitwise `1 << n` inside inline python): skip ONLY this line so subsequent heredocs still parse!
+      i += 1;
+      continue;
+    }
+    const body = bodyLines.join("\n").trim();
+    i = j + 1;
+    if (body.length < 40) continue;
+
+    // File-targeted heredoc (e.g. `cat <<'EOF' > /work/solve.py`, `cat >> solve.py <<'PY'`, `tee -a /tmp/exp.py <<'EOF'`),
+    // avoiding stderr redirections like `2>err.py`.
+    const fileMatch = header.match(
+      /(?:(?<![2&])(>>?)|tee((?:\s+(?:-[a-zA-Z]+|--append|--ignore-interrupts))*))\s+['"]?((?:\/(?:work|tmp)\/|[A-Za-z0-9_.-]+\/)?[A-Za-z0-9_./-]+\.(?:py|sage|c|cc|cpp|h|hpp|js|ts|mjs|cjs|sh|rb|pl|go|rs|php|java|sol))['"]?(?:\s|$|[;&|])/i,
+    );
+    if (fileMatch?.[3]) {
+      const rawPath = fileMatch[3].trim();
+      const normPath = rawPath.startsWith("/") ? rawPath : `/work/${rawPath.replace(/^\.\//, "")}`;
+      const isAppend =
+        fileMatch[1] === ">>" ||
+        Boolean(fileMatch[2] && /(?:^|\s)(?:-[a-zA-Z]*a|--append)\b/.test(fileMatch[2]));
+      results.push({ path: normPath, content: body, isFileTarget: true, append: isAppend });
+      continue;
+    }
+
+    // Interpreter-executed inline heredoc (e.g. `python3 - <<'PY'`, `sage -python <<'EOF'`, `node <<'JS'`)
+    const interpMatch = header.match(/\b(python3?|sage|node|ruby|perl)\b/);
+    if (interpMatch?.[1]) {
+      results.push({ path: `[bash ${interpMatch[1]} heredoc]`, content: body, isFileTarget: false, append: false });
+    }
+  }
+  return results;
+}
+
 export function harvestWorkerLatestScripts(
   repos: Repositories,
   jobId: string,
@@ -307,18 +372,55 @@ export function harvestWorkerLatestScripts(
       string,
       { workerId: string; path: string; content: string; lastOrder: number }
     >();
+    const seenBodyKey = new Map<string, string>();
 
     traces.forEach((t, idx) => {
-      if (t.toolName !== "write" && t.toolName !== "edit") return;
-      if (t.exitCode !== 0 && t.exitCode !== undefined) return;
+      if (t.toolName !== "write" && t.toolName !== "edit" && t.toolName !== "bash") return;
       let parsed: Record<string, unknown>;
       try {
         parsed = JSON.parse(t.argsJson ?? "{}") as Record<string, unknown>;
       } catch {
         return;
       }
-      const filePath = typeof parsed.path === "string" ? parsed.path.trim() : "";
-      if (!filePath) return;
+
+      if (t.toolName === "bash") {
+        // Include failing solver heredocs too (ec=1 traceback scripts are high-signal for Oracle debugging!),
+        // skipping only recon_probe or missing-command/permission shells.
+        if (t.exitCode === 126 || t.exitCode === 127) return;
+        const cmd = typeof parsed.command === "string" ? parsed.command : "";
+        if (!cmd || cmd.includes("recon_probe.py")) return;
+        const extracted = extractBashHeredocScripts(cmd);
+        for (let k = 0; k < extracted.length; k += 1) {
+          const item = extracted[k]!;
+          if (item.isFileTarget) {
+            const key = `${t.workerId}::${item.path}`;
+            const existing = item.append ? scripts.get(key) : undefined;
+            scripts.set(key, {
+              workerId: t.workerId,
+              path: item.path,
+              content: existing ? `${existing.content}\n${item.content}` : item.content,
+              lastOrder: idx,
+            });
+          } else {
+            // Deduplicate ONLY anonymous inline heredocs so a repeated inline body never clobbers a newer file script
+            const bodySig = `${t.workerId}::${item.content}`;
+            const key = seenBodyKey.get(bodySig) ?? `${t.workerId}::${item.path}#t${t.turnIndex}_${idx}_${k}`;
+            seenBodyKey.set(bodySig, key);
+            scripts.set(key, {
+              workerId: t.workerId,
+              path: `${item.path} (turn ${t.turnIndex})`,
+              content: item.content,
+              lastOrder: idx,
+            });
+          }
+        }
+        return;
+      }
+
+      if (t.exitCode !== 0 && t.exitCode !== undefined) return;
+      const rawFilePath = typeof parsed.path === "string" ? parsed.path.trim() : "";
+      if (!rawFilePath) return;
+      const filePath = rawFilePath.startsWith("/") ? rawFilePath : `/work/${rawFilePath.replace(/^\.\//, "")}`;
       const key = `${t.workerId}::${filePath}`;
 
       if (t.toolName === "write" && typeof parsed.content === "string") {
@@ -772,9 +874,32 @@ export function formatOraclePlanForRacer(
   brief: FrontierOracleBrief,
   racerIdx: number,
 ): string {
-  const assignedPlan =
-    brief.plans[racerIdx] ??
-    brief.plans[racerIdx % Math.max(1, brief.plans.length)];
+  const exactPlan = brief.plans[racerIdx];
+  const fallbackPrimary = brief.plans[0];
+  const peerSummary = brief.plans
+    .map((p, i) => `Worker #${i + 1}: "${p.title.slice(0, 50)}"`)
+    .join("; ");
+  const extraAngles = [
+    "test an independent attack surface, algebraic/protocol representation, or tool chain",
+    "challenge the implicit assumptions in the prior blueprints via differential/symbolic analysis or edge-case fuzzing",
+    "build a clean bottom-up reproduction from the raw artifact bytes/protocol boundaries",
+  ];
+  const assignedPlan: FrontierOraclePlan | undefined =
+    exactPlan ??
+    (fallbackPrimary && racerIdx > 0
+      ? {
+          title: `Independent Orthogonal Strategy #${racerIdx} (Distinct from ${brief.plans.length === 1 ? `"${fallbackPrimary.title.slice(0, 55)}"` : "peer blueprints"})`,
+          angle:
+            `Peers are already assigned: ${peerSummary}. Do NOT duplicate that exact approach — ` +
+            `${extraAngles[(racerIdx - brief.plans.length) % extraAngles.length]} while respecting the diagnosis and dead ends above.`,
+          steps: [
+            "Re-examine raw challenge source/binary/protocol boundaries or /work/.prior_solver/ outputs for an assumption peer blueprints have not challenged",
+            "Write a minimal, fast (<15s) empirical probe or local synthetic test validating your alternative hypothesis before scaling up",
+            "Pivot quickly on concrete evidence and submit the verified flag once recovered",
+          ],
+          verifyCheck: "Novel empirical signal or verified flag produced via a path distinct from peers",
+        }
+      : fallbackPrimary);
   const lines: string[] = [
     `## Senior Architect Oracle Brief (1-Shot Consultation via ${brief.modelLabel})`,
     `> Treat this as an expert HYPOTHESIS to verify empirically via tools — never blindly trust unverified assumptions.`,
@@ -1120,6 +1245,7 @@ export async function consultFrontierOracle(
     streamFinishGraceMs,
     maxThinkingChars,
   );
+  const firstExternallyAborted = Boolean(opts.signal?.aborted);
   totalCostUsd += first.costUsd;
   totalInputTokens += first.inputTokens;
   totalOutputTokens += first.outputTokens;
@@ -1293,13 +1419,17 @@ export async function consultFrontierOracle(
     }
   }
 
-  const attempt1Reason = first.isRateLimit
-    ? "oracle_rate_limited_429"
-    : first.error
-      ? `oracle_api_error:${(first.errorMessage ?? "unknown").slice(0, 60)}`
-      : first.aborted
-        ? "oracle_timeout_or_thinking_cap"
-        : "empty_oracle_reply";
+  const attempt1Reason = firstExternallyAborted
+    ? "oracle_aborted"
+    : first.isRateLimit
+      ? "oracle_rate_limited_429"
+      : first.error
+        ? `oracle_api_error:${(first.errorMessage ?? "unknown").slice(0, 60)}`
+        : first.aborted
+          ? "oracle_timeout_or_thinking_cap"
+          : "empty_oracle_reply";
+  const effectiveFallbackOutcome =
+    fallbackOutcome ?? (!firstExternallyAborted && opts.signal?.aborted ? "oracle_aborted" : undefined);
 
   return {
     brief: brief ?? undefined,
@@ -1312,8 +1442,8 @@ export async function consultFrontierOracle(
     elapsedMs: Date.now() - startedAt,
     skippedReason: brief
       ? undefined
-      : fallbackOutcome
-        ? `${attempt1Reason}|${fallbackOutcome}`
+      : effectiveFallbackOutcome
+        ? `${attempt1Reason}|${effectiveFallbackOutcome}`
         : attempt1Reason,
   };
 }
@@ -1595,7 +1725,21 @@ export async function consultMidRaceMicroOracle(
   let correction = first.reply;
 
   if (!correction && first.isRateLimit && !opts.signal?.aborted) {
-    await new Promise((r) => setTimeout(r, 3_000));
+    await new Promise<void>((resolve) => {
+      if (opts.signal?.aborted) {
+        resolve();
+        return;
+      }
+      const t = setTimeout(() => {
+        opts.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 3_000);
+      const onAbort = () => {
+        clearTimeout(t);
+        resolve();
+      };
+      opts.signal?.addEventListener("abort", onAbort, { once: true });
+    });
     if (!opts.signal?.aborted) {
       const retry = await runOnce(
         frontierSel,

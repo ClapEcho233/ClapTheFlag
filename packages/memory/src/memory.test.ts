@@ -1108,6 +1108,16 @@ describe("@claptheflag/memory", () => {
       sourceWorkerId: workerId,
       actor: "memory_agent",
     });
+    ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "inferred",
+      kind: "hint",
+      topic: "oracle:mid_race_correction",
+      claim: "[MID-RACE ORACLE CORRECTION] Fix endianness",
+      sourceWorkerId: workerId,
+      actor: "memory_agent",
+    });
     expect(memory.consumePendingAlerts(workerB)).toBeUndefined();
 
     // Non-oracle hints still deliver normally
@@ -1124,6 +1134,7 @@ describe("@claptheflag/memory", () => {
     const alerts = memory.consumePendingAlerts(workerB);
     expect(alerts).toContain("wrong_flag:attempt_1");
     expect(alerts).not.toContain("oracle:diagnosis");
+    expect(alerts).not.toContain("oracle:mid_race_correction");
 
     memory.dispose();
     db.close();

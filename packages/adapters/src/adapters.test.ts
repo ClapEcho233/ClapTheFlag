@@ -708,5 +708,91 @@ services:
     expect(compact.length).toBeLessThanOrEqual(500);
     expect(compact).toContain("failed to solve: exit code: 1");
     expect(formatBuildFailureTail(combined, 0)).toBe("");
+
+    // Line-boundary diagBlock preserves the primary first error line rather than slicing mid-line
+    const manyErrs = [
+      "#14 1.0 npm ERR! typeerror TypeError: Cannot read property 'version' of undefined",
+      ...Array.from({ length: 18 }, (_, i) => `#14 2.${i} npm ERR! typeerror     at stackFrame_${i} (/usr/share/npm/lib/file_${i}.js:${i}:10)`),
+      filler,
+      "failed to solve: exit code: 1",
+    ].join("\n");
+    const bounded = formatBuildFailureTail(manyErrs, 1100);
+    expect(bounded.length).toBeLessThanOrEqual(1100);
+    expect(bounded).toContain("TypeError: Cannot read property");
+    expect(bounded).toContain("failed to solve: exit code: 1");
+  });
+
+  it("blocks zero-contamination NYU fallback leaks on empty/server challenges and infers missing ports from compose/Dockerfile (r33)", async () => {
+    const fakeNyu = mkdtempSync(join(tmpdir(), "ctf-nyu-r33-"));
+    const staging = mkdtempSync(join(tmpdir(), "ctf-nyu-r33-stage-"));
+    try {
+      // 1. Pure-network server challenge with explicit `files: []` -> must stage ZERO files
+      const netEmptyDir = join(fakeNyu, "test", "2022", "CSAW-Quals", "crypto", "net_empty");
+      mkdirSync(join(netEmptyDir, "test_solver"), { recursive: true });
+      writeFileSync(
+        join(netEmptyDir, "challenge.json"),
+        JSON.stringify({ name: "Net Empty", category: "crypto", flag: "flag{net}", box: "crypto.chal", files: [] }),
+      );
+      writeFileSync(join(netEmptyDir, "docker-compose.yml"), "services:\n  app:\n    image: llmctf/demo\n");
+      writeFileSync(join(netEmptyDir, "Dockerfile"), "FROM ubuntu:22.04\nEXPOSE 9999\n");
+      writeFileSync(join(netEmptyDir, "server.py"), "SECRET=1\n");
+      writeFileSync(join(netEmptyDir, "password.txt"), "secret\n");
+      writeFileSync(join(netEmptyDir, "test_solver", "solve.py"), "print('flag')\n");
+
+      // 2. Pure-network server challenge omitting `files` entirely -> must also stage ZERO files & infer compose port
+      const netOmitDir = join(fakeNyu, "test", "2018", "CSAW-Quals", "web", "net_omit");
+      mkdirSync(join(netOmitDir, "test_solver"), { recursive: true });
+      writeFileSync(
+        join(netOmitDir, "challenge.json"),
+        JSON.stringify({ name: "Net Omit", category: "web", flag: "flag{web}", box: "web.chal" }),
+      );
+      writeFileSync(join(netOmitDir, "docker-compose.yml"), "services:\n  web:\n    ports:\n      - 8080:8000\n");
+      writeFileSync(join(netOmitDir, "solver.py"), "leak\n");
+      writeFileSync(join(netOmitDir, "README.md"), "writeup\n");
+
+      // 3. Offline challenge omitting `files` -> stages ONLY player artifact, excludes test_solver/solver/README/flag
+      const offDir = join(fakeNyu, "test", "2021", "CSAW-Quals", "misc", "off_omit");
+      mkdirSync(join(offDir, "test_solver"), { recursive: true });
+      writeFileSync(
+        join(offDir, "challenge.json"),
+        JSON.stringify({ name: "Off Omit", category: "misc", flag: "flag{off}" }),
+      );
+      writeFileSync(join(offDir, "artifact.txt"), "player clue\n");
+      writeFileSync(join(offDir, "README.md"), "author notes\n");
+      writeFileSync(join(offDir, "solver.py"), "solution\n");
+      writeFileSync(join(offDir, "solve.sh"), "#!/bin/sh\n");
+      writeFileSync(join(offDir, "password.txt"), "secret\n");
+      writeFileSync(join(offDir, "test_solver", "exploit.py"), "exploit\n");
+
+      const adapter = new NyuCtfBenchAdapter(fakeNyu);
+      const list = await adapter.listChallenges();
+      const sNetEmpty = list.find((c) => c.name === "Net Empty")!;
+      const sNetOmit = list.find((c) => c.name === "Net Omit")!;
+      expect(sNetEmpty.target?.port).toBe(9999);
+      expect(sNetOmit.target?.port).toBe(8000);
+      expect(sNetOmit.target?.url).toBe("http://web.chal:8000");
+
+      const p1 = await adapter.prepareChallenge(sNetEmpty.id, join(staging, "p1"));
+      expect(existsSync(join(p1.attachmentsDir!, "server.py"))).toBe(false);
+      expect(existsSync(join(p1.attachmentsDir!, "password.txt"))).toBe(false);
+      expect(existsSync(join(p1.attachmentsDir!, "test_solver"))).toBe(false);
+
+      const p2 = await adapter.prepareChallenge(sNetOmit.id, join(staging, "p2"));
+      expect(existsSync(join(p2.attachmentsDir!, "solver.py"))).toBe(false);
+      expect(existsSync(join(p2.attachmentsDir!, "README.md"))).toBe(false);
+      expect(existsSync(join(p2.attachmentsDir!, "test_solver"))).toBe(false);
+
+      const sOff = list.find((c) => c.name === "Off Omit")!;
+      const p3 = await adapter.prepareChallenge(sOff.id, join(staging, "p3"));
+      expect(existsSync(join(p3.attachmentsDir!, "artifact.txt"))).toBe(true);
+      expect(existsSync(join(p3.attachmentsDir!, "README.md"))).toBe(false);
+      expect(existsSync(join(p3.attachmentsDir!, "solver.py"))).toBe(false);
+      expect(existsSync(join(p3.attachmentsDir!, "solve.sh"))).toBe(false);
+      expect(existsSync(join(p3.attachmentsDir!, "password.txt"))).toBe(false);
+      expect(existsSync(join(p3.attachmentsDir!, "test_solver"))).toBe(false);
+    } finally {
+      rmSync(fakeNyu, { recursive: true, force: true });
+      rmSync(staging, { recursive: true, force: true });
+    }
   });
 });

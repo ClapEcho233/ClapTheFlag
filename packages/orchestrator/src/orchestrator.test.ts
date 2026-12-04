@@ -21,7 +21,11 @@ import { LocalManifestAdapter } from "@claptheflag/adapters";
 import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
-import { harvestRecentTraces, harvestWorkerLatestScripts } from "./frontier-oracle.js";
+import {
+  formatOraclePlanForRacer,
+  harvestRecentTraces,
+  harvestWorkerLatestScripts,
+} from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
@@ -2614,8 +2618,10 @@ describe("@claptheflag/orchestrator end-to-end", () => {
         const r1Hold = new Promise<void>((r) => {
           r1Finish = r;
         });
-        const makeTrunc = () => fauxAssistantMessage("spinning without tools...", { stopReason: "length" });
+        const makeTrunc = () =>
+          fauxAssistantMessage([{ type: "thinking", thinking: "s".repeat(13_000) }]);
         let r2DidTrivialTurn = false;
+        let r2SawWatchdog = false;
         let r1HeldOnce = false;
         const respondEvict = (ctx: { messages: unknown[] }) => {
           const s = JSON.stringify(ctx.messages);
@@ -2624,6 +2630,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
               r2DidTrivialTurn = true;
               return fauxAssistantMessage([fauxToolCall("bash", { command: "echo trivial_turn1" })]);
             }
+            if (s.includes("[TURN WATCHDOG]")) r2SawWatchdog = true;
             r2LengthCalls += 1;
             if (r2LengthCalls === 3) {
               setTimeout(() => r1Finish(), 40);
@@ -2680,10 +2687,13 @@ describe("@claptheflag/orchestrator end-to-end", () => {
           oracleBrief: makeOracleBrief(),
         });
         expect(out.solved).toBe(true);
-        // Evicted right on the 3rd consecutive length spiral even though Racer #2 completed turnIndex=1 first!
+        // Evicted right on the 3rd consecutive thinking-spiral watchdog abort even though Racer #2 completed turnIndex=1 first!
+        expect(r2SawWatchdog).toBe(true);
         expect(r2LengthCalls).toBe(3);
         const workers = repos.workers.listByJob(jobId).filter((w) => w.role === "racer");
-        expect(workers.some((w) => w.status === "failed" && w.turns === 1)).toBe(true);
+        const evictedR2 = workers.find((w) => w.status === "failed");
+        expect(evictedR2).toBeDefined();
+        expect(repos.toolTraces.listByJob(jobId).filter((t) => t.workerId === evictedR2!.id)).toHaveLength(1);
         memory.dispose();
         db.close();
       }
@@ -2693,6 +2703,283 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       } else {
         process.env.CLAPTHEFLAG_ASYNC_ORACLE = prevAsyncEnv;
       }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("harvests bash heredoc scripts, deduplicates single-plan Oracle briefs, deprioritizes [TURN WATCHDOG], and evicts spiraling lead Flash racer when peer is healthy (r33)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r33-"));
+    try {
+      // 1. harvestWorkerLatestScripts captures both file-redirected & inline python3 bash heredocs (including ec=1 failing scripts)
+      const db = openDatabase(join(tmp, "h.db"));
+      const repos = createRepositories(db);
+      const jobId = createId("job");
+      const w0 = createId("wrk");
+      const ts = nowIso();
+      repos.jobs.create({
+        id: jobId,
+        challengeId: "local:heredoc",
+        challenge: {
+          id: "local:heredoc",
+          source: "local",
+          name: "heredoc",
+          category: "crypto",
+          description: "t",
+          flagPattern: "flag\\{[^}]+\\}",
+          metadata: {},
+        },
+        strategyMode: "progressive",
+        status: "solving",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.workers.create({
+        id: w0,
+        jobId,
+        role: "solver",
+        modelId: "m",
+        piSessionFile: "/tmp/w0.jsonl",
+        status: "running",
+        costUsd: 0,
+        turns: 2,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId,
+        workerId: w0,
+        turnIndex: 1,
+        toolName: "bash",
+        argsJson: JSON.stringify({
+          command:
+            "cat <<<word_herestring >/dev/null\npython3 -c 'print(1 << 4)'\ncat <<'EOF' > solve.py\nimport hashlib\nkey = hashlib.sha256(b'seed_alpha_123').digest()\nprint(key.hex())\nEOF\npython3 solve.py",
+        }),
+        rawOutput: "ok",
+        exitCode: 0,
+        signalScore: 2,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId,
+        workerId: w0,
+        turnIndex: 2,
+        toolName: "bash",
+        argsJson: JSON.stringify({
+          command: "python3 - <<'PY'\nimport binascii\ndata = binascii.unhexlify('deadbeef01020304')\nassert len(data) == 99\nPY",
+        }),
+        rawOutput: "AssertionError",
+        exitCode: 1,
+        signalScore: 3,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      const harvested = harvestWorkerLatestScripts(repos, jobId, w0, 4_000);
+      expect(harvested).toContain("=== Script /work/solve.py");
+      expect(harvested).toContain("seed_alpha_123");
+      expect(harvested).toContain("[bash python3 heredoc] (turn 2)");
+      expect(harvested).toContain("deadbeef01020304");
+      db.close();
+
+      // 2. formatOraclePlanForRacer synthesizes orthogonal plan when distiller returns only 1 plan
+      const singlePlanBrief = {
+        diagnosis: "Weak nonce reuse",
+        deadEnds: ["Brute force prime"],
+        plans: [
+          {
+            title: "Lattice LLL Attack",
+            angle: "Construct HNP basis",
+            steps: ["Run fpylll LLL"],
+            verifyCheck: "Recovered key",
+          },
+        ],
+        modelLabel: "glm-5.3->glm-5.3-flash",
+      };
+      const p1 = formatOraclePlanForRacer(singlePlanBrief, 0);
+      const p2 = formatOraclePlanForRacer(singlePlanBrief, 1);
+      expect(p1).toContain("Lattice LLL Attack");
+      expect(p2).toContain("Independent Orthogonal Strategy");
+      expect(p2).toContain("Do NOT duplicate that exact approach");
+      expect(p2).not.toEqual(p1);
+
+      // 3. inferRequestPriority deprioritizes immediate `[TURN WATCHDOG]` recovery below healthy foreground (2 -> 1),
+      //    and immediately returns to P2 once the worker recovers and executes a tool!
+      expect(
+        inferRequestPriority({
+          systemPrompt: "You are an autonomous Jeopardy CTF solver",
+          messages: [{ role: "user", content: "Solve the binary" }],
+        }),
+      ).toBe(2);
+      expect(
+        inferRequestPriority({
+          systemPrompt: "You are an autonomous Jeopardy CTF solver",
+          messages: [{ role: "user", content: "[TURN WATCHDOG] Your previous turn exceeded 12000 thinking chars." }],
+        }),
+      ).toBe(1);
+      expect(
+        inferRequestPriority({
+          systemPrompt: "You are an autonomous Jeopardy CTF solver",
+          messages: [
+            { role: "user", content: "[TURN WATCHDOG] Your previous turn exceeded 12000 thinking chars." },
+            { role: "assistant", content: "running tool" },
+            { role: "toolResult", content: "ok" },
+          ],
+        }),
+      ).toBe(2);
+
+      // 4. Symmetric lead Flash racer eviction at >= 4 consecutive spirals when peer R2 is healthy (0-streak)
+      const fixtureRoot = resolve(process.cwd(), "tests/fixtures/local-ctf");
+      const adapter = new LocalManifestAdapter(fixtureRoot);
+      const appConfig = loadAppConfig(process.cwd());
+      appConfig.maxConcurrentSandboxes = 4;
+      appConfig.models.defaults.frontierPolicy = "oracle_plus_flash_swarm";
+      const db2 = openDatabase(join(tmp, "sym.db"));
+      const repos2 = createRepositories(db2);
+      const eventBus = new ClapEventBus();
+      const jid = createId("job");
+      const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "st-sym"));
+      repos2.jobs.create({
+        id: jid,
+        challengeId: prepared.spec.id,
+        challenge: prepared.spec,
+        status: "solving",
+        strategyMode: "progressive",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: nowIso(),
+        updatedAt: nowIso(),
+      });
+      const stdFaux = fauxProvider({
+        provider: "faux-flash-sym",
+        models: [{ id: "flash-1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-mem-sym",
+        models: [{ id: "mem", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      memFaux.setResponses(Array.from({ length: 6 }, () => fauxAssistantMessage("ok")));
+      const runtime = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+      runtime.registerNativeProvider(stdFaux.provider);
+      runtime.registerNativeProvider(memFaux.provider);
+      const memory = new MemoryAgentRuntime({
+        jobId: jid,
+        challenge: prepared.spec,
+        repos: repos2,
+        eventBus,
+        model: memFaux.getModel(),
+        modelRuntime: runtime,
+        maxAsyncCostUsd: 0.05,
+      });
+      let r1Spirals = 0;
+      let r1SawWatchdog = false;
+      let r2Held = false;
+      let r2InTool = false;
+      let releaseR2!: () => void;
+      const r2Hold = new Promise<void>((r) => {
+        releaseR2 = r;
+      });
+      const stepSym = (ctx: { messages: unknown[] }) => {
+        const s = JSON.stringify(ctx.messages);
+        if (s.includes("Swarm Worker #1")) {
+          if (r1Spirals === 0 && !r2InTool) {
+            // Brief sync tool call first so R2 is guaranteed registered & active in `activeRacerSessions` before R1's 4 spirals
+            return fauxAssistantMessage([fauxToolCall("bash", { command: "echo wait_r2_ready" })]);
+          }
+          if (s.includes("[TURN WATCHDOG]")) r1SawWatchdog = true;
+          r1Spirals += 1;
+          if (r1Spirals === 4) {
+            setTimeout(() => releaseR2(), 40);
+          }
+          return fauxAssistantMessage([{ type: "thinking", thinking: "w".repeat(13_000) }]);
+        }
+        if (!r2Held) {
+          r2Held = true;
+          return fauxAssistantMessage([fauxToolCall("bash", { command: "echo r2_healthy_hold" })]);
+        }
+        return fauxAssistantMessage([
+          fauxToolCall("submit_flag", {
+            flag: "flag{clap_misc_base64_ok}",
+            explanation: "healthy r2 solved after lead r1 evicted",
+          }),
+        ]);
+      };
+      stdFaux.setResponses(Array.from({ length: 16 }, () => stepSym));
+      const modelPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtime,
+        fast: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sym/mem" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "off", label: "faux-mem-sym/mem" },
+        standard: { model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-sym/flash-1" },
+        frontier: [{ model: stdFaux.getModel(), thinkingLevel: "off", label: "faux-flash-sym/flash-1" }],
+      });
+      let markR2Ready!: () => void;
+      const r2Ready = new Promise<void>((r) => {
+        markR2Ready = r;
+      });
+      const sandboxProvider = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("wait_r2_ready")) {
+          await r2Ready;
+        }
+        if (cmd.includes("r2_healthy_hold")) {
+          r2InTool = true;
+          markR2Ready();
+          await r2Hold;
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+      const out = await new RacingSolverRunner().runRace({
+        jobId: jid,
+        prepared,
+        reconReport: {
+          inferredCategory: "misc",
+          recommendedImage: "ctf-base",
+          summary: "Recon",
+          keyObservations: [],
+          detectedComponents: [],
+          probeTraceId: "tc_r",
+        },
+        imageProfile: "ctf-base",
+        networkMode: "airgapped",
+        adapter,
+        sandboxProvider,
+        modelPool,
+        repos: repos2,
+        eventBus,
+        appConfig,
+        memory,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 300,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 2,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess-sym"),
+        racerMode: "flash_swarm",
+        racingWorkers: 2,
+        oracleBrief: singlePlanBrief,
+      });
+      expect(out.solved).toBe(true);
+      expect(r1SawWatchdog).toBe(true);
+      expect(r1Spirals).toBe(4);
+      const workers = repos2.workers.listByJob(jid).filter((w) => w.role === "racer");
+      const evictedR1 = workers.find((w) => w.status === "failed");
+      expect(evictedR1).toBeDefined();
+      expect(repos2.toolTraces.listByJob(jid).filter((t) => t.workerId === evictedR1!.id)).toHaveLength(1);
+      memory.dispose();
+      db2.close();
+    } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });

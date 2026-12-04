@@ -19,6 +19,8 @@ export interface SandboxBridgeOptions {
   maxOutputBytes?: number;
   /** Optional callback returning remaining job wall-clock budget in seconds to prevent single-command hangs from starving the job */
   getRemainingBudgetSec?: () => number;
+  /** Optional dynamic upper bound (in seconds) for single bash commands (e.g. 25s on warm Racer #1 while async Oracle #1 streams). */
+  getDynamicMaxTimeoutSec?: () => number | undefined;
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
@@ -156,8 +158,17 @@ export function createSandboxOperations(
           dynamicCapSec = Math.min(capUpper, Math.max(floorSec, Math.floor(rem * budgetRatio)));
         }
       }
+      const preDynCapSec = dynamicCapSec;
+      let clampedByDynMax = false;
+      if (options.getDynamicMaxTimeoutSec) {
+        const dynMax = options.getDynamicMaxTimeoutSec();
+        if (typeof dynMax === "number" && Number.isFinite(dynMax) && dynMax > 0) {
+          dynamicCapSec = Math.min(dynamicCapSec, Math.max(5, Math.floor(dynMax)));
+        }
+      }
       const requested = execOpts.timeout ?? inferredExplicitSec ?? effectiveDefaultSec;
       const clampedSec = Math.min(Math.max(requested, 1), dynamicCapSec);
+      clampedByDynMax = dynamicCapSec < preDynCapSec && clampedSec < requested;
       const res = await sandbox.exec(command, {
         cwd: cwd || "/work",
         timeoutMs: clampedSec * 1000,
@@ -167,9 +178,11 @@ export function createSandboxOperations(
         // Intentionally ignore execOpts.env so host API keys / secrets NEVER cross into container
       });
       if (res.timedOut) {
-        const capHint = !hasExplicitTimeout
-          ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
-          : "";
+        const capHint = clampedByDynMax
+          ? ` (temporarily capped at ${clampedSec}s while Oracle blueprint streams; keep probes fast until it arrives)`
+          : !hasExplicitTimeout
+            ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
+            : "";
         execOpts.onData(
           Buffer.from(
             `\n[TIMEOUT after ${clampedSec}s${capHint}. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or if CPU-bound, test on small bounds first and switch hot Python loops to gmpy2/fpylll/FLINT/g++ -O3.]\n`,
@@ -285,7 +298,104 @@ export function createSandboxOperations(
   return { bash, read, write, edit, trackMutation, lastEditFileBuf };
 }
 
-function buildMissingToolHint(output: string, exitCode: number | null, currentProfile: string): string {
+const SILENT_PROBE_REV_PWN_TOOLS = new Set([
+  "monodis",
+  "r2",
+  "radare2",
+  "upx",
+  "pycdc",
+  "pycdas",
+  "pyinstxtractor",
+  "ghidra",
+  "analyzeheadless",
+  "one_gadget",
+  "seccomp-tools",
+  "qemu-user",
+  "qemu-x86_64",
+  "qemu-aarch64",
+  "qemu-arm",
+  "qemu-mips",
+  "ilspycmd",
+]);
+const SILENT_PROBE_CRYPTO_TOOLS = new Set(["sage"]);
+const SILENT_PROBE_WEB_TOOLS = new Set(["node", "npm", "npx", "jwt_tool", "mitmdump", "mitmproxy", "playwright"]);
+
+function hasResolvedToolPath(output: string, toolName: string): boolean {
+  const escaped = toolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[\\s:(])\\/[^\\s:()]*\\/${escaped}(?:$|[\\s,)])`, "im").test(output);
+}
+
+function stripShellHeredocsQuotesAndComments(command: string): string {
+  // Drop heredoc bodies first so Python/prose inside `<<'EOF'...EOF` never matches `which ...`
+  const lines = command.replace(/\r\n/g, "\n").split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i]!;
+    kept.push(ln);
+    const hd = ln.match(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/);
+    if (hd) {
+      const stripTabs = hd[1] === "-";
+      const delim = hd[3]!;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cand = stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
+        if (cand.trimEnd() === delim && !/^\s/.test(cand)) {
+          i = j;
+          break;
+        }
+        if (j === lines.length - 1) i = j;
+      }
+    }
+  }
+  return kept
+    .join("\n")
+    .replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, " ")
+    .replace(/(^|[\s;|&(])#[^\n]*/g, "$1");
+}
+
+function detectSilentMissingProbeProfiles(
+  command: string,
+  output: string,
+  exitCode: number | null,
+  currentProfile: string,
+): { revPwn: boolean; crypto: boolean; web: boolean } {
+  const out = { revPwn: false, crypto: false, web: false };
+  if (!command || exitCode === 124 || exitCode === null) return out;
+  const cleaned = stripShellHeredocsQuotesAndComments(command);
+  const probeRe =
+    /(?:^|[;&|\n({`]|&&|\|\||\b(?:if|elif|then|else|do)\s|!\s)\s*(?:\/(?:usr\/)?bin\/)?(?:which|command\s+-v|type\s+-[pPa]|whereis(?:\s+-b)?)\b([^;&|\n]+)/g;
+  for (const m of cleaned.matchAll(probeRe)) {
+    const rawClause = m[1] ?? "";
+    // If stdout itself is redirected (e.g. `command -v monodis >/dev/null && echo ok`) and command exited 0,
+    // empty stdout proves nothing about whether the binary was missing — skip to prevent false hints.
+    if (exitCode === 0 && /(?:^|\s)(?:1?>>?|&>>?)/.test(rawClause)) {
+      continue;
+    }
+    const clause = rawClause.replace(/\d*>&\d+|\d*>>?\s*\S+/g, " ");
+    const tokens = clause
+      .split(/\s+/)
+      .map((t) => t.replace(/^[('"]+|[)'"`}]+$/g, "").trim())
+      .filter((t) => t.length > 0 && !t.startsWith("-"));
+    for (const tok of tokens) {
+      const lower = tok.toLowerCase();
+      if (hasResolvedToolPath(output, tok)) continue;
+      if (currentProfile !== "ctf-rev-pwn" && SILENT_PROBE_REV_PWN_TOOLS.has(lower)) {
+        out.revPwn = true;
+      } else if (currentProfile !== "ctf-crypto" && SILENT_PROBE_CRYPTO_TOOLS.has(lower)) {
+        out.crypto = true;
+      } else if (currentProfile !== "ctf-web" && SILENT_PROBE_WEB_TOOLS.has(lower)) {
+        out.web = true;
+      }
+    }
+  }
+  return out;
+}
+
+function buildMissingToolHint(
+  output: string,
+  exitCode: number | null,
+  currentProfile: string,
+  command = "",
+): string {
   const isNotFound =
     exitCode === 127 ||
     /command not found|ModuleNotFoundError:\s*No module named/i.test(output);
@@ -295,7 +405,10 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
     /(?:fatal error:\s*['"]?(?:NTL\/|flint\/|fplll\/|pari\/|gmp\.h|gmpxx\.h|mpfr\.h)[^\n]*(?:No such file or directory|file not found)|cannot find -l(?:ntl|flint|fplll|pari|gmp|gmpxx|mpfr)\b|error while loading shared libraries:\s*lib(?:ntl|flint|fplll|pari(?:-gmp(?:-tls)?)?|gmp|gmpxx|mpfr)\.so)/i.test(
       output,
     );
-  if (!isNotFound && !isCryptoCLibMissing) return "";
+  const silentProbe = detectSilentMissingProbeProfiles(command, output, exitCode, currentProfile);
+  if (!isNotFound && !isCryptoCLibMissing && !silentProbe.revPwn && !silentProbe.crypto && !silentProbe.web) {
+    return "";
+  }
 
   const hints: string[] = [];
   if (isCryptoCLibMissing) {
@@ -309,7 +422,10 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
       );
     }
   }
-  if (/(?:No module named ['"](?:fpylll|flint|cypari|sage)|sage:\s*command not found|fpylll)/i.test(output)) {
+  if (
+    silentProbe.crypto ||
+    (isNotFound && /(?:No module named ['"](?:fpylll|flint|cypari|sage)|sage:\s*command not found|fpylll)/i.test(output))
+  ) {
     if (currentProfile === "ctf-crypto") {
       hints.push(
         "Note: In `ctf-crypto`, `fpylll`/FLINT/PARI live inside Sage's conda env (`/opt/sage-env`), NOT `/opt/ctf-venv`'s `python3`. Run `sage solve.sage` or `sage -python script.py`.",
@@ -321,6 +437,7 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
     }
   }
   if (
+    isNotFound &&
     currentProfile === "ctf-crypto" &&
     /No module named ['"](?:pwn|pwnlib|Crypto|Cryptodome|z3|gmpy2|ecdsa|fastecdsa|requests|sympy|jwt|cryptography|httpx)['"]/i.test(
       output,
@@ -332,19 +449,23 @@ function buildMissingToolHint(output: string, exitCode: number | null, currentPr
   }
   if (
     currentProfile !== "ctf-rev-pwn" &&
-    /(?:No module named ['"](?:angr|capstone|keystone|unicorn|ropper|xdis)|(?:r2|radare2|upx|monodis|pycdc|pycdas|pyinstxtractor|one_gadget|seccomp-tools|qemu-):\s*(?:command )?not found)/i.test(
-      output,
-    )
+    (silentProbe.revPwn ||
+      (isNotFound &&
+        /(?:No module named ['"](?:angr|capstone|keystone|unicorn|ropper|xdis)|(?:r2|radare2|upx|monodis|pycdc|pycdas|pyinstxtractor|one_gadget|seccomp-tools|qemu-):\s*(?:command )?not found)/i.test(
+          output,
+        )))
   ) {
     hints.push(
-      `Note: Ghidra, angr, radare2, upx, monodis, pycdc, pyinstxtractor, one_gadget, seccomp-tools, and qemu-user are pre-installed in \`ctf-rev-pwn\`. Call \`upgrade_sandbox("ctf-rev-pwn", ...)\` to switch while preserving /work.`,
+      `Note: Ghidra, angr, radare2, upx, monodis (.NET IL disassembler), pycdc, pyinstxtractor, one_gadget, seccomp-tools, and qemu-user are pre-installed in \`ctf-rev-pwn\`. Call \`upgrade_sandbox("ctf-rev-pwn", ...)\` to switch while preserving /work.`,
     );
   }
   if (
     currentProfile !== "ctf-web" &&
-    /(?:No module named ['"](?:playwright|httpx|mitmproxy)|(?:node|npm|jwt_tool|mitmdump):\s*(?:command )?not found)/i.test(
-      output,
-    )
+    (silentProbe.web ||
+      (isNotFound &&
+        /(?:No module named ['"](?:playwright|httpx|mitmproxy)|(?:node|npm|jwt_tool|mitmdump):\s*(?:command )?not found)/i.test(
+          output,
+        )))
   ) {
     hints.push(
       `Note: Playwright Chromium (\`browser_eval\`), node/npm, jwt_tool, httpx, and mitmdump are pre-installed in \`ctf-web\`. Call \`upgrade_sandbox("ctf-web", ...)\` to switch while preserving /work.`,
@@ -440,7 +561,7 @@ export function createSandboxTools(
       const exitCode = res.exitCode;
       const isError = exitCode !== null && exitCode !== 0;
       const output = textBody.length > 0 ? textBody : "(no output)";
-      const hint = buildMissingToolHint(textBody, exitCode, sandbox.imageProfile);
+      const hint = buildMissingToolHint(textBody, exitCode, sandbox.imageProfile, params.command);
       const finalText = isError
         ? `${output}${hint}\n\nCommand exited with code ${exitCode}`
         : `${output}${hint}`;

@@ -356,6 +356,14 @@ export interface LlmTurnWatchdogHandle {
   wasLengthTruncatedNoTool: (msgCountBefore: number) => boolean;
   /** Returns the bounded tail of streamed thinking from the latest/aborted turn so recovery turns continue instead of re-deriving */
   getLastThinkingTail: (maxChars?: number, msgCountBefore?: number) => string;
+  /** Snapshot of the currently streaming assistant turn (used to preempt stuck pure-thinking turns when an Oracle arrives). */
+  getCurrentTurnStats: () => {
+    active: boolean;
+    elapsedMs: number;
+    thinkingChars: number;
+    hasToolCall: boolean;
+    inFlightToolCalls: number;
+  };
   dispose: () => void;
 }
 
@@ -657,6 +665,7 @@ export function attachLlmTurnWatchdog(params: {
       lastAgentEndError = undefined;
       llmTurnActive = false;
       llmTurnStartedAtMs = 0;
+      inFlightToolCalls = 0;
       turnSawToolCall = false;
       turnSawAnyDelta = false;
       turnThinkingChars = 0;
@@ -736,6 +745,13 @@ export function attachLlmTurnWatchdog(params: {
     getActiveLimits: () => ({
       maxSingleTurnNoToolMs: activeMaxNoToolMs,
       maxThinkingCharsNoTool: activeMaxThinkingChars,
+    }),
+    getCurrentTurnStats: () => ({
+      active: llmTurnActive,
+      elapsedMs: llmTurnActive && llmTurnStartedAtMs > 0 ? Math.max(0, Date.now() - llmTurnStartedAtMs) : 0,
+      thinkingChars: turnThinkingChars,
+      hasToolCall: turnSawToolCall,
+      inFlightToolCalls,
     }),
     getResolvedProviderError(msgCountBefore: number) {
       if (lastAgentEndError) return lastAgentEndError;
