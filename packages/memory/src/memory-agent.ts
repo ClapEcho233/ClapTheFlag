@@ -786,20 +786,39 @@ export class MemoryAgentRuntime {
     this.activeSession = session;
     let succeeded = false;
     let timedOut = false;
-    const timer =
-      timeoutMs && timeoutMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            try {
-              void session.abort();
-            } catch {
-              // ignore
-            }
-          }, timeoutMs)
-        : undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let hardTimer: NodeJS.Timeout | undefined;
     try {
       if (this.disposed) return;
-      await session.prompt(prompt);
+      const promptPromise = session.prompt(prompt);
+      promptPromise.catch(() => {});
+      await Promise.race([
+        promptPromise,
+        ...(timeoutMs && timeoutMs > 0
+          ? [
+              new Promise<void>((resolve) => {
+                timer = setTimeout(() => {
+                  timedOut = true;
+                  try {
+                    void session.abort();
+                  } catch {
+                    // ignore
+                  }
+                  hardTimer = setTimeout(() => {
+                    try {
+                      void session.abort();
+                    } catch {
+                      // ignore
+                    }
+                    resolve();
+                  }, 4_000);
+                  hardTimer.unref?.();
+                }, timeoutMs);
+                timer.unref?.();
+              }),
+            ]
+          : []),
+      ]);
       if (!this.disposed && !timedOut) {
         succeeded = true;
       }
@@ -819,6 +838,7 @@ export class MemoryAgentRuntime {
       }
     } finally {
       if (timer) clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
       // Always record cost BEFORE dispose so aborted/timed-out passes are accurately accounted
       this.recordEphemeralCost(session, !isSyncGate);
       if (this.activeSession === session) {
@@ -1248,31 +1268,54 @@ export class MemoryAgentRuntime {
     // 3. 1-shot tool-less synthesis (`customTools: []`) — single round-trip (~1.5-2.5s)
     const session = await this.createEphemeralSession([], "sync");
     let aborted = false;
+    let hardTimer: NodeJS.Timeout | undefined;
+    let resolveHardAbort: (() => void) | undefined;
+    const hardAbortPromise = new Promise<void>((resolve) => {
+      resolveHardAbort = resolve;
+    });
     const abortSession = () => {
+      if (aborted) return;
       aborted = true;
       try {
         void session.abort();
       } catch {
         // ignore
       }
+      hardTimer = setTimeout(() => {
+        try {
+          void session.abort();
+        } catch {
+          // ignore
+        }
+        resolveHardAbort?.();
+      }, 4_000);
+      hardTimer.unref?.();
     };
     const timer = setTimeout(abortSession, this.askMemoryTimeoutMs);
-    signal?.addEventListener("abort", abortSession, { once: true });
+    timer.unref?.();
+    if (signal?.aborted) {
+      abortSession();
+    } else {
+      signal?.addEventListener("abort", abortSession, { once: true });
+    }
 
     try {
-      await session.prompt(
+      const promptPromise = session.prompt(
         `## Relevant Evidence Ledger Entries\n${ledgerBlock}\n\n` +
           `## Pre-Fetched Matching Raw Tool Traces (${traceSnippets.length})\n` +
           `${traceSnippets.length > 0 ? traceSnippets.join("\n\n---\n\n") : "(no FTS5 raw trace matches)"}\n\n` +
           `The solver (${workerId}) asks: "${question}".\n` +
           `Answer directly from the pre-fetched evidence above in <= 220 words. Cite exact trace IDs (#tc_...), preserve exact addresses/keys/strings verbatim, and state explicitly if any requested detail is missing or unverified.`,
       );
+      promptPromise.catch(() => {});
+      await Promise.race([promptPromise, hardAbortPromise]);
       const text = session.getLastAssistantText()?.trim();
       if (text && !aborted) return text;
     } catch {
       // Deterministic fallback below
     } finally {
       clearTimeout(timer);
+      if (hardTimer) clearTimeout(hardTimer);
       signal?.removeEventListener("abort", abortSession);
       this.recordEphemeralCost(session, false);
       session.dispose();

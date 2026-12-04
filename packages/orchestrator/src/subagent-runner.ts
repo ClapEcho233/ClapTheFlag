@@ -29,7 +29,7 @@ import {
 } from "@claptheflag/pi-extensions";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { ModelPool } from "./model-factory.js";
-import { attachLlmTurnWatchdog } from "./solver-common.js";
+import { attachLlmTurnWatchdog, raceWithHardAbort, resolveSafeLowThinking } from "./solver-common.js";
 
 const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agent (maxDepth=1) assisting a primary solver inside the same air-gapped Linux container.
 RULES:
@@ -258,16 +258,22 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
 
     let timedOut = false;
     let parentAborted = false;
+    const subAbort = new AbortController();
     const onParentAbort = () => {
       parentAborted = true;
+      if (!subAbort.signal.aborted) subAbort.abort();
       try {
         void session.abort();
       } catch {
         // ignore
       }
     };
-    opts.parentSignal?.addEventListener("abort", onParentAbort, { once: true });
-    req.signal?.addEventListener("abort", onParentAbort, { once: true });
+    if (opts.parentSignal?.aborted || req.signal?.aborted) {
+      onParentAbort();
+    } else {
+      opts.parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+      req.signal?.addEventListener("abort", onParentAbort, { once: true });
+    }
 
     const watchdog = attachLlmTurnWatchdog({
       session,
@@ -287,6 +293,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     }, softWrapUpMs);
     const timer = setTimeout(() => {
       timedOut = true;
+      if (!subAbort.signal.aborted) subAbort.abort();
       void session.abort();
     }, subWallCapMs);
 
@@ -322,11 +329,26 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       `Execute focused analysis, save reusable scripts under \`${subWorkDir}\`, and finish with a crisp factual summary of verified results and artifact paths.`;
 
     let subWatchdogRecoveries = 0;
+    let promptForcedAbort = false;
     try {
       while (!timedOut && !parentAborted) {
         const wdGuard = watchdog.beginPrompt();
         try {
-          await session.prompt(subPrompt);
+          const subRes = await raceWithHardAbort(session.prompt(subPrompt), {
+            signal: subAbort.signal,
+            abortGraceMs: 5_000,
+            onAbort: () => {
+              try {
+                void session.abort();
+              } catch {
+                // ignore
+              }
+            },
+          });
+          if (subRes.forcedAbort) {
+            promptForcedAbort = true;
+            break;
+          }
         } catch (err) {
           if (!wrapUpTriggered && !watchdog.didFire() && !parentAborted) {
             status = timedOut ? "aborted" : "failed";
@@ -343,7 +365,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
           await session.waitForIdle().catch(() => {});
           sharedState.stripThinkingNextTurn = true;
           try {
-            session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
+            session.setThinkingLevel(resolveSafeLowThinking(modelSel));
           } catch {
             // ignore
           }
@@ -363,13 +385,18 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     // Final synthesis wrap-up if sub-agent hit turn cap, watchdog, or timeout without emitting a summary
     let wrapUpProducedText = false;
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
-    if (!parentAborted && (wrapUpTriggered || timedOut || watchdog.didFire() || !summary) && parentLeftAfterMs > 15_000) {
+    if (
+      !parentAborted &&
+      !promptForcedAbort &&
+      (wrapUpTriggered || timedOut || watchdog.didFire() || !summary) &&
+      parentLeftAfterMs > 15_000
+    ) {
       await session.waitForIdle().catch(() => {});
       sharedState.stallInterruptReason = undefined;
       sharedState.stallInterruptTrigger = undefined;
       sharedState.stripThinkingNextTurn = true;
       try {
-        session.setThinkingLevel(modelSel.thinkingLevel === "off" ? "off" : "low");
+        session.setThinkingLevel(resolveSafeLowThinking(modelSel));
       } catch {
         // ignore
       }
@@ -393,9 +420,31 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
           armWrap(20_000);
         }
       });
+      const wrapAbort = new AbortController();
+      const onWrapParentAbort = () => wrapAbort.abort();
+      if (opts.parentSignal?.aborted || req.signal?.aborted) {
+        wrapAbort.abort();
+      } else {
+        opts.parentSignal?.addEventListener("abort", onWrapParentAbort, { once: true });
+        req.signal?.addEventListener("abort", onWrapParentAbort, { once: true });
+      }
       try {
-        await session.prompt(
-          "Sub-task budget reached. Do NOT call any tools. Output ONLY a concise structured summary with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS] grounded strictly in the tool outputs above.",
+        await raceWithHardAbort(
+          session.prompt(
+            "Sub-task budget reached. Do NOT call any tools. Output ONLY a concise structured summary with [VERIFIED_FINDINGS], [ARTIFACTS_CREATED], and [OPEN_BLOCKERS] grounded strictly in the tool outputs above.",
+          ),
+          {
+            signal: wrapAbort.signal,
+            hardTimeoutMs: 36_000,
+            abortGraceMs: 4_000,
+            onAbort: () => {
+              try {
+                void session.abort();
+              } catch {
+                // ignore
+              }
+            },
+          },
         );
         const wrapText = session.getLastAssistantText()?.trim();
         if (wrapText) {
@@ -410,6 +459,8 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       } finally {
         if (wrapTimer) clearTimeout(wrapTimer);
         unsubWrap();
+        opts.parentSignal?.removeEventListener("abort", onWrapParentAbort);
+        req.signal?.removeEventListener("abort", onWrapParentAbort);
         sharedState.blockAllToolsForWrapUp = false;
         inWrapUp = false;
       }

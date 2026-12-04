@@ -191,6 +191,8 @@ export class SshDockerAgent extends http.Agent {
           username: this.sshConfig.username,
           privateKey: this.sshConfig.privateKey,
           readyTimeout: 20_000,
+          keepaliveInterval: 15_000,
+          keepaliveCountMax: 3,
         });
       } catch (err) {
         onDrop();
@@ -237,10 +239,28 @@ export class SshDockerAgent extends http.Agent {
           callback(err);
         };
 
+        let openSettled = false;
+        const openTimer = setTimeout(() => {
+          if (openSettled) return;
+          openSettled = true;
+          handleOpenFailure(new Error("Timed out opening SSH streamlocal channel after 15s"));
+        }, 15_000);
+        openTimer.unref?.();
+
         try {
           conn.openssh_forwardOutStreamLocal(
             this.sshConfig.remoteSocketPath,
             (err, stream) => {
+              if (openSettled) {
+                try {
+                  stream?.destroy?.();
+                } catch {
+                  // ignore
+                }
+                return;
+              }
+              openSettled = true;
+              clearTimeout(openTimer);
               if (err || !stream) {
                 handleOpenFailure(err ?? new Error("Failed to open SSH streamlocal channel"));
                 return;
@@ -251,7 +271,11 @@ export class SshDockerAgent extends http.Agent {
             },
           );
         } catch (syncErr) {
-          handleOpenFailure(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+          if (!openSettled) {
+            openSettled = true;
+            clearTimeout(openTimer);
+            handleOpenFailure(syncErr instanceof Error ? syncErr : new Error(String(syncErr)));
+          }
         }
       })
       .catch((err) => {

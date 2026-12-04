@@ -1,5 +1,11 @@
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { lazyStream, type Api, type Model } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  type Api,
+  type AssistantMessage,
+  type AssistantMessageEventStream,
+  type Model,
+} from "@earendil-works/pi-ai";
 import type { AvailableModelOption, ModelRef, ModelsConfig } from "@claptheflag/core";
 
 export { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -8,6 +14,15 @@ export { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 export interface ProviderConcurrencyPolicy {
   maxConcurrent: number;
   minIntervalMs?: number;
+}
+
+export interface ProviderLimiterTimeouts {
+  /** Max silence after acquiring concurrency slot before first stream event (default: 120_000) */
+  firstEventTimeoutMs?: number;
+  /** Max silence between consecutive SSE stream events once streaming started (default: 75_000) */
+  idleChunkTimeoutMs?: number;
+  /** Default HTTP request timeout passed to provider SDK if caller omitted timeoutMs (default: 90_000) */
+  requestTimeoutMs?: number;
 }
 
 interface QueuedWaiter {
@@ -31,6 +46,7 @@ interface ProviderBucket {
   lastRateLimitAt: number;
   lastRecoveryAt: number;
   spacingTimer: NodeJS.Timeout | null;
+  recoveryTimer: NodeJS.Timeout | null;
   queue: QueuedWaiter[];
 }
 
@@ -77,6 +93,7 @@ export class ProviderConcurrencyLimiter {
       lastRateLimitAt: 0,
       lastRecoveryAt: 0,
       spacingTimer: null,
+      recoveryTimer: null,
       queue: [],
     });
   }
@@ -192,6 +209,23 @@ export class ProviderConcurrencyLimiter {
       }
       bucket.lastLaunchAt = Date.now();
       waiter.resolve();
+    }
+    // If AIMD stepped down `effectiveMaxConcurrent` and waiters are still queued, schedule a separate
+    // recovery wake-up at the 45s boundary (NEVER reusing `spacingTimer`, which gates release draining!).
+    if (bucket.queue.length === 0 || bucket.effectiveMaxConcurrent >= bucket.maxConcurrent) {
+      if (bucket.recoveryTimer) {
+        clearTimeout(bucket.recoveryTimer);
+        bucket.recoveryTimer = null;
+      }
+    } else if (!bucket.recoveryTimer) {
+      const now = Date.now();
+      const reference = Math.max(bucket.lastRateLimitAt, bucket.lastRecoveryAt);
+      const recoveryWaitMs = Math.max(50, reference + 45_000 - now);
+      bucket.recoveryTimer = setTimeout(() => {
+        bucket.recoveryTimer = null;
+        this.drain(bucket);
+      }, recoveryWaitMs);
+      bucket.recoveryTimer.unref?.();
     }
   }
 
@@ -372,9 +406,44 @@ export function inferRequestPriority(context: unknown): number {
 
 const CONCURRENCY_WRAPPED = Symbol("claptheflag.concurrencyWrapped");
 
-function attachProviderConcurrencyLimiter(
+function createSyntheticErrorMessage(
+  model: Model<Api>,
+  errorText: string,
+  startedAt: number,
+  stopReason: "aborted" | "error",
+  partial?: AssistantMessage,
+): AssistantMessage {
+  if (partial) {
+    return {
+      ...partial,
+      stopReason,
+      errorMessage: errorText,
+    };
+  }
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    errorMessage: errorText,
+    timestamp: startedAt,
+  };
+}
+
+export function attachProviderConcurrencyLimiter(
   runtime: ModelRuntime,
   limiter: ProviderConcurrencyLimiter,
+  timeouts?: ProviderLimiterTimeouts,
 ): void {
   const markerHost = runtime as unknown as Record<symbol, boolean>;
   if (markerHost[CONCURRENCY_WRAPPED]) return;
@@ -382,6 +451,10 @@ function attachProviderConcurrencyLimiter(
 
   const origStream = runtime.stream.bind(runtime);
   const origStreamSimple = runtime.streamSimple.bind(runtime);
+  const firstEventTimeoutMs = Math.max(50, timeouts?.firstEventTimeoutMs ?? 120_000);
+  const idleChunkTimeoutMs = Math.max(50, timeouts?.idleChunkTimeoutMs ?? 75_000);
+  const requestTimeoutMs = Math.max(50, timeouts?.requestTimeoutMs ?? 90_000);
+  const abortForceGraceMs = Math.min(1_500, Math.max(50, Math.floor(idleChunkTimeoutMs / 2)));
 
   const checkRateLimitResult = (provider: string, modelKey: string, result: unknown) => {
     if (!result || typeof result !== "object") return;
@@ -401,29 +474,254 @@ function attachProviderConcurrencyLimiter(
     }
   };
 
+  const createGuardedStream = <TOpts extends { signal?: AbortSignal; timeoutMs?: number } | undefined>(
+    model: Model<Api>,
+    context: unknown,
+    options: TOpts,
+    launch: (guardedOpts: TOpts) => AssistantMessageEventStream,
+  ): AssistantMessageEventStream => {
+    const modelKey = `${model.provider}/${model.id}`;
+    const startedAt = Date.now();
+    const outer = createAssistantMessageEventStream();
+    const extSignal = options?.signal;
+    const requestAbort = new AbortController();
+
+    let releaseFn: (() => void) | undefined;
+    let finalized = false;
+    let lastPartial: AssistantMessage | undefined;
+    let activeIter: AsyncIterator<any> | undefined;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let forceAbortTimer: NodeJS.Timeout | undefined;
+
+    const releaseOnce = () => {
+      const fn = releaseFn;
+      releaseFn = undefined;
+      fn?.();
+    };
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+      if (forceAbortTimer) {
+        clearTimeout(forceAbortTimer);
+        forceAbortTimer = undefined;
+      }
+    };
+
+    const cleanupListeners = () => {
+      clearTimers();
+      extSignal?.removeEventListener("abort", onExtAbort);
+    };
+
+    const finalizeWithError = (errorText: string, reason: "aborted" | "error") => {
+      if (finalized) return;
+      finalized = true;
+      cleanupListeners();
+      releaseOnce();
+      try {
+        void activeIter?.return?.()?.catch?.(() => {});
+      } catch {
+        // ignore
+      }
+      const msg = createSyntheticErrorMessage(model, errorText, startedAt, reason, lastPartial);
+      checkRateLimitResult(model.provider, modelKey, msg);
+      outer.push({ type: "error", reason, error: msg });
+      outer.end(msg);
+    };
+
+    const triggerForcedAbort = (reason: "aborted" | "error", errorText: string) => {
+      if (finalized) return;
+      if (!requestAbort.signal.aborted) {
+        try {
+          requestAbort.abort(new Error(errorText));
+        } catch {
+          // ignore
+        }
+      }
+      // Give native provider abort a brief grace window to deliver clean usage/partial metadata,
+      // then force-terminate the stream and release the concurrency slot even if fetch/socket is wedged!
+      if (!forceAbortTimer) {
+        forceAbortTimer = setTimeout(() => {
+          finalizeWithError(errorText, reason);
+        }, abortForceGraceMs);
+        forceAbortTimer.unref?.();
+      }
+    };
+
+    let internalAbortReason: string | undefined;
+    const armIdleTimer = (ms: number, phase: "first_event" | "stream_idle") => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (finalized) return;
+      idleTimer = setTimeout(() => {
+        const label =
+          phase === "first_event"
+            ? `LLM stream timed out waiting for first event after ${Math.round(ms / 1000)}s (connection/TTFB stall)`
+            : `LLM stream idle timeout after ${Math.round(ms / 1000)}s without chunks`;
+        internalAbortReason = label;
+        triggerForcedAbort("error", label);
+      }, ms);
+      idleTimer.unref?.();
+    };
+
+    const onExtAbort = () => {
+      triggerForcedAbort("aborted", "Request was aborted");
+    };
+
+    if (extSignal) {
+      if (extSignal.aborted) {
+        finalizeWithError("Request was aborted before acquiring concurrency slot", "aborted");
+        return outer;
+      }
+      extSignal.addEventListener("abort", onExtAbort, { once: true });
+    }
+
+    void (async () => {
+      try {
+        const acquiredRelease = await limiter.acquireForModel(model.provider, model.id, {
+          signal: extSignal,
+          priority: inferRequestPriority(context),
+        });
+        if (finalized || extSignal?.aborted || requestAbort.signal.aborted) {
+          acquiredRelease();
+          finalizeWithError("Request was aborted", "aborted");
+          return;
+        }
+        releaseFn = acquiredRelease;
+
+        // Start first-event timer ONLY after acquiring concurrency slot (queue wait is never penalized)
+        armIdleTimer(firstEventTimeoutMs, "first_event");
+
+        const guardedOpts = {
+          ...(options ?? {}),
+          signal: requestAbort.signal,
+          timeoutMs: options?.timeoutMs ?? requestTimeoutMs,
+        } as TOpts;
+        const inner = launch(guardedOpts);
+        const iter = inner[Symbol.asyncIterator]();
+        activeIter = iter;
+
+        let terminalResult: AssistantMessage | undefined;
+        while (!finalized) {
+          const step = await iter.next();
+          if (finalized) {
+            void iter.return?.()?.catch?.(() => {});
+            return;
+          }
+          if (step.done) break;
+          const event = step.value;
+          armIdleTimer(idleChunkTimeoutMs, "stream_idle");
+
+          let isTerminal = false;
+          if (event && typeof event === "object") {
+            const evObj = event as { type?: string; partial?: AssistantMessage; message?: AssistantMessage; error?: AssistantMessage };
+            if (evObj.partial) {
+              lastPartial = evObj.partial;
+            }
+            if (evObj.type === "done" && evObj.message) {
+              terminalResult = evObj.message;
+              isTerminal = true;
+            } else if (evObj.type === "error" && evObj.error) {
+              terminalResult = evObj.error;
+              isTerminal = true;
+            }
+          }
+          if (isTerminal) {
+            // If our internal idle/first-event timer aborted the stream (while the caller did NOT abort),
+            // report `reason: "error"` / `stopReason: "error"` so Pi auto-retry treats it as transient!
+            let outEvent = event;
+            let outResult = terminalResult;
+            if (
+              internalAbortReason &&
+              !extSignal?.aborted &&
+              outResult &&
+              outResult.stopReason === "aborted"
+            ) {
+              outResult = {
+                ...outResult,
+                stopReason: "error",
+                errorMessage: outResult.errorMessage || internalAbortReason,
+              };
+              outEvent = { type: "error", reason: "error", error: outResult };
+            }
+            // Release concurrency slot & record rate-limit state BEFORE pushing the terminal event
+            // so callers waking from `await stream.result()` immediately observe `active === 0`!
+            finalized = true;
+            cleanupListeners();
+            checkRateLimitResult(model.provider, modelKey, outResult);
+            releaseOnce();
+            outer.push(outEvent);
+            outer.end(outResult);
+            return;
+          }
+          outer.push(event);
+        }
+
+        if (finalized) return;
+
+        let syntheticFallback = false;
+        if (!terminalResult && typeof inner.result === "function") {
+          let resultGraceTimer: NodeJS.Timeout | undefined;
+          const innerResultPromise = inner.result().catch((err: unknown) => {
+            syntheticFallback = true;
+            const msgText = err instanceof Error ? err.message : String(err);
+            return createSyntheticErrorMessage(
+              model,
+              internalAbortReason ?? msgText,
+              startedAt,
+              extSignal?.aborted ? "aborted" : "error",
+              lastPartial,
+            );
+          });
+          terminalResult = await Promise.race([
+            innerResultPromise,
+            new Promise<AssistantMessage>((resolve) => {
+              resultGraceTimer = setTimeout(() => {
+                syntheticFallback = true;
+                resolve(
+                  createSyntheticErrorMessage(
+                    model,
+                    internalAbortReason ??
+                      (requestAbort.signal.aborted ? "Request was aborted" : "Stream ended without final result"),
+                    startedAt,
+                    extSignal?.aborted ? "aborted" : "error",
+                    lastPartial,
+                  ),
+                );
+              }, abortForceGraceMs);
+              resultGraceTimer.unref?.();
+            }),
+          ]);
+          if (resultGraceTimer) clearTimeout(resultGraceTimer);
+        }
+
+        if (finalized) return;
+        finalized = true;
+        cleanupListeners();
+        checkRateLimitResult(model.provider, modelKey, terminalResult);
+        releaseOnce();
+        if (syntheticFallback && terminalResult) {
+          const reason = terminalResult.stopReason === "aborted" ? "aborted" : "error";
+          outer.push({ type: "error", reason, error: terminalResult });
+        }
+        outer.end(terminalResult);
+      } catch (err) {
+        const msgText = err instanceof Error ? err.message : String(err);
+        finalizeWithError(msgText, extSignal?.aborted ? "aborted" : "error");
+      }
+    })();
+
+    return outer;
+  };
+
   runtime.stream = ((model, context, options) => {
     const modelKey = `${model.provider}/${model.id}`;
     if (!limiter.hasPolicy(model.provider) && !limiter.hasExplicitPolicy(modelKey)) {
       return origStream(model, context, options);
     }
-    let releaseFn: (() => void) | undefined;
-    return lazyStream(
-      model,
-      async () => {
-        releaseFn = await limiter.acquireForModel(model.provider, model.id, {
-          signal: options?.signal,
-          priority: inferRequestPriority(context),
-        });
-        return origStream(model, context, options);
-      },
-      {
-        onResult: (result) => {
-          checkRateLimitResult(model.provider, modelKey, result);
-          releaseFn?.();
-          releaseFn = undefined;
-        },
-      },
-      options?.signal,
+    return createGuardedStream(model, context, options, (guardedOpts) =>
+      origStream(model, context, guardedOpts),
     );
   }) as typeof runtime.stream;
 
@@ -432,24 +730,8 @@ function attachProviderConcurrencyLimiter(
     if (!limiter.hasPolicy(model.provider) && !limiter.hasExplicitPolicy(modelKey)) {
       return origStreamSimple(model, context, options);
     }
-    let releaseFn: (() => void) | undefined;
-    return lazyStream(
-      model,
-      async () => {
-        releaseFn = await limiter.acquireForModel(model.provider, model.id, {
-          signal: options?.signal,
-          priority: inferRequestPriority(context),
-        });
-        return origStreamSimple(model, context, options);
-      },
-      {
-        onResult: (result) => {
-          checkRateLimitResult(model.provider, modelKey, result);
-          releaseFn?.();
-          releaseFn = undefined;
-        },
-      },
-      options?.signal,
+    return createGuardedStream(model, context, options, (guardedOpts) =>
+      origStreamSimple(model, context, guardedOpts),
     );
   }) as typeof runtime.streamSimple;
 }
@@ -473,6 +755,8 @@ export interface ModelPoolOverrides {
   frontier?: ResolvedModelSelection[];
   /** Optional explicit per-provider concurrency caps (used by tests or custom runtimes) */
   providerConcurrencyLimits?: Record<string, ProviderConcurrencyPolicy>;
+  /** Optional stream guard timeouts (used by tests or custom runtimes) */
+  providerLimiterTimeouts?: ProviderLimiterTimeouts;
 }
 
 export class ModelPool {
@@ -518,6 +802,7 @@ export class ModelPool {
           maxTokens: m.maxTokens,
           cost: m.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           ...(m.compat ? { compat: m.compat } : {}),
+          ...(m.thinkingLevelMap ? { thinkingLevelMap: m.thinkingLevelMap } : {}),
         })),
       });
       if (custom.maxConcurrentRequests && !policies[custom.name]) {
@@ -546,7 +831,7 @@ export class ModelPool {
     let limiter: ProviderConcurrencyLimiter | undefined;
     if (Object.keys(policies).length > 0 || defaultPolicy) {
       limiter = new ProviderConcurrencyLimiter(policies, defaultPolicy);
-      attachProviderConcurrencyLimiter(runtime, limiter);
+      attachProviderConcurrencyLimiter(runtime, limiter, overrides.providerLimiterTimeouts);
     }
 
     return new ModelPool(runtime, config, overrides, limiter);

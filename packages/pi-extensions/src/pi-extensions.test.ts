@@ -996,6 +996,47 @@ describe("@claptheflag/pi-extensions", () => {
     });
     expect(hpSig1).not.toBe(hpSig2);
 
+    // R30: guardrails-verify proactively prunes bloated (>3,500c) thinking blocks from turns strictly older than latest 2 assistant turns
+    let mbContextHandler:
+      | ((ev: { messages: Array<{ role: string; content: unknown }> }) => Promise<{ messages: Array<{ role: string; content: unknown }> } | undefined>)
+      | undefined;
+    createMemoryBridgeExtension({
+      shared: createSharedExtensionState(),
+      depth: 0,
+      challenge: { flagPattern: "flag\\{[^}]+\\}" },
+    } as unknown as CtfExtensionContext)({
+      on(ev: string, fn: unknown) {
+        if (ev === "context") mbContextHandler = fn as typeof mbContextHandler;
+      },
+      registerTool() {},
+    } as never);
+    // Normal short thinking -> zero-cost no-op (undefined) to preserve KV cache
+    const normalMsgs = [
+      { role: "user", content: "solve" },
+      { role: "assistant", content: [{ type: "thinking", thinking: "short note" }, { type: "toolCall", name: "bash" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "short 2" }, { type: "toolCall", name: "bash" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "short 3" }, { type: "toolCall", name: "bash" }] },
+    ];
+    expect(await mbContextHandler!({ messages: normalMsgs })).toBeUndefined();
+
+    // Bloated (>3,500c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
+    const bloatedStr = "x".repeat(4_200);
+    const bloatedMsgs = [
+      { role: "user", content: "solve" },
+      { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "bash" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "read" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "write" }] },
+    ];
+    const pruned = await mbContextHandler!({ messages: bloatedMsgs });
+    expect(pruned).toBeDefined();
+    const oldAsstBlocks = pruned!.messages[1]!.content as Array<{ type: string }>;
+    expect(oldAsstBlocks.some((b) => b.type === "thinking")).toBe(false);
+    expect(oldAsstBlocks.some((b) => b.type === "toolCall")).toBe(true);
+    const recent1Blocks = pruned!.messages[2]!.content as Array<{ type: string }>;
+    const recent2Blocks = pruned!.messages[3]!.content as Array<{ type: string }>;
+    expect(recent1Blocks.some((b) => b.type === "thinking")).toBe(true);
+    expect(recent2Blocks.some((b) => b.type === "thinking")).toBe(true);
+
     const editT = tools.find((t) => t.name === "edit")!;
     await expect(
       editT.execute(

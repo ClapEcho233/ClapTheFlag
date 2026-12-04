@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
+  createAssistantMessageEventStream,
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
@@ -24,15 +25,20 @@ import { harvestRecentTraces, harvestWorkerLatestScripts } from "./frontier-orac
 import { inferRequestPriority } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
 import {
+  attachLlmTurnWatchdog,
+  attachProviderConcurrencyLimiter,
   diffEvalRuns,
   EvalRunner,
   formatEvalDiffMarkdown,
   formatEvalSummaryMarkdown,
+  formatThinkingSalvageBlock,
   ModelPool,
   parseFrontierOracleResponse,
   ProgressiveSolverRunner,
   ProviderConcurrencyLimiter,
+  raceWithHardAbort,
   RacingSolverRunner,
+  resolveSafeLowThinking,
   StallDetector,
 } from "./index.js";
 
@@ -1692,6 +1698,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
                 closedByPeer: false,
                 endsWithNewline: false,
                 promptTailRepr: "'Welcome> '",
+                immediateEofOnConnect: false,
+                sessionState: "ephemeral_per_connection",
               },
               rawSummary: "files=2, binaries=1, components=0",
             }),
@@ -1714,6 +1722,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
 
       expect(report.inferredCategory).toBe("pwn");
       const ledger = repos.memory.listLedgerByJob(jobId);
+      const targetProbeEntry = ledger.find((e) => e.topic === "target_probe");
+      expect(targetProbeEntry?.claim).toContain("state=ephemeral_per_connection");
       const pwnEntry = ledger.find((e) => e.topic === "pwn_env");
       expect(pwnEntry).toBeDefined();
       expect(pwnEntry!.claim).toContain("exact_patched");
@@ -1722,7 +1732,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(brief).toContain("Local Pwn Parity (exact_patched)");
       expect(brief).toContain("pop_rdi=0x401234");
       expect(brief).toContain("one_gadgets=[0xe6aee,0xe6af1]");
-      expect(brief).toContain("framing(bytes=9,eof=waiting_input,nl=false");
+      expect(brief).toContain("framing(bytes=9,eof=waiting_input,state=ephemeral_per_connection,nl=false");
       expect(brief).toContain("POST /addContact");
       expect(brief).toContain("ConstraintValidator");
       expect(brief).toContain("params=BITS=1024,MAX_QUERIES=64,alarm=120s");
@@ -1731,5 +1741,216 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("R30: enforces Z.AI safe-low thinking, watchdog thinking-tail salvage, and custom model thinkingLevelMap forwarding", async () => {
+    // 1. resolveSafeLowThinking NEVER returns "off" for reasoning or Z.AI models
+    expect(resolveSafeLowThinking({ model: { reasoning: true, compat: { thinkingFormat: "zai" } }, thinkingLevel: "off" })).toBe("low");
+    expect(resolveSafeLowThinking({ model: { reasoning: false, compat: { thinkingFormat: "zai" } }, thinkingLevel: "off" })).toBe("low");
+    expect(resolveSafeLowThinking({ model: { reasoning: true }, thinkingLevel: "off" })).toBe("low");
+    expect(resolveSafeLowThinking({ model: { reasoning: false }, thinkingLevel: "off" })).toBe("off");
+    expect(resolveSafeLowThinking({ model: { reasoning: false }, thinkingLevel: "high" })).toBe("low");
+
+    // 2. formatThinkingSalvageBlock filters trivial fragments and wraps substantive notes
+    expect(formatThinkingSalvageBlock("too short")).toBe("");
+    const substantive = "Derived modulus N = p*q with shared factor gcd(n1,n2) > 1; next call python3 solve.py to extract d and decrypt c.";
+    const block = formatThinkingSalvageBlock(substantive);
+    expect(block).toContain("[SALVAGED NOTES FROM YOUR INTERRUPTED THINKING");
+    expect(block).toContain("gcd(n1,n2)");
+
+    // 3. attachLlmTurnWatchdog streams thinking_delta into bounded tail buffer
+    let listener: ((ev: unknown) => void) | undefined;
+    const fakeSession = {
+      subscribe(fn: (ev: unknown) => void) {
+        listener = fn;
+        return () => {
+          listener = undefined;
+        };
+      },
+      abort: async () => {},
+      state: { messages: [] },
+    };
+    const wd = attachLlmTurnWatchdog({
+      session: fakeSession as never,
+      maxSingleTurnNoToolMs: 30_000,
+      maxThinkingCharsNoTool: 10_000,
+      shouldSuppress: () => false,
+    });
+    const guard = wd.beginPrompt();
+    listener?.({ type: "message_start", message: { role: "assistant" } });
+    listener?.({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: "Step 1: inspect /work/chall.py; " },
+    });
+    listener?.({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: "Step 2: verify nonce reuse with a small Python probe." },
+    });
+    expect(wd.getLastThinkingTail(120)).toContain("Step 2: verify nonce reuse");
+    guard.stopTimer();
+    wd.dispose();
+
+    // 4. ModelPool forwards thinkingLevelMap from customProviders config to pi-ai model definition
+    const appConfig = loadAppConfig(process.cwd(), {});
+    appConfig.models.customProviders = [
+      {
+        name: "custom-zai-test",
+        baseUrl: "https://example.invalid/v4",
+        apiKeyEnv: "TEST_ZAI_KEY",
+        api: "openai-completions",
+        models: [
+          {
+            id: "glm-test",
+            name: "GLM Test",
+            reasoning: true,
+            contextWindow: 128_000,
+            maxTokens: 4096,
+            thinkingLevelMap: { minimal: "low", low: "low", medium: "high", high: "high", xhigh: "max" },
+            compat: { thinkingFormat: "zai", supportsReasoningEffort: true },
+          },
+        ],
+      },
+    ];
+    const runtime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    const pool = await ModelPool.create(appConfig.models, { modelRuntime: runtime });
+    const regModel = pool.runtime.getModel("custom-zai-test", "glm-test") as unknown as {
+      thinkingLevelMap?: Record<string, string | null>;
+    };
+    expect(regModel).toBeDefined();
+    expect(regModel.thinkingLevelMap?.medium).toBe("high");
+    expect(regModel.thinkingLevelMap?.xhigh).toBe("max");
+  });
+
+  it("R30.2: guarded concurrency stream releases slots on wedged abort/idle-timeout and raceWithHardAbort unblocks hung prompts", async () => {
+    // 1. Guarded stream releases concurrency slot when underlying stream ignores AbortSignal
+    const limiter = new ProviderConcurrencyLimiter({
+      "wedged-provider": { maxConcurrent: 1, minIntervalMs: 0 },
+    });
+    const fakeModel = {
+      id: "m1",
+      name: "M1",
+      api: "openai-completions",
+      provider: "wedged-provider",
+      baseUrl: "https://example.invalid",
+      reasoning: false,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 128_000,
+      maxTokens: 4096,
+    } as never;
+
+    let callCount = 0;
+    const fakeRuntime = {
+      stream: () => createAssistantMessageEventStream(),
+      streamSimple: () => {
+        callCount += 1;
+        const s = createAssistantMessageEventStream();
+        if (callCount === 1 || callCount === 2) {
+          // Intentionally never ends and ignores AbortSignal (simulates wedged half-open socket)
+          return s;
+        }
+        // Call 3 succeeds immediately
+        queueMicrotask(() => {
+          const okMsg = {
+            role: "assistant" as const,
+            content: [{ type: "text" as const, text: "recovered" }],
+            api: "openai-completions" as const,
+            provider: "wedged-provider",
+            model: "m1",
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop" as const,
+            timestamp: Date.now(),
+          };
+          s.push({ type: "done", reason: "stop", message: okMsg });
+          s.end(okMsg);
+        });
+        return s;
+      },
+    } as unknown as ModelRuntime;
+
+    attachProviderConcurrencyLimiter(fakeRuntime, limiter, {
+      firstEventTimeoutMs: 120,
+      idleChunkTimeoutMs: 120,
+      requestTimeoutMs: 120,
+    });
+
+    // Call 1: aborted externally while wedged -> must force-terminate & release slot!
+    const ac1 = new AbortController();
+    const s1 = fakeRuntime.streamSimple(fakeModel, { messages: [] }, { signal: ac1.signal });
+    setTimeout(() => ac1.abort(), 20);
+    const res1 = await s1.result();
+    expect(res1.stopReason).toBe("aborted");
+    expect(limiter.getStats()["wedged-provider"]?.active).toBe(0);
+
+    // Call 2: no external abort, wedged forever -> idle timeout must terminate & release slot!
+    const s2 = fakeRuntime.streamSimple(fakeModel, { messages: [] }, {});
+    const res2 = await s2.result();
+    expect(res2.stopReason).toBe("error");
+    expect(res2.errorMessage).toContain("timed out waiting for first event");
+    expect(limiter.getStats()["wedged-provider"]?.active).toBe(0);
+
+    // Call 3: slot is free -> resolves normally!
+    const s3 = fakeRuntime.streamSimple(fakeModel, { messages: [] }, {});
+    const res3 = await s3.result();
+    expect(res3.stopReason).toBe("stop");
+    expect(limiter.getStats()["wedged-provider"]?.active).toBe(0);
+
+    // 2. raceWithHardAbort unblocks a never-settling promise and re-pulses onAbort
+    let abortPulses = 0;
+    const acRace = new AbortController();
+    const neverSettling = new Promise<string>(() => {});
+    setTimeout(() => acRace.abort(), 15);
+    const raceOut = await raceWithHardAbort(neverSettling, {
+      signal: acRace.signal,
+      abortGraceMs: 90,
+      onAbort: () => {
+        abortPulses += 1;
+      },
+    });
+    expect(raceOut.forcedAbort).toBe(true);
+    expect(abortPulses).toBeGreaterThanOrEqual(2);
+
+    // 3. attachLlmTurnWatchdog detects mid-stream stall AFTER toolcall_start and re-pulses abort
+    let wdListener: ((ev: unknown) => void) | undefined;
+    let wdAborts = 0;
+    const fakeWdSession = {
+      subscribe(fn: (ev: unknown) => void) {
+        wdListener = fn;
+        return () => {
+          wdListener = undefined;
+        };
+      },
+      abort: async () => {
+        wdAborts += 1;
+      },
+      state: { messages: [] },
+    };
+    const wd = attachLlmTurnWatchdog({
+      session: fakeWdSession as never,
+      maxSingleTurnNoToolMs: 80,
+      maxThinkingCharsNoTool: 10_000,
+      shouldSuppress: () => false,
+    });
+    const guard = wd.beginPrompt();
+    wdListener?.({ type: "auto_retry_start", delayMs: 20 });
+    // After retry delay elapses without message_start, watchdog should still remain active (not stuck in isRetrying forever)
+    wdListener?.({ type: "message_start", message: { role: "assistant" } });
+    // Even without toolcall_start, active timeout fires at >= 80ms
+    await new Promise((r) => setTimeout(r, 150));
+    expect(wd.didFire()).toBe(true);
+    expect(wdAborts).toBeGreaterThanOrEqual(1);
+    guard.stopTimer();
+    wd.dispose();
   });
 });

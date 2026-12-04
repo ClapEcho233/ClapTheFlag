@@ -53,10 +53,14 @@ function buildUniversalAptUpdateWrapper(aptMirror: string): string {
     ? `s|${mirrorOrigin.replace(/\|/g, "\\|")}/debian-security|http://archive.debian.org/debian-security|g; s|${mirrorOrigin.replace(/\|/g, "\\|")}/debian|http://archive.debian.org/debian|g; `
     : "";
 
+  const eolTrustConf =
+    `printf 'Acquire::AllowInsecureRepositories "true";\\nAcquire::AllowDowngradeToInsecureRepositories "true";\\nAPT::Get::AllowUnauthenticated "true";\\n' > /etc/apt/apt.conf.d/99ctf-eol-trust; `;
+
   const isChinaMirror = Boolean(mirrorOrigin && /\.(cn|edu\.cn)\b/i.test(mirrorOrigin));
   const buildDebianArchiveStep = (archiveBase: string) =>
+    `${eolTrustConf}` +
     `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do ` +
-    `[ -f "$f" ] && sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian[^/ ]*/debian-security|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian-security|${archiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*debian[^/ ]*/debian|${archiveBase}/debian|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian|${archiveBase}/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d' "$f" 2>/dev/null || true; ` +
+    `[ -f "$f" ] && sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian[^/ ]*/debian-security|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian-security|${archiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*debian[^/ ]*/debian|${archiveBase}/debian|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian|${archiveBase}/debian|g; /[[:space:]][a-z0-9_-]*-updates\\b/d; /[[:space:]][a-z0-9_-]*-backports\\b/d; /trusted=yes/!{s|^deb[[:space:]][[:space:]]*\\[\\([^]]*\\)\\]|deb [\\1 trusted=yes]|; s|^deb[[:space:]][[:space:]]*http|deb [trusted=yes] http|;}' "$f" 2>/dev/null || true; ` +
     `done; ` +
     `for f in /etc/apt/sources.list.d/*.sources; do ` +
     `[ -f "$f" ] && sed -i '${mirrorArchiveSub}s|https\\?://[^/ ]*debian[^/ ]*/debian-security|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian-security|${archiveBase}/debian-security|g; s|https\\?://security\\.debian\\.org|${archiveBase}/debian-security|g; s|https\\?://[^/ ]*debian[^/ ]*/debian|${archiveBase}/debian|g; s|https\\?://[^/ ]*huaweicloud\\.com/debian-archive/debian|${archiveBase}/debian|g; s|[a-z0-9_-]*-updates||g; s|[a-z0-9_-]*-backports||g' "$f" 2>/dev/null || true; ` +
@@ -96,10 +100,12 @@ function buildUniversalAptUpdateWrapper(aptMirror: string): string {
   //    routes active repos to configured mirror origin if present, falling back to archive.debian.org
   return (
     `(` +
-    `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\nAcquire::ForceIPv4 "true";\\nAPT::Install-Recommends "false";\\nAPT::Install-Suggests "false";\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
+    `mkdir -p /etc/apt/apt.conf.d && printf 'Acquire::Check-Valid-Until "false";\\nAcquire::Retries "3";\\nAcquire::http::Timeout "30";\\nAcquire::ForceIPv4 "true";\\nAPT::Install-Recommends "false";\\nAPT::Install-Suggests "false";\\nDpkg::Options { "--force-confdef"; "--force-confold"; };\\n' > /etc/apt/apt.conf.d/99ctf-resilience; ` +
     `if grep -qi 'ubuntu' /etc/os-release 2>/dev/null; then ` +
+    `if grep -qiE '(VERSION_CODENAME|UBUNTU_CODENAME|DISTRIB_CODENAME)="?(precise|trusty|xenial|bionic|cosmic|disco|eoan|groovy|hirsute|impish|kinetic|lunar|mantic)\\b' /etc/os-release /etc/lsb-release 2>/dev/null || grep -qE 'VERSION_ID="?(12|14|16|18)\\.' /etc/os-release 2>/dev/null; then ${eolTrustConf}fi; ` +
     `${ubuntuMirrorStep}` +
     `apt-get update -o Acquire::Check-Valid-Until=false || (` +
+    `${eolTrustConf}` +
     `for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do ` +
     `[ -f "$f" ] && sed -i 's|https\\?://[^/ ]*/ubuntu|http://old-releases.ubuntu.com/ubuntu|g' "$f" 2>/dev/null || true; ` +
     `done; apt-get update -o Acquire::Check-Valid-Until=false --allow-releaseinfo-change || apt-get update -o Acquire::Check-Valid-Until=false` +
@@ -246,6 +252,26 @@ export function rewriteDockerfileMirrors(
       wrapper,
     );
   }
+
+  // Strip bare full-system `apt(-get) [flags] (dist-|full-)?upgrade [flags]` -> `true` so frozen CTF
+  // target Dockerfiles don't spend 10-20m upgrading EOL base images (preserves named `upgrade <pkg>`).
+  out = out.replace(
+    /\bapt(?:-get)?\s+(?:-[a-zA-Z0-9]+\s+)*(?:dist-|full-)?upgrade(?:\s+-[a-zA-Z0-9]+)*(?=\s*(?:&&|\|\||;|\||\\?$))/gim,
+    "true",
+  );
+
+  // Because `99ctf-resilience` disables `APT::Install-Recommends`, minimal Ubuntu/Debian images skip
+  // `ca-certificates` (a Recommends of wget/curl), breaking subsequent `wget`/`curl https://...` (exit 5).
+  // Inject `ca-certificates` directly into any `apt(-get) install` clause requesting `wget` or `curl`.
+  out = out.replace(
+    /\b(apt(?:-get)?\s+(?:-[a-zA-Z0-9=]+\s+)*install\b)((?:\\\n|[^;&|\n])*)/gi,
+    (full, head: string, tail: string) => {
+      if (/\b(?:wget|curl)\b/i.test(tail) && !/\bca-certificates\b/i.test(tail)) {
+        return `${head} ca-certificates${tail}`;
+      }
+      return full;
+    },
+  );
 
   // Accelerate Alpine `apk` builds via configured mirror origin with automatic fallback
   // (configured mirror -> Aliyun mirror -> upstream dl-cdn.alpinelinux.org) on single-line RUN apk commands,
@@ -557,7 +583,17 @@ function sanitizeSlug(raw: string): string {
     .slice(0, 48) || "target";
 }
 
-function isTransientBuildError(msg: string): boolean {
+export function isTransientBuildError(errOrMsg: unknown): boolean {
+  const msg = errOrMsg instanceof Error ? errOrMsg.message : String(errOrMsg);
+  if (errOrMsg && typeof errOrMsg === "object") {
+    const e = errOrMsg as { code?: unknown; killed?: unknown; signal?: unknown };
+    if (e.killed === true || e.signal === "SIGTERM" || e.signal === "SIGKILL") {
+      return true;
+    }
+    if (e.code === 124 || e.code === 137 || e.code === 255) {
+      return true;
+    }
+  }
   if (
     /(TLS handshake timeout|i\/o timeout|Temporary failure resolving|temporary error|ReadTimeoutError|ConnectTimeoutError|Connection reset|Connection closed by|Broken pipe|kex_exchange_identification|EOF|502 Bad Gateway|503 Service Unavailable|504 Gateway|Hash Sum mismatch|Could not resolve|Could not connect to|Unable to connect to|Failed to fetch|DeadlineExceeded|timed out|Client\.Timeout exceeded)/i.test(
       msg,
@@ -572,18 +608,19 @@ function isTransientBuildError(msg: string): boolean {
   if (/\bapk\s+(?:update|add)\b/i.test(msg) && /exit code:\s*(?:1|2|99)\b/i.test(msg)) {
     return true;
   }
-  // Killed SSH / remote timeout wrapper during cold docker compose build
-  if (/docker compose\b.*\bbuild\b/i.test(msg) && /(killed|SIGTERM|exit code:\s*124|Command failed: ssh)/i.test(msg)) {
+  // Killed SSH / remote timeout wrapper during cold docker compose build (never match generic `Command failed: ssh`)
+  if (/docker compose\b.*\bbuild\b/i.test(msg) && /(killed|SIGTERM|exit code:\s*(?:124|137))/i.test(msg)) {
     return true;
   }
   return false;
 }
 
-// Cap simultaneous remote cold Docker builds to 2 so 4-5 concurrent challenges never saturate a single host's downlink
+// Serialize remote cold Docker builds (1 at a time) so concurrent legacy builds never saturate
+// a remote WSL2 daemon's CPU/RAM/sshd; already-cached target images bypass this lock completely.
 let activeRemoteBuilds = 0;
 const remoteBuildQueue: Array<() => void> = [];
 async function withRemoteBuildSlot<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeRemoteBuilds >= 2) {
+  if (activeRemoteBuilds >= 1) {
     await new Promise<void>((resolve) => remoteBuildQueue.push(resolve));
   }
   activeRemoteBuilds += 1;
@@ -701,8 +738,7 @@ async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): 
       return await fn();
     } catch (err) {
       lastErr = err;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (attempt < maxAttempts && isTransientBuildError(msg)) {
+      if (attempt < maxAttempts && isTransientBuildError(err)) {
         await new Promise((r) => setTimeout(r, attempt === 1 ? 5_000 : 12_000));
         continue;
       }
@@ -1026,16 +1062,18 @@ export async function startIsolatedComposeTarget(
             : "";
 
         try {
-          await withRemoteBuildSlot(() =>
-            runWithTransientRetry(
-              () =>
+          // Release `withRemoteBuildSlot` across retry backoff so a failing/timed-out cold build
+          // never head-of-line blocks fast sibling builds behind it.
+          await runWithTransientRetry(
+            () =>
+              withRemoteBuildSlot(() =>
                 runRemoteSsh(
                   sandboxCfg,
-                  `flock -w 660 '${lockFile}' sh -c "${inspectCheck}timeout -k 15 660 env DOCKER_BUILDKIT=1 docker compose -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build --progress=plain"`,
+                  `flock -w 660 '${lockFile}' sh -c "${inspectCheck}timeout -k 15 660 env DOCKER_BUILDKIT=1 docker compose --progress=plain -p '${projectName}' -f '${remoteDir}/${composeRelPath}' build"`,
                   720_000,
                 ),
-              3,
-            ),
+              ),
+            3,
           );
           await runWithTransientRetry(
             () =>

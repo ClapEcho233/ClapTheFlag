@@ -206,6 +206,8 @@ export interface ReconProbeResult {
     banner?: string;
     bannerBytes?: number;
     closedByPeer?: boolean;
+    immediateEofOnConnect?: boolean;
+    sessionState?: "static" | "ephemeral_per_connection";
     endsWithNewline?: boolean;
     promptTailRepr?: string;
   };

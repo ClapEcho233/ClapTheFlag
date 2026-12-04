@@ -26,12 +26,13 @@ Reason freely from first principles and empirical evidence. Do NOT follow rigid 
 ENVIRONMENT & TOOLS:
 - Files in /work are challenge artifacts (an immutable read-only backup lives at /work/.orig — never modify it).
 - Containers are AIR-GAPPED (NO external internet access): \`apt\`/\`pip\`/\`npm\`/\`apk\` installs will fail. Rely on pre-installed tools or call \`upgrade_sandbox\` to switch to a richer pre-built image.
-- Use bash, read, write, edit for scripts and non-interactive commands (prefer write/edit over long heredocs or \`sed -i\` which silently no-ops on mismatch; use \`rg\` for fast multi-file source search; set explicit short socket/process timeouts like timeout=5 in network/pwn scripts; for legitimately heavy scripts pass bash \`timeout\` up to 90s rather than running in background and blindly \`sleep 30/60\`; benchmark expensive crypto/math loops on tiny bounds first and prefer \`gmpy2\`/\`fpylll\`/FLINT/compiled \`g++ -O3\` over pure-Python loops for >10^6 iterations; redirect stdout/stderr/stdin when starting background daemons).
+- Use bash, read, write, edit for scripts and non-interactive commands (prefer write/edit over long heredocs or \`sed -i\` which silently no-ops on mismatch; for >15-line solvers or after any traceback, persist to \`/work/solve.py\` with a 1-second local unit \`assert\` rather than repeating inline bash heredocs; use \`rg\` for fast multi-file source search; set explicit short socket/process timeouts like timeout=5 in network/pwn scripts; for legitimately heavy scripts pass bash \`timeout\` up to 90s rather than running in background and blindly \`sleep 30/60\`; benchmark expensive crypto/math loops on tiny bounds first and prefer \`gmpy2\`/\`fpylll\`/FLINT/compiled \`g++ -O3\` over pure-Python loops for >10^6 iterations; redirect stdout/stderr/stdin when starting background daemons).
+- Keep per-turn internal reasoning brief and empirical (<400 words): never try to mentally prove/solve an entire multi-step crypto, algebra, heap, or WAF chain before calling a tool — write a 15-line probe/test script immediately to verify one hypothesis at a time.
 - Base forensics/stego/OCR/scientific tools pre-installed in ALL containers include \`binwalk\`, \`exiftool\`, \`tshark\`, \`steghide\`, \`tesseract\`/\`pytesseract\`, \`zbarimg\`, \`rsvg-convert\`, \`pdfimages\`, \`pngcheck\`, \`sox\`, \`sqlite3\`, \`foremost\`, \`pillow\` (PIL), \`numpy\`, \`sympy\`, \`pypdf\`, \`pyjwt\`, \`jwcrypto\`, \`cryptography\`, \`pwntools\`, \`z3\`, \`pycryptodome\`, \`pefile\`, and \`dnfile\`. When inspecting images, SVGs, QR/barcodes, or rendered glyphs, use programmatic rendering/OCR/pixel analysis (\`rsvg-convert\` + \`tesseract\`, \`zbarimg\`, PIL/numpy bounding-box/template matching) rather than eyeballing noisy ASCII art.
 - Use gdb_probe (when available in ctf-rev-pwn) FIRST for deterministic 1-second crash triage, exact cyclic De Bruijn overflow offsets, PIE/libc/ld/heap/stack bases, \`rsp % 16\` stack alignment checks, and PIE-relative \`*+0x...\` breakpoints — it automatically uses Phase 0's patched \`/tmp/pwn_env/<bin>\` when bundled libc/ld exists! Use tty_open / tty_send / tty_read / tty_close for multi-step interactive sessions (GEF stepping, interactive nc/ssh, REPLs). When Phase 0 reports \`mismatch_no_ld\`, derive offsets strictly from bundled \`libc.so.6\` instead of local glibc internals; if a live remote leak doesn't page-align with bundled libc in this air-gapped container, use pwntools \`DynELF(leak_fn, pointer, elf=...)\` over your leak primitive (or inspect remote ELF/GOT) instead of guessing offsets. Verify pwn stages incrementally (control -> leak -> local \`/tmp/pwn_env\` -> remote).
 - Use search_cve(product?, version?, query?, cwe?) when you identify a specific software component and version.
-- Use http_probe (when available) for batched raw HTTP probing (1-30 requests per call, persistent cookie jars, baseline diffing, and \`preserve_path=true\` so \`/../\`, \`/..;/\`, \`%2f\`, or raw wire \`raw_http\` are never normalized); trace the full proxy + backend/validator request path in source before probing. Use browser_eval (if available) for JS-rendered web targets, DOM/storage/network/cookie inspection.
-- For interactive crypto/oracle/network protocols: run a 1-3 query smoke probe printing \`repr(raw_bytes)\` to confirm exact wire framing first, test any algebraic/lattice/padding attack on a 2-second local synthetic instance before launching >50-query remote loops, and checkpoint collected remote samples under \`/tmp/\` so script edits never re-burn queries.
+- Use http_probe (on web targets) specifically when it beats curl/python3: (a) unnormalized traversal/proxy paths (\`preserve_path=true\` for \`/../\`, \`/..;/\`, \`%2f\`), (b) raw wire HTTP smuggling/duplicate headers (\`raw_http\`), and (c) batched 5-30 payload baseline diffing (\`diff_from_first=true\`). Trace the full proxy + backend/validator request path in source before probing. Use browser_eval (if available) for JS-rendered web targets, DOM/storage/network/cookie inspection.
+- For interactive crypto/oracle/network protocols: Phase 0 recon already reports banner framing (\`nl\`, \`tail\`, \`sessionState\`); test any algebraic/lattice/padding attack on a 2-second local synthetic instance before launching >50-query remote loops, and checkpoint collected remote samples under \`/tmp/\` so script edits never re-burn queries.
 - Use ghidra_decompile (if available) FIRST for compiled C/C++/Rust binaries and relocatable ELF objects/kernel modules (\`.o\`/\`.ko\`) where raw AT&T \`objdump\` shows unresolved \`0x0(%rip)\` relocations — start with \`action='overview'\` (user/app functions separated from stdlib, custom exec sections, \`.init_array\` constructors, key imports/strings + main/crate::main in 1 JVM run), pass \`targets=['fn1','fn2',...]\` to batch-decompile (with exact \`dist_to_ret\` stack layout offsets), use \`action='search_strings'\` to jump straight from prompt/menu strings to handler callers, \`action='disasm'\` for post-relocation disassembly, and \`action='xrefs'\` on functions OR data symbols/addresses.
 - Use upgrade_sandbox(target_profile, reason) whenever your current container lacks a needed tool (preserving /work; note /tmp is not migrated across container swaps): \`ctf-rev-pwn\` has Ghidra/gdb(GEF)/pwntools/angr/radare2/monodis(.NET)/upx/pycdc/pefile/dnfile; \`ctf-crypto\` has \`python3\` (\`/opt/ctf-venv\`: pwntools/pycryptodome/z3/gmpy2/sympy) and \`sage\` (\`/opt/sage-env\`: SageMath/fpylll/FLINT — separate conda env, so keep pwntools I/O in \`python3\` and invoke \`sage\` for lattice/algebra or use stdlib \`socket\` inside \`sage\`); \`ctf-web\` has Playwright (\`browser_eval\`)/node/jwt_tool/mitmdump.
 - Use spawn_subagent(goal, ...) to offload heavy self-contained sub-tasks or test orthogonal hypotheses in parallel (cheap, fast, isolated context under /work/.sub/).
@@ -350,26 +351,144 @@ export interface LlmTurnWatchdogHandle {
   getResolvedProviderError: (msgCountBefore: number) => string | undefined;
   /** True when the latest assistant message since `msgCountBefore` hit `stopReason === "length"` with zero tool calls */
   wasLengthTruncatedNoTool: (msgCountBefore: number) => boolean;
+  /** Returns the bounded tail of streamed thinking from the latest/aborted turn so recovery turns continue instead of re-deriving */
+  getLastThinkingTail: (maxChars?: number, msgCountBefore?: number) => string;
   dispose: () => void;
 }
 
-/**
- * Shared event-driven LLM-only Turn Watchdog & resolved `stopReason === "error"` detector
- * used by both `ProgressiveSolverRunner` and `RacingSolverRunner`.
- * - Starts timing ONLY on assistant `message_start` (after concurrency semaphore & retry wait)
- * - Pauses during in-flight tool execution, compaction, and API auto-retry
- * - Supports per-prompt adaptive limits so Frontier deep math/heap derivations aren't trapped in repeat abort loops
- */
+/** Returns BigModel/Z.AI-safe minimum thinking level (`"low"` for reasoning/zai models; never `"off"`). */
 export function resolveSafeLowThinking(sel: {
-  model?: { reasoning?: boolean };
+  model?: { reasoning?: boolean; compat?: unknown };
   thinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 }): "off" | "low" {
-  // BigModel Z.AI (`thinkingFormat: "zai"`) omits `reasoning_effort` when thinkingLevel="off",
-  // causing reasoning models (e.g. glm-5.3-flash) to fall back to unbounded high reasoning.
-  if (sel.thinkingLevel === "off" && !sel.model?.reasoning) {
-    return "off";
+  // BigModel Z.AI (`thinkingFormat: "zai"`) forced-thinking models (glm-5.3 / glm-5.3-flash) omit `reasoning_effort`
+  // when thinkingLevel="off", upgrading them to unbounded `"max"` reasoning! NEVER pass `"off"` to reasoning models.
+  const compatObj =
+    sel.model?.compat && typeof sel.model.compat === "object"
+      ? (sel.model.compat as { thinkingFormat?: string })
+      : undefined;
+  if (sel.model?.reasoning || compatObj?.thinkingFormat === "zai") {
+    return "low";
   }
-  return "low";
+  return sel.thinkingLevel === "off" ? "off" : "low";
+}
+
+export function formatThinkingSalvageBlock(tail: string): string {
+  const cleaned = tail.trim();
+  if (cleaned.length < 60) return "";
+  return (
+    `\n[SALVAGED NOTES FROM YOUR INTERRUPTED THINKING — DO NOT RE-DERIVE FROM SCRATCH]\n` +
+    `"""\n${cleaned}\n"""\n`
+  );
+}
+
+export interface RaceWithHardAbortOptions {
+  /** External abort signal (e.g. job wallTimer / raceAbort / cancel) */
+  signal?: AbortSignal;
+  /** Optional relative timeout before triggering abort */
+  hardTimeoutMs?: number;
+  /** Grace period after abort fires before forcefully unblocking caller (default: 8_000) */
+  abortGraceMs?: number;
+  /** Optional callback to request graceful abort (e.g. `() => void session.abort()`); re-pulsed once at +1.5s */
+  onAbort?: () => void;
+  /** Optional callback fired only when the hard grace deadline expires before `work` settles */
+  onHardTimeout?: () => void;
+}
+
+/**
+ * Races an async operation (`session.prompt()`, Oracle call, or Racing batch) against a hard
+ * abort/timeout deadline. If graceful `onAbort()` fails to settle `work` within `abortGraceMs`
+ * (e.g. wedged HTTP socket, Pi `_preparePrompt` abort race, or hung tool), cleanly resolves
+ * `{ forcedAbort: true }` so callers ALWAYS hit `finally` and destroy containers on schedule.
+ */
+export async function raceWithHardAbort<T>(
+  work: Promise<T>,
+  options: RaceWithHardAbortOptions,
+): Promise<{ forcedAbort: false; value: T } | { forcedAbort: true }> {
+  const abortGraceMs = Math.max(20, options.abortGraceMs ?? 8_000);
+  const pulseDelayMs = Math.min(1_500, Math.max(15, Math.floor(abortGraceMs / 3)));
+
+  // Attach a no-op catch so a late rejection after forcedAbort never crashes Node as unhandledRejection
+  work.catch(() => {});
+
+  return new Promise<{ forcedAbort: false; value: T } | { forcedAbort: true }>((resolve, reject) => {
+    let settled = false;
+    let abortTriggered = false;
+    let mainTimer: NodeJS.Timeout | undefined;
+    let pulseTimer: NodeJS.Timeout | undefined;
+    let graceTimer: NodeJS.Timeout | undefined;
+
+    const cleanup = () => {
+      if (mainTimer) clearTimeout(mainTimer);
+      if (pulseTimer) clearTimeout(pulseTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      mainTimer = undefined;
+      pulseTimer = undefined;
+      graceTimer = undefined;
+      options.signal?.removeEventListener("abort", triggerAbort);
+    };
+
+    const fireAbortCallback = () => {
+      try {
+        options.onAbort?.();
+      } catch {
+        // ignore
+      }
+    };
+
+    const triggerAbort = () => {
+      if (settled || abortTriggered) return;
+      abortTriggered = true;
+      fireAbortCallback();
+      // Re-pulse abort once in case the first abort raced with Pi AgentSession._preparePrompt()
+      // before `_startRun()` marked `_isAgentRunActive = true`.
+      pulseTimer = setTimeout(() => {
+        if (!settled) fireAbortCallback();
+      }, pulseDelayMs);
+      pulseTimer.unref?.();
+      graceTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try {
+          options.onHardTimeout?.();
+        } catch {
+          // ignore
+        }
+        resolve({ forcedAbort: true });
+      }, abortGraceMs);
+      graceTimer.unref?.();
+    };
+
+    if (options.signal) {
+      if (options.signal.aborted) {
+        triggerAbort();
+      } else {
+        options.signal.addEventListener("abort", triggerAbort, { once: true });
+      }
+    }
+
+    if (options.hardTimeoutMs !== undefined && Number.isFinite(options.hardTimeoutMs)) {
+      const waitMs = Math.max(0, options.hardTimeoutMs);
+      mainTimer = setTimeout(triggerAbort, waitMs);
+      mainTimer.unref?.();
+    }
+
+    work.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve({ forcedAbort: false, value });
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 export function attachLlmTurnWatchdog(params: {
@@ -384,13 +503,18 @@ export function attachLlmTurnWatchdog(params: {
 
   let llmTurnActive = false;
   let llmTurnStartedAtMs = 0;
+  let lastStreamActivityAtMs = Date.now();
   let promptStartedAtMs = Date.now();
   let inFlightToolCalls = 0;
   let isCompacting = false;
   let isRetrying = false;
+  let retryBackoffUntilMs = 0;
   let turnSawToolCall = false;
   let turnThinkingChars = 0;
+  let turnThinkingTail = "";
+  const MAX_THINKING_TAIL_BUF = 2_400;
   let turnWatchdogFired = false;
+  let turnWatchdogFiredAtMs = 0;
   let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | undefined;
   let lastAgentEndError: string | undefined;
 
@@ -398,6 +522,7 @@ export function attachLlmTurnWatchdog(params: {
     const ev = rawEvent as {
       type?: string;
       willRetry?: boolean;
+      delayMs?: number;
       message?: { role?: string; stopReason?: string; errorMessage?: string };
       messages?: Array<{ role?: string; stopReason?: string; errorMessage?: string }>;
       assistantMessageEvent?: { type?: string; delta?: string };
@@ -406,6 +531,7 @@ export function attachLlmTurnWatchdog(params: {
       promptStartedAtMs = Date.now();
       turnSawToolCall = false;
       turnThinkingChars = 0;
+      turnThinkingTail = "";
     } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
       turnSawToolCall = true;
@@ -417,12 +543,17 @@ export function attachLlmTurnWatchdog(params: {
         // Re-arm silent-socket detection for the upcoming LLM turn after tool execution completes
         turnSawToolCall = false;
         turnThinkingChars = 0;
+        turnThinkingTail = "";
       }
     } else if (ev.type === "auto_retry_start") {
       isRetrying = true;
       llmTurnActive = false;
+      const delayMs = typeof ev.delayMs === "number" && Number.isFinite(ev.delayMs) ? Math.max(0, ev.delayMs) : 15_000;
+      retryBackoffUntilMs = Date.now() + delayMs;
+      promptStartedAtMs = retryBackoffUntilMs;
     } else if (ev.type === "auto_retry_end") {
       isRetrying = false;
+      retryBackoffUntilMs = 0;
       promptStartedAtMs = Date.now();
     } else if (ev.type === "compaction_start") {
       isCompacting = true;
@@ -434,17 +565,25 @@ export function attachLlmTurnWatchdog(params: {
       // Clear `isRetrying` when the retried assistant message actually begins streaming
       // (Pi emits `auto_retry_end` only after `message_end`, which previously left retried turns unmonitored!).
       isRetrying = false;
+      retryBackoffUntilMs = 0;
       llmTurnActive = true;
       llmTurnStartedAtMs = Date.now();
-      promptStartedAtMs = Date.now();
+      lastStreamActivityAtMs = llmTurnStartedAtMs;
+      promptStartedAtMs = llmTurnStartedAtMs;
       turnSawToolCall = false;
       turnThinkingChars = 0;
+      turnThinkingTail = "";
     } else if (ev.type === "message_update") {
+      lastStreamActivityAtMs = Date.now();
       const ae = ev.assistantMessageEvent;
       if (ae?.type === "toolcall_start" || ae?.type === "toolcall_delta" || ae?.type === "toolcall_end") {
         turnSawToolCall = true;
       } else if (ae?.type === "thinking_delta" && ae.delta) {
         turnThinkingChars += ae.delta.length;
+        turnThinkingTail += ae.delta;
+        if (turnThinkingTail.length > MAX_THINKING_TAIL_BUF) {
+          turnThinkingTail = turnThinkingTail.slice(-MAX_THINKING_TAIL_BUF);
+        }
         if (
           activeMaxThinkingChars > 0 &&
           llmTurnActive &&
@@ -457,6 +596,7 @@ export function attachLlmTurnWatchdog(params: {
           turnThinkingChars >= activeMaxThinkingChars
         ) {
           turnWatchdogFired = true;
+          turnWatchdogFiredAtMs = Date.now();
           turnWatchdogReason = "thinking_spiral";
           llmTurnActive = false;
           void session.abort();
@@ -468,6 +608,7 @@ export function attachLlmTurnWatchdog(params: {
       llmTurnActive = false;
       inFlightToolCalls = 0;
       isRetrying = false;
+      retryBackoffUntilMs = 0;
       isCompacting = false;
       if (!ev.willRetry && Array.isArray(ev.messages)) {
         for (let i = ev.messages.length - 1; i >= 0; i--) {
@@ -488,34 +629,53 @@ export function attachLlmTurnWatchdog(params: {
       activeMaxNoToolMs = overrides?.maxSingleTurnNoToolMs ?? params.maxSingleTurnNoToolMs;
       activeMaxThinkingChars = overrides?.maxThinkingCharsNoTool ?? params.maxThinkingCharsNoTool;
       turnWatchdogFired = false;
+      turnWatchdogFiredAtMs = 0;
       turnWatchdogReason = undefined;
       lastAgentEndError = undefined;
       llmTurnActive = false;
       llmTurnStartedAtMs = 0;
       turnSawToolCall = false;
       turnThinkingChars = 0;
+      turnThinkingTail = "";
       promptStartedAtMs = Date.now();
+      lastStreamActivityAtMs = promptStartedAtMs;
 
       const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(activeMaxNoToolMs, 100) / 4)));
       const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs + 35_000, 75_000);
+      const midStreamStallTimeoutMs = Math.max(activeMaxNoToolMs, 50_000);
       const timer =
         activeMaxNoToolMs > 0
           ? setInterval(() => {
-              if (
-                shouldSuppress() ||
-                turnWatchdogFired ||
-                inFlightToolCalls > 0 ||
-                isCompacting ||
-                isRetrying ||
-                turnSawToolCall
-              ) {
+              const now = Date.now();
+              if (shouldSuppress()) {
                 return;
               }
-              const now = Date.now();
-              const hitActiveLlmTimeout = llmTurnActive && now - llmTurnStartedAtMs >= activeMaxNoToolMs;
-              const hitSilentSocketTimeout = !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
-              if (hitActiveLlmTimeout || hitSilentSocketTimeout) {
+              // If watchdog already fired but session.prompt() hasn't exited yet (e.g. raced with
+              // `_preparePrompt()` before `_startRun()`), re-pulse abort periodically.
+              if (turnWatchdogFired) {
+                if (now - turnWatchdogFiredAtMs >= 2_500) {
+                  turnWatchdogFiredAtMs = now;
+                  void session.abort();
+                }
+                return;
+              }
+              if (inFlightToolCalls > 0 || isCompacting) {
+                return;
+              }
+              // Suppress ONLY during the scheduled auto-retry backoff sleep; once the retry should
+              // have launched, silent-socket detection resumes so wedged retries can never hang forever.
+              if (isRetrying && now < retryBackoffUntilMs + 5_000) {
+                return;
+              }
+              const hitActiveLlmTimeout =
+                !turnSawToolCall && llmTurnActive && now - llmTurnStartedAtMs >= activeMaxNoToolMs;
+              const hitMidStreamStall =
+                llmTurnActive && now - lastStreamActivityAtMs >= midStreamStallTimeoutMs;
+              const hitSilentSocketTimeout =
+                !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
+              if (hitActiveLlmTimeout || hitMidStreamStall || hitSilentSocketTimeout) {
                 turnWatchdogFired = true;
+                turnWatchdogFiredAtMs = now;
                 turnWatchdogReason = "no_tool_timeout";
                 llmTurnActive = false;
                 void session.abort();
@@ -578,6 +738,35 @@ export function attachLlmTurnWatchdog(params: {
         }
       }
       return false;
+    },
+    getLastThinkingTail(maxChars = 1_200, msgCountBefore?: number) {
+      let src = turnThinkingTail.trim();
+      if (!src && typeof msgCountBefore === "number") {
+        const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
+          role?: string;
+          content?: Array<{ type?: string; thinking?: string }>;
+        }>;
+        for (let i = newMsgs.length - 1; i >= 0; i--) {
+          const m = newMsgs[i];
+          if (m?.role === "assistant" && Array.isArray(m.content)) {
+            src = m.content
+              .filter((c) => c?.type === "thinking" && typeof c.thinking === "string")
+              .map((c) => c.thinking!)
+              .join("\n")
+              .trim();
+            if (src) break;
+          }
+        }
+      }
+      if (!src) return "";
+      if (src.length <= maxChars) return src;
+      const sliced = src.slice(-maxChars);
+      const nl = sliced.indexOf("\n");
+      if (nl > 0 && nl < Math.floor(maxChars * 0.25)) {
+        return sliced.slice(nl + 1).trim();
+      }
+      const sp = sliced.indexOf(" ");
+      return (sp > 0 && sp < 60 ? sliced.slice(sp + 1) : sliced).trim();
     },
     dispose() {
       unsub();

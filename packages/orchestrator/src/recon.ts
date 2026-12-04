@@ -744,7 +744,9 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       }
       if (tp.httpStatus === undefined && tp.bannerBytes !== undefined) {
         const frameBits = [`bytes=${tp.bannerBytes}`];
-        if (tp.closedByPeer !== undefined) frameBits.push(tp.closedByPeer ? "eof=closed" : "eof=waiting_input");
+        if (tp.immediateEofOnConnect) frameBits.push("IMMEDIATE_EOF_ON_CONNECT");
+        else if (tp.closedByPeer !== undefined) frameBits.push(tp.closedByPeer ? "eof=closed" : "eof=waiting_input");
+        if (tp.sessionState) frameBits.push(`state=${tp.sessionState}`);
         if (tp.endsWithNewline !== undefined) frameBits.push(`nl=${tp.endsWithNewline}`);
         if (tp.promptTailRepr) frameBits.push(`tail=${tp.promptTailRepr}`);
         parts.push(`framing(${frameBits.join(",")})`);

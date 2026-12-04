@@ -12,15 +12,16 @@ import type {
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { ModelPool, ResolvedModelSelection, ThinkingLevel } from "./model-factory.js";
+import { raceWithHardAbort, resolveSafeLowThinking } from "./solver-common.js";
 
 const ORACLE_SYSTEM_PROMPT = `You are the Senior CTF Architect Oracle for an autonomous Jeopardy CTF solver fleet.
 Your role is STRICTLY ONE-SHOT strategic consultation: you will be called ONCE when a fast low-cost solver stalls, and multiple parallel low-cost execution workers will immediately implement your blueprints in isolated containers.
 
 Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
-- Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
+- Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. Never transcribe huge numeric/hex constants (>40 chars like 1024-bit RSA moduli) verbatim into JSON — cite their variable/file name instead. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
-- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`; for crash/cyclic/alignment/PIE-breakpoint verification recommend \`gdb_probe\`; for raw non-normalizing HTTP or batched diff probing recommend \`http_probe\`) — NOT vague advice like "analyze the binary more carefully".
+- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; make Step 1 a fast 1-second empirical check — e.g. \`http_probe(requests=[...], diff_from_first=true)\` / \`gdb_probe\` or a tiny local unit test — before coding a full exploit; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`) — NOT vague advice like "analyze the binary more carefully".
 - Keep internal reasoning brief and direct — emit the compact JSON object immediately without exhaustive step-by-step mental enumeration.
 - Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) using strictly valid JSON escaping (always double backslashes like "\\\\x41", "\\\\d+", "C:\\\\path") matching this exact schema:
 {
@@ -107,24 +108,27 @@ export interface FrontierOracleResult {
   skippedReason?: string;
 }
 
-function capOracleThinkingLevel(level: ThinkingLevel): ThinkingLevel {
+function capOracleThinkingLevel(sel: ResolvedModelSelection): ThinkingLevel {
   // Keep 1-shot text-only Oracle crisp & fast:
   // On BigModel glm-5.3, "low" has median 6.7s whereas "off" omits reasoning_effort and triggers 37.5% aborts!
+  const level = sel.thinkingLevel;
   if (level === "xhigh" || level === "high" || level === "medium") return "low";
+  if (level === "off") return resolveSafeLowThinking(sel);
   return level;
 }
 
 async function harvestWorkspaceSourceSnippets(
   sandbox: SandboxHandle | undefined,
-  maxTotalBytes = 12_500,
+  maxTotalBytes = 16_000,
+  signal?: AbortSignal,
 ): Promise<{ combined: string; originalOnly: string }> {
-  if (!sandbox) return { combined: "", originalOnly: "" };
+  if (!sandbox || signal?.aborted) return { combined: "", originalOnly: "" };
   try {
     const cmd = [
       "python3 - <<'PY'",
       "import os, re, tarfile, zipfile",
       `MAX_TOTAL = ${maxTotalBytes}`,
-      "MAX_PER_FILE = 4200",
+      "BASE_MAX_PER_FILE = 4200",
       "CODE_EXTS = {'.py','.js','.ts','.mjs','.cjs','.java','.kt','.c','.cc','.cpp','.h','.hpp','.go','.rs','.php','.rb','.sh','.sage','.sol'}",
       "TMPL_EXTS = {'.jsp','.ejs','.hbs','.j2','.jinja2','.vm','.twig','.ftl','.properties','.gradle','.kts'}",
       "CFG_EXTS = {'.sql','.yml','.yaml','.json','.xml','.toml','.cfg','.ini','.conf','.txt','.md','.html'}",
@@ -224,6 +228,8 @@ async function harvestWorkspaceSourceSnippets(
       "    t = max(400, cap - h - 60)",
       "    return txt[:h] + f'\\n... [omitted {len(txt) - h - t} chars] ...\\n' + txt[-t:]",
       "cands.sort(key=lambda x: x[:5])",
+      "eff_code_cnt = sum(1 for c in cands if c[0] == 0 and c[1] <= 2)",
+      "MAX_PER_FILE = min(14000, max(BASE_MAX_PER_FILE, (MAX_TOTAL - 1500) // max(1, min(eff_code_cnt, 3))))",
       "orig_out = []",
       "extra_out = []",
       "used = 0",
@@ -267,7 +273,7 @@ async function harvestWorkspaceSourceSnippets(
       "print(''.join(orig_out) + '<<<CTF_ORIG_SPLIT>>>' + ''.join(extra_out))",
       "PY",
     ].join("\n");
-    const res = await sandbox.exec(cmd, { timeoutMs: 8_000 });
+    const res = await sandbox.exec(cmd, { timeoutMs: 8_000, signal });
     const raw = (res.stdout ?? "").trim();
     if (!raw) return { combined: "", originalOnly: "" };
     const [origPart, extraPart] = raw.split("<<<CTF_ORIG_SPLIT>>>");
@@ -833,14 +839,13 @@ export async function consultFrontierOracle(
   }
 
   const desiredPlans = Math.max(2, Math.min(opts.desiredPlans, 3));
-  // Empirically calibrated on glm-5.3: healthy diagnoses finish in 13-35s (<11k thinking chars);
-  // keep full 42s/11k headroom on Attempt 1 so flagship never clips mid-diagnosis, while capping
-  // the pure-formatter Flash distiller tightly (20s/5.5k) when Attempt 1 does abort.
-  const maxTotalMs = Math.max(25_000, opts.maxTotalMs ?? 66_000);
-  const oracleDeadlineMs = startedAt + maxTotalMs;
-  const preTextTimeoutMs = opts.timeoutMs ?? 42_000;
+  // Empirically calibrated on glm-5.3 (40-67 tok/s): direct glm-5.3 Oracle #1 solves 57% of escalated jobs
+  // vs 0% on premature Flash fallbacks. Give Attempt 1 realistic 54s/14k headroom and start the total deadline
+  // AFTER workspace harvesting so container I/O never steals Oracle thinking or distiller time.
+  const maxTotalMs = Math.max(30_000, opts.maxTotalMs ?? 74_000);
+  const preTextTimeoutMs = opts.timeoutMs ?? 54_000;
   const streamFinishGraceMs = opts.streamFinishGraceMs ?? 28_000;
-  const maxThinkingChars = opts.maxThinkingChars ?? 11_000;
+  const maxThinkingChars = opts.maxThinkingChars ?? 14_000;
 
   if (opts.signal?.aborted) {
     return {
@@ -862,10 +867,11 @@ export async function consultFrontierOracle(
   ];
   const ledgerBrief = opts.memory.ledger.renderDeterministicBrief(opts.jobId, handoffScopes, 1500);
   const [harvestedSources, recentTraces, workerScripts] = await Promise.all([
-    harvestWorkspaceSourceSnippets(opts.sandbox, 12_500),
+    harvestWorkspaceSourceSnippets(opts.sandbox, 16_000, opts.signal),
     Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 9_000)),
     Promise.resolve(harvestWorkerLatestScripts(opts.repos, opts.jobId, opts.workerId, 3_000)),
   ]);
+  const oracleDeadlineMs = Date.now() + maxTotalMs;
   const sourceSnippets = harvestedSources.combined;
   const originalSourceSnippets = harvestedSources.originalOnly;
 
@@ -943,29 +949,33 @@ export async function consultFrontierOracle(
     let thinkingText = "";
     let sawTextDelta = false;
     let aborted = false;
+    const attemptAbort = new AbortController();
     let timer: NodeJS.Timeout | undefined;
-    const armTimer = (ms: number) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        aborted = true;
-        try {
-          void session.abort();
-        } catch {
-          // ignore
-        }
-      }, ms);
-    };
-    // Queue/socket safety cap BEFORE message_start so semaphore waiting never steals preTextTimeoutMs!
-    const queueSafetyMs = Math.max(attemptPreTextMs + 45_000, 110_000);
-    armTimer(queueSafetyMs);
-
-    const onExternalAbort = () => {
+    const triggerAttemptAbort = () => {
       aborted = true;
+      if (!attemptAbort.signal.aborted) {
+        attemptAbort.abort();
+      }
       try {
         void session.abort();
       } catch {
         // ignore
       }
+    };
+    const armTimer = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      // Hard-clamp against `oracleDeadlineMs` (with small +8s grace only if JSON text is already streaming)
+      // so auto-retries or concurrency waits can NEVER push Oracle #1 to 90s+ and starve racers.
+      const hardRemMs = oracleDeadlineMs - Date.now() + (sawTextDelta ? 8_000 : 0);
+      const boundedMs = Math.max(1_000, Math.min(ms, hardRemMs));
+      timer = setTimeout(triggerAttemptAbort, boundedMs);
+    };
+    // Queue/socket safety cap BEFORE message_start so semaphore waiting never steals preTextTimeoutMs!
+    const queueSafetyMs = Math.max(attemptPreTextMs + 20_000, 72_000);
+    armTimer(queueSafetyMs);
+
+    const onExternalAbort = () => {
+      triggerAttemptAbort();
     };
     if (opts.signal) {
       if (opts.signal.aborted) {
@@ -1003,20 +1013,47 @@ export async function consultFrontierOracle(
             thinkingText += ame.delta;
           }
           if (thinkingChars >= attemptThinkingCap) {
-            aborted = true;
-            try {
-              void session.abort();
-            } catch {
-              // ignore
-            }
+            triggerAttemptAbort();
           }
         }
       }
     });
 
     try {
-      await session.prompt(promptOverride ?? userPrompt);
+      if (attemptAbort.signal.aborted) {
+        return {
+          reply: "",
+          thinkingText,
+          costUsd: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          aborted: true,
+          modelLabel: targetSel.label,
+        };
+      }
+      const promptRace = await raceWithHardAbort(session.prompt(promptOverride ?? userPrompt), {
+        signal: attemptAbort.signal,
+        abortGraceMs: 5_000,
+        onAbort: () => {
+          try {
+            void session.abort();
+          } catch {
+            // ignore
+          }
+        },
+      });
       const stats = session.getSessionStats();
+      if (promptRace.forcedAbort) {
+        return {
+          reply: session.getLastAssistantText() ?? "",
+          thinkingText,
+          costUsd: stats.cost ?? 0,
+          inputTokens: stats.tokens.input ?? 0,
+          outputTokens: stats.tokens.output ?? 0,
+          aborted: true,
+          modelLabel: targetSel.label,
+        };
+      }
       // Check for resolved non-throwing provider error (`stopReason === "error"`, e.g. HTTP 429/1302)
       const msgs = session.state.messages as Array<{
         role?: string;
@@ -1064,7 +1101,7 @@ export async function consultFrontierOracle(
     }
   };
 
-  const initialThinking = capOracleThinkingLevel(frontierSel.thinkingLevel);
+  const initialThinking = capOracleThinkingLevel(frontierSel);
   let totalCostUsd = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -1142,14 +1179,14 @@ export async function consultFrontierOracle(
             .join("\n")
         : userPrompt;
 
-      // Pure-formatter Flash distiller with thinking="low" (BigModel-safe) and tight 5.5k/20s cap
-      const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
+      // Pure-formatter Flash distiller with BigModel-safe low thinking and crisp 4k/15s cap
+      const distillerThinking: ThinkingLevel = resolveSafeLowThinking(stdSel);
       const fallback = await runOracleAttempt(
         stdSel,
         distillerThinking,
-        Math.min(20_000, Math.max(10_000, remainingOracleMs())),
-        14_000,
-        5_500,
+        Math.min(15_000, Math.max(9_000, remainingOracleMs())),
+        12_000,
+        4_000,
         distillPrompt,
         hasDraft ? ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
       );
@@ -1323,7 +1360,7 @@ export async function consultMidRaceMicroOracle(
       : "",
     opts.priorDiagnosis ? `- Earlier Oracle #1 Diagnosis: ${opts.priorDiagnosis.slice(0, 450)}` : "",
     sharedBrief ? `\n## Current Shared Ground Truth\n${sharedBrief}` : "",
-    opts.sourceSnippets ? `\n## Original Challenge Source Snippets\n${opts.sourceSnippets.slice(0, 5_500)}` : "",
+    opts.sourceSnippets ? `\n## Original Challenge Source Snippets\n${opts.sourceSnippets.slice(0, 14_000)}` : "",
     latestScripts ? `\n## Latest Worker Exploit/Solve Script(s)\n${latestScripts}` : "",
     recentTraces ? `\n## Latest Parallel Worker Tool Traces\n${recentTraces}` : "",
     `\nGive the exact surgical correction in <= 220 words so workers fix the bug and capture the authentic flag immediately.`,
@@ -1375,27 +1412,30 @@ export async function consultMidRaceMicroOracle(
     let thinkingChars = 0;
     let sawText = false;
     let aborted = false;
+    const attemptAbort = new AbortController();
     let timer: NodeJS.Timeout | undefined;
-    const queueSafetyMs = Math.max(preMs + 35_000, 70_000);
-    const arm = (ms: number) => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => {
-        aborted = true;
-        try {
-          void session.abort();
-        } catch {
-          // ignore
-        }
-      }, ms);
-    };
-    arm(queueSafetyMs);
-    const onExtAbort = () => {
+    const microDeadlineMs = Date.now() + Math.max(45_000, preMs + 18_000);
+    const queueSafetyMs = Math.max(preMs + 18_000, 58_000);
+    const triggerAttemptAbort = () => {
       aborted = true;
+      if (!attemptAbort.signal.aborted) {
+        attemptAbort.abort();
+      }
       try {
         void session.abort();
       } catch {
         // ignore
       }
+    };
+    const arm = (ms: number) => {
+      if (timer) clearTimeout(timer);
+      const hardRemMs = microDeadlineMs - Date.now() + (sawText ? 6_000 : 0);
+      const boundedMs = Math.max(1_000, Math.min(ms, hardRemMs));
+      timer = setTimeout(triggerAttemptAbort, boundedMs);
+    };
+    arm(queueSafetyMs);
+    const onExtAbort = () => {
+      triggerAttemptAbort();
     };
     if (opts.signal) {
       if (opts.signal.aborted) {
@@ -1426,20 +1466,47 @@ export async function consultMidRaceMicroOracle(
           thinkingChars += ame.delta.length;
           if (thinkingText.length < thinkCap + 400) thinkingText += ame.delta;
           if (thinkingChars >= thinkCap) {
-            aborted = true;
-            try {
-              void session.abort();
-            } catch {
-              // ignore
-            }
+            triggerAttemptAbort();
           }
         }
       }
     });
 
     try {
-      await session.prompt(textPrompt);
+      if (attemptAbort.signal.aborted) {
+        return {
+          reply: "",
+          thinkingText,
+          costUsd: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          isRateLimit: false,
+          error: false,
+        };
+      }
+      const promptRace = await raceWithHardAbort(session.prompt(textPrompt), {
+        signal: attemptAbort.signal,
+        abortGraceMs: 5_000,
+        onAbort: () => {
+          try {
+            void session.abort();
+          } catch {
+            // ignore
+          }
+        },
+      });
       const stats = session.getSessionStats();
+      if (promptRace.forcedAbort) {
+        return {
+          reply: (session.getLastAssistantText() ?? "").trim(),
+          thinkingText,
+          costUsd: stats.cost ?? 0,
+          inputTokens: stats.tokens.input ?? 0,
+          outputTokens: stats.tokens.output ?? 0,
+          isRateLimit: false,
+          error: false,
+        };
+      }
       const msgs = session.state.messages as Array<{
         role?: string;
         stopReason?: string;
@@ -1484,7 +1551,7 @@ export async function consultMidRaceMicroOracle(
   let totalIn = 0;
   let totalOut = 0;
   let modelLabel = frontierSel.label;
-  const frontierThinking = capOracleThinkingLevel(frontierSel.thinkingLevel);
+  const frontierThinking = capOracleThinkingLevel(frontierSel);
 
   let first = await runOnce(
     frontierSel,
@@ -1520,7 +1587,7 @@ export async function consultMidRaceMicroOracle(
   }
 
   if (!correction && !opts.signal?.aborted) {
-    const distillerThinking: ThinkingLevel = stdSel.thinkingLevel === "off" ? "off" : "low";
+    const distillerThinking: ThinkingLevel = resolveSafeLowThinking(stdSel);
     const draft = first.thinkingText.trim();
     const hasDraft = draft.length >= 200;
     const distillPrompt = hasDraft

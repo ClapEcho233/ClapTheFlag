@@ -1458,6 +1458,21 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                             sock.settimeout(0.35)
                         except socket.timeout:
                             break
+                    initial_closed = closed_by_peer
+                    sent_newline_poke = False
+                    # If banner is silent and socket is still open, send a single newline to detect prompt-after-input services
+                    if not chunks and not initial_closed:
+                        sent_newline_poke = True
+                        try:
+                            sock.sendall(b"\n")
+                            sock.settimeout(0.8)
+                            chunk = sock.recv(4096)
+                            if chunk:
+                                chunks.append(chunk)
+                            else:
+                                closed_by_peer = True
+                        except Exception:
+                            pass
                     raw_b = b"".join(chunks)
                     data = raw_b.decode("utf-8", errors="replace")
                     out_tcp: dict = {
@@ -1466,6 +1481,46 @@ def probe_target(url: str | None, host: str | None, port: int | None) -> dict | 
                         "bannerBytes": len(raw_b),
                         "closedByPeer": closed_by_peer,
                     }
+                    if not raw_b and initial_closed:
+                        # Retry once sending a newline immediately on connect to distinguish immediate EOF vs silent-input
+                        try:
+                            with socket.create_connection((host, port), timeout=2.5) as sock2:
+                                sock2.sendall(b"\n")
+                                sock2.settimeout(0.8)
+                                c2 = sock2.recv(4096)
+                                if c2:
+                                    raw_b = c2
+                                    out_tcp["banner"] = c2.decode("utf-8", errors="replace")
+                                    out_tcp["bannerBytes"] = len(c2)
+                                    out_tcp["closedByPeer"] = False
+                                else:
+                                    out_tcp["immediateEofOnConnect"] = True
+                        except Exception:
+                            out_tcp["immediateEofOnConnect"] = True
+                    elif 0 < len(raw_b) <= 4096:
+                        # Quick 2nd connection with matching timeouts to detect static vs ephemeral per-connection state/keys
+                        try:
+                            with socket.create_connection((host, port), timeout=2.5) as sock2:
+                                if sent_newline_poke:
+                                    sock2.sendall(b"\n")
+                                sock2.settimeout(1.8)
+                                c2_chunks: list[bytes] = []
+                                c2_tot = 0
+                                while c2_tot < 4096:
+                                    try:
+                                        ch2 = sock2.recv(4096)
+                                        if not ch2:
+                                            break
+                                        c2_chunks.append(ch2)
+                                        c2_tot += len(ch2)
+                                        sock2.settimeout(0.35)
+                                    except socket.timeout:
+                                        break
+                                raw_b2 = b"".join(c2_chunks)
+                                if raw_b2:
+                                    out_tcp["sessionState"] = "static" if raw_b2 == raw_b else "ephemeral_per_connection"
+                        except Exception:
+                            pass
                     if raw_b:
                         out_tcp["endsWithNewline"] = raw_b.endswith(b"\n")
                         tail_slice = raw_b[-48:] if len(raw_b) > 48 else raw_b

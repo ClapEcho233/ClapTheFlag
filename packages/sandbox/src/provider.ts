@@ -378,11 +378,21 @@ export class DockerSandboxHandle implements SandboxHandle {
 
     let exitCode: number | null = null;
     if (!timedOut) {
+      let inspectTimer: NodeJS.Timeout | undefined;
       try {
-        const inspect = await exec.inspect();
-        exitCode = typeof inspect.ExitCode === "number" ? inspect.ExitCode : null;
+        const inspectPromise = exec.inspect().catch(() => null);
+        const inspect = await Promise.race([
+          inspectPromise,
+          new Promise<null>((r) => {
+            inspectTimer = setTimeout(() => r(null), 10_000);
+            inspectTimer.unref?.();
+          }),
+        ]);
+        exitCode = inspect && typeof inspect.ExitCode === "number" ? inspect.ExitCode : null;
       } catch {
         exitCode = null;
+      } finally {
+        if (inspectTimer) clearTimeout(inspectTimer);
       }
       const elapsedMs = Date.now() - start;
       if ((exitCode === 124 || exitCode === 137) && elapsedMs >= timeoutSec * 1000 - 500) {
@@ -577,7 +587,15 @@ export class DockerSandboxHandle implements SandboxHandle {
     if (this.destroyed) return;
     this.destroyed = true;
     try {
-      await this.container.remove({ force: true, v: true });
+      const rmPromise = this.container.remove({ force: true, v: true });
+      rmPromise.catch(() => {});
+      await Promise.race([
+        rmPromise,
+        new Promise<void>((r) => {
+          const t = setTimeout(r, 20_000);
+          t.unref?.();
+        }),
+      ]);
     } catch {
       // Ignore already-removed container errors during cleanup
     }

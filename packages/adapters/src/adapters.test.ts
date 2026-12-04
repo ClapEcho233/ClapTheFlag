@@ -8,6 +8,7 @@ import {
   CTFdAdapter,
   CybenchAdapter,
   GZCTFAdapter,
+  isTransientBuildError,
   isolateComposeYaml,
   LocalManifestAdapter,
   NyuCtfBenchAdapter,
@@ -86,7 +87,10 @@ describe("@claptheflag/adapters", () => {
   it("rewrites official Dockerfile base images, multi-stage aliases, EOL APT fallbacks, compileall, and isolates compose networks/ports", () => {
     const df = [
       "FROM alpine:latest AS build",
-      "RUN apt-get update -y && apt-get install -y xinetd",
+      "RUN apt-get update -y && apt-get upgrade -y && apt-get install -y xinetd",
+      "RUN apt-get -y install libpcre3-dev wget && apt-get -y upgrade python",
+      "RUN apt-get install -y \\\n  curl \\\n  socat",
+      "RUN apt-get install -y socat && wget https://example.com/a",
       "RUN pip3 install pycryptodome",
       "RUN python3 -m compileall /home/ctfuser/",
       "FROM build AS final",
@@ -107,7 +111,30 @@ describe("@claptheflag/adapters", () => {
     expect(rewritten).toContain("FROM ghcr.io/org/img:1.0");
     expect(rewritten).toContain("old-releases.ubuntu.com/ubuntu");
     expect(rewritten).toContain("archive.debian.org/debian");
+    expect(rewritten).toContain("APT::Get::AllowUnauthenticated");
+    expect(rewritten).toContain("--force-confold");
+    expect(rewritten).toContain("/trusted=yes/!");
+    // Bare `apt-get upgrade -y` stripped to `true`, while named `apt-get -y upgrade python` is preserved
+    expect(rewritten).toContain("&& true && apt-get install -y xinetd");
+    expect(rewritten).toContain("apt-get -y upgrade python");
+    // `ca-certificates` injected into wget/curl install clauses only (never after `&&`)
+    expect(rewritten).toContain("apt-get -y install ca-certificates libpcre3-dev wget");
+    expect(rewritten).toContain("apt-get install ca-certificates -y \\\n  curl");
+    expect(rewritten).toContain("RUN apt-get install -y socat && wget https://example.com/a");
     expect(rewritten).not.toContain(") -y");
+    // Deterministic remote BuildKit errors must NOT be classified as transient solely due to `Command failed: ssh`
+    expect(
+      isTransientBuildError(
+        new Error('Command failed: ssh root@10.66.66.4 docker compose build\nfailed to solve: "/list.txt": not found'),
+      ),
+    ).toBe(false);
+    expect(
+      isTransientBuildError(
+        new Error('Command failed: ssh root@10.66.66.4 docker compose build\nprocess "wget https://x" exit code: 5'),
+      ),
+    ).toBe(false);
+    expect(isTransientBuildError(Object.assign(new Error("Command failed: ssh"), { code: 124 }))).toBe(true);
+    expect(isTransientBuildError(Object.assign(new Error("Command failed: ssh"), { killed: true }))).toBe(true);
     expect(rewritten).toContain("compileall -x");
     expect(rewritten).toContain("PIP_PREFER_BINARY=1");
 

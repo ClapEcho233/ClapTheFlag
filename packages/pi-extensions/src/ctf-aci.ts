@@ -853,7 +853,15 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           },
         }),
       );
+    }
 
+    // Conditionally mount stdlib `http_probe` ONLY for web/HTTP targets (including subagents),
+    // saving ~2KB of tool schema per turn on offline/crypto/pwn/rev jobs.
+    if (
+      ctx.sandbox.imageProfile === "ctf-web" ||
+      ctx.challenge?.category === "web" ||
+      Boolean(ctx.challenge?.target?.url)
+    ) {
       pi.registerTool(
         defineTool({
           name: "http_probe",

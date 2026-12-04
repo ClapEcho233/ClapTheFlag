@@ -234,7 +234,31 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       const hasAdjacentWatchdog = messages.some(
         (m, idx) => isWatchdogUserPrompt(m) && messages[idx + 1]?.role === "user",
       );
-      if (!hasEmptyAbort && !hasAdjacentWatchdog && !stripThinking) return undefined;
+      // Proactively prune bloated thinking blocks (>3,500 chars) from assistant messages strictly older than
+      // the latest 2 assistant turns (prevents `clear_thinking: false` 10k-char snowballing while keeping
+      // KV cache intact on normal ~160c turns).
+      const BLOATED_THINKING_CHARS = 3_500;
+      const assistantIndices: number[] = [];
+      for (let i = 0; i < messages.length; i++) {
+        if (messages[i]?.role === "assistant") assistantIndices.push(i);
+      }
+      const bloatedCutoffIdx =
+        assistantIndices.length > 2 ? assistantIndices[assistantIndices.length - 2]! : -1;
+      const hasBloatedOldThinking =
+        !stripThinking &&
+        bloatedCutoffIdx > 0 &&
+        messages.some((m, idx) => {
+          if (idx >= bloatedCutoffIdx || m?.role !== "assistant" || !Array.isArray(m.content)) return false;
+          return m.content.some(
+            (b) =>
+              b &&
+              typeof b === "object" &&
+              (b as { type?: string; thinking?: unknown }).type === "thinking" &&
+              typeof (b as { thinking?: unknown }).thinking === "string" &&
+              ((b as { thinking: string }).thinking.length > BLOATED_THINKING_CHARS),
+          );
+        });
+      if (!hasEmptyAbort && !hasAdjacentWatchdog && !stripThinking && !hasBloatedOldThinking) return undefined;
 
       let filtered = hasEmptyAbort
         ? messages.filter((m) => !isEmptyNoToolStop(m))
@@ -260,6 +284,32 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
             content: cleaned.length > 0 ? cleaned : [{ type: "text", text: "(continued)" }],
           };
         });
+      } else if (hasBloatedOldThinking) {
+        const filteredAsstIdx: number[] = [];
+        for (let i = 0; i < filtered.length; i++) {
+          if (filtered[i]?.role === "assistant") filteredAsstIdx.push(i);
+        }
+        const cutoff = filteredAsstIdx.length > 2 ? filteredAsstIdx[filteredAsstIdx.length - 2]! : -1;
+        if (cutoff > 0) {
+          filtered = filtered.map((m, idx) => {
+            if (idx >= cutoff || m?.role !== "assistant" || !Array.isArray(m.content)) return m;
+            const cleaned = m.content.filter(
+              (b) =>
+                !(
+                  b &&
+                  typeof b === "object" &&
+                  (b as { type?: string; thinking?: unknown }).type === "thinking" &&
+                  typeof (b as { thinking?: unknown }).thinking === "string" &&
+                  (b as { thinking: string }).thinking.length > BLOATED_THINKING_CHARS
+                ),
+            );
+            if (cleaned.length === m.content.length) return m;
+            return {
+              ...m,
+              content: cleaned.length > 0 ? cleaned : [{ type: "text", text: "(continued)" }],
+            };
+          });
+        }
       }
       return { messages: filtered as typeof event.messages };
     });

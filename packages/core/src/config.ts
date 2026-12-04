@@ -62,6 +62,7 @@ export const CustomProviderConfigSchema = z.object({
           })
           .optional(),
         compat: z.record(z.unknown()).optional(),
+        thinkingLevelMap: z.record(z.string().nullable()).optional(),
       }),
     )
     .optional(),
