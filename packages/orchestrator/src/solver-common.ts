@@ -340,10 +340,12 @@ export interface LlmTurnWatchdogHandle {
   beginPrompt: (overrides?: {
     maxSingleTurnNoToolMs?: number;
     maxThinkingCharsNoTool?: number;
+    firstDeltaTimeoutMs?: number;
   }) => { stopTimer: () => void };
   updateLimits: (limits: {
     maxSingleTurnNoToolMs?: number;
     maxThinkingCharsNoTool?: number;
+    firstDeltaTimeoutMs?: number;
   }) => void;
   didFire: () => boolean;
   getReason: () => "no_tool_timeout" | "thinking_spiral" | undefined;
@@ -495,11 +497,14 @@ export function attachLlmTurnWatchdog(params: {
   session: AgentSession;
   maxSingleTurnNoToolMs: number;
   maxThinkingCharsNoTool: number;
+  /** Optional shorter stall limit when an assistant message started but streamed 0 deltas */
+  firstDeltaTimeoutMs?: number;
   shouldSuppress: () => boolean;
 }): LlmTurnWatchdogHandle {
   const { session, shouldSuppress } = params;
   let activeMaxNoToolMs = params.maxSingleTurnNoToolMs;
   let activeMaxThinkingChars = params.maxThinkingCharsNoTool;
+  let activeFirstDeltaMs = params.firstDeltaTimeoutMs ?? 0;
 
   let llmTurnActive = false;
   let llmTurnStartedAtMs = 0;
@@ -510,9 +515,12 @@ export function attachLlmTurnWatchdog(params: {
   let isRetrying = false;
   let retryBackoffUntilMs = 0;
   let turnSawToolCall = false;
+  let turnSawAnyDelta = false;
   let turnThinkingChars = 0;
+  let turnThinkingHead = "";
   let turnThinkingTail = "";
-  const MAX_THINKING_TAIL_BUF = 2_400;
+  const MAX_THINKING_HEAD_BUF = 600;
+  const MAX_THINKING_TAIL_BUF = 4_800;
   let turnWatchdogFired = false;
   let turnWatchdogFiredAtMs = 0;
   let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | undefined;
@@ -530,7 +538,9 @@ export function attachLlmTurnWatchdog(params: {
     if (ev.type === "turn_start") {
       promptStartedAtMs = Date.now();
       turnSawToolCall = false;
+      turnSawAnyDelta = false;
       turnThinkingChars = 0;
+      turnThinkingHead = "";
       turnThinkingTail = "";
     } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
@@ -542,7 +552,9 @@ export function attachLlmTurnWatchdog(params: {
       if (inFlightToolCalls === 0 && !llmTurnActive) {
         // Re-arm silent-socket detection for the upcoming LLM turn after tool execution completes
         turnSawToolCall = false;
+        turnSawAnyDelta = false;
         turnThinkingChars = 0;
+        turnThinkingHead = "";
         turnThinkingTail = "";
       }
     } else if (ev.type === "auto_retry_start") {
@@ -571,15 +583,24 @@ export function attachLlmTurnWatchdog(params: {
       lastStreamActivityAtMs = llmTurnStartedAtMs;
       promptStartedAtMs = llmTurnStartedAtMs;
       turnSawToolCall = false;
+      turnSawAnyDelta = false;
       turnThinkingChars = 0;
+      turnThinkingHead = "";
       turnThinkingTail = "";
     } else if (ev.type === "message_update") {
       lastStreamActivityAtMs = Date.now();
       const ae = ev.assistantMessageEvent;
       if (ae?.type === "toolcall_start" || ae?.type === "toolcall_delta" || ae?.type === "toolcall_end") {
         turnSawToolCall = true;
+        turnSawAnyDelta = true;
+      } else if (ae?.type === "text_delta" && ae.delta) {
+        turnSawAnyDelta = true;
       } else if (ae?.type === "thinking_delta" && ae.delta) {
+        turnSawAnyDelta = true;
         turnThinkingChars += ae.delta.length;
+        if (turnThinkingHead.length < MAX_THINKING_HEAD_BUF) {
+          turnThinkingHead += ae.delta.slice(0, MAX_THINKING_HEAD_BUF - turnThinkingHead.length);
+        }
         turnThinkingTail += ae.delta;
         if (turnThinkingTail.length > MAX_THINKING_TAIL_BUF) {
           turnThinkingTail = turnThinkingTail.slice(-MAX_THINKING_TAIL_BUF);
@@ -628,6 +649,7 @@ export function attachLlmTurnWatchdog(params: {
     beginPrompt(overrides) {
       activeMaxNoToolMs = overrides?.maxSingleTurnNoToolMs ?? params.maxSingleTurnNoToolMs;
       activeMaxThinkingChars = overrides?.maxThinkingCharsNoTool ?? params.maxThinkingCharsNoTool;
+      activeFirstDeltaMs = overrides?.firstDeltaTimeoutMs ?? params.firstDeltaTimeoutMs ?? 0;
       turnWatchdogFired = false;
       turnWatchdogFiredAtMs = 0;
       turnWatchdogReason = undefined;
@@ -635,12 +657,15 @@ export function attachLlmTurnWatchdog(params: {
       llmTurnActive = false;
       llmTurnStartedAtMs = 0;
       turnSawToolCall = false;
+      turnSawAnyDelta = false;
       turnThinkingChars = 0;
+      turnThinkingHead = "";
       turnThinkingTail = "";
       promptStartedAtMs = Date.now();
       lastStreamActivityAtMs = promptStartedAtMs;
 
-      const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(activeMaxNoToolMs, 100) / 4)));
+      const pollBaseMs = activeFirstDeltaMs > 0 ? Math.min(activeMaxNoToolMs, activeFirstDeltaMs) : activeMaxNoToolMs;
+      const pollMs = Math.min(1_500, Math.max(20, Math.floor(Math.max(pollBaseMs, 100) / 4)));
       const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs + 35_000, 75_000);
       const midStreamStallTimeoutMs = Math.max(activeMaxNoToolMs, 50_000);
       const timer =
@@ -667,13 +692,18 @@ export function attachLlmTurnWatchdog(params: {
               if (isRetrying && now < retryBackoffUntilMs + 5_000) {
                 return;
               }
+              const hitFirstDeltaStall =
+                activeFirstDeltaMs > 0 &&
+                llmTurnActive &&
+                !turnSawAnyDelta &&
+                now - llmTurnStartedAtMs >= activeFirstDeltaMs;
               const hitActiveLlmTimeout =
                 !turnSawToolCall && llmTurnActive && now - llmTurnStartedAtMs >= activeMaxNoToolMs;
               const hitMidStreamStall =
                 llmTurnActive && now - lastStreamActivityAtMs >= midStreamStallTimeoutMs;
               const hitSilentSocketTimeout =
                 !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
-              if (hitActiveLlmTimeout || hitMidStreamStall || hitSilentSocketTimeout) {
+              if (hitFirstDeltaStall || hitActiveLlmTimeout || hitMidStreamStall || hitSilentSocketTimeout) {
                 turnWatchdogFired = true;
                 turnWatchdogFiredAtMs = now;
                 turnWatchdogReason = "no_tool_timeout";
@@ -695,6 +725,9 @@ export function attachLlmTurnWatchdog(params: {
       }
       if (limits.maxThinkingCharsNoTool !== undefined) {
         activeMaxThinkingChars = limits.maxThinkingCharsNoTool;
+      }
+      if (limits.firstDeltaTimeoutMs !== undefined) {
+        activeFirstDeltaMs = limits.firstDeltaTimeoutMs;
       }
     },
     didFire: () => turnWatchdogFired,
@@ -740,8 +773,10 @@ export function attachLlmTurnWatchdog(params: {
       return false;
     },
     getLastThinkingTail(maxChars = 1_200, msgCountBefore?: number) {
-      let src = turnThinkingTail.trim();
-      if (!src && typeof msgCountBefore === "number") {
+      let srcTail = turnThinkingTail.trim();
+      let srcHead = turnThinkingHead.trim();
+      let totalSeen = turnThinkingChars;
+      if (!srcTail && typeof msgCountBefore === "number") {
         const newMsgs = session.state.messages.slice(msgCountBefore) as Array<{
           role?: string;
           content?: Array<{ type?: string; thinking?: string }>;
@@ -749,18 +784,40 @@ export function attachLlmTurnWatchdog(params: {
         for (let i = newMsgs.length - 1; i >= 0; i--) {
           const m = newMsgs[i];
           if (m?.role === "assistant" && Array.isArray(m.content)) {
-            src = m.content
+            const full = m.content
               .filter((c) => c?.type === "thinking" && typeof c.thinking === "string")
               .map((c) => c.thinking!)
               .join("\n")
               .trim();
-            if (src) break;
+            if (full) {
+              srcTail = full;
+              srcHead = full.slice(0, MAX_THINKING_HEAD_BUF).trim();
+              totalSeen = full.length;
+              break;
+            }
           }
         }
       }
-      if (!src) return "";
-      if (src.length <= maxChars) return src;
-      const sliced = src.slice(-maxChars);
+      if (!srcTail) return "";
+      if (totalSeen <= MAX_THINKING_TAIL_BUF && srcTail.length <= maxChars) return srcTail;
+      // For larger salvage windows (>= 1,600c), preserve concise opening setup + concluding tail
+      // so derived variables/equations aren't stripped from aborted 10k-12k derivations (without overlap).
+      const effectiveLen = totalSeen > MAX_THINKING_TAIL_BUF ? totalSeen : srcTail.length;
+      if (maxChars >= 1_600 && srcHead.length >= 120) {
+        const headBudget = Math.min(480, Math.floor(maxChars * 0.22));
+        const headSlice = srcHead.slice(0, headBudget).trimEnd();
+        const tailBudget = Math.max(600, maxChars - headSlice.length - 28);
+        if (effectiveLen > headSlice.length + tailBudget) {
+          const rawTail = srcTail.slice(-tailBudget);
+          const nl = rawTail.indexOf("\n");
+          const cleanTail =
+            nl > 0 && nl < Math.floor(tailBudget * 0.25)
+              ? rawTail.slice(nl + 1).trim()
+              : rawTail.trim();
+          return `${headSlice}\n... [middle omitted] ...\n${cleanTail}`;
+        }
+      }
+      const sliced = srcTail.slice(-maxChars);
       const nl = sliced.indexOf("\n");
       if (nl > 0 && nl < Math.floor(maxChars * 0.25)) {
         return sliced.slice(nl + 1).trim();

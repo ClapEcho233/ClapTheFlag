@@ -177,9 +177,10 @@ export class ProviderConcurrencyLimiter {
   private maybeRecoverConcurrency(bucket: ProviderBucket, now: number): void {
     if (bucket.effectiveMaxConcurrent >= bucket.maxConcurrent) return;
     const reference = Math.max(bucket.lastRateLimitAt, bucket.lastRecoveryAt);
-    if (now - reference >= 45_000) {
-      bucket.effectiveMaxConcurrent = Math.min(bucket.maxConcurrent, bucket.effectiveMaxConcurrent + 1);
-      bucket.lastRecoveryAt = now;
+    const steps = Math.floor((now - reference) / 45_000);
+    if (steps >= 1) {
+      bucket.effectiveMaxConcurrent = Math.min(bucket.maxConcurrent, bucket.effectiveMaxConcurrent + steps);
+      bucket.lastRecoveryAt = reference + steps * 45_000;
     }
   }
 
@@ -315,15 +316,35 @@ export class ProviderConcurrencyLimiter {
 
   getStats(): Record<
     string,
-    { maxConcurrent: number; active: number; queued: number; peakActive: number; totalAcquired: number }
+    {
+      maxConcurrent: number;
+      effectiveMaxConcurrent: number;
+      inCooldown: boolean;
+      active: number;
+      queued: number;
+      peakActive: number;
+      totalAcquired: number;
+    }
   > {
+    const now = Date.now();
     const out: Record<
       string,
-      { maxConcurrent: number; active: number; queued: number; peakActive: number; totalAcquired: number }
+      {
+        maxConcurrent: number;
+        effectiveMaxConcurrent: number;
+        inCooldown: boolean;
+        active: number;
+        queued: number;
+        peakActive: number;
+        totalAcquired: number;
+      }
     > = {};
     for (const [provider, b] of this.buckets.entries()) {
+      this.maybeRecoverConcurrency(b, now);
       out[provider] = {
         maxConcurrent: b.maxConcurrent,
+        effectiveMaxConcurrent: b.effectiveMaxConcurrent,
+        inCooldown: now < b.cooldownUntil,
         active: b.active,
         queued: b.queue.length,
         peakActive: b.peakActive,
@@ -386,6 +407,7 @@ export function inferRequestPriority(context: unknown): number {
   if (
     sys.startsWith("You are the Senior CTF Architect Oracle") ||
     sys.startsWith("You are a concise Senior CTF Debugger") ||
+    sys.startsWith("You are a fast mechanical ") ||
     sys.startsWith("[PRIORITY:SYNC_MEMORY]") ||
     sys.startsWith("You are a security classifier") ||
     sys.slice(0, 400).toLowerCase().includes("prompt injection")
@@ -760,12 +782,51 @@ export interface ModelPoolOverrides {
 }
 
 export class ModelPool {
+  private readonly frontierRacerLeases = new Set<string>();
+
   constructor(
     readonly runtime: ModelRuntime,
     private readonly config: ModelsConfig,
     private readonly overrides: ModelPoolOverrides = {},
     readonly concurrencyLimiter?: ProviderConcurrencyLimiter,
   ) {}
+
+  /**
+   * Fleet-wide lease gating adaptive interactive Frontier racers so concurrent jobs leave headroom
+   * (default `max(1, modelMaxConcurrent - 1)`) for urgent P3 Oracle #1 / Mid-Race Micro-Oracle calls
+   * and immediately hold off if the Frontier bucket is AIMD-degraded, cooling down, or queued.
+   */
+  tryAcquireFrontierRacerLease(jobId: string, modelKey: string, maxOverride?: number): boolean {
+    if (this.frontierRacerLeases.has(jobId)) return true;
+    const allStats = this.concurrencyLimiter?.getStats();
+    const providerKey = modelKey.includes("/") ? modelKey.slice(0, modelKey.indexOf("/")) : "";
+    const modelStats = allStats?.[modelKey];
+    const providerStats = providerKey ? allStats?.[providerKey] : undefined;
+    for (const st of [modelStats, providerStats]) {
+      if (!st) continue;
+      if (st.effectiveMaxConcurrent < st.maxConcurrent || st.inCooldown) {
+        return false;
+      }
+    }
+    const primaryStats = modelStats ?? providerStats;
+    if (primaryStats && primaryStats.queued > 0) {
+      return false;
+    }
+    const maxLeases = maxOverride ?? (primaryStats ? Math.max(1, primaryStats.maxConcurrent - 1) : 1);
+    if (this.frontierRacerLeases.size >= maxLeases) {
+      return false;
+    }
+    this.frontierRacerLeases.add(jobId);
+    return true;
+  }
+
+  releaseFrontierRacerLease(jobId: string): void {
+    this.frontierRacerLeases.delete(jobId);
+  }
+
+  getActiveFrontierRacerLeaseCount(): number {
+    return this.frontierRacerLeases.size;
+  }
 
   static async create(
     config: ModelsConfig,

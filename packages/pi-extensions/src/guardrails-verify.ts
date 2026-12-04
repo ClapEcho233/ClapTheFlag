@@ -234,10 +234,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       const hasAdjacentWatchdog = messages.some(
         (m, idx) => isWatchdogUserPrompt(m) && messages[idx + 1]?.role === "user",
       );
-      // Proactively prune bloated thinking blocks (>3,500 chars) from assistant messages strictly older than
-      // the latest 2 assistant turns (prevents `clear_thinking: false` 10k-char snowballing while keeping
-      // KV cache intact on normal ~160c turns).
-      const BLOATED_THINKING_CHARS = 3_500;
+      // Proactively prune only severely bloated thinking blocks (>9,000 chars) from assistant messages
+      // strictly older than the latest 2 assistant turns: preserves server-side KV cache on healthy
+      // 4k-7k reasoning turns (r31 showed 3,500c actively busted -2.3k..-2.6k prefix tokens mid-run!).
+      const BLOATED_THINKING_CHARS = 9_000;
       const assistantIndices: number[] = [];
       for (let i = 0; i < messages.length; i++) {
         if (messages[i]?.role === "assistant") assistantIndices.push(i);

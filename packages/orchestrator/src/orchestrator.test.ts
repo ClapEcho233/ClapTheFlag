@@ -1953,4 +1953,115 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     guard.stopTimer();
     wd.dispose();
   });
+
+  it("R31: gates adaptive Frontier racer leases under cap-1 + AIMD cooldown, elevates distiller priority to P3, and separates first-delta stall timer", async () => {
+    // 1. Oracle / Micro-Oracle Flash distillers get P3 priority (preempting foreground racers)
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are a fast mechanical CTF blueprint formatter.",
+      }),
+    ).toBe(3);
+
+    // 2. Fleet-wide Frontier racer lease: default cap = max(1, modelMaxConcurrent - 1)
+    const runtime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    const cfg = loadAppConfig().models;
+    const pool = await ModelPool.create(
+      {
+        ...cfg,
+        tiers: {
+          fast: { provider: "mockp", model: "flash" },
+          memory: { provider: "mockp", model: "flash" },
+          standard: { provider: "mockp", model: "flash" },
+          frontier: [{ provider: "mockp", model: "frontier" }],
+        },
+        customProviders: [
+          {
+            name: "mockp",
+            baseUrl: "http://127.0.0.1:1/v1",
+            apiKeyEnv: "MOCK_KEY",
+            api: "openai-completions",
+            maxConcurrentRequests: 4,
+            models: [
+              { id: "flash", reasoning: true, contextWindow: 128_000, maxTokens: 4096, maxConcurrentRequests: 3 },
+              { id: "frontier", reasoning: true, contextWindow: 128_000, maxTokens: 4096, maxConcurrentRequests: 2 },
+            ],
+          },
+        ],
+      },
+      { modelRuntime: runtime },
+    );
+
+    expect(pool.tryAcquireFrontierRacerLease("job_a", "mockp/frontier")).toBe(true);
+    // Idempotent for same job
+    expect(pool.tryAcquireFrontierRacerLease("job_a", "mockp/frontier")).toBe(true);
+    expect(pool.getActiveFrontierRacerLeaseCount()).toBe(1);
+    // Denied for second concurrent job because max(1, 2 - 1) === 1
+    expect(pool.tryAcquireFrontierRacerLease("job_b", "mockp/frontier")).toBe(false);
+    // Explicit override of 2 allows job_b
+    expect(pool.tryAcquireFrontierRacerLease("job_b", "mockp/frontier", 2)).toBe(true);
+    pool.releaseFrontierRacerLease("job_a");
+    pool.releaseFrontierRacerLease("job_b");
+    expect(pool.getActiveFrontierRacerLeaseCount()).toBe(0);
+
+    // Denied while AIMD rate-limit stepped down / in cooldown
+    pool.concurrencyLimiter?.notifyRateLimit("mockp/frontier", 10_000);
+    const fStats = pool.concurrencyLimiter?.getStats()["mockp/frontier"];
+    expect(fStats?.effectiveMaxConcurrent).toBe(1);
+    expect(fStats?.inCooldown).toBe(true);
+    expect(pool.tryAcquireFrontierRacerLease("job_c", "mockp/frontier")).toBe(false);
+
+    // 3. Watchdog first-delta stall timer fires quickly on 0-delta streams without cutting active slow streams
+    let listener: ((ev: unknown) => void) | undefined;
+    let abortCount = 0;
+    const fakeSession = {
+      subscribe(fn: (ev: unknown) => void) {
+        listener = fn;
+        return () => {};
+      },
+      async abort() {
+        abortCount += 1;
+      },
+      state: { messages: [] },
+    };
+    const wd = attachLlmTurnWatchdog({
+      session: fakeSession as never,
+      maxSingleTurnNoToolMs: 260,
+      maxThinkingCharsNoTool: 10_000,
+      firstDeltaTimeoutMs: 70,
+      shouldSuppress: () => false,
+    });
+    // Case A: 0 streamed deltas -> aborts near 70ms (well before 260ms)
+    const g1 = wd.beginPrompt();
+    listener?.({ type: "message_start", message: { role: "assistant" } });
+    await new Promise((r) => setTimeout(r, 120));
+    expect(wd.didFire()).toBe(true);
+    expect(abortCount).toBeGreaterThanOrEqual(1);
+    g1.stopTimer();
+
+    // Case B: active thinking_delta received -> survives past 70ms firstDeltaTimeoutMs
+    // and head+tail salvage preserves opening setup + concluding tail for large (>= 1,600c) windows
+    abortCount = 0;
+    const g2 = wd.beginPrompt();
+    listener?.({ type: "message_start", message: { role: "assistant" } });
+    listener?.({
+      type: "message_update",
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        delta: `HEAD_SETUP_EQ: x^3 = c mod n. ${"a".repeat(3000)} TAIL_CONCLUSION: root=42`,
+      },
+    });
+    const salvaged = wd.getLastThinkingTail(1_800);
+    expect(salvaged).toContain("HEAD_SETUP_EQ:");
+    expect(salvaged).toContain("... [middle omitted] ...");
+    expect(salvaged).toContain("TAIL_CONCLUSION: root=42");
+    await new Promise((r) => setTimeout(r, 130));
+    expect(wd.didFire()).toBe(false);
+    expect(abortCount).toBe(0);
+    g2.stopTimer();
+    wd.dispose();
+  });
 });

@@ -663,7 +663,7 @@ export class ProgressiveSolverRunner {
         // and immediately hand L0's warm container + verified trace history to an interactive tool-using
         // Frontier Racer #1 (`glm-5.3` low) paired with a clean-room orthogonal Flash Racer #2!
         if (frontierPolicy === "hybrid_frontier_swarm") {
-          await memory.flushSharedGroundTruth("escalate_racing");
+          memory.refreshDeterministicBriefs();
           const postCostRatio =
             budget.maxCostUsd > 0 ? (budget.maxCostUsd - getCurrentCostUsd()) / budget.maxCostUsd : 0;
           const postTimeRatio =
@@ -1160,7 +1160,7 @@ export class ProgressiveSolverRunner {
 
             // Capture the interrupted reasoning tail BEFORE escalation or recovery so neither Oracle #1 nor
             // the recovery turn suffers from amnesia (staying strictly on `resolveSafeLowThinking`, NEVER `off` on Z.AI!).
-            const salvagedTail = watchdog.getLastThinkingTail(1_200, msgCountBefore);
+            const salvagedTail = watchdog.getLastThinkingTail(2_200, msgCountBefore);
             if (salvagedTail.length >= 60) {
               lastL0SalvagedTail = salvagedTail;
             }
@@ -1690,6 +1690,11 @@ export class ProgressiveSolverRunner {
           sessionDir,
           racingWorkers: racingWorkersOverride,
           racerMode: targetRacerMode,
+          enableAdaptiveFrontierPromotion:
+            targetRacerMode === "flash_swarm" &&
+            (process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER === "1" ||
+              (appConfig.models.defaults.adaptiveFrontierPromotion ?? false)) &&
+            process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER !== "0",
           oracleBrief,
           oracleSourceSnippets,
           reuseSandboxForFirstRacer,

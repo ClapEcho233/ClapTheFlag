@@ -95,6 +95,10 @@ export const ModelsConfigSchema = z.object({
         .enum(["oracle_plus_flash_swarm", "hybrid_frontier_swarm", "full_upgrade"])
         .default("oracle_plus_flash_swarm"),
       racingWorkers: z.number().int().min(2).max(4).default(2),
+      /** Opt-in: automatically promote stalled/spiraling Flash Racer #1 in-place to interactive Frontier (`low`) inside `flash_swarm`, gated by a fleet concurrency lease. Default false (r31 showed 0/3 solves & +$0.28 pricing overhead on glm-5.3 cacheRead). */
+      adaptiveFrontierPromotion: z.boolean().default(false),
+      /** Optional fleet-wide cap on concurrent interactively promoted Frontier racers (default: `max(1, frontierModelMaxConcurrent - 1)`). */
+      maxConcurrentFrontierRacers: z.number().int().min(1).max(4).optional(),
       budget: SolveBudgetSchema.default({}),
     })
     .default({}),

@@ -296,20 +296,49 @@ export class MemoryAgentRuntime {
         const resolvedCitations = params.citations?.map((c) =>
           this.resolveBatchCitation(c, aliasMap, batchTraces),
         );
-        // Auto-infer sourceWorkerId from the first cited trace when omitted so Racing peer broadcast works accurately
-        let inferredWorkerId = params.sourceWorkerId;
-        if (!inferredWorkerId && resolvedCitations && resolvedCitations.length > 0) {
+        // Resolve cited trace's real workerId independently of params.sourceWorkerId so LLM prefix
+        // hallucinations (e.g. `wrk_<suffix>` for `racer_<suffix>`) in BOTH scope and sourceWorkerId
+        // are normalized cleanly against job workers (no orphan briefs or self-echoed shared alerts!).
+        let traceWorkerId: string | undefined;
+        if (resolvedCitations && resolvedCitations.length > 0) {
           const firstTid = resolvedCitations[0]!.traceId;
           const firstTrace =
             batchTraces?.find((t) => t.id === firstTid) ?? repos.toolTraces.getById(firstTid);
           if (firstTrace?.workerId) {
-            inferredWorkerId = firstTrace.workerId;
+            traceWorkerId = firstTrace.workerId;
+          }
+        }
+        const jobWorkers = repos.workers.listByJob(jobId);
+        const resolveJobWorkerId = (candidate?: string): string | undefined => {
+          const trimmed = candidate?.trim();
+          if (!trimmed) return undefined;
+          if (jobWorkers.some((w) => w.id === trimmed)) return trimmed;
+          const underIdx = trimmed.indexOf("_");
+          const suffix = underIdx >= 0 ? trimmed.slice(underIdx + 1) : trimmed;
+          if (!suffix) return undefined;
+          const matches = jobWorkers.filter((w) => {
+            const wi = w.id.indexOf("_");
+            return (wi >= 0 ? w.id.slice(wi + 1) : w.id) === suffix;
+          });
+          return matches.length === 1 ? matches[0]!.id : undefined;
+        };
+        const validTraceWorkerId = resolveJobWorkerId(traceWorkerId);
+        const inferredWorkerId =
+          resolveJobWorkerId(params.sourceWorkerId) ?? validTraceWorkerId ?? params.sourceWorkerId;
+        let normalizedScope: MemoryScope = "shared_ground_truth";
+        const rawScope = String(params.scope ?? "").trim();
+        if (rawScope.startsWith("worker:")) {
+          const requestedId = rawScope.slice("worker:".length).trim();
+          const matchedWorkerId =
+            resolveJobWorkerId(requestedId) ?? validTraceWorkerId ?? resolveJobWorkerId(inferredWorkerId);
+          if (matchedWorkerId) {
+            normalizedScope = `worker:${matchedWorkerId}`;
           }
         }
         const res = this.ledger.upsertEntry({
           id: params.id,
           jobId,
-          scope: params.scope as MemoryScope,
+          scope: normalizedScope,
           epistemicStatus: params.epistemicStatus,
           kind: params.kind,
           topic: params.topic,

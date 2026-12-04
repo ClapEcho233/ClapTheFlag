@@ -85,6 +85,8 @@ export interface EscalatedRaceOptions {
   racingWorkers?: number;
   /** "hybrid_frontier": interactive Frontier Racer #1 (warm) + clean-room Flash Racer #2; "flash_swarm": Kx Flash; "heterogeneous": mix frontier pool */
   racerMode?: "hybrid_frontier" | "flash_swarm" | "heterogeneous";
+  /** Allow `flash_swarm` to dynamically promote warm Racer #1 in-place to interactive Frontier (`low`) when spiraling/stalled (gated by ModelPool lease). */
+  enableAdaptiveFrontierPromotion?: boolean;
   /** Optional 1-shot restrained Flagship Oracle consultation brief with orthogonal blueprints */
   oracleBrief?: FrontierOracleBrief;
   /** Compact original challenge source snippets cached from Oracle #1 for 0ms Mid-Race Micro-Oracle reuse */
@@ -259,7 +261,7 @@ export class RacingSolverRunner {
         : racerMode === "flash_swarm"
           ? selectFlashSwarmModels(modelPool, workerCount)
           : selectHeterogeneousModels(modelPool, workerCount);
-    const hasInteractiveFrontierRacer =
+    let hasInteractiveFrontierRacer =
       racerMode === "hybrid_frontier" || racerMode === "heterogeneous";
     const allowedHosts = extractAllowedTargetHosts(spec, targetHandle);
     const classifyInjection = createFastInjectionClassifier({ jobId, repos, modelPool });
@@ -288,12 +290,36 @@ export class RacingSolverRunner {
     let midRaceOracleInFlight = false;
     let midRaceOracleAttempts = 0;
     const racerErrorStreaks = new Map<string, number>();
+    const racerTurnCounts = new Map<string, number>();
+    const racerTurnsAtMicroOracle = new Map<string, number>();
+    let midRaceOracleAtMs = 0;
+    let semanticLoopsAtMicroOracle = 0;
     let swarmSemanticLoopBlocks = 0;
     let swarmWatchdogAborts = 0;
     let reusedSandboxClaimed = false;
+    let frontierPromotedInRace = false;
+    let pendingFrontierPromotion: { reason: string; targetWorkerId?: string } | undefined;
+    let racer0WorkerId: string | undefined;
+    let racer0Alive = true;
     const raceStartedAtMs = Date.now();
     const raceStartTraceCount = repos.toolTraces.countByJob(jobId);
     const minMicroOracleRemainingSec = Math.min(60, budget.maxDurationSec * 0.22);
+    const frontierCandidate = modelPool.getFrontierPool()[0];
+    const stdTierSel = modelPool.getTier("standard");
+    const adaptiveFrontierEnabled = Boolean(
+      opts.enableAdaptiveFrontierPromotion &&
+        racerMode === "flash_swarm" &&
+        frontierCandidate &&
+        frontierCandidate.label !== stdTierSel.label,
+    );
+    const oracleUsedFallback = Boolean(
+      racerMode === "flash_swarm" &&
+        frontierCandidate &&
+        (!opts.oracleBrief ||
+          opts.oracleBrief.rawFallback ||
+          opts.oracleBrief.modelLabel !== frontierCandidate.label),
+    );
+    const maxFrontierRacerDeltaUsd = Math.min(0.25, Math.max(0.08, budget.maxCostUsd * 0.3));
 
     const totalRacerAndMicroOracleCost = () => {
       let sum = midRaceOracleCostUsd;
@@ -303,6 +329,49 @@ export class RacingSolverRunner {
     const totalCurrentCost = () =>
       (opts.priorCostUsd ?? 0) + totalRacerAndMicroOracleCost() + memory.getCostUsd();
     control?.bindRuntime({ memory, budget, startedAtMs, getCostUsd: totalCurrentCost });
+
+    /**
+     * Atomically reserves a fleet-wide Frontier racer lease for dynamic in-place promotion of warm Racer #1
+     * (or Racer #2 if Racer #1 has already exited). Flips `hasInteractiveFrontierRacer = true` synchronously so
+     * concurrent Mid-Race Micro-Oracle triggers never double-spend `glm-5.3` slots.
+     */
+    const maybeReserveFrontierPromotion = (
+      reason: string,
+      kind: "spiral" | "fallback_stall" | "post_micro_stall",
+      callerWorkerId: string,
+    ): boolean => {
+      if (!adaptiveFrontierEnabled || !frontierCandidate) return false;
+      if (
+        hasInteractiveFrontierRacer ||
+        frontierPromotedInRace ||
+        midRaceOracleInFlight ||
+        raceAbort.signal.aborted ||
+        acceptedFlag
+      ) {
+        return false;
+      }
+      const now = Date.now();
+      const remainingSec = budget.maxDurationSec - (now - startedAtMs) / 1000;
+      const raceElapsedSec = (now - raceStartedAtMs) / 1000;
+      const minPromoteRemSec = Math.min(75, budget.maxDurationSec * 0.22);
+      if (remainingSec < minPromoteRemSec) return false;
+      if (kind !== "spiral" && raceElapsedSec < 25) return false;
+      const remainingCostUsd = budget.maxCostUsd - totalCurrentCost();
+      const remainingCostRatio = budget.maxCostUsd > 0 ? remainingCostUsd / budget.maxCostUsd : 0;
+      if (remainingCostRatio < 0.25 || remainingCostUsd < 0.12) return false;
+      const acquired = modelPool.tryAcquireFrontierRacerLease(
+        jobId,
+        frontierCandidate.label,
+        appConfig.models.defaults.maxConcurrentFrontierRacers,
+      );
+      if (!acquired) return false;
+      hasInteractiveFrontierRacer = true;
+      pendingFrontierPromotion = {
+        reason,
+        targetWorkerId: racer0Alive && racer0WorkerId ? racer0WorkerId : callerWorkerId,
+      };
+      return true;
+    };
 
     const maybeTriggerMidRaceOracle = async (
       triggerReason: string,
@@ -374,6 +443,11 @@ export class RacingSolverRunner {
           } else {
             midRaceOracleSucceeded = true;
           }
+          midRaceOracleAtMs = Date.now();
+          semanticLoopsAtMicroOracle = swarmSemanticLoopBlocks;
+          for (const [id, cnt] of racerTurnCounts.entries()) {
+            racerTurnsAtMicroOracle.set(id, cnt);
+          }
           const steerText =
             `[MID-RACE ORACLE CORRECTION via ${res.modelLabel}]\n` +
             `${res.correction}\n` +
@@ -415,17 +489,18 @@ export class RacingSolverRunner {
     armWallTimer();
     const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
+    const midpointRatio = adaptiveFrontierEnabled ? 0.55 : 0.62;
     const checkMidpointMicroOracle = () => {
-      if (raceAbort.signal.aborted || acceptedFlag) return;
+      if (raceAbort.signal.aborted || acceptedFlag || hasInteractiveFrontierRacer) return;
       if (midRaceOracleSucceeded || midRaceOracleInFlight || midRaceOracleAttempts >= 2) return;
       const now = Date.now();
       const elapsedSec = (now - startedAtMs) / 1000;
       const raceElapsedSec = (now - raceStartedAtMs) / 1000;
       const remainingSec = budget.maxDurationSec - elapsedSec;
-      // Require BOTH >= 62% overall elapsed AND >= 50s inside Racing so racers execute Oracle #1's
+      // Require BOTH >= midpointRatio overall elapsed AND >= 50s inside Racing so racers execute Oracle #1's
       // blueprints (and can trigger a high-signal WRONG_FLAG first) before spending the generic midpoint check.
       if (
-        elapsedSec >= budget.maxDurationSec * 0.62 &&
+        elapsedSec >= budget.maxDurationSec * midpointRatio &&
         raceElapsedSec >= 50 &&
         remainingSec >= minMicroOracleRemainingSec
       ) {
@@ -439,7 +514,7 @@ export class RacingSolverRunner {
     };
 
     const midpointTargetMs = Math.max(
-      startedAtMs + budget.maxDurationSec * 1000 * 0.62 - Date.now(),
+      startedAtMs + budget.maxDurationSec * 1000 * midpointRatio - Date.now(),
       raceStartedAtMs + 50_000 - Date.now(),
     );
     const midpointTimer =
@@ -466,7 +541,12 @@ export class RacingSolverRunner {
       modelSel: ResolvedModelSelection,
     ): Promise<{ costUsd: number; inputTokens: number; outputTokens: number }> => {
       const workerId = createId("racer");
+      if (racerIdx === 0) {
+        racer0WorkerId = workerId;
+      }
       workerCosts.set(workerId, 0);
+      racerTurnCounts.set(workerId, 0);
+      let promotedToFrontier = false;
 
       let sandbox: SandboxHandle | undefined;
       let swappableSandbox: SwappableSandboxHandle | undefined;
@@ -591,16 +671,28 @@ export class RacingSolverRunner {
           },
         });
 
+        let activeModelSel: ResolvedModelSelection = modelSel;
         let effectiveBaselineThinking: typeof modelSel.thinkingLevel = modelSel.thinkingLevel;
         let restoreRacerThinking: typeof modelSel.thinkingLevel | undefined;
         let unlockToolTurnsRemaining = 0;
         let racerSessionRef: { setThinkingLevel: (level: typeof modelSel.thinkingLevel) => void } | undefined;
-        let racerWatchdogRef: { updateLimits: (l: { maxSingleTurnNoToolMs?: number; maxThinkingCharsNoTool?: number }) => void } | undefined;
+        let racerWatchdogRef:
+          | {
+              updateLimits: (l: {
+                maxSingleTurnNoToolMs?: number;
+                maxThinkingCharsNoTool?: number;
+                firstDeltaTimeoutMs?: number;
+              }) => void;
+            }
+          | undefined;
         let consecutiveRacerWatchdogs = 0;
+        let frontierWatchdogAborts = 0;
+        let frontierConsecutiveErrors = 0;
+        let frontierPromotedBaseCostUsd = 0;
         let keepThinkingStripped = false;
         let prevSemanticLoopBlocks = 0;
-        const stdLabel = modelPool.getTier("standard").label;
-        const isFrontierRacer =
+        const stdLabel = stdTierSel.label;
+        let isFrontierRacer =
           modelSel.label !== stdLabel ||
           (racerMode === "hybrid_frontier" && racerIdx === 0) ||
           racerMode === "heterogeneous";
@@ -610,13 +702,38 @@ export class RacingSolverRunner {
           spec.category === "rev" ||
           imageProfile === "ctf-crypto" ||
           imageProfile === "ctf-rev-pwn";
-        // Empirically calibrated non-shrinking Flash Racer ceilings:
-        // preserve room for valid 10k-12k crypto/web/pwn turns (avoiding 8k repeat-abort traps)
-        // while trimming >12.5k spirals cleanly and carrying over the salvaged draft on safe `low`.
-        const racerWatchdogMs = isFrontierRacer ? 60_000 : isHeavyReasoningTask ? 52_000 : 46_000;
-        const racerWatchdogChars = isFrontierRacer ? 11_500 : isHeavyReasoningTask ? 12_000 : 10_500;
-        const racerRecoveryMs = isFrontierRacer ? 75_000 : 55_000;
-        const racerRecoveryChars = isFrontierRacer ? 15_000 : 12_500;
+        // Empirically calibrated non-shrinking ceilings:
+        // - Separate shorter `firstDeltaMs` catches 0-char hung streams (`pcapin` R2 50s hang) early
+        // - Generous wall headroom prevents clipping active slower (~185 ch/s) valid streams before char cap
+        // - Frontier ceilings (`13.5k -> 16.5k`) sit strictly above Flash heavy (`12k -> 12.5k`)
+        const getRacerWatchdogLimits = (frontier: boolean) => ({
+          baseMs: frontier ? 65_000 : isHeavyReasoningTask ? 62_000 : 54_000,
+          baseChars: frontier ? 13_500 : isHeavyReasoningTask ? 12_000 : 10_500,
+          recoveryMs: frontier ? 80_000 : 65_000,
+          recoveryChars: frontier ? 16_500 : 12_500,
+          firstDeltaMs: frontier ? 45_000 : 32_000,
+        });
+        const initialLimits = getRacerWatchdogLimits(isFrontierRacer);
+        let racerWatchdogMs = initialLimits.baseMs;
+        let racerWatchdogChars = initialLimits.baseChars;
+        let racerRecoveryMs = initialLimits.recoveryMs;
+        let racerRecoveryChars = initialLimits.recoveryChars;
+        let racerFirstDeltaMs = initialLimits.firstDeltaMs;
+        const syncWatchdogLimitsForRole = (frontier: boolean) => {
+          const lim = getRacerWatchdogLimits(frontier);
+          racerWatchdogMs = lim.baseMs;
+          racerWatchdogChars = lim.baseChars;
+          racerRecoveryMs = lim.recoveryMs;
+          racerRecoveryChars = lim.recoveryChars;
+          racerFirstDeltaMs = lim.firstDeltaMs;
+          racerWatchdogRef?.updateLimits({
+            maxSingleTurnNoToolMs: racerWatchdogMs,
+            maxThinkingCharsNoTool: racerWatchdogChars,
+            firstDeltaTimeoutMs: racerFirstDeltaMs,
+          });
+        };
+        const isTargetOfPendingPromotion = () =>
+          Boolean(pendingFrontierPromotion && pendingFrontierPromotion.targetWorkerId === workerId);
 
         const extCtx: CtfExtensionContext = {
           jobId,
@@ -660,6 +777,7 @@ export class RacingSolverRunner {
             );
           },
           onTurnEnd: (turnInfo) => {
+            racerTurnCounts.set(workerId, sharedState.turnIndex);
             const hadNonEditExecution = turnInfo.toolSignatures.some(
               (s) => !s.startsWith("write(") && !s.startsWith("edit:"),
             );
@@ -673,12 +791,122 @@ export class RacingSolverRunner {
               swarmSemanticLoopBlocks += sharedState.semanticLoopBlocks - prevSemanticLoopBlocks;
               prevSemanticLoopBlocks = sharedState.semanticLoopBlocks;
             }
+            if (turnInfo.toolCount > 0) {
+              // Any turn executing a real tool clears consecutive watchdog & Frontier error streaks;
+              // always restore `thinkingLevel` once unlock completes (independently of `keepThinkingStripped`).
+              consecutiveRacerWatchdogs = 0;
+              frontierConsecutiveErrors = 0;
+              if (unlockToolTurnsRemaining > 0) {
+                unlockToolTurnsRemaining -= 1;
+              }
+              if (unlockToolTurnsRemaining === 0) {
+                if (restoreRacerThinking && racerSessionRef) {
+                  try {
+                    const safeRestore =
+                      restoreRacerThinking === "off"
+                        ? resolveSafeLowThinking(activeModelSel)
+                        : restoreRacerThinking;
+                    racerSessionRef.setThinkingLevel(safeRestore);
+                  } catch {
+                    // ignore
+                  }
+                  restoreRacerThinking = undefined;
+                }
+                if (!keepThinkingStripped) {
+                  sharedState.stripThinkingNextTurn = false;
+                }
+                racerWatchdogRef?.updateLimits({
+                  maxSingleTurnNoToolMs: racerWatchdogMs,
+                  maxThinkingCharsNoTool: racerWatchdogChars,
+                  firstDeltaTimeoutMs: racerFirstDeltaMs,
+                });
+              }
+            }
+
+            // Adaptive Frontier soft-cap demotion check (keeps per-job spend bounded cleanly)
+            if (promotedToFrontier) {
+              const frontierDeltaUsd = (workerCosts.get(workerId) ?? 0) - frontierPromotedBaseCostUsd;
+              if (frontierDeltaUsd >= maxFrontierRacerDeltaUsd) {
+                return {
+                  abortReason: `Adaptive Frontier spend soft-cap reached ($${frontierDeltaUsd.toFixed(4)} >= $${maxFrontierRacerDeltaUsd.toFixed(2)})`,
+                  trigger: "demote_frontier_racer",
+                };
+              }
+              return undefined;
+            }
+
+            // Execute any already-reserved promotion assigned to this worker cleanly at turn boundary
+            if (isTargetOfPendingPromotion() && pendingFrontierPromotion) {
+              return {
+                abortReason: pendingFrontierPromotion.reason,
+                trigger: "promote_frontier_racer",
+              };
+            }
+
             const thisStreak = racerErrorStreaks.get(workerId) ?? 0;
             const activeIds = [...activeRacerSessions.keys()];
             const allActiveStuck =
               activeIds.length >= 2 &&
               activeIds.every((id) => (racerErrorStreaks.get(id) ?? 0) >= 3);
+            const raceElapsedSecNow = (Date.now() - raceStartedAtMs) / 1000;
+
+            // Path 2: Oracle #1 hit distiller/raw fallback (strong task-agnostic difficulty signal) + Flash stall
             if (
+              adaptiveFrontierEnabled &&
+              !hasInteractiveFrontierRacer &&
+              oracleUsedFallback &&
+              (swarmSemanticLoopBlocks >= 2 ||
+                allActiveStuck ||
+                thisStreak >= 4 ||
+                (raceElapsedSecNow >= 45 && sharedState.turnIndex >= 4))
+            ) {
+              const reason =
+                swarmSemanticLoopBlocks >= 2
+                  ? `Oracle #1 fallback + ${swarmSemanticLoopBlocks} semantic loop blocks`
+                  : allActiveStuck
+                    ? `Oracle #1 fallback + all ${activeIds.length} racers stuck (>=3 errors)`
+                    : thisStreak >= 4
+                      ? `Oracle #1 fallback + ${workerId} hit ${thisStreak} consecutive error turns`
+                      : `Oracle #1 fallback + ${sharedState.turnIndex} Flash turns (${Math.round(raceElapsedSecNow)}s) without flag`;
+              if (maybeReserveFrontierPromotion(reason, "fallback_stall", workerId)) {
+                if (isTargetOfPendingPromotion()) {
+                  return { abortReason: reason, trigger: "promote_frontier_racer" };
+                }
+                return undefined;
+              }
+            }
+
+            // Path 3: Post-Mid-Race Micro-Oracle execution stall -> promote warm Racer #1 to interactive Frontier
+            if (
+              adaptiveFrontierEnabled &&
+              !hasInteractiveFrontierRacer &&
+              (midRaceOracleSucceeded || wrongFlagOracleSucceeded) &&
+              midRaceOracleAtMs > 0
+            ) {
+              const baseTurns = racerTurnsAtMicroOracle.get(workerId) ?? sharedState.turnIndex;
+              const turnsSinceMicro = Math.max(0, sharedState.turnIndex - baseTurns);
+              const elapsedSinceMicroMs = Date.now() - midRaceOracleAtMs;
+              const newLoopPostMicro = swarmSemanticLoopBlocks > semanticLoopsAtMicroOracle;
+              if (
+                (turnsSinceMicro >= 5 && elapsedSinceMicroMs >= 45_000 && thisStreak >= 1) ||
+                (turnsSinceMicro >= 2 && (thisStreak >= 3 || newLoopPostMicro))
+              ) {
+                const reason = newLoopPostMicro
+                  ? `Post-Micro-Oracle semantic loop block without flag`
+                  : thisStreak >= 3
+                    ? `Post-Micro-Oracle ${thisStreak} consecutive error turns`
+                    : `Post-Micro-Oracle stall (${turnsSinceMicro} turns, ${Math.round(elapsedSinceMicroMs / 1000)}s) without flag`;
+                if (maybeReserveFrontierPromotion(reason, "post_micro_stall", workerId)) {
+                  if (isTargetOfPendingPromotion()) {
+                    return { abortReason: reason, trigger: "promote_frontier_racer" };
+                  }
+                  return undefined;
+                }
+              }
+            }
+
+            if (
+              !hasInteractiveFrontierRacer &&
               !midRaceOracleSucceeded &&
               !midRaceOracleInFlight &&
               midRaceOracleAttempts < 2 &&
@@ -693,31 +921,7 @@ export class RacingSolverRunner {
                 { focusWorkerId: workerId },
               );
             }
-            if (turnInfo.toolCount > 0) {
-              // Any turn executing a real tool clears consecutive watchdog streaks;
-              // always restore `thinkingLevel` once unlock completes (independently of `keepThinkingStripped`).
-              consecutiveRacerWatchdogs = 0;
-              if (unlockToolTurnsRemaining > 0) {
-                unlockToolTurnsRemaining -= 1;
-              }
-              if (unlockToolTurnsRemaining === 0) {
-                if (restoreRacerThinking && racerSessionRef) {
-                  try {
-                    racerSessionRef.setThinkingLevel(restoreRacerThinking);
-                  } catch {
-                    // ignore
-                  }
-                  restoreRacerThinking = undefined;
-                }
-                if (!keepThinkingStripped) {
-                  sharedState.stripThinkingNextTurn = false;
-                }
-                racerWatchdogRef?.updateLimits({
-                  maxSingleTurnNoToolMs: racerWatchdogMs,
-                  maxThinkingCharsNoTool: racerWatchdogChars,
-                });
-              }
-            }
+            return undefined;
           },
         };
 
@@ -808,9 +1012,147 @@ export class RacingSolverRunner {
           session,
           maxSingleTurnNoToolMs: racerWatchdogMs,
           maxThinkingCharsNoTool: racerWatchdogChars,
+          firstDeltaTimeoutMs: racerFirstDeltaMs,
           shouldSuppress: () => Boolean(raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag || control?.paused),
         });
         racerWatchdogRef = watchdog;
+
+        const applyFrontierPromotion = async (reason: string, salvagedBlock = ""): Promise<boolean> => {
+          const claimedPending = pendingFrontierPromotion?.targetWorkerId === workerId;
+          if (claimedPending) {
+            pendingFrontierPromotion = undefined;
+          }
+          if (
+            !frontierCandidate ||
+            promotedToFrontier ||
+            frontierPromotedInRace ||
+            raceAbort.signal.aborted ||
+            acceptedFlag
+          ) {
+            if (claimedPending && !frontierPromotedInRace) {
+              hasInteractiveFrontierRacer = false;
+              modelPool.releaseFrontierRacerLease(jobId);
+            }
+            return false;
+          }
+          // Claim race-wide promotion synchronously BEFORE any await so concurrent racers can never double-promote
+          frontierPromotedInRace = true;
+          hasInteractiveFrontierRacer = true;
+          await session.waitForIdle().catch(() => {});
+          if (raceAbort.signal.aborted || acceptedFlag) {
+            modelPool.releaseFrontierRacerLease(jobId);
+            return false;
+          }
+          // Pre-promotion compaction while STILL on cheap Flash slashes cold-cache Frontier Turn-1 input cost!
+          try {
+            const ctxUsage = session.getContextUsage();
+            if (typeof ctxUsage?.tokens === "number" && ctxUsage.tokens >= 40_000) {
+              await session.compact();
+            }
+          } catch {
+            // Non-fatal
+          }
+          if (raceAbort.signal.aborted || acceptedFlag) {
+            modelPool.releaseFrontierRacerLease(jobId);
+            return false;
+          }
+          const fromModel = currentModelLabel;
+          const safeLevel = capInteractiveFrontierThinking(frontierCandidate);
+          try {
+            await session.setModel(frontierCandidate.model);
+            session.setThinkingLevel(safeLevel);
+          } catch {
+            hasInteractiveFrontierRacer = false;
+            modelPool.releaseFrontierRacerLease(jobId);
+            return false;
+          }
+          activeModelSel = {
+            model: frontierCandidate.model,
+            thinkingLevel: safeLevel,
+            label: frontierCandidate.label,
+          };
+          currentModelLabel = frontierCandidate.label;
+          isFrontierRacer = true;
+          promotedToFrontier = true;
+          effectiveBaselineThinking = safeLevel;
+          restoreRacerThinking = undefined;
+          consecutiveRacerWatchdogs = 0;
+          frontierWatchdogAborts = 0;
+          frontierConsecutiveErrors = 0;
+          frontierPromotedBaseCostUsd = workerCosts.get(workerId) ?? 0;
+          // Strip old spiraling Flash thinking blocks for Turn 0 only, then restore clean Frontier thinking
+          keepThinkingStripped = false;
+          sharedState.stripThinkingNextTurn = true;
+          unlockToolTurnsRemaining = 1;
+          syncWatchdogLimitsForRole(true);
+          repos.workers.update(workerId, { modelId: frontierCandidate.label });
+          eventBus.emit("worker.model_switched", {
+            jobId,
+            workerId,
+            fromModel,
+            toModel: frontierCandidate.label,
+            thinkingLevel: safeLevel,
+            actor: "adaptive_hybrid",
+          });
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId,
+            level: 3,
+            action: "model_upgrade",
+            detail: `Adaptive hybrid_frontier promoted ${workerId} (${fromModel} -> ${frontierCandidate.label}, thinking=${safeLevel}, lease=${modelPool.getActiveFrontierRacerLeaseCount()}): ${reason.slice(0, 100)}`,
+          });
+          const remSecNow = Math.max(0, Math.round(budget.maxDurationSec - (Date.now() - startedAtMs) / 1000));
+          nextPrompt =
+            `[ADAPTIVE FRONTIER TAKEOVER -> ${frontierCandidate.label}, thinking=${safeLevel}, ~${remSecNow}s left]\n` +
+            `Promoted because: ${reason}.${salvagedBlock}` +
+            `Critically re-check the key assumption/bug empirically against existing scripts and tool outputs above. ` +
+            `Keep internal reasoning concise (<400 words) and emit ONE concrete tool call immediately.`;
+          return true;
+        };
+
+        const demoteFrontierToFlash = async (reason: string): Promise<void> => {
+          if (!promotedToFrontier) return;
+          sharedState.stallInterruptReason = undefined;
+          sharedState.stallInterruptTrigger = undefined;
+          await session.waitForIdle().catch(() => {});
+          const fromModel = currentModelLabel;
+          const safeFlashLevel = resolveSafeLowThinking(stdTierSel);
+          try {
+            await session.setModel(stdTierSel.model);
+            session.setThinkingLevel(safeFlashLevel);
+          } catch {
+            // Best effort
+          }
+          activeModelSel = {
+            model: stdTierSel.model,
+            thinkingLevel: safeFlashLevel,
+            label: stdTierSel.label,
+          };
+          currentModelLabel = stdTierSel.label;
+          isFrontierRacer = false;
+          promotedToFrontier = false;
+          frontierPromotedInRace = true;
+          // Keep `hasInteractiveFrontierRacer = true` so we never trigger redundant Micro-Oracle right after demotion
+          hasInteractiveFrontierRacer = true;
+          effectiveBaselineThinking = safeFlashLevel;
+          restoreRacerThinking = undefined;
+          consecutiveRacerWatchdogs = 0;
+          frontierConsecutiveErrors = 0;
+          syncWatchdogLimitsForRole(false);
+          modelPool.releaseFrontierRacerLease(jobId);
+          repos.workers.update(workerId, { modelId: stdTierSel.label });
+          eventBus.emit("worker.model_switched", {
+            jobId,
+            workerId,
+            fromModel,
+            toModel: stdTierSel.label,
+            thinkingLevel: safeFlashLevel,
+            actor: "adaptive_hybrid",
+          });
+          nextPrompt =
+            `[FRONTIER -> FLASH HANDOFF (${reason.slice(0, 120)})] ` +
+            `Switched back to ${stdTierSel.label} (thinking=${safeFlashLevel}). Continue executing the verified exploit path empirically via tools.`;
+        };
 
         // Synthesize a live deterministic handoff brief across shared_ground_truth AND any prior solver worker scopes
         // so L3 Racing workers inherit verified facts & failed attempts instead of starting blind from rev=1 recon!
@@ -846,14 +1188,43 @@ export class RacingSolverRunner {
         const oracleSection = opts.oracleBrief
           ? `${formatOraclePlanForRacer(opts.oracleBrief, racerIdx)}\n\n`
           : "";
-        // Inline compact original challenge source snippets (`<= 5.5KB`) from Oracle #1 into racers' initial
-        // context so single-file Crypto/Web challenges skip redundant Turn-0 `read` calls without flooding Turn 0!
-        const inlineSourceSection =
-          opts.oracleSourceSnippets &&
-          opts.oracleSourceSnippets.length > 0 &&
-          opts.oracleSourceSnippets.length <= 5_500
-            ? `\n\n## Original Workspace Source (Pre-Loaded — Skip Redundant Read)\n${opts.oracleSourceSnippets}`
-            : "";
+        // Inline priority-budgeted original challenge source snippets (`<= 7.5KB`) from Oracle #1 into
+        // racers' initial context so BOTH single-file AND multi-file challenges (e.g. Spring/Web repos)
+        // skip redundant Turn-0..N `cat`/`ls` re-reads (fixes the old all-or-nothing `<= 5.5KB` drop cliff!).
+        const inlineSourceSection = (() => {
+          const raw = opts.oracleSourceSnippets?.trim();
+          if (!raw) return "";
+          const INLINE_MAX = 7_500;
+          if (raw.length <= INLINE_MAX) {
+            return `\n\n## Original Workspace Source (Pre-Loaded — Skip Redundant Read)\n${raw}`;
+          }
+          // Split strictly on `harvestWorkspaceSourceSnippets` section headers (sorted Tier 0 -> 3)
+          const sections = raw
+            .split(/(?=^=== (?:Workspace Files|\/work\/[^\n]+) ===\s*$)/m)
+            .filter((s) => s.trim().length > 0);
+          const kept: string[] = [];
+          const omittedHeaders: string[] = [];
+          let used = 0;
+          for (const sec of sections) {
+            const header = sec.split("\n", 1)[0]?.trim() ?? "section";
+            if (used + sec.length <= INLINE_MAX) {
+              kept.push(sec.trimEnd());
+              used += sec.length + 2;
+            } else if (INLINE_MAX - used >= 700) {
+              const room = INLINE_MAX - used - 90;
+              kept.push(`${sec.slice(0, room).trimEnd()}\n... [truncated for prompt budget; use read() for rest]`);
+              used = INLINE_MAX;
+            } else {
+              omittedHeaders.push(header.replace(/^===\s*|\s*===$/g, ""));
+            }
+          }
+          const body = kept.length > 0 ? kept.join("\n\n") : raw.slice(0, INLINE_MAX);
+          const omittedNote =
+            omittedHeaders.length > 0
+              ? `\n\n_Additional files omitted for budget (use \`read\` if needed): ${omittedHeaders.slice(0, 12).join(", ")}${omittedHeaders.length > 12 ? ` (+${omittedHeaders.length - 12} more)` : ""}_`
+              : "";
+          return `\n\n## Original Workspace Source (Priority-Budgeted Pre-Load — Skip Redundant Read)\n${body}${omittedNote}`;
+        })();
         // Hand warm Racer #1 (in BOTH hybrid_frontier and flash_swarm) compact L0 scripts + high-signal traces
         // so it iterates directly on existing code/decompilation instead of starting blind!
         const priorTracesSection =
@@ -921,9 +1292,18 @@ export class RacingSolverRunner {
             const msgCountBefore = session.state.messages.length;
             const promptGuard = watchdog.beginPrompt(
               consecutiveRacerWatchdogs >= 1
-                ? { maxSingleTurnNoToolMs: racerRecoveryMs, maxThinkingCharsNoTool: racerRecoveryChars }
-                : { maxSingleTurnNoToolMs: racerWatchdogMs, maxThinkingCharsNoTool: racerWatchdogChars },
+                ? {
+                    maxSingleTurnNoToolMs: racerRecoveryMs,
+                    maxThinkingCharsNoTool: racerRecoveryChars,
+                    firstDeltaTimeoutMs: racerFirstDeltaMs,
+                  }
+                : {
+                    maxSingleTurnNoToolMs: racerWatchdogMs,
+                    maxThinkingCharsNoTool: racerWatchdogChars,
+                    firstDeltaTimeoutMs: racerFirstDeltaMs,
+                  },
             );
+            let promptThrew = false;
             try {
               const promptRes = await raceWithHardAbort(session.prompt(nextPrompt), {
                 signal: raceAbort.signal,
@@ -949,10 +1329,20 @@ export class RacingSolverRunner {
                 !control?.paused &&
                 !control?.hasPendingAction(workerId)
               ) {
-                throw err;
+                if (promotedToFrontier) {
+                  promptThrew = true;
+                  await demoteFrontierToFlash(
+                    `provider error: ${err instanceof Error ? err.message : String(err)}`,
+                  );
+                } else {
+                  throw err;
+                }
               }
             } finally {
               promptGuard.stopTimer();
+            }
+            if (promptThrew) {
+              continue;
             }
 
             if (raceAbort.signal.aborted || acceptedFlag || sharedState.acceptedFlag) {
@@ -967,10 +1357,25 @@ export class RacingSolverRunner {
                 ),
             );
             if (
+              promotedToFrontier &&
+              resolvedProviderErr &&
+              !watchdog.didFire() &&
+              !sharedState.pendingRollback &&
+              !sharedState.stallInterruptReason &&
+              !control?.hasPendingAction(workerId)
+            ) {
+              frontierConsecutiveErrors += 1;
+              if (!isTransientProviderErr || frontierConsecutiveErrors >= 2) {
+                await demoteFrontierToFlash(resolvedProviderErr);
+                continue;
+              }
+            }
+            if (
               isTransientProviderErr &&
               resolvedProviderErr &&
               !watchdog.didFire() &&
               !sharedState.pendingRollback &&
+              !sharedState.stallInterruptReason &&
               !control?.hasPendingAction(workerId) &&
               racerProviderRetries < 5
             ) {
@@ -1011,16 +1416,53 @@ export class RacingSolverRunner {
               watchdogRecoveries += 1;
               consecutiveRacerWatchdogs += 1;
               swarmWatchdogAborts += 1;
-              if (
-                !midRaceOracleSucceeded &&
-                !midRaceOracleInFlight &&
-                midRaceOracleAttempts < 2 &&
-                swarmWatchdogAborts >= 2
-              ) {
-                void maybeTriggerMidRaceOracle(
-                  `Swarm hit ${swarmWatchdogAborts} thinking/no-tool watchdog aborts without flag`,
-                  { focusWorkerId: workerId },
-                );
+              const salvagedBlock = formatThinkingSalvageBlock(
+                watchdog.getLastThinkingTail(2_400, msgCountBefore),
+              );
+              if (promotedToFrontier) {
+                frontierWatchdogAborts += 1;
+                if (frontierWatchdogAborts >= 3) {
+                  await demoteFrontierToFlash(`hit ${frontierWatchdogAborts} Frontier watchdog aborts`);
+                  nextPrompt = `${nextPrompt}${salvagedBlock}`;
+                  continue;
+                }
+              } else {
+                // Path 1: Repeated Flash thinking spiral -> promote warm Racer #1 to interactive Frontier
+                // (replaces redundant Micro-Oracle; falls back to Micro-Oracle if fleet lease is busy).
+                if (isTargetOfPendingPromotion() && pendingFrontierPromotion) {
+                  if (await applyFrontierPromotion(pendingFrontierPromotion.reason, salvagedBlock)) {
+                    continue;
+                  }
+                } else if (
+                  swarmWatchdogAborts >= 2 ||
+                  (racerIdx === 0 && watchdogRecoveries >= 2)
+                ) {
+                  const spiralReason = `Swarm hit ${swarmWatchdogAborts} thinking/no-tool watchdog aborts without flag`;
+                  if (maybeReserveFrontierPromotion(spiralReason, "spiral", workerId)) {
+                    if (isTargetOfPendingPromotion()) {
+                      if (await applyFrontierPromotion(spiralReason, salvagedBlock)) {
+                        continue;
+                      }
+                    }
+                  } else if (
+                    !hasInteractiveFrontierRacer &&
+                    !midRaceOracleSucceeded &&
+                    !midRaceOracleInFlight &&
+                    midRaceOracleAttempts < 2
+                  ) {
+                    void maybeTriggerMidRaceOracle(spiralReason, { focusWorkerId: workerId });
+                  }
+                }
+                // Evict chronically zero-tool spiraling non-lead Flash racer so it frees the shared Flash slot
+                if (
+                  racerIdx > 0 &&
+                  sharedState.turnIndex === 0 &&
+                  consecutiveRacerWatchdogs >= 4 &&
+                  activeRacerSessions.size > 1 &&
+                  !isTargetOfPendingPromotion()
+                ) {
+                  break;
+                }
               }
               if (watchdogRecoveries >= 10) break;
               // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so a racer
@@ -1032,9 +1474,6 @@ export class RacingSolverRunner {
                 // Sticky thinking-strip on Flash racers after 2 total spirals prevents repeat re-ignition
                 keepThinkingStripped = true;
               }
-              const salvagedBlock = formatThinkingSalvageBlock(
-                watchdog.getLastThinkingTail(1_200, msgCountBefore),
-              );
               if (consecutiveRacerWatchdogs >= (isFrontierRacer ? 2 : 1)) {
                 if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
                 unlockToolTurnsRemaining = 2;
@@ -1042,11 +1481,11 @@ export class RacingSolverRunner {
                 // (NEVER `"off"` on forced-thinking Z.AI models where omitting `reasoning_effort` upgrades to `"max"`!).
                 sharedState.stripThinkingNextTurn = true;
                 try {
-                  session.setThinkingLevel(resolveSafeLowThinking(modelSel));
+                  session.setThinkingLevel(resolveSafeLowThinking(activeModelSel));
                 } catch {
                   // ignore
                 }
-              } else if (effectiveBaselineThinking !== modelSel.thinkingLevel && !restoreRacerThinking) {
+              } else if (effectiveBaselineThinking !== activeModelSel.thinkingLevel && !restoreRacerThinking) {
                 try {
                   session.setThinkingLevel(effectiveBaselineThinking);
                 } catch {
@@ -1067,7 +1506,11 @@ export class RacingSolverRunner {
             if (unlockToolTurnsRemaining === 0) {
               if (restoreRacerThinking) {
                 try {
-                  session.setThinkingLevel(restoreRacerThinking);
+                  const safeRestore =
+                    restoreRacerThinking === "off"
+                      ? resolveSafeLowThinking(activeModelSel)
+                      : restoreRacerThinking;
+                  session.setThinkingLevel(safeRestore);
                 } catch {
                   // ignore
                 }
@@ -1078,21 +1521,60 @@ export class RacingSolverRunner {
               }
             }
 
+            // Always drain & clear `stallInterruptReason`/`stallInterruptTrigger` so guardrails-verify never jams tool calls
+            const pendingInterruptTrigger = sharedState.stallInterruptTrigger;
+            const pendingInterruptReason = sharedState.stallInterruptReason;
+            sharedState.stallInterruptReason = undefined;
+            sharedState.stallInterruptTrigger = undefined;
+            if (
+              (pendingInterruptTrigger === "promote_frontier_racer" || isTargetOfPendingPromotion()) &&
+              !promotedToFrontier
+            ) {
+              const reason = pendingFrontierPromotion?.reason ?? pendingInterruptReason ?? "adaptive promotion";
+              if (await applyFrontierPromotion(reason)) {
+                continue;
+              }
+              if (pendingInterruptTrigger === "promote_frontier_racer" && !raceAbort.signal.aborted && !acceptedFlag) {
+                nextPrompt =
+                  `[CONTINUE ON ${currentModelLabel}] Adaptive promotion unavailable; keep testing your assigned exploit plan empirically via tools right now.`;
+                continue;
+              }
+            } else if (pendingInterruptTrigger === "demote_frontier_racer" && promotedToFrontier) {
+              await demoteFrontierToFlash(pendingInterruptReason ?? "spend soft-cap");
+              continue;
+            }
+
             const pendingAction = control?.shiftPendingAction(workerId);
             if (pendingAction) {
               await session.waitForIdle().catch(() => {});
               if (pendingAction.type === "switch_model") {
                 const fromModel = currentModelLabel;
+                const safeOpThinking =
+                  pendingAction.selection.thinkingLevel === "off"
+                    ? resolveSafeLowThinking(pendingAction.selection)
+                    : pendingAction.selection.thinkingLevel;
                 await session.setModel(pendingAction.selection.model);
-                session.setThinkingLevel(pendingAction.selection.thinkingLevel);
+                session.setThinkingLevel(safeOpThinking);
+                activeModelSel = { ...pendingAction.selection, thinkingLevel: safeOpThinking };
                 currentModelLabel = pendingAction.selection.label;
+                isFrontierRacer = pendingAction.selection.label !== stdLabel;
+                if (isFrontierRacer) {
+                  hasInteractiveFrontierRacer = true;
+                } else if (promotedToFrontier) {
+                  promotedToFrontier = false;
+                  modelPool.releaseFrontierRacerLease(jobId);
+                }
+                effectiveBaselineThinking = safeOpThinking;
+                restoreRacerThinking = undefined;
+                unlockToolTurnsRemaining = 0;
+                syncWatchdogLimitsForRole(isFrontierRacer);
                 repos.workers.update(workerId, { modelId: pendingAction.selection.label });
                 eventBus.emit("worker.model_switched", {
                   jobId,
                   workerId,
                   fromModel,
                   toModel: pendingAction.selection.label,
-                  thinkingLevel: pendingAction.selection.thinkingLevel,
+                  thinkingLevel: safeOpThinking,
                   actor: pendingAction.actor,
                 });
                 nextPrompt = `[OPERATOR MODEL SWITCH] Model switched to ${pendingAction.selection.label}. Continue solving empirically.`;
@@ -1207,6 +1689,21 @@ export class RacingSolverRunner {
         repos.workers.update(workerId, { status: "failed" });
         return { costUsd: workerCosts.get(workerId) ?? 0, inputTokens: 0, outputTokens: 0 };
       } finally {
+        if (racerIdx === 0) {
+          racer0Alive = false;
+        }
+        if (pendingFrontierPromotion?.targetWorkerId === workerId) {
+          // Reserved target exited (during setup or loop) before consuming lease — hand off eligibility cleanly
+          pendingFrontierPromotion = undefined;
+          if (!frontierPromotedInRace) {
+            hasInteractiveFrontierRacer = false;
+            modelPool.releaseFrontierRacerLease(jobId);
+          }
+        }
+        if (promotedToFrontier) {
+          promotedToFrontier = false;
+          modelPool.releaseFrontierRacerLease(jobId);
+        }
         if (sandbox) {
           racerSandboxes.delete(sandbox);
           await Promise.race([
@@ -1269,6 +1766,7 @@ export class RacingSolverRunner {
         failureReason,
       };
     } finally {
+      modelPool.releaseFrontierRacerLease(jobId);
       if (wallTimer) clearTimeout(wallTimer);
       unsubBudget?.();
       control?.signal.removeEventListener("abort", onExternalCancel);

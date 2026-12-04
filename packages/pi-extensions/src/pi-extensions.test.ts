@@ -1019,8 +1019,18 @@ describe("@claptheflag/pi-extensions", () => {
     ];
     expect(await mbContextHandler!({ messages: normalMsgs })).toBeUndefined();
 
-    // Bloated (>3,500c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
-    const bloatedStr = "x".repeat(4_200);
+    // Healthy 4,200c thinking stays unpruned to protect server-side KV cache prefix stability (R31.1)
+    const mediumStr = "m".repeat(4_200);
+    const mediumMsgs = [
+      { role: "user", content: "solve" },
+      { role: "assistant", content: [{ type: "thinking", thinking: mediumStr }, { type: "toolCall", name: "bash" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "short" }, { type: "toolCall", name: "read" }] },
+      { role: "assistant", content: [{ type: "thinking", thinking: "short" }, { type: "toolCall", name: "write" }] },
+    ];
+    expect(await mbContextHandler!({ messages: mediumMsgs })).toBeUndefined();
+
+    // Severely bloated (>9,000c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
+    const bloatedStr = "x".repeat(9_600);
     const bloatedMsgs = [
       { role: "user", content: "solve" },
       { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "bash" }] },

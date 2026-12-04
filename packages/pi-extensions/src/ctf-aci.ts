@@ -459,13 +459,15 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       const staged = await ensureGhidraScriptsStaged(ctx.sandbox);
 
       // Decouple cold Ghidra import/analysis timeout strictly per `(containerId, binaryPath)` so
-      // a fresh Racer #2 container never inherits L0's warm timeout on an uncached function query!
+      // a fresh Racer #2 container never inherits L0's warm timeout on an uncached function query,
+      // while capping cold imports at 62s (normal C/kernel binaries finish in 3-14s; prevents large
+      // static Rust/Go binaries like network-tools from burning >100s returning empty output).
       const containerPathKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
       const isWarmKnown = hostGhidraKnownContainers.has(containerPathKey);
-      const baseExecMs = isWarmKnown ? 65_000 : 105_000;
-      const execTimeoutMs = Math.min(150_000, baseExecMs + Math.max(0, missingItems.length - 1) * 10_000);
+      const baseExecMs = isWarmKnown ? 50_000 : 62_000;
+      const execTimeoutMs = Math.min(95_000, baseExecMs + Math.max(0, missingItems.length - 1) * 8_000);
       const pyTimeoutSec = Math.max(25, Math.floor(execTimeoutMs / 1000) - 5);
-      const analysisTimeoutSec = isWarmKnown ? 35 : Math.min(55, Math.max(25, pyTimeoutSec - 30));
+      const analysisTimeoutSec = isWarmKnown ? 24 : Math.min(26, Math.max(18, pyTimeoutSec - 30));
       const maxOutputBytes = Math.min(512_000, Math.max(64_000, missingItems.length * 36_000));
 
       const payloadB64 = Buffer.from(
