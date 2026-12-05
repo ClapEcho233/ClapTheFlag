@@ -389,9 +389,139 @@ const RUNTIME_ERROR_ZERO_EXIT_RE =
   /(?:Traceback \(most recent call last\):|\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s)/i;
 
 const SPECIFIC_ERROR_LINE_RE =
-  /(?:\b(?:SyntaxError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError|AssertionError|KeyError|IndexError|OSError):|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s|\bKilled\b)/i;
+  /(?:\b(?:SyntaxError|IndentationError|TabError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|struct\.error|ArithmeticError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|PariError|AssertionError|KeyError|IndexError|OSError|UnicodeDecodeError|UnicodeEncodeError|JSONDecodeError|PermissionError)(?::|\s*$)|Error in lines \d+|command not found\b|No such file or directory\b|Permission denied\b|Segmentation fault\b|\[TIMEOUT after \d+s|\bKilled\b)/i;
 
 const REMOTE_NET_PROBE_RE = /^\s*(?:timeout\s+\S+\s+)?(?:curl|wget)\b|\|\s*(?:nc|ncat|netcat|socat)\b/;
+
+const PYTHON_STAGE_WRAPPER_RE =
+  /^(?:(?:[({!]+|\b(?:then|do|else|elif|time|nice(?:\s+-n\s*\S+)?|unbuffer|nohup|setsid|sudo(?:\s+-[a-zA-Z]+)*))\s+)+/;
+const ENV_ASSIGN_OR_CMD_RE =
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env(?:\s+(?:-[iu]\s*\S*|-[a-zA-Z]+))*)\s+)+/;
+const TIMEOUT_WRAPPER_RE =
+  /^(?:\S*\/)?timeout\s+(?:(?:-[ks]\s+\S+|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?\s+/;
+const STDBUF_WRAPPER_RE = /^(?:\S*\/)?stdbuf\s+(?:(?:-[ioe]\s+\S+|-[ioe]\S+|--[a-z-]+(?:=\S+)?)\s+)+/;
+const PYTHON_BIN_RE = /^(?:\S*\/)?(?:python3?(?:\.\d+)?|sage)(?=\s|$)/;
+const MASKING_OR_FALLBACK_RE = /^(?:true|:|exit\s+0|echo)(?=\s|$|[;&|)])/;
+const EARLY_CLOSE_PIPE_CONSUMER_RE = /^(?:\S*\/)?(?:head|grep\s+[^|]*-[a-zA-Z]*[qm]|sed\b[^|]*q)(?=\s|$)/;
+
+const PYTHON_TRACEBACK_HEADER_RE = /^Traceback \(most recent call last\):\s*$/m;
+const PYTHON_FILE_FRAME_RE = /^\s*File "[^"]+", line \d+(?:, in .+)?$/m;
+const PYTHON_EXCEPTION_NAMES =
+  "SyntaxError|IndentationError|TabError|NameError|ModuleNotFoundError|ImportError|TypeError|ValueError|AttributeError|ZeroDivisionError|FileNotFoundError|ConnectionRefusedError|ConnectionResetError|BrokenPipeError|EOFError|TimeoutError|PwnlibException|AssertionError|KeyError|IndexError|OSError|RuntimeError|OverflowError|MemoryError|RecursionError|NotImplementedError|UnicodeDecodeError|UnicodeEncodeError|JSONDecodeError|ArithmeticError|PermissionError|struct\\.error|PariError";
+const PYTHON_EXCEPTION_LINE_RE = new RegExp(`^(?:[A-Za-z_][\\w.]*\\.)?(?:${PYTHON_EXCEPTION_NAMES})(?::|\\s*$)`, "m");
+const PYTHON_NON_BROKEN_PIPE_EXC_RE = new RegExp(
+  `^(?:[A-Za-z_][\\w.]*\\.)?(?:${PYTHON_EXCEPTION_NAMES.replace("BrokenPipeError|", "")})(?::|\\s*$)`,
+  "m",
+);
+const PYTHON_BROKEN_PIPE_LINE_RE = /^BrokenPipeError:\s*\[Errno 32\]\s*Broken pipe\s*$/m;
+const PYTHON_STANDALONE_FATAL_RE = /^(?:pwnlib\.exception\.)?PwnlibException:/m;
+
+function stripStageWrappers(stage: string): string {
+  let cur = stage.trim().replace(/^[({!]+/, "").trim();
+  for (let pass = 0; pass < 4; pass++) {
+    const prev = cur;
+    cur = cur
+      .replace(PYTHON_STAGE_WRAPPER_RE, "")
+      .replace(ENV_ASSIGN_OR_CMD_RE, "")
+      .replace(TIMEOUT_WRAPPER_RE, "")
+      .replace(STDBUF_WRAPPER_RE, "")
+      .trim();
+    if (cur === prev) break;
+  }
+  return cur;
+}
+
+/**
+ * Detects Python/Sage runtime tracebacks whose non-zero exit code was masked to `0` by a shell pipe
+ * (e.g. `python3 solve.py 2>&1 | head/tail/tee` without `pipefail`), `|| true` / `|| :`, or a trailing
+ * chained `; cmd` / newline command (without `set -e`).
+ * Strips heredocs, quoted strings, and `#` comments first; requires the masking operator to FOLLOW
+ * the Python/Sage invocation; ignores `gdb`/`strace`/`ltrace`, remote `curl`/`wget`/`nc` probes,
+ * benign JSON outputs, and healthy stdout `BrokenPipeError` into `| head` / `grep -m`.
+ */
+export function isMaskedBashRuntimeError(rawText: string, command?: string): boolean {
+  if (!command || !rawText) return false;
+  const unquoted = stripQuotedAndHeredocs(command)
+    .split("\n")
+    .map((line) => line.replace(/(^|\s)#.*$/, "$1").trim())
+    .filter(Boolean)
+    .join("\n");
+  if (!unquoted) return false;
+  if (/\b(?:gdb|strace|ltrace)\b/.test(unquoted)) {
+    return false;
+  }
+
+  const hasSetE = /\bset\s+(?:-[a-zA-Z]*e[a-zA-Z]*|-o\s+errexit)\b/.test(unquoted);
+  const hasPipefail = /\bset\s+(?:-[a-zA-Z]*o\s+pipefail|-o\s+pipefail)\b/.test(unquoted);
+
+  const parts = unquoted.split(/(&&|\|\||;|\n)/);
+  const stmts: Array<{ text: string; nextOp: string }> = [];
+  for (let i = 0; i < parts.length; i += 2) {
+    const text = (parts[i] ?? "").trim();
+    const nextOp = (parts[i + 1] ?? "").trim() || (parts[i + 1] === "\n" ? "\n" : "");
+    if (!text) continue;
+    stmts.push({ text, nextOp });
+  }
+
+  let foundMaskedPython = false;
+  let pipedToEarlyCloser = false;
+  for (let i = 0; i < stmts.length; i++) {
+    const { text, nextOp } = stmts[i]!;
+    const stages = text
+      .split(/(?<!>)\|(?!\|)&?/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (stages.length === 0) continue;
+
+    // Ignore pipelines whose first stage is curl/wget (remote server traceback) or piping into nc/socat
+    const firstCore = stripStageWrappers(stages[0]!);
+    if (/^(?:\S*\/)?(?:curl|wget)\b/.test(firstCore)) continue;
+    if (stages.slice(1).some((s) => /^(?:\S*\/)?(?:nc|ncat|netcat|socat)\b/.test(stripStageWrappers(s)))) {
+      continue;
+    }
+
+    for (let sIdx = 0; sIdx < stages.length; sIdx++) {
+      const core = stripStageWrappers(stages[sIdx]!);
+      if (!PYTHON_BIN_RE.test(core)) continue;
+      const hasDownstreamPipe = sIdx < stages.length - 1;
+      const nextStmtText = stmts[i + 1]?.text ?? "";
+      const nextStmtCore = nextStmtText ? stripStageWrappers(nextStmtText) : "";
+      const maskedByPipe = hasDownstreamPipe && !hasPipefail;
+      const maskedByOrFallback = nextOp === "||" && MASKING_OR_FALLBACK_RE.test(nextStmtCore);
+      const maskedByTrailingSeq =
+        !hasSetE && (nextOp === ";" || nextOp === "\n") && nextStmtText.length > 0;
+      if (maskedByPipe || maskedByOrFallback || maskedByTrailingSeq) {
+        foundMaskedPython = true;
+        if (hasDownstreamPipe) {
+          const downstream = stages.slice(sIdx + 1).map(stripStageWrappers);
+          if (downstream.some((d) => EARLY_CLOSE_PIPE_CONSUMER_RE.test(d))) {
+            pipedToEarlyCloser = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (!foundMaskedPython) return false;
+
+  // Ignore healthy stdout BrokenPipeError emitted when a verbose script is piped to `head` / `grep -q/-m` / `sed q`
+  if (
+    pipedToEarlyCloser &&
+    PYTHON_BROKEN_PIPE_LINE_RE.test(rawText) &&
+    !PYTHON_NON_BROKEN_PIPE_EXC_RE.test(rawText) &&
+    !PYTHON_STANDALONE_FATAL_RE.test(rawText)
+  ) {
+    return false;
+  }
+
+  if (PYTHON_TRACEBACK_HEADER_RE.test(rawText)) {
+    return true;
+  }
+  if (PYTHON_STANDALONE_FATAL_RE.test(rawText)) {
+    return true;
+  }
+  return PYTHON_FILE_FRAME_RE.test(rawText) && PYTHON_EXCEPTION_LINE_RE.test(rawText);
+}
 
 export function classifyErrorFingerprint(
   rawText: string,

@@ -168,6 +168,8 @@ export class ProgressiveSolverRunner {
 
       let latestSessionCost = 0;
       let subagentCostUsd = 0;
+      let subagentInTokens = 0;
+      let subagentOutTokens = 0;
       let oracleCostUsd = 0;
       let racerCostAcc = 0;
 
@@ -356,8 +358,12 @@ export class ProgressiveSolverRunner {
         networkMode,
         targetHandle,
         parentSignal: control?.signal,
-        onSubagentCost: (delta) => {
+        onSubagentCost: (delta, tokens) => {
           subagentCostUsd += delta;
+          if (tokens) {
+            subagentInTokens += tokens.inputTokens;
+            subagentOutTokens += tokens.outputTokens;
+          }
         },
       });
 
@@ -795,7 +801,7 @@ export class ProgressiveSolverRunner {
               }),
               {
                 signal: oracleAbort.signal,
-                hardTimeoutMs: oracleHardBudgetMs + 14_000,
+                hardTimeoutMs: oracleHardBudgetMs + 38_000,
                 abortGraceMs: 6_000,
                 onAbort: () => oracleAbort.abort(),
               },
@@ -1609,8 +1615,8 @@ export class ProgressiveSolverRunner {
 
       const stats = session.getSessionStats();
       const solverCost = (stats.cost ?? 0) + subagentCostUsd + oracleCostUsd;
-      const solverInTokens = stats.tokens.input + oracleInTokens;
-      const solverOutTokens = stats.tokens.output + oracleOutTokens;
+      const solverInTokens = stats.tokens.input + subagentInTokens + oracleInTokens;
+      const solverOutTokens = stats.tokens.output + subagentOutTokens + oracleOutTokens;
 
       repos.workers.update(workerId, {
         status: sharedState.acceptedFlag
@@ -1781,7 +1787,7 @@ export class ProgressiveSolverRunner {
                   }),
                   {
                     signal: oracleAbort.signal,
-                    hardTimeoutMs: plan.hardBudgetMs + 14_000,
+                    hardTimeoutMs: plan.hardBudgetMs + 38_000,
                     abortGraceMs: 6_000,
                     onAbort: () => oracleAbort.abort(),
                   },

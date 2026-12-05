@@ -1002,7 +1002,7 @@ export async function consultFrontierOracle(
     Promise.resolve(harvestRecentTraces(opts.repos, opts.jobId, 9_000)),
     Promise.resolve(harvestWorkerLatestScripts(opts.repos, opts.jobId, opts.workerId, 3_000)),
   ]);
-  const oracleDeadlineMs = Date.now() + maxTotalMs;
+  let oracleDeadlineMs = Date.now() + maxTotalMs;
   const sourceSnippets = harvestedSources.combined;
   const originalSourceSnippets = harvestedSources.originalOnly;
 
@@ -1249,7 +1249,10 @@ export async function consultFrontierOracle(
   totalCostUsd += first.costUsd;
   totalInputTokens += first.inputTokens;
   totalOutputTokens += first.outputTokens;
-  let brief = first.reply ? parseFrontierOracleResponse(first.reply, frontierSel.label) : null;
+  let brief =
+    !firstExternallyAborted && first.reply
+      ? parseFrontierOracleResponse(first.reply, frontierSel.label)
+      : null;
   let fallbackOutcome: string | undefined;
 
   // Smart fallback bounded by `oracleDeadlineMs`:
@@ -1290,24 +1293,36 @@ export async function consultFrontierOracle(
         totalCostUsd += retry.costUsd;
         totalInputTokens += retry.inputTokens;
         totalOutputTokens += retry.outputTokens;
-        const retryBrief = retry.reply
-          ? parseFrontierOracleResponse(retry.reply, frontierSel.label)
-          : null;
+        const retryBrief =
+          !opts.signal?.aborted && retry.reply
+            ? parseFrontierOracleResponse(retry.reply, frontierSel.label)
+            : null;
         if (retryBrief && (!brief || retryBrief.plans.length > brief.plans.length)) {
           brief = retryBrief;
           usedModelLabel = frontierSel.label;
         } else {
-          fallbackOutcome = retry.isRateLimit
-            ? "retry_429"
-            : retry.error
-              ? `retry_err:${(retry.errorMessage ?? "err").slice(0, 40)}`
-              : retry.aborted
-                ? "retry_aborted"
-                : "retry_empty";
+          fallbackOutcome = opts.signal?.aborted
+            ? "oracle_aborted"
+            : retry.isRateLimit
+              ? "retry_429"
+              : retry.error
+                ? `retry_err:${(retry.errorMessage ?? "err").slice(0, 40)}`
+                : retry.aborted
+                  ? "retry_aborted"
+                  : "retry_empty";
         }
       }
-    } else if ((first.aborted || first.error || !brief || brief.plans.length === 0) && remainingOracleMs() >= 8_000) {
+    } else if (
+      (first.aborted || first.error || !brief || brief.plans.length === 0) &&
+      (salvagedDraft.length >= 300 || remainingOracleMs() >= 8_000)
+    ) {
       const hasDraft = salvagedDraft.length >= 300;
+      // When flagship already streamed substantial reasoning (>=300c), grant the cheap P3 Flash
+      // pure-formatter distiller a dedicated queue+stream grace window (26s; outer hardTimeoutMs is +38s
+      // so deterministic raw-draft salvage is never wiped out even with +8s text-stream finish grace!).
+      if (hasDraft) {
+        oracleDeadlineMs = Math.max(oracleDeadlineMs, Date.now() + 26_000);
+      }
       const distillPrompt = hasDraft
         ? [
             `# Challenge: ${opts.spec.name} (${opts.spec.category}), Flag Pattern: /${opts.spec.flagPattern}/`,
@@ -1317,7 +1332,7 @@ export async function consultFrontierOracle(
             ledgerBrief ? `\n## Verified Ground Truth\n${ledgerBrief.slice(0, 700)}` : "",
             ``,
             `## Draft Senior Architect Analysis (from ${frontierSel.label} before output cap)`,
-            salvagedDraft.slice(-4200),
+            sliceHeadTailDraft(salvagedDraft, 2_000, 3_600),
             ``,
             `Extract the required JSON ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans") directly from the draft above. Preserve offsets/payloads/keys/equations verbatim.`,
           ]
@@ -1325,13 +1340,13 @@ export async function consultFrontierOracle(
             .join("\n")
         : userPrompt;
 
-      // Pure-formatter Flash distiller with BigModel-safe low thinking and crisp 4k/15s cap
+      // Pure-formatter Flash distiller with BigModel-safe low thinking and crisp 4k/18s post-TTFT cap
       const distillerThinking: ThinkingLevel = resolveSafeLowThinking(stdSel);
       const fallback = await runOracleAttempt(
         stdSel,
         distillerThinking,
-        Math.min(15_000, Math.max(9_000, remainingOracleMs())),
-        12_000,
+        Math.min(18_000, Math.max(10_000, remainingOracleMs())),
+        14_000,
         4_000,
         distillPrompt,
         hasDraft ? ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
@@ -1340,7 +1355,10 @@ export async function consultFrontierOracle(
       totalInputTokens += fallback.inputTokens;
       totalOutputTokens += fallback.outputTokens;
       const fbLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
-      const fbBrief = fallback.reply ? parseFrontierOracleResponse(fallback.reply, fbLabel) : null;
+      const fbBrief =
+        !opts.signal?.aborted && fallback.reply
+          ? parseFrontierOracleResponse(fallback.reply, fbLabel)
+          : null;
       if (fbBrief && (!brief || fbBrief.plans.length > brief.plans.length)) {
         brief =
           brief && brief.diagnosis && fbBrief.plans.length > 0
@@ -1348,18 +1366,20 @@ export async function consultFrontierOracle(
             : fbBrief;
         usedModelLabel = brief.modelLabel;
       } else {
-        fallbackOutcome = fallback.error
-          ? `fb_err:${(fallback.errorMessage ?? "err").slice(0, 40)}`
-          : fallback.aborted
-            ? "fb_aborted"
-            : "fb_unparseable";
+        fallbackOutcome = opts.signal?.aborted
+          ? "oracle_aborted"
+          : fallback.error
+            ? `fb_err:${(fallback.errorMessage ?? "err").slice(0, 40)}`
+            : fallback.aborted
+              ? "fb_aborted"
+              : "fb_unparseable";
       }
     }
   }
 
   // Deterministic Draft Salvage: never throw away substantial flagship reasoning if distiller aborted/timed out
   if ((!brief || brief.plans.length === 0) && salvagedDraft.length >= 400 && !opts.signal?.aborted) {
-    const excerpt = salvagedDraft.slice(-1600).replace(/\s+/g, " ").trim();
+    const excerpt = sliceHeadTailDraft(salvagedDraft, 500, 1_100).replace(/\s+/g, " ").trim();
     const salvageLabel = `${frontierSel.label} (raw draft)`;
     brief = {
       diagnosis: `[Raw Senior Architect Draft — verify empirically] ${excerpt}`,
@@ -1431,8 +1451,9 @@ export async function consultFrontierOracle(
   const effectiveFallbackOutcome =
     fallbackOutcome ?? (!firstExternallyAborted && opts.signal?.aborted ? "oracle_aborted" : undefined);
 
+  const finalBrief = opts.signal?.aborted ? undefined : (brief ?? undefined);
   return {
-    brief: brief ?? undefined,
+    brief: finalBrief,
     originalSourceSnippets: originalSourceSnippets || undefined,
     ledgerEntry,
     costUsd: totalCostUsd,
@@ -1440,7 +1461,7 @@ export async function consultFrontierOracle(
     outputTokens: totalOutputTokens,
     modelLabel: usedModelLabel,
     elapsedMs: Date.now() - startedAt,
-    skippedReason: brief
+    skippedReason: finalBrief
       ? undefined
       : effectiveFallbackOutcome
         ? `${attempt1Reason}|${effectiveFallbackOutcome}`
@@ -1474,6 +1495,28 @@ export interface MidRaceMicroOracleResult {
   outputTokens: number;
   modelLabel?: string;
   elapsedMs: number;
+}
+
+export function sliceHeadTailDraft(draft: string, headChars = 2_000, tailChars = 3_600): string {
+  const trimmed = draft.trim();
+  const minHead = Number.isFinite(headChars) ? Math.max(0, Math.floor(headChars)) : 0;
+  const minTail = Number.isFinite(tailChars) ? Math.max(0, Math.floor(tailChars)) : 0;
+  if (minHead === 0 && minTail === 0) return "";
+  if (minHead === 0) return trimmed.length <= minTail ? trimmed : trimmed.slice(-minTail).trimStart();
+  if (minTail === 0) return trimmed.length <= minHead ? trimmed : trimmed.slice(0, minHead).trimEnd();
+  if (trimmed.length <= minHead + minTail + 64) return trimmed;
+  let headEnd = minHead;
+  const headFloor = Math.floor(minHead * 0.82);
+  const headNl = trimmed.lastIndexOf("\n", minHead);
+  if (headNl >= headFloor) headEnd = headNl;
+  let tailStart = trimmed.length - minTail;
+  const tailCeil = tailStart + Math.floor(minTail * 0.18);
+  const tailNl = trimmed.indexOf("\n", tailStart);
+  if (tailNl !== -1 && tailNl <= tailCeil && tailNl + 1 < trimmed.length) {
+    tailStart = tailNl + 1;
+  }
+  const omitted = tailStart - headEnd;
+  return `${trimmed.slice(0, headEnd).trimEnd()}\n\n... [middle ${omitted} chars omitted] ...\n\n${trimmed.slice(tailStart).trimStart()}`;
 }
 
 const MICRO_ORACLE_SYSTEM_PROMPT = `You are a concise Senior CTF Debugger giving a single ultra-focused mid-race correction to active parallel workers.
@@ -1722,7 +1765,7 @@ export async function consultMidRaceMicroOracle(
   totalCost += first.costUsd;
   totalIn += first.inputTokens;
   totalOut += first.outputTokens;
-  let correction = first.reply;
+  let correction = !opts.signal?.aborted ? first.reply : "";
 
   if (!correction && first.isRateLimit && !opts.signal?.aborted) {
     await new Promise<void>((resolve) => {
@@ -1751,10 +1794,12 @@ export async function consultMidRaceMicroOracle(
       totalCost += retry.costUsd;
       totalIn += retry.inputTokens;
       totalOut += retry.outputTokens;
-      if (retry.reply) {
-        correction = retry.reply;
-      } else if (retry.thinkingText.length > first.thinkingText.length) {
-        first = retry;
+      if (!opts.signal?.aborted) {
+        if (retry.reply) {
+          correction = retry.reply;
+        } else if (retry.thinkingText.length > first.thinkingText.length) {
+          first = retry;
+        }
       }
     }
   }
@@ -1770,7 +1815,7 @@ export async function consultMidRaceMicroOracle(
           opts.rejectedFlags.length > 0 ? `Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-3).join(", ")}` : "",
           `Condense this Senior Debugger draft into 4-6 crisp actionable bullet points (<= 220 words), preserving exact offsets, keys, and code fixes verbatim:`,
           ``,
-          draft.slice(-4000),
+          sliceHeadTailDraft(draft, 1_800, 3_200),
         ]
           .filter(Boolean)
           .join("\n")
@@ -1786,13 +1831,15 @@ export async function consultMidRaceMicroOracle(
     totalCost += distill.costUsd;
     totalIn += distill.inputTokens;
     totalOut += distill.outputTokens;
-    if (distill.reply) {
-      correction = distill.reply;
-      modelLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
-    } else if (draft.length >= 300) {
-      // Deterministic salvage of raw flagship debugging draft
-      correction = `[Raw Senior Debugger Draft — verify empirically] ${draft.slice(-1200).replace(/\s+/g, " ").trim()}`;
-      modelLabel = `${frontierSel.label} (raw draft)`;
+    if (!opts.signal?.aborted) {
+      if (distill.reply) {
+        correction = distill.reply;
+        modelLabel = hasDraft ? `${frontierSel.label}->${stdSel.label}` : stdSel.label;
+      } else if (draft.length >= 300) {
+        // Deterministic salvage of raw flagship debugging draft
+        correction = `[Raw Senior Debugger Draft — verify empirically] ${sliceHeadTailDraft(draft, 400, 800).replace(/\s+/g, " ").trim()}`;
+        modelLabel = `${frontierSel.label} (raw draft)`;
+      }
     }
   }
 

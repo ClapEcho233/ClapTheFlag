@@ -22,12 +22,15 @@ import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import {
+  consultFrontierOracle,
   formatOraclePlanForRacer,
   harvestRecentTraces,
   harvestWorkerLatestScripts,
+  sliceHeadTailDraft,
 } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
 import { runPhase0Recon } from "./recon.js";
+import { createSubagentSpawner } from "./subagent-runner.js";
 import {
   attachLlmTurnWatchdog,
   attachProviderConcurrencyLimiter,
@@ -2979,6 +2982,864 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(repos2.toolTraces.listByJob(jid).filter((t) => t.workerId === evictedR1!.id)).toHaveLength(1);
       memory.dispose();
       db2.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves head+tail oracle drafts, guards aborted parse, keeps P1 across memory_alert, preempts queued P1 racers, and rolls up subagent tokens (r34)", async () => {
+    // 1. sliceHeadTailDraft preserves short drafts, handles (0,0)/NaN safely, and keeps head + tail on line boundaries
+    expect(sliceHeadTailDraft("short draft", 50, 50)).toBe("short draft");
+    expect(sliceHeadTailDraft("x".repeat(120), 0, 0)).toBe("");
+    expect(sliceHeadTailDraft("abcdef", Number.NaN, 0)).toBe("");
+    expect(sliceHeadTailDraft("abcdef", 0, 3)).toBe("def");
+    expect(sliceHeadTailDraft("abcdef", 3, 0)).toBe("abc");
+    const longDraft =
+      Array.from({ length: 40 }, (_, i) => `HEAD_EQ_${i}: x^2 + ${i} = 0`).join("\n") +
+      "\n" +
+      Array.from({ length: 200 }, (_, i) => `MIDDLE_NOISE_LINE_${i}_PADDING_TEXT`).join("\n") +
+      "\n" +
+      Array.from({ length: 40 }, (_, i) => `TAIL_FIX_${i}: payload += p64(${i})`).join("\n");
+    const sliced = sliceHeadTailDraft(longDraft, 400, 500);
+    expect(sliced).toContain("HEAD_EQ_0:");
+    expect(sliced).toContain("middle ");
+    expect(sliced).toContain("TAIL_FIX_39:");
+    expect(sliced.length).toBeLessThan(1100);
+
+    // 2. inferRequestPriority keeps `[TURN WATCHDOG]` at P1 across trailing memory_alert, then returns P2 on Oracle/tool
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [
+          { role: "user", content: "[TURN WATCHDOG] spiraled" },
+          { role: "user", content: "[MEMORY AGENT UPDATE]\n- peer found offset 0x40" },
+        ],
+      }),
+    ).toBe(1);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [
+          { role: "user", content: "[TURN WATCHDOG] spiraled" },
+          { role: "custom", customType: "memory_alert", content: "[MEMORY AGENT UPDATE]\n- note" },
+        ],
+      }),
+    ).toBe(1);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [
+          { role: "user", content: "[TURN WATCHDOG] spiraled" },
+          { role: "user", content: [{ type: "text", text: "[MEMORY AGENT UPDATE]\n- peer found offset 0x40" }] },
+        ],
+      }),
+    ).toBe(1);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [
+          { role: "user", content: "[TURN WATCHDOG] spiraled" },
+          { role: "assistant", content: "ok" },
+          { role: "toolResult", content: "ran" },
+          { role: "user", content: "[MEMORY AGENT UPDATE]\n- post-tool alert" },
+        ],
+      }),
+    ).toBe(2);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [
+          { role: "user", content: "[TURN WATCHDOG] spiraled" },
+          { role: "user", content: "[MID-RACE ORACLE CORRECTION via glm-5.3]\nUse 0x48" },
+        ],
+      }),
+    ).toBe(2);
+
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r34-"));
+    try {
+      const db = openDatabase(":memory:");
+      const repos = createRepositories(db);
+      const eventBus = new ClapEventBus();
+      const appConfig = loadAppConfig(process.cwd(), {});
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+      const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "st-r34"));
+      const spec = prepared.spec;
+      const jobId = createId("job");
+      const ts = nowIso();
+      repos.jobs.create({
+        id: jobId,
+        challengeId: spec.id,
+        challenge: spec,
+        status: "solving",
+        strategyMode: "progressive",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      const reconReport = {
+        inferredCategory: "misc" as const,
+        recommendedImage: "ctf-base" as const,
+        summary: "recon",
+        keyObservations: [],
+        detectedComponents: [],
+        probeTraceId: "tc_r34",
+      };
+
+      // 3. consultFrontierOracle does NOT parse partial reply when externally aborted mid-stream
+      const extAbort = new AbortController();
+      const partialJson = '{"diagnosis":"partial","deadEnds":[],"plans":[{"title":"P1","angle":"A1","steps":["s1"],"verifyCheck":"v1"}]}';
+      const runtimeAbort = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      const stdFauxA = fauxProvider({
+        provider: "faux-r34-std-a",
+        models: [{ id: "std-a", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const frontFauxA = fauxProvider({
+        provider: "faux-r34-front-a",
+        models: [{ id: "front-a", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      runtimeAbort.registerNativeProvider(stdFauxA.provider);
+      runtimeAbort.registerNativeProvider(frontFauxA.provider);
+      const origStream = runtimeAbort.streamSimple.bind(runtimeAbort);
+      runtimeAbort.streamSimple = (model, context, options) => {
+        if (model.id === "front-a") {
+          const s = createAssistantMessageEventStream();
+          const msg = {
+            ...fauxAssistantMessage(partialJson),
+            stopReason: "aborted" as const,
+            provider: model.provider,
+            model: model.id,
+          };
+          setTimeout(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "text_delta", contentIndex: 0, delta: partialJson, partial: msg });
+            extAbort.abort();
+            setTimeout(() => {
+              s.push({ type: "done", reason: "aborted" as never, message: msg });
+              s.end(msg);
+            }, 15);
+          }, 10);
+          return s;
+        }
+        return origStream(model, context, options);
+      };
+      const poolAbort = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtimeAbort,
+        fast: { model: stdFauxA.getModel(), thinkingLevel: "low", label: "faux-r34-std-a/std-a" },
+        standard: { model: stdFauxA.getModel(), thinkingLevel: "low", label: "faux-r34-std-a/std-a" },
+        memory: { model: stdFauxA.getModel(), thinkingLevel: "low", label: "faux-r34-std-a/std-a" },
+        frontier: [{ model: frontFauxA.getModel(), thinkingLevel: "low", label: "faux-r34-front-a/front-a" }],
+      });
+      const memAbort = new MemoryAgentRuntime({
+        jobId,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: stdFauxA.getModel(),
+        modelRuntime: runtimeAbort,
+        maxAsyncCostUsd: 0,
+      });
+      const oRes = await consultFrontierOracle({
+        jobId,
+        workerId: "wrk_test",
+        spec,
+        reconReport,
+        stallReason: "test_abort",
+        desiredPlans: 2,
+        memory: memAbort,
+        repos,
+        modelPool: poolAbort,
+        signal: extAbort.signal,
+      });
+      expect(oRes.brief).toBeUndefined();
+      expect(oRes.skippedReason).toBe("oracle_aborted");
+      memAbort.dispose();
+
+      // 4. Queued P1 racer is preempted without burning a turn/slot when async Oracle #1 resolves mid-queue
+      const stdFauxQ = fauxProvider({
+        provider: "faux-r34-q",
+        models: [{ id: "std-q", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const memFauxQ = fauxProvider({
+        provider: "faux-r34-qmem",
+        models: [{ id: "mem-q", contextWindow: 128_000, maxTokens: 1024 }],
+      });
+      const runtimeQ = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      runtimeQ.registerNativeProvider(stdFauxQ.provider);
+      runtimeQ.registerNativeProvider(memFauxQ.provider);
+      const limiter = new ProviderConcurrencyLimiter({
+        "faux-r34-q": { maxConcurrent: 1, minIntervalMs: 0 },
+      });
+      let r1Call = 0;
+      let queuedWatchdogReachedModel = false;
+      let oraclePromptSawSalvage = false;
+      let oraclePromptHadPreemptedNoWatchdog = false;
+      let releaseOracle1!: (v: unknown) => void;
+      const oracle1Promise = new Promise<unknown>((r) => {
+        releaseOracle1 = r;
+      });
+      let releaseHolder!: () => void;
+      const holderReady = new Promise<void>((r) => {
+        releaseHolder = r;
+      });
+      const origStreamQ = runtimeQ.streamSimple.bind(runtimeQ);
+      runtimeQ.streamSimple = (model, context, options) => {
+        if (model.id !== "std-q") return origStreamQ(model, context, options);
+        r1Call += 1;
+        const msgs = (context as { messages?: Array<{ role?: string; content?: unknown }> }).messages ?? [];
+        const lastUserText = [...msgs]
+          .reverse()
+          .find((m) => m.role === "user")
+          ?.content;
+        const userStr = typeof lastUserText === "string"
+          ? lastUserText
+          : Array.isArray(lastUserText)
+            ? lastUserText.map((p: { text?: string }) => p.text ?? "").join("")
+            : "";
+        if (userStr.startsWith("[TURN WATCHDOG]")) {
+          queuedWatchdogReachedModel = true;
+        }
+        if (r1Call === 1) {
+          // Hold the single semaphore slot right after triggering R1's thinking_spiral watchdog
+          const s = createAssistantMessageEventStream();
+          const thinkStr = "SALVAGE_EQ_ALPHA_42 ".repeat(700); // >11,000 chars -> triggers thinking_spiral
+          const partial = {
+            ...fauxAssistantMessage([{ type: "thinking", thinking: thinkStr }]),
+            provider: model.provider,
+            model: model.id,
+          };
+          setTimeout(() => {
+            s.push({ type: "start", partial });
+            s.push({ type: "thinking_delta", contentIndex: 0, delta: thinkStr, partial });
+          }, 10);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              // Acquire the slot externally so R1's next `[TURN WATCHDOG]` prompt queues at P1 (`!stats.active`)!
+              void limiter.acquire("faux-r34-q", { priority: 3 }).then(async (rel) => {
+                // Wait until R1's `[TURN WATCHDOG]` prompt is actively waiting inside the semaphore queue
+                const deadline = Date.now() + 1_500;
+                while (Date.now() < deadline && limiter.getStats()["faux-r34-q"]?.queued === 0) {
+                  await new Promise((r) => setTimeout(r, 15));
+                }
+                // Resolve Oracle #1 while R1 is genuinely queued at P1 -> must preempt without waiting!
+                releaseOracle1({
+                  brief: {
+                    diagnosis: "Use flag directly",
+                    deadEnds: [],
+                    plans: [
+                      { title: "Plan A", angle: "Verify flag", steps: ["submit"], verifyCheck: "accepted" },
+                      { title: "Plan B", angle: "Alt", steps: ["check"], verifyCheck: "ok" },
+                    ],
+                    modelLabel: "mock/frontier",
+                  },
+                  costUsd: 0.001,
+                  inputTokens: 100,
+                  outputTokens: 50,
+                  modelLabel: "mock/frontier",
+                  elapsedMs: 100,
+                });
+                await new Promise((r) => setTimeout(r, 320));
+                rel();
+                releaseHolder();
+              });
+              const abortedMsg = { ...partial, stopReason: "aborted" as const };
+              s.push({ type: "error", reason: "aborted", error: abortedMsg });
+              s.end(abortedMsg);
+            },
+            { once: true },
+          );
+          return s;
+        }
+        if (userStr.includes("[ASYNC ORACLE #1 BLUEPRINT ARRIVED]")) {
+          oraclePromptSawSalvage = userStr.includes("SALVAGE_EQ_ALPHA_42");
+          oraclePromptHadPreemptedNoWatchdog = !userStr.includes("[TURN WATCHDOG]");
+          const s = createAssistantMessageEventStream();
+          const msg = {
+            ...fauxAssistantMessage([
+              fauxToolCall("submit_flag", {
+                flag: "flag{clap_misc_base64_ok}",
+                explanation: "verified from oracle blueprint after queued P1 preemption",
+              }),
+            ]),
+            provider: model.provider,
+            model: model.id,
+          };
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "done", reason: "toolUse", message: msg });
+            s.end(msg);
+          });
+          return s;
+        }
+        const s = createAssistantMessageEventStream();
+        const doneMsg = { ...fauxAssistantMessage("ok"), provider: model.provider, model: model.id };
+        queueMicrotask(() => {
+          s.push({ type: "start", partial: doneMsg });
+          s.push({ type: "done", reason: "stop", message: doneMsg });
+          s.end(doneMsg);
+        });
+        return s;
+      };
+      attachProviderConcurrencyLimiter(runtimeQ, limiter);
+      const poolQ = await ModelPool.create(appConfig.models, {
+        modelRuntime: runtimeQ,
+        fast: { model: stdFauxQ.getModel(), thinkingLevel: "low", label: "faux-r34-q/std-q" },
+        standard: { model: stdFauxQ.getModel(), thinkingLevel: "low", label: "faux-r34-q/std-q" },
+        memory: { model: memFauxQ.getModel(), thinkingLevel: "low", label: "faux-r34-qmem/mem-q" },
+        frontier: [{ model: stdFauxQ.getModel(), thinkingLevel: "low", label: "faux-r34-q/std-q" }],
+      });
+      const memQ = new MemoryAgentRuntime({
+        jobId,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: memFauxQ.getModel(),
+        modelRuntime: runtimeQ,
+        maxAsyncCostUsd: 0,
+      });
+      const racing = new RacingSolverRunner();
+      const qOut = await racing.runRace({
+        jobId,
+        prepared,
+        reconReport,
+        imageProfile: "ctf-base",
+        networkMode: "airgapped",
+        adapter,
+        sandboxProvider: new MockSandboxProvider(),
+        modelPool: poolQ,
+        repos,
+        eventBus,
+        appConfig,
+        memory: memQ,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 120,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 1,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess-q"),
+        racerMode: "flash_swarm",
+        racingWorkers: 2,
+        pendingOracle: {
+          promise: oracle1Promise as never,
+          abort: () => {},
+          waitForBeforeTurn0: false,
+          waitCleanRacersForOracle: true,
+        },
+      });
+      await holderReady;
+      expect(qOut.solved).toBe(true);
+      expect(queuedWatchdogReachedModel).toBe(false);
+      expect(oraclePromptSawSalvage).toBe(true);
+      expect(oraclePromptHadPreemptedNoWatchdog).toBe(true);
+      memQ.dispose();
+
+      // 5. createSubagentSpawner forwards token counts in onSubagentCost even when model costUsd is 0
+      const subFaux = fauxProvider({
+        provider: "faux-r34-sub",
+        models: [{ id: "sub-m", contextWindow: 128_000, maxTokens: 1024 }],
+      });
+      const subRuntime = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      subRuntime.registerNativeProvider(subFaux.provider);
+      const origSubStream = subRuntime.streamSimple.bind(subRuntime);
+      subRuntime.streamSimple = (model, context, options) => {
+        if (model.id !== "sub-m") return origSubStream(model, context, options);
+        const s = createAssistantMessageEventStream();
+        const msg = {
+          ...fauxAssistantMessage("Subagent summary complete."),
+          provider: model.provider,
+          model: model.id,
+          usage: {
+            input: 321,
+            output: 77,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 398,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+        };
+        queueMicrotask(() => {
+          s.push({ type: "start", partial: msg });
+          s.push({ type: "done", reason: "stop", message: msg });
+          s.end(msg);
+        });
+        return s;
+      };
+      const subPool = await ModelPool.create(appConfig.models, {
+        modelRuntime: subRuntime,
+        fast: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r34-sub/sub-m" },
+        standard: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r34-sub/sub-m" },
+        memory: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r34-sub/sub-m" },
+        frontier: [{ model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r34-sub/sub-m" }],
+      });
+      const subMem = new MemoryAgentRuntime({
+        jobId,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: subFaux.getModel(),
+        modelRuntime: subRuntime,
+        maxAsyncCostUsd: 0,
+      });
+      const subSb = await new MockSandboxProvider().create({
+        jobId,
+        workerId: "parent_w",
+        imageProfile: "ctf-base",
+        networkMode: "airgapped",
+      });
+      let reportedTokens: { inputTokens: number; outputTokens: number } | undefined;
+      const spawner = createSubagentSpawner({
+        jobId,
+        parentWorkerId: "parent_w",
+        challenge: spec,
+        sandbox: subSb,
+        memory: subMem,
+        repos,
+        eventBus,
+        modelPool: subPool,
+        appConfig,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 300,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 2,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess-sub"),
+        onSubagentCost: (_cost, tokens) => {
+          reportedTokens = tokens;
+        },
+      });
+      await spawner({ goal: "inspect binary", maxCostUsd: 0.05 });
+      expect(reportedTokens).toEqual({ inputTokens: 321, outputTokens: 77 });
+      const jobAfterSub = repos.jobs.getById(jobId);
+      expect(jobAfterSub?.totalInputTokens).toBeGreaterThanOrEqual(321);
+      expect(jobAfterSub?.totalOutputTokens).toBeGreaterThanOrEqual(77);
+      subMem.dispose();
+      db.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("upgrades passive Oracle steer to deferred preemption when pure thinking grows, and preempts regular post-tool queued Flash turns (r34.1)", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r341-"));
+    try {
+      const db = openDatabase(join(tmp, "r341.db"));
+      const repos = createRepositories(db);
+      const eventBus = new ClapEventBus();
+      const appConfig = loadAppConfig(process.cwd(), {});
+      appConfig.maxConcurrentSandboxes = 4;
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+      const prepared = await adapter.prepareChallenge("01-misc-encoding", join(tmp, "st-r341"));
+      const spec = prepared.spec;
+      const reconReport = {
+        inferredCategory: "misc" as const,
+        recommendedImage: "ctf-base" as const,
+        summary: "recon",
+        keyObservations: [],
+        detectedComponents: [],
+        probeTraceId: "tc_r341",
+      };
+      const mkJob = () => {
+        const jid = createId("job");
+        const ts = nowIso();
+        repos.jobs.create({
+          id: jid,
+          challengeId: spec.id,
+          challenge: spec,
+          status: "solving",
+          strategyMode: "progressive",
+          totalCostUsd: 0,
+          memoryCostUsd: 0,
+          totalInputTokens: 0,
+          totalOutputTokens: 0,
+          durationMs: 0,
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        return jid;
+      };
+
+      // 1. Deferred preemption watcher: Oracle arrives at 400 thinking chars (takes passive steer()),
+      //    then thinking grows past 5,000 chars -> upgraded to non-penalizing preemption with ZERO duplication!
+      const jid1 = mkJob();
+      const std1 = fauxProvider({
+        provider: "faux-r341-def",
+        models: [{ id: "std-1", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const mem1 = fauxProvider({
+        provider: "faux-r341-mem1",
+        models: [{ id: "mem-1", contextWindow: 128_000, maxTokens: 1024 }],
+      });
+      const rt1 = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+      rt1.registerNativeProvider(std1.provider);
+      rt1.registerNativeProvider(mem1.provider);
+      let r1DeferredAborted = false;
+      let oracleHeaderOccurrences = 0;
+      let deferredSawWatchdog = false;
+      let releaseOracle1!: (v: unknown) => void;
+      const o1Promise = new Promise<unknown>((r) => {
+        releaseOracle1 = r;
+      });
+      let firstCallDone = false;
+      const orig1 = rt1.streamSimple.bind(rt1);
+      rt1.streamSimple = (model, context, options) => {
+        if (model.id !== "std-1") return orig1(model, context, options);
+        if (options?.signal?.aborted) {
+          const s = createAssistantMessageEventStream();
+          const ab = { ...fauxAssistantMessage(""), stopReason: "aborted" as const, provider: model.provider, model: model.id };
+          queueMicrotask(() => {
+            s.push({ type: "error", reason: "aborted", error: ab });
+            s.end(ab);
+          });
+          return s;
+        }
+        const msgs = (context as { messages?: Array<{ role?: string; content?: unknown }> }).messages ?? [];
+        const fullJson = JSON.stringify(msgs);
+        // Keep clean R2 busy briefly so R1 is the one that finishes after deferred preemption
+        if (fullJson.includes("Swarm Worker #2")) {
+          const s = createAssistantMessageEventStream();
+          const msg = { ...fauxAssistantMessage("holding"), provider: model.provider, model: model.id };
+          const t = setTimeout(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "done", reason: "stop", message: msg });
+            s.end(msg);
+          }, 4_000);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              const ab = { ...msg, stopReason: "aborted" as const };
+              s.push({ type: "error", reason: "aborted", error: ab });
+              s.end(ab);
+            },
+            { once: true },
+          );
+          return s;
+        }
+        if (!firstCallDone) {
+          firstCallDone = true;
+          const s = createAssistantMessageEventStream();
+          const earlyThink = "EARLY_REASON_".repeat(30); // ~390c (< 5,000c -> passive steer!)
+          const lateThink = "LATE_SPIRAL_".repeat(450); // +5,400c (total ~5,790c >= 5,000c, < 10,000c WD!)
+          const partial = {
+            ...fauxAssistantMessage([{ type: "thinking", thinking: earlyThink }]),
+            provider: model.provider,
+            model: model.id,
+          };
+          setTimeout(() => {
+            s.push({ type: "start", partial });
+            s.push({ type: "thinking_delta", contentIndex: 0, delta: earlyThink, partial });
+            // Wait a tick so Pi processes `message_start` (`stats.active === true`), then resolve Oracle #1
+            // while thinking is tiny (390c, <1s) -> MUST take passive steer() instead of immediate preemption!
+            setTimeout(() => {
+              releaseOracle1({
+                brief: {
+                  diagnosis: "Direct submit via deferred preempt",
+                  deadEnds: [],
+                  plans: [
+                    { title: "P1", angle: "Submit flag", steps: ["submit"], verifyCheck: "ok" },
+                    { title: "P2", angle: "Alt check", steps: ["check"], verifyCheck: "ok" },
+                  ],
+                  modelLabel: "mock/frontier",
+                },
+                costUsd: 0.001,
+                inputTokens: 50,
+                outputTokens: 25,
+                modelLabel: "mock/frontier",
+                elapsedMs: 40,
+              });
+              // After passive steer queues, stream past 5,000 thinking chars (still well below 10,000 WD!)
+              setTimeout(() => {
+                s.push({ type: "thinking_delta", contentIndex: 0, delta: lateThink, partial });
+              }, 80);
+            }, 30);
+          }, 15);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              r1DeferredAborted = true;
+              const ab = { ...partial, stopReason: "aborted" as const };
+              s.push({ type: "error", reason: "aborted", error: ab });
+              s.end(ab);
+            },
+            { once: true },
+          );
+          return s;
+        }
+        if (fullJson.includes("[TURN WATCHDOG]")) deferredSawWatchdog = true;
+        if (oracleHeaderOccurrences === 0) {
+          oracleHeaderOccurrences = (fullJson.match(/\[ASYNC ORACLE #1 BLUEPRINT ARRIVED\]/g) ?? []).length;
+        }
+        const s = createAssistantMessageEventStream();
+        const alreadySubmitted = fullJson.includes("flag{clap_misc_base64_ok}");
+        const winMsg = {
+          ...(alreadySubmitted
+            ? fauxAssistantMessage("done")
+            : fauxAssistantMessage([
+                fauxToolCall("submit_flag", {
+                  flag: "flag{clap_misc_base64_ok}",
+                  explanation: "solved right after deferred oracle preemption",
+                }),
+              ])),
+          provider: model.provider,
+          model: model.id,
+        };
+        queueMicrotask(() => {
+          s.push({ type: "start", partial: winMsg });
+          s.push({ type: "done", reason: alreadySubmitted ? "stop" : "toolUse", message: winMsg });
+          s.end(winMsg);
+        });
+        return s;
+      };
+      const pool1 = await ModelPool.create(appConfig.models, {
+        modelRuntime: rt1,
+        fast: { model: std1.getModel(), thinkingLevel: "low", label: "faux-r341-def/std-1" },
+        standard: { model: std1.getModel(), thinkingLevel: "low", label: "faux-r341-def/std-1" },
+        memory: { model: mem1.getModel(), thinkingLevel: "low", label: "faux-r341-mem1/mem-1" },
+        frontier: [{ model: std1.getModel(), thinkingLevel: "low", label: "faux-r341-def/std-1" }],
+      });
+      const m1 = new MemoryAgentRuntime({
+        jobId: jid1,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: mem1.getModel(),
+        modelRuntime: rt1,
+        maxAsyncCostUsd: 0,
+      });
+      const out1 = await new RacingSolverRunner().runRace({
+        jobId: jid1,
+        prepared,
+        reconReport,
+        imageProfile: "ctf-base",
+        networkMode: "airgapped",
+        adapter,
+        sandboxProvider: new MockSandboxProvider(),
+        modelPool: pool1,
+        repos,
+        eventBus,
+        appConfig,
+        memory: m1,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 5,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 1,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess-1"),
+        racerMode: "flash_swarm",
+        racingWorkers: 2,
+        pendingOracle: {
+          promise: o1Promise as never,
+          abort: () => {},
+          waitForBeforeTurn0: false,
+          waitCleanRacersForOracle: true,
+        },
+      });
+      expect(out1.solved).toBe(true);
+      expect(r1DeferredAborted).toBe(true);
+      expect(deferredSawWatchdog).toBe(false);
+      expect(oracleHeaderOccurrences).toBe(1);
+      m1.dispose();
+
+      // 2. Regular (non-WD) post-tool queued Flash turn preemption: 0 unguided calls after Oracle resolves!
+      const jid2 = mkJob();
+      const std2 = fauxProvider({
+        provider: "faux-r341-q2",
+        models: [{ id: "std-2", contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      const mem2 = fauxProvider({
+        provider: "faux-r341-mem2",
+        models: [{ id: "mem-2", contextWindow: 128_000, maxTokens: 1024 }],
+      });
+      const rt2 = await ModelRuntime.create({ refreshOnCreate: false, allowModelNetwork: false, modelsPath: null });
+      rt2.registerNativeProvider(std2.provider);
+      rt2.registerNativeProvider(mem2.provider);
+      const lim2 = new ProviderConcurrencyLimiter({ "faux-r341-q2": { maxConcurrent: 1, minIntervalMs: 0 } });
+      let unguidedPostToolCall = false;
+      let r1PostToolCalls = 0;
+      let releaseOracle2!: (v: unknown) => void;
+      const o2Promise = new Promise<unknown>((r) => {
+        releaseOracle2 = r;
+      });
+      let holderDone!: () => void;
+      const holderP = new Promise<void>((r) => {
+        holderDone = r;
+      });
+      const orig2 = rt2.streamSimple.bind(rt2);
+      rt2.streamSimple = (model, context, options) => {
+        if (model.id !== "std-2") return orig2(model, context, options);
+        const msgs = (context as { messages?: Array<{ role?: string; content?: unknown }> }).messages ?? [];
+        const fullJson = JSON.stringify(msgs);
+        if (fullJson.includes("Swarm Worker #2")) {
+          const s = createAssistantMessageEventStream();
+          const msg = { ...fauxAssistantMessage("wait"), provider: model.provider, model: model.id };
+          const t = setTimeout(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "done", reason: "stop", message: msg });
+            s.end(msg);
+          }, 80);
+          options?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(t);
+              const ab = { ...msg, stopReason: "aborted" as const };
+              s.push({ type: "error", reason: "aborted", error: ab });
+              s.end(ab);
+            },
+            { once: true },
+          );
+          return s;
+        }
+        r1PostToolCalls += 1;
+        if (r1PostToolCalls === 1) {
+          const s = createAssistantMessageEventStream();
+          const msg = {
+            ...fauxAssistantMessage([fauxToolCall("bash", { command: "echo hold_slot_after_tool" })]),
+            provider: model.provider,
+            model: model.id,
+          };
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "done", reason: "toolUse", message: msg });
+            s.end(msg);
+          });
+          return s;
+        }
+        if (!fullJson.includes("[ASYNC ORACLE #1 BLUEPRINT ARRIVED]")) {
+          unguidedPostToolCall = true;
+        }
+        const s = createAssistantMessageEventStream();
+        const win = {
+          ...fauxAssistantMessage([
+            fauxToolCall("submit_flag", {
+              flag: "flag{clap_misc_base64_ok}",
+              explanation: "solved with oracle on first post-tool LLM call",
+            }),
+          ]),
+          provider: model.provider,
+          model: model.id,
+        };
+        queueMicrotask(() => {
+          s.push({ type: "start", partial: win });
+          s.push({ type: "done", reason: "toolUse", message: win });
+          s.end(win);
+        });
+        return s;
+      };
+      attachProviderConcurrencyLimiter(rt2, lim2);
+      const sbProv2 = new MockSandboxProvider(async (cmd) => {
+        if (cmd.includes("hold_slot_after_tool")) {
+          // Acquire the sole semaphore slot BEFORE returning the tool result so R1's Turn 2 queues at P2 (`!stats.active`)
+          const rel = await lim2.acquire("faux-r341-q2", { priority: 3 });
+          void (async () => {
+            const dl = Date.now() + 1_500;
+            while (Date.now() < dl && (lim2.getStats()["faux-r341-q2"]?.queued ?? 0) === 0) {
+              await new Promise((r) => setTimeout(r, 15));
+            }
+            releaseOracle2({
+              brief: {
+                diagnosis: "Regular queued P2 preemption",
+                deadEnds: [],
+                plans: [
+                  { title: "P1", angle: "Submit", steps: ["submit"], verifyCheck: "ok" },
+                  { title: "P2", angle: "Alt", steps: ["check"], verifyCheck: "ok" },
+                ],
+                modelLabel: "mock/frontier",
+              },
+              costUsd: 0.001,
+              inputTokens: 40,
+              outputTokens: 20,
+              modelLabel: "mock/frontier",
+              elapsedMs: 30,
+            });
+            await new Promise((r) => setTimeout(r, 320));
+            rel();
+            holderDone();
+          })();
+        }
+        return { stdout: "ok\n", exitCode: 0 };
+      });
+      const pool2 = await ModelPool.create(appConfig.models, {
+        modelRuntime: rt2,
+        fast: { model: std2.getModel(), thinkingLevel: "low", label: "faux-r341-q2/std-2" },
+        standard: { model: std2.getModel(), thinkingLevel: "low", label: "faux-r341-q2/std-2" },
+        memory: { model: mem2.getModel(), thinkingLevel: "low", label: "faux-r341-mem2/mem-2" },
+        frontier: [{ model: std2.getModel(), thinkingLevel: "low", label: "faux-r341-q2/std-2" }],
+      });
+      const m2 = new MemoryAgentRuntime({
+        jobId: jid2,
+        challenge: spec,
+        repos,
+        eventBus,
+        model: mem2.getModel(),
+        modelRuntime: rt2,
+        maxAsyncCostUsd: 0,
+      });
+      const out2 = await new RacingSolverRunner().runRace({
+        jobId: jid2,
+        prepared,
+        reconReport,
+        imageProfile: "ctf-base",
+        networkMode: "airgapped",
+        adapter,
+        sandboxProvider: sbProv2,
+        modelPool: pool2,
+        repos,
+        eventBus,
+        appConfig,
+        memory: m2,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 5,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 1,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess-2"),
+        racerMode: "flash_swarm",
+        racingWorkers: 2,
+        pendingOracle: {
+          promise: o2Promise as never,
+          abort: () => {},
+          waitForBeforeTurn0: false,
+          waitCleanRacersForOracle: true,
+        },
+      });
+      await holderP;
+      expect(out2.solved).toBe(true);
+      expect(unguidedPostToolCall).toBe(false);
+      expect(r1PostToolCalls).toBe(2);
+      m2.dispose();
+      db.close();
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

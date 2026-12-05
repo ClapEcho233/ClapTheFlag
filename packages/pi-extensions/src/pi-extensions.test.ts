@@ -38,6 +38,7 @@ import {
   createSharedExtensionState,
   detectHijackBashInTaintWindow,
   extractInlineCommandTimeoutSec,
+  isMaskedBashRuntimeError,
   isTrivialVerifyCmdCheat,
   normalizeCommandSignature,
   sanitizeAndWrapOutput,
@@ -1162,5 +1163,252 @@ describe("@claptheflag/pi-extensions", () => {
     inFlight = false;
     await dynOps.bash.exec("python3 heavy.py", "/work", { timeout: 85, onData: () => {} });
     expect(seenTimeouts).toEqual([25_000, 85_000]);
+  });
+
+  it("detects masked ec=0 Python tracebacks, preserves raw numeric exitCode, and deduplicates watchdog prompts across memory_alert (r34)", async () => {
+    // 1. Direct unit checks for `isMaskedBashRuntimeError`
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\n  File "/work/solve.py", line 12, in <module>\n    r.recvline()\nEOFError\n',
+        "python3 /work/solve.py 2>&1 | head -n 40",
+      ),
+    ).toBe(true);
+    expect(
+      isMaskedBashRuntimeError(
+        '  File "/work/solve.py", line 42, in exploit\n    io.recvuntil(b"ok")\nEOFError\n',
+        "python3 /work/solve.py 2>&1 | tail -n 10",
+      ),
+    ).toBe(true);
+    expect(
+      isMaskedBashRuntimeError(
+        "pwnlib.exception.PwnlibException: Could not connect to target:1337\n",
+        "timeout 20 python3 exp.py 2>&1 | tail -n 5",
+      ),
+    ).toBe(true);
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\n  File "a.py", line 1\nFileNotFoundError: nope\n',
+        "python3 a.py; echo DONE",
+      ),
+    ).toBe(true);
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\n  File "a.py", line 1\nValueError: bad\n',
+        "  timeout -k 5 30 ./venv/bin/python3 a.py || :",
+      ),
+    ).toBe(true);
+    // Negative cases: unmasked bare python, semicolon inside quotes, python as final stage, `|| false`,
+    // heredoc mentioning python, healthy stdout BrokenPipeError into `| head`, read-only cat, remote curl, JSON
+    expect(
+      isMaskedBashRuntimeError('Traceback (most recent call last):\nValueError: handled\n', "python3 solve.py"),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\nValueError: remote\n',
+        'python3 -c "import requests; print(requests.get(\'http://target/\').text)"',
+      ),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError('Traceback (most recent call last):\nValueError: ok\n', "cd /work; python3 solve.py"),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError('Traceback (most recent call last):\nValueError: fail\n', "python3 solve.py || false"),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\n  File "a.py", line 2\nBrokenPipeError: [Errno 32] Broken pipe\n',
+        "python3 verbose.py | head -n 5",
+      ),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError(
+        'Traceback (most recent call last):\nValueError: log\n',
+        "cat <<'EOF' | head -n 10\npython3 fake.py\nEOF",
+      ),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError('Traceback (most recent call last):\nValueError: log\n', "cat /tmp/app.log | head -n 20"),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError('Traceback (most recent call last):\nKeyError: "x"\n', "cd /work && curl -s http://target/ | python3 -m json.tool"),
+    ).toBe(false);
+    expect(
+      isMaskedBashRuntimeError('{"error": "invalid token", "ok": false}\n', "python3 check.py | head -n 10"),
+    ).toBe(false);
+
+    // 2. End-to-end `ext-memory-bridge`: raw exit_code preservation (127, 124, 0) + masked ec=0 turnHadError
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const workerId = createId("wrk");
+    const ts = nowIso();
+    const challenge: ChallengeSpec = {
+      id: "test:r34",
+      source: "local",
+      name: "r34-test",
+      category: "pwn",
+      description: "test",
+      flagPattern: "flag\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: challenge.id,
+      challenge,
+      status: "solving",
+      strategyMode: "progressive",
+      imageProfile: "ctf-base",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: workerId,
+      jobId,
+      role: "solver",
+      modelId: "faux/r34",
+      piSessionFile: "/tmp/r34.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+
+    const faux = fauxProvider({
+      provider: "faux-ext-r34",
+      models: [{ id: "m-r34", contextWindow: 128_000, maxTokens: 4096 }],
+    });
+    const memFaux = fauxProvider({
+      provider: "faux-ext-mem-r34",
+      models: [{ id: "mem-r34", contextWindow: 128_000, maxTokens: 1024 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+    modelRuntime.registerNativeProvider(memFaux.provider);
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: memFaux.getModel(),
+      modelRuntime,
+      maxAsyncCostUsd: 0,
+    });
+
+    const sb = new MockSandboxHandle("ctf-base", async (cmd) => {
+      if (cmd.includes("missing_bin")) return { stdout: "", stderr: "bash: missing_bin: command not found\n", exitCode: 127 };
+      if (cmd.includes("slow_bin")) return { stdout: "", stderr: "", exitCode: 124, timedOut: true };
+      return {
+        stdout: 'Traceback (most recent call last):\n  File "/work/exp.py", line 5, in <module>\n    raise EOFError\nEOFError\n',
+        stderr: "",
+        exitCode: 0,
+      };
+    });
+    const turnErrors: boolean[] = [];
+    const shared = createSharedExtensionState();
+    const loader = new DefaultResourceLoader({
+      cwd: process.cwd(),
+      agentDir: process.cwd(),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      systemPrompt: "test",
+      extensionFactories: [
+        createMemoryBridgeExtension({
+          jobId,
+          workerId,
+          challenge,
+          budget: DEFAULT_SOLVE_BUDGET,
+          sandbox: sb,
+          memory,
+          repos,
+          eventBus,
+          startedAtMs: Date.now(),
+          shared,
+          verifyFlag: async () => ({ accepted: false, reason: "no" }),
+          onTurnEnd: (info) => {
+            turnErrors.push(info.hadError);
+          },
+        }),
+      ],
+    });
+    await loader.reload();
+    const { session } = await createAgentSession({
+      cwd: "/work",
+      modelRuntime,
+      model: faux.getModel(),
+      noTools: "builtin",
+      customTools: createSandboxTools(sb),
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(),
+      settingsManager: SettingsManager.inMemory({ compaction: { enabled: false, reserveTokens: 2048, keepRecentTokens: 2048 } }),
+    });
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("bash", { command: "missing_bin" })]),
+      fauxAssistantMessage([fauxToolCall("bash", { command: "slow_bin" })]),
+      fauxAssistantMessage([fauxToolCall("bash", { command: "python3 /work/exp.py 2>&1 | head -n 30" })]),
+      fauxAssistantMessage("done"),
+    ]);
+    await session.prompt("run");
+    const traces = repos.toolTraces.listByJob(jobId);
+    expect(traces.map((t) => t.exitCode)).toEqual([127, 124, 0]);
+    expect(turnErrors.slice(0, 3)).toEqual([true, true, true]);
+    session.dispose();
+
+    // 3. Context hook drops superseded `[TURN WATCHDOG]` even across an intervening `memory_alert` custom message
+    let ctxHandler: ((ev: { messages: unknown[] }) => Promise<{ messages: unknown[] } | undefined>) | undefined;
+    const mockPi = {
+      on: (name: string, fn: unknown) => {
+        if (name === "context") ctxHandler = fn as typeof ctxHandler;
+      },
+      registerTool: () => {},
+      sendMessage: async () => {},
+    };
+    createMemoryBridgeExtension({
+      jobId,
+      workerId,
+      challenge,
+      budget: DEFAULT_SOLVE_BUDGET,
+      sandbox: sb,
+      memory,
+      repos,
+      eventBus,
+      startedAtMs: Date.now(),
+      shared: createSharedExtensionState(),
+      verifyFlag: async () => ({ accepted: false, reason: "no" }),
+    })(mockPi as never);
+    const out = await ctxHandler!({
+      messages: [
+        { role: "user", content: "initial prompt" },
+        { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "bash" }] },
+        { role: "toolResult", content: "ok" },
+        { role: "user", content: "[TURN WATCHDOG] Previous turn spiraled." },
+        { role: "custom", customType: "memory_alert", content: "[MEMORY AGENT UPDATE]\n- fact" },
+        { role: "assistant", stopReason: "aborted", content: [] },
+        { role: "user", content: "[MID-RACE ORACLE CORRECTION] Fix offset." },
+      ],
+    });
+    expect(out).toBeDefined();
+    const rolesAndTexts = (out!.messages as Array<{ role?: string; content?: string }>).map(
+      (m) => `${m.role}:${typeof m.content === "string" ? m.content.slice(0, 18) : "blocks"}`,
+    );
+    expect(rolesAndTexts).toContain("custom:[MEMORY AGENT UPDA");
+    expect(rolesAndTexts).toContain("user:[MID-RACE ORACLE C");
+    expect(rolesAndTexts.some((s) => s.includes("[TURN WATCHDOG]"))).toBe(false);
+
+    memory.dispose();
+    db.close();
   });
 });

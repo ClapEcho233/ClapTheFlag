@@ -363,6 +363,11 @@ export interface LlmTurnWatchdogHandle {
     thinkingChars: number;
     hasToolCall: boolean;
     inFlightToolCalls: number;
+    inToolPhase: boolean;
+    toolExecCount: number;
+    isCompacting: boolean;
+    isRetrying: boolean;
+    promptSawToolExec: boolean;
   };
   dispose: () => void;
 }
@@ -520,10 +525,13 @@ export function attachLlmTurnWatchdog(params: {
   let lastStreamActivityAtMs = Date.now();
   let promptStartedAtMs = Date.now();
   let inFlightToolCalls = 0;
+  let inToolPhase = false;
+  let toolExecCount = 0;
   let isCompacting = false;
   let isRetrying = false;
   let retryBackoffUntilMs = 0;
   let turnSawToolCall = false;
+  let promptSawToolExec = false;
   let turnSawAnyDelta = false;
   let turnThinkingChars = 0;
   let turnThinkingHead = "";
@@ -546,6 +554,7 @@ export function attachLlmTurnWatchdog(params: {
     };
     if (ev.type === "turn_start") {
       promptStartedAtMs = Date.now();
+      inToolPhase = false;
       turnSawToolCall = false;
       turnSawAnyDelta = false;
       turnThinkingChars = 0;
@@ -553,7 +562,10 @@ export function attachLlmTurnWatchdog(params: {
       turnThinkingTail = "";
     } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
+      inToolPhase = true;
+      toolExecCount += 1;
       turnSawToolCall = true;
+      promptSawToolExec = true;
       llmTurnActive = false;
     } else if (ev.type === "tool_execution_end") {
       inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
@@ -587,6 +599,7 @@ export function attachLlmTurnWatchdog(params: {
       // (Pi emits `auto_retry_end` only after `message_end`, which previously left retried turns unmonitored!).
       isRetrying = false;
       retryBackoffUntilMs = 0;
+      inToolPhase = false;
       llmTurnActive = true;
       llmTurnStartedAtMs = Date.now();
       lastStreamActivityAtMs = llmTurnStartedAtMs;
@@ -633,10 +646,23 @@ export function attachLlmTurnWatchdog(params: {
         }
       }
     } else if (ev.type === "message_end" && ev.message?.role === "assistant") {
+      const msgContent = (ev.message as { content?: unknown }).content;
+      if (
+        Array.isArray(msgContent) &&
+        msgContent.some((c) => c && typeof c === "object" && (c as { type?: unknown }).type === "toolCall")
+      ) {
+        turnSawToolCall = true;
+      }
       llmTurnActive = false;
+    } else if (ev.type === "turn_end") {
+      inToolPhase = false;
+      if (!llmTurnActive && inFlightToolCalls === 0) {
+        turnSawToolCall = false;
+      }
     } else if (ev.type === "agent_end") {
       llmTurnActive = false;
       inFlightToolCalls = 0;
+      inToolPhase = false;
       isRetrying = false;
       retryBackoffUntilMs = 0;
       isCompacting = false;
@@ -666,7 +692,13 @@ export function attachLlmTurnWatchdog(params: {
       llmTurnActive = false;
       llmTurnStartedAtMs = 0;
       inFlightToolCalls = 0;
+      inToolPhase = false;
+      toolExecCount = 0;
+      isCompacting = false;
+      isRetrying = false;
+      retryBackoffUntilMs = 0;
       turnSawToolCall = false;
+      promptSawToolExec = false;
       turnSawAnyDelta = false;
       turnThinkingChars = 0;
       turnThinkingHead = "";
@@ -752,6 +784,11 @@ export function attachLlmTurnWatchdog(params: {
       thinkingChars: turnThinkingChars,
       hasToolCall: turnSawToolCall,
       inFlightToolCalls,
+      inToolPhase,
+      toolExecCount,
+      isCompacting,
+      isRetrying,
+      promptSawToolExec,
     }),
     getResolvedProviderError(msgCountBefore: number) {
       if (lastAgentEndError) return lastAgentEndError;

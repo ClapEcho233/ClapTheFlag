@@ -404,6 +404,12 @@ function isWatchdogRecoveryTurn(context: unknown): boolean {
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i];
     if (!m || m.role === "system") continue;
+    // Skip trailing `custom` memory_alert messages (before convertToLlm) and converted `[MEMORY AGENT UPDATE]`
+    // user messages injected by `before_agent_start`, so a recovery turn stays P1 even when an alert landed.
+    if (m.role === "custom") {
+      if ((m as { customType?: unknown }).customType === "memory_alert") continue;
+      return false;
+    }
     // Stop at the first assistant/toolResult message: once a worker recovers and executes a tool
     // inside the same `session.prompt()` run, subsequent follow-up turns return immediately to P2!
     if (m.role !== "user") return false;
@@ -426,7 +432,9 @@ function isWatchdogRecoveryTurn(context: unknown): boolean {
         }
       }
     }
-    return firstText.trimStart().startsWith("[TURN WATCHDOG]");
+    const trimmed = firstText.trimStart();
+    if (trimmed === "[MEMORY AGENT UPDATE]" || trimmed.startsWith("[MEMORY AGENT UPDATE]\n")) continue;
+    return trimmed.startsWith("[TURN WATCHDOG]");
   }
   return false;
 }

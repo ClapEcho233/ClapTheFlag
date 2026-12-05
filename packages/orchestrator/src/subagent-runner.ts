@@ -60,7 +60,7 @@ export interface SubagentSpawnerFactoryOptions {
   networkMode?: NetworkMode;
   targetHandle?: RunningTargetHandle;
   parentSignal?: AbortSignal;
-  onSubagentCost?: (costUsd: number) => void;
+  onSubagentCost?: (costUsd: number, tokens?: { inputTokens: number; outputTokens: number }) => void;
 }
 
 function sanitizeSubdirName(raw: string | undefined, fallbackId: string): string {
@@ -512,13 +512,15 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       costUsd,
       turns: sharedState.turnIndex,
     });
-    if (costUsd > 0) {
+    const subInTokens = stats.tokens.input ?? 0;
+    const subOutTokens = stats.tokens.output ?? 0;
+    if (costUsd > 0 || subInTokens > 0 || subOutTokens > 0) {
       opts.repos.jobs.addCost(opts.jobId, {
         costUsd,
-        inputTokens: stats.tokens.input,
-        outputTokens: stats.tokens.output,
+        inputTokens: subInTokens,
+        outputTokens: subOutTokens,
       });
-      opts.onSubagentCost?.(costUsd);
+      opts.onSubagentCost?.(costUsd, { inputTokens: subInTokens, outputTokens: subOutTokens });
     }
 
     opts.eventBus.emit("worker.subagent_finished", {

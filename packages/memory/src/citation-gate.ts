@@ -25,6 +25,36 @@ export function stripAnsiAndControl(text: string): string {
     .replace(/\r/g, "\n");
 }
 
+const BARE_CSI_RE = /\[[0-?]*[ -/]*[@-~]/g;
+
+function normalizeKeepAnsiText(text: string): string {
+  return text.replace(CONTROL_CHARS_RE, "").replace(/\s+/g, " ").trim();
+}
+
+function visibleNonWsLenWithoutBareCsi(text: string): number {
+  return text.replace(BARE_CSI_RE, "").replace(/\s+/g, "").length;
+}
+
+function matchesAnsiRawQuote(rawOutNoEsc: string, rawQuoteNoEsc: string): boolean {
+  const cleaned = rawQuoteNoEsc.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
+  if (cleaned.length < 6 || visibleNonWsLenWithoutBareCsi(cleaned) < 3) return false;
+  if (rawOutNoEsc.includes(cleaned)) return true;
+  if (!cleaned.includes("...") && !cleaned.includes("…")) return false;
+  const segments = cleaned
+    .split(/\s*(?:\.\.\.+|…)\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length < 2 || segments.length > 6) return false;
+  if (!segments.every((s) => s.length >= 4 && visibleNonWsLenWithoutBareCsi(s) >= 2)) return false;
+  let cursor = 0;
+  for (const seg of segments) {
+    const idx = rawOutNoEsc.indexOf(seg, cursor);
+    if (idx === -1) return false;
+    cursor = idx + seg.length;
+  }
+  return true;
+}
+
 export function normalizeForCitation(text: string): string {
   return stripAnsiAndControl(text).replace(/\s+/g, " ").trim();
 }
@@ -171,11 +201,14 @@ function isStandaloneLineMatch(rawOutput: string, normQuote: string): boolean {
 export function traceContainsCitationQuote(
   trace: ToolTraceRecord,
   exactQuote: string,
-  options?: { allowTwoCharStandalone?: boolean },
+  options?: { allowTwoCharStandalone?: boolean; rawOutputOnly?: boolean },
 ): boolean {
   const normQuote = normalizeForCitation(exactQuote);
   const normOutput = normalizeForCitation(trace.rawOutput);
-  if (normQuote.length < 2) return false;
+  if (normQuote.length < 1) return false;
+  if (normQuote.length === 1) {
+    return /^[\p{L}\p{N}]$/u.test(normQuote) && normQuote === normOutput;
+  }
   if (normQuote.length === 2) {
     if (normQuote === normOutput) return true;
     if (options?.allowTwoCharStandalone && isStandaloneLineMatch(trace.rawOutput, normQuote)) return true;
@@ -184,6 +217,23 @@ export function traceContainsCitationQuote(
 
   if (matchesCitationQuote(normOutput, normQuote, exactQuote)) {
     return true;
+  }
+
+  // Fallback for ANSI-heavy raw outputs (e.g. terminal/ncurses streams shown unstripped in `formatTracesBatch`):
+  // when the curator copies CSI text after bare ESC (`0x1b`) was dropped, require >= 3 visible non-CSI chars
+  // so pure color/cursor codes (e.g. `[2J[H[32m`) can never bypass the citation gate.
+  if (trace.rawOutput.includes("\x1b")) {
+    const rawQuoteNoEsc = normalizeKeepAnsiText(exactQuote);
+    if (rawQuoteNoEsc.length >= 6 && visibleNonWsLenWithoutBareCsi(rawQuoteNoEsc) >= 3) {
+      const rawOutNoEsc = normalizeKeepAnsiText(trace.rawOutput);
+      if (matchesAnsiRawQuote(rawOutNoEsc, rawQuoteNoEsc)) {
+        return true;
+      }
+    }
+  }
+
+  if (options?.rawOutputOnly) {
+    return false;
   }
 
   // For file/command/inspection tools (`write`, `edit`, `bash`, `read`, `ghidra_decompile`, `browser_eval`),
@@ -336,11 +386,15 @@ export function validateCitations(
     const normOutput = normalizeForCitation(trace.rawOutput);
     if (normQuote.length < 3) {
       const validShort =
-        normQuote.length === 2 &&
-        (normQuote === normOutput ||
-          (hasStrongPeerCitation && isStandaloneLineMatch(trace.rawOutput, normQuote)));
+        (normQuote.length === 1 && /^[\p{L}\p{N}]$/u.test(normQuote) && normQuote === normOutput) ||
+        (normQuote.length === 2 &&
+          (normQuote === normOutput ||
+            (hasStrongPeerCitation && isStandaloneLineMatch(trace.rawOutput, normQuote))));
       if (!validShort) {
-        return reject("QUOTE_TOO_SHORT", `Citation quote for '${citation.traceId}' must be at least 3 non-whitespace chars`);
+        return reject(
+          "QUOTE_TOO_SHORT",
+          `Citation quote for '${citation.traceId}' must be at least 3 non-whitespace chars (or exact whole 1-char alphanumeric / 2-char output)`,
+        );
       }
     }
 
@@ -350,9 +404,48 @@ export function validateCitations(
     if (!matched) {
       const closest = findClosestLineHint(trace.rawOutput, normQuote);
       const hintSuffix = closest ? ` Closest line in trace: "${closest}"` : "";
+      let otherTraceHint = "";
+      if (normQuote.replace(/\s+/g, "").length >= 9) {
+        const recent = repos.toolTraces.listRecentByJob(jobId, 20);
+        let scannedBytes = 0;
+        const MAX_HINT_SCAN_BYTES = 512 * 1024;
+        const sameWorkerMatches: string[] = [];
+        const crossWorkerMatches: string[] = [];
+        // Scan newest-to-oldest against `rawOutput` ONLY (never `argsJson`) with a bounded byte budget;
+        // prefer a unique same-worker untainted trace before falling back to a unique cross-worker trace.
+        for (let i = recent.length - 1; i >= 0; i--) {
+          const cand = recent[i]!;
+          if (cand.id === trace.id || cand.injectionRisk !== "none") continue;
+          if (cand.rawOutput.length > 128 * 1024) continue;
+          scannedBytes += cand.rawOutput.length;
+          if (scannedBytes > MAX_HINT_SCAN_BYTES) break;
+          if (
+            traceContainsCitationQuote(cand, citation.exactQuote, {
+              allowTwoCharStandalone: false,
+              rawOutputOnly: true,
+            })
+          ) {
+            if (cand.workerId === trace.workerId) {
+              sameWorkerMatches.push(cand.id);
+              if (sameWorkerMatches.length > 1) break;
+            } else if (crossWorkerMatches.length <= 1) {
+              crossWorkerMatches.push(cand.id);
+            }
+          }
+        }
+        const uniqueAlt =
+          sameWorkerMatches.length === 1
+            ? sameWorkerMatches[0]
+            : sameWorkerMatches.length === 0 && crossWorkerMatches.length === 1
+              ? crossWorkerMatches[0]
+              : undefined;
+        if (uniqueAlt) {
+          otherTraceHint = ` (found verbatim in trace '${uniqueAlt}' instead)`;
+        }
+      }
       return reject(
         "CITATION_MISMATCH",
-        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'.${hintSuffix}`,
+        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'.${otherTraceHint}${hintSuffix}`,
       );
     }
 

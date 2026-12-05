@@ -326,7 +326,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     toolName: "recon_probe",
     argsJson: JSON.stringify({ command: probeCmd }),
     rawOutput,
-    exitCode: execRes.exitCode ?? 0,
+    exitCode: execRes.timedOut ? 124 : (execRes.exitCode ?? 0),
     durationMs: execRes.durationMs,
     signalScore: 6,
     injectionRisk: targetInjection.injectionRisk,

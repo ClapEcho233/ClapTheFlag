@@ -16,6 +16,7 @@ import { createCtfAciExtension } from "./ctf-aci.js";
 import {
   checkBashPreflight,
   classifyErrorFingerprint,
+  isMaskedBashRuntimeError,
   normalizeCommandSignature,
   SemanticLoopTracker,
 } from "./preflight.js";
@@ -229,11 +230,22 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
         );
       };
+      const isMemoryAlertMsg = (m: { role?: string; customType?: string } | undefined): boolean =>
+        m?.role === "custom" && m.customType === "memory_alert";
+      const isSupersededWatchdogAt = (
+        arr: Array<{ role?: string; customType?: string; content?: unknown }>,
+        idx: number,
+      ): boolean => {
+        if (!isWatchdogUserPrompt(arr[idx])) return false;
+        let next = idx + 1;
+        while (next < arr.length && isMemoryAlertMsg(arr[next])) {
+          next += 1;
+        }
+        return arr[next]?.role === "user";
+      };
       const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
       const hasEmptyAbort = messages.some((m) => isEmptyNoToolStop(m));
-      const hasAdjacentWatchdog = messages.some(
-        (m, idx) => isWatchdogUserPrompt(m) && messages[idx + 1]?.role === "user",
-      );
+      const hasAdjacentWatchdog = messages.some((_, idx) => isSupersededWatchdogAt(messages, idx));
       // Proactively prune only severely bloated thinking blocks (>9,000 chars) from assistant messages
       // strictly older than the latest 2 assistant turns: preserves server-side KV cache on healthy
       // 4k-7k reasoning turns (r31 showed 3,500c actively busted -2.3k..-2.6k prefix tokens mid-run!).
@@ -265,11 +277,9 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         : messages;
 
       // Drop any superseded watchdog user turn immediately followed by another user turn
-      // (e.g. stacked `[TURN WATCHDOG]` messages left adjacent after filtering empty aborts).
-      if (filtered.some((m, idx) => isWatchdogUserPrompt(m) && filtered[idx + 1]?.role === "user")) {
-        filtered = filtered.filter(
-          (m, idx) => !(isWatchdogUserPrompt(m) && filtered[idx + 1]?.role === "user"),
-        );
+      // (skipping intervening `memory_alert` custom messages so alerts are preserved cleanly).
+      if (filtered.some((_, idx) => isSupersededWatchdogAt(filtered, idx))) {
+        filtered = filtered.filter((_, idx) => !isSupersededWatchdogAt(filtered, idx));
       }
 
       if (stripThinking) {
@@ -385,6 +395,26 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
 
       const skipCuration = isSubagent || SKIP_MEMORY_CURATION_TOOLS.has(event.toolName);
       const now = nowIso();
+      const rawDetailExit = (event.details as { exitCode?: unknown } | undefined)?.exitCode;
+      const parsedExit =
+        typeof rawDetailExit === "number" && Number.isFinite(rawDetailExit)
+          ? Math.trunc(rawDetailExit) || 0
+          : undefined;
+      const numericExitCode = event.isError
+        ? parsedExit !== undefined && parsedExit !== 0
+          ? parsedExit
+          : (event.details as { timedOut?: unknown } | undefined)?.timedOut === true
+            ? 124
+            : 1
+        : (parsedExit ?? 0);
+      const bashCmdForErr =
+        event.toolName === "bash"
+          ? String((event.input as { command?: string } | undefined)?.command ?? "")
+          : undefined;
+      const maskedError =
+        !event.isError &&
+        event.toolName === "bash" &&
+        isMaskedBashRuntimeError(rawText, bashCmdForErr);
       const trace: ToolTraceRecord = {
         id: traceId,
         jobId: ctx.jobId,
@@ -393,7 +423,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         toolName: event.toolName,
         argsJson: JSON.stringify(event.input ?? {}),
         rawOutput: rawText.slice(0, 256 * 1024),
-        exitCode: event.isError ? 1 : 0,
+        exitCode: numericExitCode,
         durationMs,
         signalScore,
         injectionRisk: finalRisk,
@@ -413,9 +443,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         injectionReasons: finalReasons,
         escapedCount: inspected.escapedCount,
         sanitizedInnerText: inspected.sanitizedInnerText,
+        maskedError,
       });
 
-      if (event.isError) {
+      if (event.isError || maskedError) {
         ctx.shared.turnHadError = true;
       }
 
@@ -931,13 +962,18 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         event.toolName === "bash"
           ? String((event.input as { command?: string } | undefined)?.command ?? "")
           : undefined;
+      const effectiveIsError =
+        event.isError ||
+        (snap?.maskedError !== undefined
+          ? snap.maskedError
+          : event.toolName === "bash" && isMaskedBashRuntimeError(rawText, bashCmd));
       if (sig) {
-        loopTracker.recordOutcome(sig, rawText, event.isError, event.toolName, bashCmd);
+        loopTracker.recordOutcome(sig, rawText, effectiveIsError, event.toolName, bashCmd);
         sigByCallId.delete(event.toolCallId);
       }
 
       // Track objective per-turn progress independently of async Memory Agent latency
-      if (!event.isError) {
+      if (!effectiveIsError) {
         if (
           event.toolName === "write" ||
           event.toolName === "edit" ||

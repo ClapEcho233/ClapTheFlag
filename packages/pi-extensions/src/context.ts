@@ -86,6 +86,7 @@ export interface TraceSnapshotMeta {
   injectionReasons: string[];
   escapedCount: number;
   sanitizedInnerText: string;
+  maskedError?: boolean;
 }
 
 export interface TaintWindowState {
