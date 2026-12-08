@@ -66,7 +66,7 @@ function parseClassifierJson(raw: string): InjectionClassificationResult | null 
 export function createFastInjectionClassifier(
   opts: FastInjectionClassifierOptions,
 ): InjectionClassifierFn {
-  const timeoutMs = opts.timeoutMs ?? 8_000;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
 
   return async ({ rawText, toolName, traceId, staticReasons }) => {
     const fastSel = opts.modelPool.getTier("fast");

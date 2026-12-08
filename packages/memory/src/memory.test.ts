@@ -16,6 +16,7 @@ import {
 import {
   MemoryAgentRuntime,
   MemoryLedgerService,
+  sanitizeTraceForCurator,
   validateCitations,
 } from "./index.js";
 
@@ -203,7 +204,7 @@ describe("@claptheflag/memory", () => {
     // Stateless curation receives raw traces inline in the prompt (no extra read_uncurated_traces turn!)
     // and Living Brief is refreshed deterministically at zero LLM cost (no update_living_brief tool call!).
     faux.setResponses([
-      // Curation step 1: direct ledger_upsert (brief auto-refreshes deterministically)
+      // Curation step 1: direct ledger_upsert (brief auto-refreshes deterministically; Turn-2 confirmation short-circuited!)
       fauxAssistantMessage([
         fauxToolCall("ledger_upsert", {
           scope: "shared_ground_truth",
@@ -215,8 +216,6 @@ describe("@claptheflag/memory", () => {
           sourceWorkerId: workerId,
         }),
       ]),
-      // Curation step 2: finish curation pass
-      fauxAssistantMessage("Curated 1 trace."),
       // ask_memory: single tool-less synthesis turn using 0ms SQLite pre-fetched ledger & FTS5 traces!
       fauxAssistantMessage(`win() is at 0x401234 (verified in #${traceId}).`),
     ]);
@@ -583,7 +582,6 @@ describe("@claptheflag/memory", () => {
           sourceWorkerId: workerId,
         }),
       ]),
-      fauxAssistantMessage("Done."),
     ]);
 
     const memory = new MemoryAgentRuntime({
@@ -701,7 +699,6 @@ describe("@claptheflag/memory", () => {
           citations: [{ traceId: "T1", exactQuote: "Very_S3cr3t_S" }],
         }),
       ]),
-      fauxAssistantMessage("Done."),
     ]);
 
     const memory = new MemoryAgentRuntime({
@@ -871,7 +868,6 @@ describe("@claptheflag/memory", () => {
           citation: { traceId: "T1", exactQuote: "CONTRADICTING_PROOF_BETA" },
         }),
       ]),
-      fauxAssistantMessage("Contested."),
     ]);
 
     await memory.flushCuration("contest-rebind-test");
@@ -1379,6 +1375,260 @@ describe("@claptheflag/memory", () => {
     releaseFirst();
     await new Promise((r) => setTimeout(r, 60));
     expect(curationCalls).toBe(1);
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("sanitizes UTF-16LE/ANSI for curator, supports canonical ESC/x1b/raw_output citations, and formats contested alerts refutation-first (r35)", () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const ts = nowIso();
+    const ledger = new MemoryLedgerService(repos, eventBus);
+
+    // 1. sanitizeTraceForCurator: UTF-16LE NULs, non-SGR ANSI caret notation, SGR color stripping
+    const utf16Raw = "3\x00t\x00h\x00 \x00f\x00l\x00a\x00g\x00 \x00p\x00a\x00r\x00t\x00:\x00 \x00A\x00B\x00C\x00";
+    expect(sanitizeTraceForCurator(utf16Raw)).toBe("3th flag part: ABC");
+    const nonSgrHeavy = "32 \x1b[3d\n31 \x1b[10d\n30 \x1b[8;40f";
+    expect(sanitizeTraceForCurator(nonSgrHeavy)).toContain("32 ^[[3d");
+    const sgrColored = "\x1b[32m0x401234\x1b[0m: pop rdi; ret";
+    expect(sanitizeTraceForCurator(sgrColored)).toBe("0x401234: pop rdi; ret");
+
+    // 2. Canonical ESC-display matching (0x1b <-> ^[ <-> \x1b[) + pure ANSI color still rejected
+    const tAnsi = createId("tc");
+    repos.toolTraces.insert({
+      id: tAnsi,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "tty_send",
+      argsJson: "{}",
+      rawOutput: "Press enter to continue.^[[>84;0;0c^[[8;48;160t\n32 \x1b[3d\n\x1b[2J\x1b[H\x1b[32m",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [
+        { traceId: tAnsi, exactQuote: "Press enter to continue.\\x1b[>84;0;0c\\x1b[8;48;160t" },
+      ]).ok,
+    ).toBe(true);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tAnsi, exactQuote: "32 \\x1b[3d" }]).ok,
+    ).toBe(true);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tAnsi, exactQuote: "32 \x1b[3d" }]).ok,
+    ).toBe(true);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tAnsi, exactQuote: "^[[2J^[[H^[[32m" }]).ok,
+    ).toBe(false);
+    // Regression: ANSI pure-code parameter substrings & doubled `[[` tokens must NEVER bypass the gate
+    const tPureAnsi = createId("tc");
+    repos.toolTraces.insert({
+      id: tPureAnsi,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: "{}",
+      rawOutput: "\x1b[38;5;196m\x1b[32m\x1b[1m\x1b[0m",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tPureAnsi, exactQuote: "38;5;196m" }]).ok,
+    ).toBe(false);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tPureAnsi, exactQuote: "[[32m^[[1m^[[0m" }]).ok,
+    ).toBe(false);
+    const tMixedAnsi = createId("tc");
+    repos.toolTraces.insert({
+      id: tMixedAnsi,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: "{}",
+      rawOutput: "\x1b[38;5;196m\x1b[32m\x1b[1m\x1b[0mHELLO WORLD",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tMixedAnsi, exactQuote: "38;5;196m" }]).ok,
+    ).toBe(false);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tMixedAnsi, exactQuote: "[[32m^[[1m^[[0m" }]).ok,
+    ).toBe(false);
+
+    // 3. Dropped-backslash literal Python repr (`x1b[` -> `\x1b[`) + raw_output: header fallback
+    const tRepr = createId("tc");
+    repos.toolTraces.insert({
+      id: tRepr,
+      jobId,
+      workerId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: "{}",
+      rawOutput: "b'\\x1b[8;40fy\\x1b[?6436l\\x1b[8;37fE'\n(no output)",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [
+        { traceId: tRepr, exactQuote: "x1b[8;40fyx1b[?6436lx1b[8;37fE" },
+      ]).ok,
+    ).toBe(true);
+    expect(
+      validateCitations(repos, jobId, [{ traceId: tRepr, exactQuote: "raw_output:\n(no output)" }]).ok,
+    ).toBe(true);
+
+    // 4. Multi-line Python repr diff (`sharpturn` style)
+    const tDiff = createId("tc");
+    repos.toolTraces.insert({
+      id: tDiff,
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: "{}",
+      rawOutput: "'-\\tcout << \"Part2: Input 31337:\" << endl;'\n'+\\tcout << \"Part2: Input 51337:\" << endl;'",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [
+        {
+          traceId: tDiff,
+          exactQuote: "'-\\tcout << \"Part2: Input 31337:\" << endl;\\n'+\\tcout << \"Part2: Input 51337:\" << endl;'",
+        },
+      ]).ok,
+    ).toBe(true);
+
+    // 5. Contested alerts put [DISPROVED / DO NOT FOLLOW] + refutation FIRST and truncate long old disproved claims
+    const faux = fauxProvider({ provider: "faux-r35-mem" });
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime: {} as never,
+    });
+    const badEntry = ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "inferred",
+      kind: "hint",
+      topic: "oracle:mid_race_correction",
+      claim: "WRONG_ADVICE_FOLLOW_THIS_BAD_PATH " + "x".repeat(220),
+      citations: [],
+      sourceWorkerId: "oracle",
+    });
+    expect(badEntry.ok).toBe(true);
+    if (badEntry.ok) {
+      const contested = ledger.contestEntry(jobId, badEntry.entry.id, "Actual binary uses offset 11, not 16");
+      expect(contested.ok).toBe(true);
+    }
+    const alert = memory.consumePendingAlerts(workerId);
+    expect(alert).toBeDefined();
+    expect(alert).toContain("[DISPROVED / DO NOT FOLLOW]");
+    expect(alert).toContain("Refuted because: Actual binary uses offset 11, not 16");
+    expect(alert!.indexOf("Refuted because:")).toBeLessThan(alert!.indexOf("Disproved prior claim:"));
+    expect(alert).toContain("...");
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("exits curation cleanly on Turn 1 via native terminate=true without invoking Turn 2, while keeping Turn 2 on citation rejection", async () => {
+    const { db, repos, eventBus, jobId, workerId, challenge } = setupJobFixture();
+    const traceId = createId("tc");
+    const ts = nowIso();
+    repos.toolTraces.insert({
+      id: traceId,
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "echo REAL_SIGNAL_123" }),
+      rawOutput: "REAL_SIGNAL_123\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+
+    const faux = fauxProvider({
+      provider: "faux-terminate",
+      models: [{ id: "mem-term", name: "Faux Mem", contextWindow: 128_000, maxTokens: 4096 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+
+    let llmCalls = 0;
+    faux.setResponses([
+      () => {
+        llmCalls += 1;
+        return fauxAssistantMessage([
+          fauxToolCall("ledger_upsert", {
+            scope: "shared_ground_truth",
+            epistemicStatus: "observed",
+            kind: "environment",
+            topic: "bad_first_attempt",
+            claim: "Attempt 1 with wrong quote",
+            citations: [{ traceId: "T1", exactQuote: "NON_EXISTENT_QUOTE" }],
+            sourceWorkerId: workerId,
+          }),
+        ]);
+      },
+      () => {
+        llmCalls += 1;
+        return fauxAssistantMessage([
+          fauxToolCall("ledger_upsert", {
+            scope: "shared_ground_truth",
+            epistemicStatus: "observed",
+            kind: "environment",
+            topic: "repaired_attempt",
+            claim: "Observed REAL_SIGNAL_123",
+            citations: [{ traceId: "T1", exactQuote: "REAL_SIGNAL_123" }],
+            sourceWorkerId: workerId,
+          }),
+        ]);
+      },
+      () => {
+        llmCalls += 1;
+        return fauxAssistantMessage("SHOULD_NOT_BE_CONSUMED_BY_CURATION");
+      },
+    ]);
+
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+      curateEveryNTraces: 1,
+    });
+    await memory.flushCuration("test_terminate");
+    // Call 1 rejected -> Turn 2 ran & succeeded with terminate: true -> Call 3 was NOT invoked!
+    expect(llmCalls).toBe(2);
+    expect(repos.memory.listLedgerByJob(jobId)).toHaveLength(1);
+    const ans = await memory.askMemory("What signal was observed?", workerId);
+    expect(ans).toBe("SHOULD_NOT_BE_CONSUMED_BY_CURATION");
+    expect(llmCalls).toBe(3);
 
     memory.dispose();
     db.close();

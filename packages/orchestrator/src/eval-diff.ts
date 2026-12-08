@@ -17,36 +17,78 @@ export function diffEvalRuns(runAId: string, runBId: string, repos: Repositories
   const jobsA = repos.jobs.listByEvalRun(runAId);
   const jobsB = repos.jobs.listByEvalRun(runBId);
 
-  const mapA = new Map(jobsA.map((j) => [j.challengeId, j]));
-  const mapB = new Map(jobsB.map((j) => [j.challengeId, j]));
+  const groupByChallenge = (jobs: typeof jobsA) => {
+    const map = new Map<string, typeof jobsA>();
+    for (const j of jobs) {
+      const list = map.get(j.challengeId);
+      if (list) list.push(j);
+      else map.set(j.challengeId, [j]);
+    }
+    return map;
+  };
+
+  const mapA = groupByChallenge(jobsA);
+  const mapB = groupByChallenge(jobsB);
   const allChallengeIds = [...new Set([...mapA.keys(), ...mapB.keys()])].sort();
 
   const challenges: EvalChallengeDiffRow[] = [];
   for (const cid of allChallengeIds) {
-    const a = mapA.get(cid);
-    const b = mapB.get(cid);
+    const listA = mapA.get(cid);
+    const listB = mapB.get(cid);
+    const a = listA?.[0];
+    const b = listB?.[0];
     const ref = b ?? a!;
-    const solvedA = a?.status === "solved";
-    const solvedB = b?.status === "solved";
+    const trialsA = listA?.length ?? 0;
+    const solvedCountA = listA ? listA.filter((j) => j.status === "solved").length : 0;
+    const trialsB = listB?.length ?? 0;
+    const solvedCountB = listB ? listB.filter((j) => j.status === "solved").length : 0;
+    const rateA = trialsA > 0 ? solvedCountA / trialsA : 0;
+    const rateB = trialsB > 0 ? solvedCountB / trialsB : 0;
+    const solvedA = trialsA > 0 && solvedCountA === trialsA;
+    const solvedB = trialsB > 0 && solvedCountB === trialsB;
+    const anySolvedA = solvedCountA > 0;
+    const anySolvedB = solvedCountB > 0;
 
     let outcome: EvalChallengeDiffRow["outcome"];
-    if (a && !b) outcome = "only_a";
-    else if (!a && b) outcome = "only_b";
-    else if (!solvedA && solvedB) outcome = "newly_solved";
+    if (listA && !listB) outcome = "only_a";
+    else if (!listA && listB) outcome = "only_b";
+    else if (trialsA > 1 || trialsB > 1) {
+      if (rateB > rateA) outcome = "newly_solved";
+      else if (rateB < rateA) outcome = "regressed";
+      else if (anySolvedA && anySolvedB) outcome = "both_solved";
+      else outcome = "both_failed";
+    } else if (!solvedA && solvedB) outcome = "newly_solved";
     else if (solvedA && !solvedB) outcome = "regressed";
     else if (solvedA && solvedB) outcome = "both_solved";
     else outcome = "both_failed";
+
+    const avgCost = (list?: typeof jobsA) =>
+      list && list.length > 0 ? list.reduce((s, j) => s + j.totalCostUsd, 0) / list.length : undefined;
+    const avgDur = (list?: typeof jobsA) =>
+      list && list.length > 0 ? list.reduce((s, j) => s + j.durationMs, 0) / list.length : undefined;
 
     challenges.push({
       challengeId: cid,
       name: ref.challenge.name,
       category: ref.challenge.category,
-      statusA: a?.status,
-      statusB: b?.status,
-      costA: a?.totalCostUsd,
-      costB: b?.totalCostUsd,
-      durationMsA: a?.durationMs,
-      durationMsB: b?.durationMs,
+      statusA: listA
+        ? solvedA
+          ? "solved"
+          : (listA.find((j) => j.status !== "solved")?.status ?? a?.status)
+        : undefined,
+      statusB: listB
+        ? solvedB
+          ? "solved"
+          : (listB.find((j) => j.status !== "solved")?.status ?? b?.status)
+        : undefined,
+      solvedA: listA ? solvedCountA : undefined,
+      trialsA: listA ? trialsA : undefined,
+      solvedB: listB ? solvedCountB : undefined,
+      trialsB: listB ? trialsB : undefined,
+      costA: avgCost(listA),
+      costB: avgCost(listB),
+      durationMsA: avgDur(listA),
+      durationMsB: avgDur(listB),
       outcome,
     });
   }
@@ -144,17 +186,22 @@ export function formatEvalDiffMarkdown(diff: EvalRunDiff): string {
     `- **Both Failed**: ${diff.bothFailed.length}`,
   );
 
+  const fmtTrialSpan = (row: EvalChallengeDiffRow) =>
+    (row.trialsA ?? 0) > 1 || (row.trialsB ?? 0) > 1
+      ? ` [${row.solvedA ?? 0}/${row.trialsA ?? 0} -> ${row.solvedB ?? 0}/${row.trialsB ?? 0}]`
+      : "";
+
   if (diff.newlySolved.length > 0) {
-    lines.push(``, `### Newly Solved`);
+    lines.push(``, `### Newly Solved / Improved`);
     for (const row of diff.newlySolved) {
-      lines.push(`- \`${row.challengeId}\` (${row.category}): ${row.name}`);
+      lines.push(`- \`${row.challengeId}\` (${row.category}): ${row.name}${fmtTrialSpan(row)}`);
     }
   }
 
   if (diff.regressed.length > 0) {
     lines.push(``, `### Regressions`);
     for (const row of diff.regressed) {
-      lines.push(`- \`${row.challengeId}\` (${row.category}): ${row.name}`);
+      lines.push(`- \`${row.challengeId}\` (${row.category}): ${row.name}${fmtTrialSpan(row)}`);
     }
   }
 

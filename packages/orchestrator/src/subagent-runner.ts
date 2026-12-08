@@ -277,8 +277,8 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
 
     const watchdog = attachLlmTurnWatchdog({
       session,
-      maxSingleTurnNoToolMs: Math.min(50_000, Math.floor(subWallCapMs * 0.7)),
-      maxThinkingCharsNoTool: 14_000,
+      maxSingleTurnNoToolMs: Math.min(60_000, Math.floor(subWallCapMs * 0.7)),
+      maxThinkingCharsNoTool: 20_000,
       shouldSuppress: () => inWrapUp || timedOut || wrapUpTriggered || parentAborted,
     });
     const softWrapTimer = setTimeout(() => {

@@ -25,20 +25,155 @@ export function stripAnsiAndControl(text: string): string {
     .replace(/\r/g, "\n");
 }
 
-const BARE_CSI_RE = /\[[0-?]*[ -/]*[@-~]/g;
+// Exclude `[` (0x5B) from CSI final byte so doubled `[[` cannot mis-parse as a bare CSI token
+const BARE_CSI_RE = /\[[0-?]*[ -/]*[@-Z\\\]^-~]/g;
+// Strip OSC sequences and non-CSI ESC sequences (e.g. `\x1b]0;title\x07`, `\x1b(B`, `\x1b=`) before control stripping
+// eslint-disable-next-line no-control-regex
+const NON_CSI_ANSI_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()#%][0-9A-Za-z]|\x1b(?:[@-Z\\^-_]|[=>])/g;
+// eslint-disable-next-line no-control-regex
+const NON_ESC_CONTROL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g;
+// eslint-disable-next-line no-control-regex
+const NON_SGR_ANSI_RE = /\x1b\[[0-?]*[ -/]*[@-ln-z~]/;
+// eslint-disable-next-line no-control-regex
+const ESC_DISPLAY_TOKEN_RE = /(?:\x1b|\\x1[bB]|\^\[)(?=\[)/g;
+const CANON_ESC_SEQ_RE = /\^\[\[[0-?]*[ -/]*[@-Z\\\]^-~]/g;
+const RAW_OUTPUT_HEADER_RE = /^\s*raw_output:\s*(?:\r?\n|\s+)([\s\S]+)$/i;
+
+function stripRawOutputHeader(quote: string): string {
+  let cur = quote;
+  for (let i = 0; i < 4; i++) {
+    const m = cur.match(RAW_OUTPUT_HEADER_RE);
+    if (!m?.[1]) break;
+    cur = m[1];
+  }
+  return cur;
+}
+
+/**
+ * Sanitizes raw trace output before presenting it to the Memory Agent curator:
+ * 1. Strips OSC/non-CSI escapes, NUL (`\x00`, e.g. UTF-16LE dumps) & non-ESC control bytes BEFORE length
+ *    truncation so preview density doubles and matches `stripAnsiAndControl` 1:1.
+ * 2. For ANSI-dominated non-SGR terminal/ncurses payloads, converts CSI `0x1b[` to visible `^[[`
+ *    (matching `tty_send` caret notation and avoiding raw control bytes / invalid JSON `\x1b`).
+ * 3. For ordinary SGR colorized outputs (gdb/checksec/ropper), strips ANSI escape codes cleanly.
+ */
+export function sanitizeTraceForCurator(raw: string): string {
+  const cleaned = raw
+    .replace(NON_CSI_ANSI_RE, "")
+    .replace(NON_ESC_CONTROL_RE, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n");
+  if (!cleaned.includes("\x1b")) return cleaned;
+  const stripped = stripAnsiAndControl(cleaned);
+  const rawNonWs = cleaned.replace(/\s+/g, "").length;
+  const strippedNonWs = stripped.replace(/\s+/g, "").length;
+  if (rawNonWs > 0 && strippedNonWs / rawNonWs < 0.65 && NON_SGR_ANSI_RE.test(cleaned)) {
+    // eslint-disable-next-line no-control-regex
+    return cleaned.replace(/\x1b(?=\[)/g, "^[").replace(/\x1b/g, "");
+  }
+  return stripped;
+}
 
 function normalizeKeepAnsiText(text: string): string {
-  return text.replace(CONTROL_CHARS_RE, "").replace(/\s+/g, " ").trim();
+  return text
+    .replace(NON_CSI_ANSI_RE, "")
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeCanonicalEscDisplay(text: string): string {
+  return text
+    .replace(NON_CSI_ANSI_RE, "")
+    .replace(NON_ESC_CONTROL_RE, "")
+    .replace(ESC_DISPLAY_TOKEN_RE, "^[")
+    .replace(CONTROL_CHARS_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 function visibleNonWsLenWithoutBareCsi(text: string): number {
-  return text.replace(BARE_CSI_RE, "").replace(/\s+/g, "").length;
+  return text.replace(CANON_ESC_SEQ_RE, "").replace(BARE_CSI_RE, "").replace(/\s+/g, "").length;
 }
 
-function matchesAnsiRawQuote(rawOutNoEsc: string, rawQuoteNoEsc: string): boolean {
+function isCanonicalEscStandaloneLineMatch(rawOutput: string, canonQuote: string): boolean {
+  return rawOutput
+    .replace(NON_CSI_ANSI_RE, "")
+    .replace(NON_ESC_CONTROL_RE, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .some((line) => normalizeCanonicalEscDisplay(line) === canonQuote);
+}
+
+function collectCsiSpans(text: string, csiRe: RegExp): Array<[number, number]> {
+  const spans: Array<[number, number]> = [];
+  const re = new RegExp(csiRe.source, "g");
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length > 0) {
+      spans.push([m.index, m.index + m[0].length]);
+    }
+  }
+  return spans;
+}
+
+function countVisibleNonWsOutsideSpans(
+  text: string,
+  spanStart: number,
+  spanEnd: number,
+  csiSpans: Array<[number, number]>,
+): number {
+  let count = 0;
+  let si = 0;
+  while (si < csiSpans.length && csiSpans[si]![1] <= spanStart) si += 1;
+  for (let pos = spanStart; pos < spanEnd; pos += 1) {
+    while (si < csiSpans.length && csiSpans[si]![1] <= pos) si += 1;
+    if (si < csiSpans.length && pos >= csiSpans[si]![0] && pos < csiSpans[si]![1]) {
+      continue;
+    }
+    const ch = text[pos]!;
+    if (!/\s/.test(ch)) count += 1;
+  }
+  return count;
+}
+
+function findValidAnsiSegment(
+  haystack: string,
+  needle: string,
+  fromIdx: number,
+  csiSpans: Array<[number, number]>,
+  minVisibleNonWs: number,
+): number {
+  let cursor = fromIdx;
+  while (cursor <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, cursor);
+    if (idx === -1) return -1;
+    const end = idx + needle.length;
+    // Reject matches that slice into the middle of a CSI escape sequence (e.g. `38;5;196m` inside `^[[38;5;196m`)
+    const cutsIntoCsi = csiSpans.some(
+      ([s, e]) => (s < idx && idx < e) || (s < end && end < e),
+    );
+    if (!cutsIntoCsi && countVisibleNonWsOutsideSpans(haystack, idx, end, csiSpans) >= minVisibleNonWs) {
+      return idx;
+    }
+    cursor = idx + 1;
+  }
+  return -1;
+}
+
+function matchesAnsiRawQuote(
+  rawOutNoEsc: string,
+  rawQuoteNoEsc: string,
+  csiRe: RegExp,
+  minVisibleNonWs = 3,
+): boolean {
   const cleaned = rawQuoteNoEsc.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
-  if (cleaned.length < 6 || visibleNonWsLenWithoutBareCsi(cleaned) < 3) return false;
-  if (rawOutNoEsc.includes(cleaned)) return true;
+  if (cleaned.length < 6 || visibleNonWsLenWithoutBareCsi(cleaned) < minVisibleNonWs) return false;
+  const csiSpans = collectCsiSpans(rawOutNoEsc, csiRe);
+  if (findValidAnsiSegment(rawOutNoEsc, cleaned, 0, csiSpans, minVisibleNonWs) !== -1) {
+    return true;
+  }
   if (!cleaned.includes("...") && !cleaned.includes("…")) return false;
   const segments = cleaned
     .split(/\s*(?:\.\.\.+|…)\s*/)
@@ -48,7 +183,7 @@ function matchesAnsiRawQuote(rawOutNoEsc: string, rawQuoteNoEsc: string): boolea
   if (!segments.every((s) => s.length >= 4 && visibleNonWsLenWithoutBareCsi(s) >= 2)) return false;
   let cursor = 0;
   for (const seg of segments) {
-    const idx = rawOutNoEsc.indexOf(seg, cursor);
+    const idx = findValidAnsiSegment(rawOutNoEsc, seg, cursor, csiSpans, 2);
     if (idx === -1) return false;
     cursor = idx + seg.length;
   }
@@ -184,6 +319,34 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
     if (unescQuote.length >= 12 && (unescOut.includes(unescQuote) || matchesOrderedEllipsis(unescOut, unescQuote))) {
       return true;
     }
+    const pySourceForLines = rawQuote
+      ? stripAnsiAndControl(rawQuote).replace(TRUNCATION_MARKER_RE, "\n")
+      : cleanedQuote;
+    const hasWinDriveEscape = /[A-Za-z]:\\[nrt]/i.test(pySourceForLines);
+    const lineSrc =
+      !hasWinDriveEscape && pySourceForLines.includes("\\n")
+        ? unescapeLiteralWhitespace(pySourceForLines)
+        : pySourceForLines;
+    if (lineSrc.includes("\n")) {
+      const unescMultiLine = lineSrc
+        .split("\n")
+        .map((ln: string) => unescapePythonBytesRepr(ln))
+        .join("\n");
+      if (matchesOrderedLines(unescOut, unescMultiLine)) {
+        return true;
+      }
+    }
+  }
+  // Safe literal Python repr dropped-backslash repair (`x1b[` -> `\x1b[`) when JSON escaping stripped `\x`
+  if (
+    cleanedQuote.length >= 12 &&
+    normOutput.includes("\\x1b[") &&
+    /(?:^|[^\\])x1b\[/i.test(cleanedQuote)
+  ) {
+    const restored = cleanedQuote.replace(/(^|[^\\])x1b(?=\[)/gi, "$1\\x1b");
+    if (normOutput.includes(restored) || matchesOrderedEllipsis(normOutput, restored)) {
+      return true;
+    }
   }
   return false;
 }
@@ -203,7 +366,8 @@ export function traceContainsCitationQuote(
   exactQuote: string,
   options?: { allowTwoCharStandalone?: boolean; rawOutputOnly?: boolean },
 ): boolean {
-  const normQuote = normalizeForCitation(exactQuote);
+  const effectiveQuote = stripRawOutputHeader(exactQuote);
+  const normQuote = normalizeForCitation(effectiveQuote);
   const normOutput = normalizeForCitation(trace.rawOutput);
   if (normQuote.length < 1) return false;
   if (normQuote.length === 1) {
@@ -212,22 +376,55 @@ export function traceContainsCitationQuote(
   if (normQuote.length === 2) {
     if (normQuote === normOutput) return true;
     if (options?.allowTwoCharStandalone && isStandaloneLineMatch(trace.rawOutput, normQuote)) return true;
+    if (
+      normOutput.replace(/\s+/g, "").length >= 2 &&
+      (trace.rawOutput.includes("\x1b") ||
+        trace.rawOutput.includes("^[[") ||
+        trace.rawOutput.includes("\\x1b["))
+    ) {
+      const canonQuote = normalizeCanonicalEscDisplay(effectiveQuote);
+      if (
+        canonQuote.length >= 6 &&
+        visibleNonWsLenWithoutBareCsi(canonQuote) >= 2 &&
+        isCanonicalEscStandaloneLineMatch(trace.rawOutput, canonQuote)
+      ) {
+        return true;
+      }
+    }
     return false;
   }
 
-  if (matchesCitationQuote(normOutput, normQuote, exactQuote)) {
+  if (matchesCitationQuote(normOutput, normQuote, effectiveQuote)) {
     return true;
   }
 
-  // Fallback for ANSI-heavy raw outputs (e.g. terminal/ncurses streams shown unstripped in `formatTracesBatch`):
-  // when the curator copies CSI text after bare ESC (`0x1b`) was dropped, require >= 3 visible non-CSI chars
-  // so pure color/cursor codes (e.g. `[2J[H[32m`) can never bypass the citation gate.
-  if (trace.rawOutput.includes("\x1b")) {
-    const rawQuoteNoEsc = normalizeKeepAnsiText(exactQuote);
-    if (rawQuoteNoEsc.length >= 6 && visibleNonWsLenWithoutBareCsi(rawQuoteNoEsc) >= 3) {
-      const rawOutNoEsc = normalizeKeepAnsiText(trace.rawOutput);
-      if (matchesAnsiRawQuote(rawOutNoEsc, rawQuoteNoEsc)) {
+  // Fallback for ANSI / ESC-notation raw outputs (`0x1b`, `^[[`, or literal `\x1b[`):
+  // requires visible non-ANSI output in the trace AND strictly validates CSI boundaries so pure color/cursor
+  // parameter substrings (`38;5;196m`) or doubled `[[` tokens can NEVER bypass the citation gate.
+  if (
+    normOutput.replace(/\s+/g, "").length >= 2 &&
+    (trace.rawOutput.includes("\x1b") ||
+      trace.rawOutput.includes("^[[") ||
+      trace.rawOutput.includes("\\x1b["))
+  ) {
+    const canonQuote = normalizeCanonicalEscDisplay(effectiveQuote);
+    const canonVis = visibleNonWsLenWithoutBareCsi(canonQuote);
+    if (canonQuote.length >= 6 && canonVis >= 2) {
+      const canonOut = normalizeCanonicalEscDisplay(trace.rawOutput);
+      if (canonVis >= 3 && matchesAnsiRawQuote(canonOut, canonQuote, CANON_ESC_SEQ_RE, 3)) {
         return true;
+      }
+      if (canonVis >= 2 && isCanonicalEscStandaloneLineMatch(trace.rawOutput, canonQuote)) {
+        return true;
+      }
+    }
+    if (trace.rawOutput.includes("\x1b")) {
+      const rawQuoteNoEsc = normalizeKeepAnsiText(effectiveQuote);
+      if (rawQuoteNoEsc.length >= 6 && visibleNonWsLenWithoutBareCsi(rawQuoteNoEsc) >= 3) {
+        const rawOutNoEsc = normalizeKeepAnsiText(trace.rawOutput);
+        if (matchesAnsiRawQuote(rawOutNoEsc, rawQuoteNoEsc, BARE_CSI_RE, 3)) {
+          return true;
+        }
       }
     }
   }
@@ -251,7 +448,7 @@ export function traceContainsCitationQuote(
     trace.argsJson
   ) {
     const normArgs = normalizeForCitation(trace.argsJson);
-    if (matchesCitationQuote(normArgs, normQuote, exactQuote)) return true;
+    if (matchesCitationQuote(normArgs, normQuote, effectiveQuote)) return true;
     try {
       const parsed = JSON.parse(trace.argsJson) as Record<string, unknown>;
       const argTexts: string[] = [];
@@ -293,7 +490,7 @@ export function traceContainsCitationQuote(
       }
       if (argTexts.length > 0) {
         const combinedArgAndOut = normalizeForCitation(`${argTexts.join("\n")}\n${trace.rawOutput}`);
-        if (matchesCitationQuote(combinedArgAndOut, normQuote, exactQuote)) return true;
+        if (matchesCitationQuote(combinedArgAndOut, normQuote, effectiveQuote)) return true;
       }
     } catch {
       // ignore malformed argsJson
@@ -374,7 +571,7 @@ export function validateCitations(
   const taintedTraceIds: string[] = [];
   const hasStrongPeerCitation =
     citations.length >= 2 &&
-    citations.some((c) => normalizeForCitation(c.exactQuote).length >= 4);
+    citations.some((c) => normalizeForCitation(stripRawOutputHeader(c.exactQuote)).length >= 4);
 
   for (const citation of citations) {
     const trace = repos.toolTraces.getById(citation.traceId);
@@ -382,13 +579,29 @@ export function validateCitations(
       return reject("TRACE_NOT_FOUND", `Trace '${citation.traceId}' does not exist in job '${jobId}'`);
     }
 
-    const normQuote = normalizeForCitation(citation.exactQuote);
+    const effectiveQuote = stripRawOutputHeader(citation.exactQuote);
+    const normQuote = normalizeForCitation(effectiveQuote);
     const normOutput = normalizeForCitation(trace.rawOutput);
     if (normQuote.length < 3) {
+      const validAnsiTwoCharStandalone =
+        normQuote.length === 2 &&
+        normOutput.replace(/\s+/g, "").length >= 2 &&
+        (trace.rawOutput.includes("\x1b") ||
+          trace.rawOutput.includes("^[[") ||
+          trace.rawOutput.includes("\\x1b[")) &&
+        (() => {
+          const canonQuote = normalizeCanonicalEscDisplay(effectiveQuote);
+          return (
+            canonQuote.length >= 6 &&
+            visibleNonWsLenWithoutBareCsi(canonQuote) >= 2 &&
+            isCanonicalEscStandaloneLineMatch(trace.rawOutput, canonQuote)
+          );
+        })();
       const validShort =
         (normQuote.length === 1 && /^[\p{L}\p{N}]$/u.test(normQuote) && normQuote === normOutput) ||
         (normQuote.length === 2 &&
           (normQuote === normOutput ||
+            validAnsiTwoCharStandalone ||
             (hasStrongPeerCitation && isStandaloneLineMatch(trace.rawOutput, normQuote))));
       if (!validShort) {
         return reject(

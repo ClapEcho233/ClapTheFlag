@@ -22,6 +22,7 @@ import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import {
+  capOracleThinkingLevel,
   consultFrontierOracle,
   formatOraclePlanForRacer,
   harvestRecentTraces,
@@ -3683,6 +3684,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       rt2.registerNativeProvider(mem2.provider);
       const lim2 = new ProviderConcurrencyLimiter({ "faux-r341-q2": { maxConcurrent: 1, minIntervalMs: 0 } });
       let unguidedPostToolCall = false;
+      let stalePriorThinkingLeaked = false;
       let r1PostToolCalls = 0;
       let releaseOracle2!: (v: unknown) => void;
       const o2Promise = new Promise<unknown>((r) => {
@@ -3721,7 +3723,14 @@ describe("@claptheflag/orchestrator end-to-end", () => {
         if (r1PostToolCalls === 1) {
           const s = createAssistantMessageEventStream();
           const msg = {
-            ...fauxAssistantMessage([fauxToolCall("bash", { command: "echo hold_slot_after_tool" })]),
+            ...fauxAssistantMessage([
+              {
+                type: "thinking",
+                thinking:
+                  "PRIOR_TURN_STALE_THOUGHT_MUST_NOT_LEAK_INTO_PREEMPT_SALVAGE_BLOCK_REPEAT_TEXT_PADDING_1234567890",
+              },
+              fauxToolCall("bash", { command: "echo hold_slot_after_tool" }),
+            ]),
             provider: model.provider,
             model: model.id,
           };
@@ -3734,6 +3743,15 @@ describe("@claptheflag/orchestrator end-to-end", () => {
         }
         if (!fullJson.includes("[ASYNC ORACLE #1 BLUEPRINT ARRIVED]")) {
           unguidedPostToolCall = true;
+        }
+        const lastUserJson = JSON.stringify(
+          [...msgs].reverse().find((m) => m.role === "user") ?? {},
+        );
+        if (
+          lastUserJson.includes("[SALVAGED NOTES") ||
+          lastUserJson.includes("PRIOR_TURN_STALE_THOUGHT")
+        ) {
+          stalePriorThinkingLeaked = true;
         }
         const s = createAssistantMessageEventStream();
         const win = {
@@ -3837,8 +3855,120 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       await holderP;
       expect(out2.solved).toBe(true);
       expect(unguidedPostToolCall).toBe(false);
+      expect(stalePriorThinkingLeaked).toBe(false);
       expect(r1PostToolCalls).toBe(2);
       m2.dispose();
+      db.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("capOracleThinkingLevel preserves higher thinking tier on same-model frontier (e.g. DeepSeek-Flash low->high) while capping cross-model flagship to low", () => {
+    const fakeModel = { id: "DeepSeek-Flash", reasoning: true } as never;
+    const std = { model: fakeModel, thinkingLevel: "low" as const, label: "qoder/DeepSeek-Flash" };
+    const sameHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "qoder/DeepSeek-Flash" };
+    const sameXhigh = { model: fakeModel, thinkingLevel: "xhigh" as const, label: "qoder/DeepSeek-Flash" };
+    const crossHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "bigmodel/glm-5.3" };
+
+    expect(capOracleThinkingLevel(sameHigh, std)).toBe("high");
+    expect(capOracleThinkingLevel(sameXhigh, std)).toBe("xhigh");
+    expect(capOracleThinkingLevel(crossHigh, std)).toBe("low");
+    expect(capOracleThinkingLevel(crossHigh)).toBe("low");
+  });
+
+  it("summarizeEvalRun & diffEvalRuns compute per-challenge Pass^N stability, flakiness, and multi-trial deltas", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-repeat-stats-"));
+    try {
+      const db = openDatabase(join(tmp, "test.db"));
+      const repos = createRepositories(db);
+
+      const mkSpec = (id: string, name: string, category: "rev" | "pwn" | "crypto") => ({
+        id,
+        source: "local" as const,
+        name,
+        category,
+        description: name,
+        flagPattern: "flag\\{.+\\}",
+        files: [],
+        tags: [],
+        metadata: {},
+      });
+
+      const addRun = (
+        runId: string,
+        name: string,
+        trials: Array<{ cid: string; cname: string; cat: "rev" | "pwn" | "crypto"; solved: boolean; durMs: number; cost: number }>,
+      ) => {
+        repos.evalRuns.create({
+          id: runId,
+          name,
+          source: "local",
+          strategyMode: "progressive",
+          configJson: JSON.stringify({ repeat: 3 }),
+          status: "completed",
+          startedAt: nowIso(),
+        });
+        for (const t of trials) {
+          const jid = createId("job");
+          repos.jobs.create({
+            id: jid,
+            evalRunId: runId,
+            challengeId: t.cid,
+            challenge: mkSpec(t.cid, t.cname, t.cat),
+            strategyMode: "progressive",
+            imageProfile: "ctf-base",
+            status: t.solved ? "solved" : "failed",
+            acceptedFlag: t.solved ? "flag{ok}" : undefined,
+            totalCostUsd: t.cost,
+            memoryCostUsd: t.cost * 0.1,
+            totalInputTokens: 1000,
+            totalOutputTokens: 200,
+            durationMs: t.durMs,
+            failureReason: t.solved ? undefined : "timeout",
+            createdAt: nowIso(),
+            updatedAt: nowIso(),
+          });
+        }
+      };
+
+      addRun("run_a", "baseline-3x", [
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: true, durMs: 60_000, cost: 0.02 },
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: false, durMs: 360_000, cost: 0.05 },
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: false, durMs: 360_000, cost: 0.05 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 25_000, cost: 0.01 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 30_000, cost: 0.01 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 35_000, cost: 0.01 },
+      ]);
+      addRun("run_b", "candidate-3x", [
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: true, durMs: 55_000, cost: 0.02 },
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: true, durMs: 65_000, cost: 0.02 },
+        { cid: "c-flaky", cname: "FlakyRev", cat: "rev", solved: true, durMs: 70_000, cost: 0.02 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 20_000, cost: 0.01 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 25_000, cost: 0.01 },
+        { cid: "c-stable", cname: "StableCrypto", cat: "crypto", solved: true, durMs: 30_000, cost: 0.01 },
+      ]);
+
+      const diff = diffEvalRuns("run_a", "run_b", repos);
+      expect(diff.runA.uniqueChallenges).toBe(2);
+      expect(diff.runA.consistentPassCount).toBe(1);
+      expect(diff.runA.flakyCount).toBe(1);
+      expect(diff.runA.passAllRate).toBeCloseTo(0.5);
+      expect(diff.runB.consistentPassCount).toBe(2);
+      expect(diff.runB.flakyCount).toBe(0);
+      expect(diff.runB.passAllRate).toBeCloseTo(1.0);
+      expect(diff.newlySolved.map((r) => r.challengeId)).toEqual(["c-flaky"]);
+      expect(diff.newlySolved[0]?.solvedA).toBe(1);
+      expect(diff.newlySolved[0]?.trialsA).toBe(3);
+      expect(diff.newlySolved[0]?.solvedB).toBe(3);
+      expect(diff.newlySolved[0]?.trialsB).toBe(3);
+
+      const sumMd = formatEvalSummaryMarkdown(diff.runA);
+      expect(sumMd).toContain("Stability & Variance (Per-Challenge)");
+      expect(sumMd).toContain("FLAKY");
+      expect(sumMd).toContain("STABLE PASS");
+      const diffMd = formatEvalDiffMarkdown(diff);
+      expect(diffMd).toContain("[1/3 -> 3/3]");
       db.close();
     } finally {
       rmSync(tmp, { recursive: true, force: true });

@@ -19,10 +19,12 @@ Your role is STRICTLY ONE-SHOT strategic consultation: you will be called ONCE w
 
 Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
+- ENVIRONMENT CONSTRAINTS: All worker containers are AIR-GAPPED (NEVER prescribe \`pip install\`/\`apt install\`/\`npm install\`). Worker #1 reuses the warm L0 container; Worker #2+ runs in a CLEAN container where L0's generated files live under \`/work/.prior_solver/\` (and L0's \`/tmp/*\` artifacts under \`/work/.prior_solver/_tmp/\`).
+- ZERO-COST VERIFICATION RULE: NEVER declare an empirically inverted/verified multi-stage flag concatenation a "deadEnd" solely because the text looks unusual or repetitive — instruct workers to call \`submit_flag\` immediately to verify empirically!
 - Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. Never transcribe huge numeric/hex constants (>40 chars like 1024-bit RSA moduli) verbatim into JSON — cite their variable/file name instead. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
-- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; make Step 1 a fast 1-second empirical check — e.g. \`http_probe(requests=[...], diff_from_first=true)\` / \`gdb_probe\` or a tiny local unit test — before coding a full exploit; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='disasm')\`) — NOT vague advice like "analyze the binary more carefully".
-- Keep internal reasoning brief and direct — emit the compact JSON object immediately without exhaustive step-by-step mental enumeration.
+- Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; make Step 1 a fast 1-second empirical check — e.g. \`http_probe(requests=[...], diff_from_first=true)\` / \`gdb_probe\` or a tiny local unit test — before coding a full exploit; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='overview'/'disasm')\`) — NOT vague advice like "analyze the binary more carefully".
+- Keep internal reasoning focused and direct — emit the compact JSON object promptly once the root cause is clear.
 - Output ONLY a single valid JSON object (no markdown fences, no surrounding prose) using strictly valid JSON escaping (always double backslashes like "\\\\x41", "\\\\d+", "C:\\\\path") matching this exact schema:
 {
   "diagnosis": "Concise 2-3 sentence root-cause & vulnerability insight",
@@ -36,7 +38,7 @@ Rules:
     }
   ]
 }
-- Provide as many genuinely ORTHOGONAL plans as requested (Plan 1 = highest-probability primary exploit; Plan 2 = distinct alternative bug class / mathematical formulation / entry surface; Plan 3 = independent creative/tooling/automation path). Keep each step concise (<= 160 chars) so the JSON stays compact and fast.`;
+- Provide as many genuinely ORTHOGONAL plans as requested (Plan 1 = highest-probability primary exploit; Plan 2 = MUST challenge Plan 1's core unverified assumption via a distinct alternative bug class / mathematical formulation / entry surface — never a minor tweak of Plan 1; Plan 3 = independent creative/tooling/automation path). Keep each step concise (<= 160 chars) so the JSON stays compact and fast.`;
 
 const ORACLE_DISTILLER_SYSTEM_PROMPT = `You are a fast mechanical JSON formatter for a CTF solver fleet.
 DO NOT re-solve, re-derive, or re-verify the challenge from scratch.
@@ -112,10 +114,19 @@ export interface FrontierOracleResult {
   skippedReason?: string;
 }
 
-function capOracleThinkingLevel(sel: ResolvedModelSelection): ThinkingLevel {
-  // Keep 1-shot text-only Oracle crisp & fast:
-  // On BigModel glm-5.3, "low" has median 6.7s whereas "off" omits reasoning_effort and triggers 37.5% aborts!
+export function capOracleThinkingLevel(
+  sel: ResolvedModelSelection,
+  stdSel?: ResolvedModelSelection,
+): ThinkingLevel {
   const level = sel.thinkingLevel;
+  // When frontier uses the same model as standard at a higher thinking tier
+  // (e.g. DeepSeek-Flash high -> xhigh/max, or low -> high), preserve the configured higher tier!
+  if (stdSel && sel.label === stdSel.label && level !== stdSel.thinkingLevel) {
+    if (level === "off") return resolveSafeLowThinking(sel);
+    return level;
+  }
+  // Keep 1-shot text-only flagship Oracle crisp & fast:
+  // On BigModel glm-5.3, "low" has median 6.7s whereas "off" omits reasoning_effort and triggers 37.5% aborts!
   if (level === "xhigh" || level === "high" || level === "medium") return "low";
   if (level === "off") return resolveSafeLowThinking(sel);
   return level;
@@ -141,7 +152,8 @@ export async function harvestWorkspaceSourceSnippets(
       "NESTED_BUILD_DIRS = {'dist','build','target'}",
       "BUILD_MARKERS = ('package.json','Cargo.toml','pom.xml','build.gradle','build.gradle.kts','node_modules')",
       "SKIP_FILES = {'package-lock.json','yarn.lock','pnpm-lock.yaml','cargo.lock','poetry.lock','composer.lock','gradlew','gradlew.bat'}",
-      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|constraint|interceptor|advice|aspect|parser|serializer|resolver|config|token|jwt|acl|rbac|session|cookie|template|deserial|unpickl|middleware|proxy|sandbox|jail|eval|bypass|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml)|^(?:app|server|main|index|chall|challenge|vuln)\\.)', re.I)",
+      "TIER0_RE = re.compile(r'(controller|filter|waf|security|auth|router|route|handler|servlet|validator|constraint|interceptor|advice|aspect|parser|serializer|resolver|config|token|jwt|acl|rbac|session|cookie|template|deserial|unpickl|middleware|proxy|sandbox|jail|eval|bypass|haproxy|nginx|caddyfile|docker-compose|compose\\.ya?ml|dockerfile|application\\.(?:properties|ya?ml))', re.I)",
+      "TIER0_CODE_RE = re.compile(r'^(?:app|server|main|index|chall|challenge|vuln)\\.', re.I)",
       "TIER1_NAMES = {'pom.xml','build.gradle','build.gradle.kts','package.json','requirements.txt','pyproject.toml','go.mod','cargo.toml','composer.json','makefile','gemfile'}",
       "has_orig_dir = os.path.isdir('/work/.orig')",
       "all_files = []",
@@ -171,7 +183,7 @@ export async function harvestWorkspaceSourceSnippets(
       "            continue",
       "        is_orig = (not has_orig_dir) or os.path.exists(os.path.join('/work/.orig', rel))",
       "        orig_rank = 0 if is_orig else 1",
-      "        if TIER0_RE.search(low) or low.startswith('dockerfile') or low == 'caddyfile':",
+      "        if TIER0_RE.search(low) or (ext in CODE_EXTS and TIER0_CODE_RE.search(low)) or low.startswith('dockerfile') or low == 'caddyfile':",
       "            tier = 0",
       "        elif low in TIER1_NAMES or ext in TMPL_EXTS:",
       "            tier = 1",
@@ -187,7 +199,8 @@ export async function harvestWorkspaceSourceSnippets(
       "        if arel.lower().endswith('.zip'):",
       "            try:",
       "                with zipfile.ZipFile(ap, 'r') as zf:",
-      "                    for info in zf.infolist()[:120]:",
+      "                    zip_added = 0",
+      "                    for info in sorted(zf.infolist(), key=lambda x: x.filename):",
       "                        if info.is_dir() or (info.flag_bits & 0x1) or info.file_size == 0 or info.file_size > 131072:",
       "                            continue",
       "                        bn = os.path.basename(info.filename).lower()",
@@ -197,7 +210,10 @@ export async function harvestWorkspaceSourceSnippets(
       "                        is_sp = bn.startswith('dockerfile') or bn == 'caddyfile' or bn in TIER1_NAMES",
       "                        if not is_sp and ext not in ALL_EXTS:",
       "                            continue",
-      "                        tier = 0 if (TIER0_RE.search(bn) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
+      "                        if zip_added >= 120:",
+      "                            break",
+      "                        zip_added += 1",
+      "                        tier = 0 if (TIER0_RE.search(bn) or (ext in CODE_EXTS and TIER0_CODE_RE.search(bn)) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
       "                        raw = zf.read(info)",
       "                        if b'\\x00' in raw[:4096]:",
       "                            continue",
@@ -207,7 +223,8 @@ export async function harvestWorkspaceSourceSnippets(
       "        else:",
       "            try:",
       "                with tarfile.open(ap, 'r:*') as tf:",
-      "                    for m in tf.getmembers()[:120]:",
+      "                    tar_added = 0",
+      "                    for m in sorted(tf.getmembers(), key=lambda x: x.name):",
       "                        if not m.isfile() or m.size == 0 or m.size > 131072:",
       "                            continue",
       "                        bn = os.path.basename(m.name).lower()",
@@ -217,7 +234,10 @@ export async function harvestWorkspaceSourceSnippets(
       "                        is_sp = bn.startswith('dockerfile') or bn == 'caddyfile' or bn in TIER1_NAMES",
       "                        if not is_sp and ext not in ALL_EXTS:",
       "                            continue",
-      "                        tier = 0 if (TIER0_RE.search(bn) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
+      "                        if tar_added >= 120:",
+      "                            break",
+      "                        tar_added += 1",
+      "                        tier = 0 if (TIER0_RE.search(bn) or (ext in CODE_EXTS and TIER0_CODE_RE.search(bn)) or bn.startswith('dockerfile') or bn == 'caddyfile') else (1 if (bn in TIER1_NAMES or ext in TMPL_EXTS) else (2 if ext in CODE_EXTS else 3))",
       "                        ef = tf.extractfile(m)",
       "                        raw = ef.read(131072) if ef else b''",
       "                        if not raw or b'\\x00' in raw[:4096]:",
@@ -277,7 +297,7 @@ export async function harvestWorkspaceSourceSnippets(
       "print(''.join(orig_out) + '<<<CTF_ORIG_SPLIT>>>' + ''.join(extra_out))",
       "PY",
     ].join("\n");
-    const res = await sandbox.exec(cmd, { timeoutMs: 8_000, signal });
+    const res = await sandbox.exec(cmd, { timeoutMs: 15_000, signal });
     const raw = (res.stdout ?? "").trim();
     if (!raw) return { combined: "", originalOnly: "" };
     const [origPart, extraPart] = raw.split("<<<CTF_ORIG_SPLIT>>>");
@@ -530,10 +550,19 @@ export function harvestRecentTraces(
       picked.push(t);
     };
 
-    // 1) Focus worker's last 3 traces (e.g. exact WRONG_FLAG worker) get top priority
+    // 1) Focus worker's last 3 traces (e.g. exact WRONG_FLAG worker) get top priority;
+    //    when focusWorkerId is omitted (midpoint/stall O2), reserve the latest 2 traces from EACH
+    //    distinct recent worker so one noisy racer never evicts its peer's breakthrough!
     if (focusWorkerId) {
       const focusTraces = interesting.filter((t) => t.workerId === focusWorkerId).slice(-3);
       for (const t of focusTraces) addTrace(t);
+    } else {
+      // Deduplicate newest-to-oldest so the 3 most recently active workers are always reserved
+      const workerIds = [...new Set(interesting.slice(-24).reverse().map((t) => t.workerId))];
+      for (const wid of workerIds.slice(0, 3)) {
+        const perWorker = interesting.filter((t) => t.workerId === wid).slice(-2);
+        for (const t of perWorker) addTrace(t);
+      }
     }
 
     // 2) Top 3 highest-signal traces across recent history (high signalScore >= 4)
@@ -904,7 +933,9 @@ export function formatOraclePlanForRacer(
     `## Senior Architect Oracle Brief (1-Shot Consultation via ${brief.modelLabel})`,
     `> Treat this as an expert HYPOTHESIS to verify empirically via tools — never blindly trust unverified assumptions.`,
     ``,
-    `**Root-Cause Diagnosis**: ${brief.diagnosis}`,
+    racerIdx > 0
+      ? `**Plan #1 Working Diagnosis (Falsifiable Hypothesis — challenge it if your empirical probe disagrees)**: ${brief.diagnosis}`
+      : `**Root-Cause Diagnosis**: ${brief.diagnosis}`,
   ];
 
   if (brief.deadEnds.length > 0) {
@@ -968,13 +999,15 @@ export async function consultFrontierOracle(
   }
 
   const desiredPlans = Math.max(2, Math.min(opts.desiredPlans, 3));
-  // Empirically calibrated on glm-5.3 (40-67 tok/s): direct glm-5.3 Oracle #1 solves 57% of escalated jobs
-  // vs 0% on premature Flash fallbacks. Give Attempt 1 realistic 54s/14k headroom and start the total deadline
-  // AFTER workspace harvesting so container I/O never steals Oracle thinking or distiller time.
-  const maxTotalMs = Math.max(30_000, opts.maxTotalMs ?? 74_000);
-  const preTextTimeoutMs = opts.timeoutMs ?? 54_000;
-  const streamFinishGraceMs = opts.streamFinishGraceMs ?? 28_000;
-  const maxThinkingChars = opts.maxThinkingChars ?? 14_000;
+  const initialThinking = capOracleThinkingLevel(frontierSel, stdSel);
+  const isStrongOracleThinking = initialThinking === "high" || initialThinking === "xhigh";
+  // Calibrate Oracle #1 caps to thinking tier:
+  // - Strong-thinking fast models (`high`/`xhigh` @ ~200 tok/s, e.g. DeepSeek-Flash): 36k chars (~65-73s) + 85s timeout
+  // - Legacy flagship low thinking (`low` @ 40-67 tok/s, e.g. glm-5.3): 14k chars + 54s timeout
+  const maxTotalMs = Math.max(30_000, opts.maxTotalMs ?? (isStrongOracleThinking ? 115_000 : 74_000));
+  const preTextTimeoutMs = opts.timeoutMs ?? (isStrongOracleThinking ? 85_000 : 54_000);
+  const streamFinishGraceMs = opts.streamFinishGraceMs ?? (isStrongOracleThinking ? 25_000 : 28_000);
+  const maxThinkingChars = opts.maxThinkingChars ?? (isStrongOracleThinking ? 36_000 : 14_000);
 
   if (opts.signal?.aborted) {
     return {
@@ -1195,7 +1228,7 @@ export async function consultFrontierOracle(
       const isErr = lastAsst?.stopReason === "error";
       const errMsg = typeof lastAsst?.errorMessage === "string" ? lastAsst.errorMessage : undefined;
       const isRateLimit = Boolean(
-        isErr && errMsg && /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+        isErr && errMsg && /(?:429|\b503\b|\b1302\b|rate.?limit|service.?unavailable|overloaded|速率限制)/i.test(errMsg),
       );
       return {
         reply: session.getLastAssistantText() ?? "",
@@ -1220,7 +1253,7 @@ export async function consultFrontierOracle(
         outputTokens: stats.tokens.output ?? 0,
         aborted,
         error: true,
-        isRateLimit: /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+        isRateLimit: /(?:429|\b503\b|\b1302\b|rate.?limit|service.?unavailable|overloaded|速率限制)/i.test(errMsg),
         errorMessage: errMsg,
         modelLabel: targetSel.label,
       };
@@ -1232,7 +1265,6 @@ export async function consultFrontierOracle(
     }
   };
 
-  const initialThinking = capOracleThinkingLevel(frontierSel);
   let totalCostUsd = 0;
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
@@ -1318,10 +1350,10 @@ export async function consultFrontierOracle(
     ) {
       const hasDraft = salvagedDraft.length >= 300;
       // When flagship already streamed substantial reasoning (>=300c), grant the cheap P3 Flash
-      // pure-formatter distiller a dedicated queue+stream grace window (26s; outer hardTimeoutMs is +38s
-      // so deterministic raw-draft salvage is never wiped out even with +8s text-stream finish grace!).
+      // pure-formatter distiller a dedicated queue+stream grace window (40s for strong-thinking models, 26s legacy)
+      // so deterministic raw-draft salvage is never wiped out even with text-stream finish grace!
       if (hasDraft) {
-        oracleDeadlineMs = Math.max(oracleDeadlineMs, Date.now() + 26_000);
+        oracleDeadlineMs = Math.max(oracleDeadlineMs, Date.now() + (isStrongOracleThinking ? 40_000 : 26_000));
       }
       const distillPrompt = hasDraft
         ? [
@@ -1332,7 +1364,7 @@ export async function consultFrontierOracle(
             ledgerBrief ? `\n## Verified Ground Truth\n${ledgerBrief.slice(0, 700)}` : "",
             ``,
             `## Draft Senior Architect Analysis (from ${frontierSel.label} before output cap)`,
-            sliceHeadTailDraft(salvagedDraft, 2_000, 3_600),
+            sliceHeadTailDraft(salvagedDraft, isStrongOracleThinking ? 3_000 : 2_000, isStrongOracleThinking ? 5_000 : 3_600),
             ``,
             `Extract the required JSON ("diagnosis", "deadEnds", and ${desiredPlans} concrete orthogonal "plans") directly from the draft above. Preserve offsets/payloads/keys/equations verbatim.`,
           ]
@@ -1340,14 +1372,18 @@ export async function consultFrontierOracle(
             .join("\n")
         : userPrompt;
 
-      // Pure-formatter Flash distiller with BigModel-safe low thinking and crisp 4k/18s post-TTFT cap
+      // Pure-formatter distiller always keeps at least `low` thinking (never `off`/hallucinatory),
+      // calibrated at 12k/30s for fast models (201 tok/s) vs 4k/18s legacy so distiller never clips mid-JSON.
       const distillerThinking: ThinkingLevel = resolveSafeLowThinking(stdSel);
+      const distillerPreMs = isStrongOracleThinking ? 30_000 : 18_000;
+      const distillerGraceMs = isStrongOracleThinking ? 15_000 : 14_000;
+      const distillerThinkCap = isStrongOracleThinking ? 12_000 : 4_000;
       const fallback = await runOracleAttempt(
         stdSel,
         distillerThinking,
-        Math.min(18_000, Math.max(10_000, remainingOracleMs())),
-        14_000,
-        4_000,
+        Math.min(distillerPreMs, Math.max(10_000, remainingOracleMs())),
+        distillerGraceMs,
+        distillerThinkCap,
         distillPrompt,
         hasDraft ? ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
       );
@@ -1539,7 +1575,11 @@ export async function consultMidRaceMicroOracle(
   const startedAt = Date.now();
   const frontierSel = opts.modelPool.getFrontierPool()[0];
   const stdSel = opts.modelPool.getTier("standard");
-  if (!frontierSel || frontierSel.label === stdSel.label || opts.signal?.aborted) {
+  if (
+    !frontierSel ||
+    (frontierSel.label === stdSel.label && frontierSel.thinkingLevel === stdSel.thinkingLevel) ||
+    opts.signal?.aborted
+  ) {
     return { costUsd: 0, inputTokens: 0, outputTokens: 0, elapsedMs: Date.now() - startedAt };
   }
 
@@ -1560,7 +1600,9 @@ export async function consultMidRaceMicroOracle(
     opts.wrongFlagExplanation
       ? `- Worker's Derivation Explanation for Rejected Flag: ${opts.wrongFlagExplanation.slice(0, 500)}`
       : "",
-    opts.priorDiagnosis ? `- Earlier Oracle #1 Diagnosis: ${opts.priorDiagnosis.slice(0, 450)}` : "",
+    opts.priorDiagnosis
+      ? `- Earlier Oracle #1 Diagnosis [UNVERIFIED PRIOR HYPOTHESIS — FALSIFY FIRST AGAINST RAW TRACES/DISASM; MAY BE WRONG]: ${opts.priorDiagnosis.slice(0, 450)}`
+      : "",
     sharedBrief ? `\n## Current Shared Ground Truth\n${sharedBrief}` : "",
     opts.sourceSnippets ? `\n## Original Challenge Source Snippets\n${opts.sourceSnippets.slice(0, 14_000)}` : "",
     latestScripts ? `\n## Latest Worker Exploit/Solve Script(s)\n${latestScripts}` : "",
@@ -1718,7 +1760,7 @@ export async function consultMidRaceMicroOracle(
       const isErr = lastAsst?.stopReason === "error";
       const errMsg = typeof lastAsst?.errorMessage === "string" ? lastAsst.errorMessage : undefined;
       const isRateLimit = Boolean(
-        isErr && errMsg && /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+        isErr && errMsg && /(?:429|\b503\b|\b1302\b|rate.?limit|service.?unavailable|overloaded|速率限制)/i.test(errMsg),
       );
       return {
         reply: (session.getLastAssistantText() ?? "").trim(),
@@ -1738,7 +1780,7 @@ export async function consultMidRaceMicroOracle(
         costUsd: stats.cost ?? 0,
         inputTokens: stats.tokens.input ?? 0,
         outputTokens: stats.tokens.output ?? 0,
-        isRateLimit: /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(errMsg),
+        isRateLimit: /(?:429|\b503\b|\b1302\b|rate.?limit|service.?unavailable|overloaded|速率限制)/i.test(errMsg),
         error: true,
       };
     } finally {
@@ -1753,13 +1795,16 @@ export async function consultMidRaceMicroOracle(
   let totalIn = 0;
   let totalOut = 0;
   let modelLabel = frontierSel.label;
-  const frontierThinking = capOracleThinkingLevel(frontierSel);
+  const frontierThinking = capOracleThinkingLevel(frontierSel, stdSel);
+  const isStrongMicro = frontierThinking === "high" || frontierThinking === "xhigh";
+  const microTimeoutMs = opts.timeoutMs ?? (isStrongMicro ? 65_000 : 40_000);
+  const microThinkCap = isStrongMicro ? 26_000 : 12_000;
 
   let first = await runOnce(
     frontierSel,
     frontierThinking,
-    opts.timeoutMs ?? 40_000,
-    12_000,
+    microTimeoutMs,
+    microThinkCap,
     prompt,
   );
   totalCost += first.costUsd;
@@ -1787,8 +1832,8 @@ export async function consultMidRaceMicroOracle(
       const retry = await runOnce(
         frontierSel,
         frontierThinking,
-        opts.timeoutMs ?? 40_000,
-        12_000,
+        microTimeoutMs,
+        microThinkCap,
         prompt,
       );
       totalCost += retry.costUsd;
@@ -1815,7 +1860,7 @@ export async function consultMidRaceMicroOracle(
           opts.rejectedFlags.length > 0 ? `Rejected WRONG_FLAG(s): ${opts.rejectedFlags.slice(-3).join(", ")}` : "",
           `Condense this Senior Debugger draft into 4-6 crisp actionable bullet points (<= 220 words), preserving exact offsets, keys, and code fixes verbatim:`,
           ``,
-          sliceHeadTailDraft(draft, 1_800, 3_200),
+          sliceHeadTailDraft(draft, isStrongMicro ? 2_400 : 1_800, isStrongMicro ? 4_000 : 3_200),
         ]
           .filter(Boolean)
           .join("\n")
@@ -1823,8 +1868,8 @@ export async function consultMidRaceMicroOracle(
     const distill = await runOnce(
       stdSel,
       distillerThinking,
-      18_000,
-      5_000,
+      isStrongMicro ? 28_000 : 18_000,
+      isStrongMicro ? 10_000 : 5_000,
       distillPrompt,
       hasDraft ? MICRO_ORACLE_DISTILLER_SYSTEM_PROMPT : undefined,
     );

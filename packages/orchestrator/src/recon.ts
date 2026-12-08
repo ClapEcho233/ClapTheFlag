@@ -400,6 +400,11 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     }
     const desc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
     keyObservations.push(`Binary: ${desc.slice(0, 280)}`);
+    if (bin.elfType === "ET_REL" || /\.(?:ko|o)$/i.test(bin.path)) {
+      keyObservations.push(
+        `Actionable RE Note: ${bin.path} is a relocatable ELF (ET_REL) — raw objdump shows unresolved PC32 relocations. Run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically).`,
+      );
+    }
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",

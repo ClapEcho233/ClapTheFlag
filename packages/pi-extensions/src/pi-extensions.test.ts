@@ -1411,4 +1411,133 @@ describe("@claptheflag/pi-extensions", () => {
     memory.dispose();
     db.close();
   });
+
+  it("injects tool_choice=required via before_provider_request with 400 auto-fallback and nudges unsubmitted candidate flags once (r35)", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const workerId = createId("wrk");
+    const ts = nowIso();
+    const challenge: ChallengeSpec = {
+      id: "local:r35-ext-test",
+      source: "local",
+      name: "r35-ext-test",
+      category: "rev",
+      description: "test",
+      flagPattern: "SEKAI\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: challenge.id,
+      challenge,
+      strategyMode: "progressive",
+      imageProfile: "ctf-base",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: workerId,
+      jobId,
+      role: "solver",
+      modelId: "mock/flash",
+      piSessionFile: "/tmp/r35-ext.jsonl",
+      status: "running",
+      turns: 0,
+      costUsd: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: { id: "mock", reasoning: false } as never,
+      modelRuntime: {} as never,
+    });
+
+    const handlers = new Map<string, (ev: unknown, ctx?: unknown) => unknown>();
+    const sentSteers: string[] = [];
+    const mockPi = {
+      on: (name: string, fn: (ev: unknown, ctx?: unknown) => unknown) => {
+        handlers.set(name, fn);
+      },
+      registerTool: () => {},
+      sendMessage: async (msg: { content: string }) => {
+        sentSteers.push(msg.content);
+      },
+    };
+    const shared = createSharedExtensionState();
+    createMemoryBridgeExtension({
+      jobId,
+      workerId,
+      challenge,
+      budget: DEFAULT_SOLVE_BUDGET,
+      sandbox: {} as never,
+      memory,
+      repos,
+      eventBus,
+      startedAtMs: Date.now(),
+      shared,
+      verifyFlag: async () => ({ accepted: false, reason: "no" }),
+    })(mockPi as never);
+
+    // 1. before_provider_request injects tool_choice="required" only when armed on openai-completions with tools
+    const beforeReq = handlers.get("before_provider_request")!;
+    const turnEnd = handlers.get("turn_end")!;
+    const basePayload = { model: "DeepSeek-Flash", tools: [{ type: "function", function: { name: "bash" } }] };
+    expect(beforeReq({ payload: basePayload }, { model: { api: "openai-completions" } })).toBeUndefined();
+    // Unrelated auth error when tool_choice was NOT injected must NOT trip sticky fallback
+    await turnEnd(
+      { message: { stopReason: "error", errorMessage: "401 authentication required" }, toolResults: [] },
+      { abort: () => {} },
+    );
+    expect(shared.toolChoiceRequiredUnsupported).toBeUndefined();
+    shared.forceToolChoiceNextTurn = true;
+    const patched = beforeReq({ payload: basePayload }, { model: { api: "openai-completions" } }) as Record<string, unknown>;
+    expect(patched?.tool_choice).toBe("required");
+    // 400 error mentioning tool_choice trips sticky fallback AND transient retry flag
+    await turnEnd(
+      { message: { stopReason: "error", errorMessage: "400 invalid tool_choice required" }, toolResults: [] },
+      { abort: () => {} },
+    );
+    expect(shared.forceToolChoiceNextTurn).toBe(false);
+    expect(shared.toolChoiceRequiredUnsupported).toBe(true);
+    expect(shared.lastTurnFailedToolChoiceRequired).toBe(true);
+    shared.forceToolChoiceNextTurn = true;
+    expect(beforeReq({ payload: basePayload }, { model: { api: "openai-completions" } })).toBeUndefined();
+
+    // 2. Clean observed candidate flag triggers ONE [UNSUBMITTED CANDIDATE FLAG] steer after 1 turn,
+    //    even if the worker stops in prose without calling tools (`toolResults: []`)!
+    shared.observedCleanFlags.set("SEKAI{6001337SEKAIPL@YER}", "tc_cand_1");
+    await turnEnd(
+      { message: { stopReason: "toolUse", content: [] }, toolResults: [{ toolCallId: "1" }], messageEntryId: "m1" },
+      { abort: () => {} },
+    );
+    expect(sentSteers.length).toBe(0); // first seen turn records turnIndex=1
+    await turnEnd(
+      { message: { stopReason: "stop", content: [{ type: "text", text: "looks fake" }] }, toolResults: [], messageEntryId: "m2" },
+      { abort: () => {} },
+    );
+    expect(sentSteers.length).toBe(1);
+    expect(sentSteers[0]).toContain("[UNSUBMITTED CANDIDATE FLAG]");
+    expect(sentSteers[0]).toContain("SEKAI{6001337SEKAIPL@YER}");
+    // Subsequent turn does NOT re-spam the same candidate
+    await turnEnd(
+      { message: { stopReason: "toolUse", content: [] }, toolResults: [{ toolCallId: "3" }], messageEntryId: "m3" },
+      { abort: () => {} },
+    );
+    expect(sentSteers.length).toBe(1);
+
+    memory.dispose();
+    db.close();
+  });
 });

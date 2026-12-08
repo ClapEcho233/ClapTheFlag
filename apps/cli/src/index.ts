@@ -113,13 +113,16 @@ program
     );
 
     const keyVars = [
-      "ANTHROPIC_API_KEY",
-      "OPENAI_API_KEY",
-      "GEMINI_API_KEY",
-      "DEEPSEEK_API_KEY",
-      "BIGMODEL_API_KEY",
-      "ZAI_CODING_CN_API_KEY",
-      "OPENAI_COMPAT_API_KEY",
+      ...new Set([
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "BIGMODEL_API_KEY",
+        "ZAI_CODING_CN_API_KEY",
+        "OPENAI_COMPAT_API_KEY",
+        ...cfg.models.customProviders.map((p) => p.apiKeyEnv),
+      ]),
     ];
     const configuredKeys = keyVars.filter((k) => Boolean(process.env[k]?.trim()));
     console.log(
@@ -722,6 +725,7 @@ const evalCmd = program
   .option("--split <split>", "Dataset split for NYU CTF Bench: test | development | all", "all")
   .option("--ids <ids>", "Comma-separated challenge IDs")
   .option("-l, --limit <n>", "Limit number of challenges")
+  .option("--repeat <n>", "Number of independent repeated trials per challenge (for stability/variance measurement)", "1")
   .option("--concurrency <n>", "Concurrent challenge sandboxes", "2")
   .option("--budget-usd <usd>", "Per-challenge USD budget")
   .option("--global-budget-usd <usd>", "Global USD budget fuse for this eval run")
@@ -745,6 +749,7 @@ const evalCmd = program
       split?: string;
       ids?: string;
       limit?: string;
+      repeat?: string;
       concurrency: string;
       budgetUsd?: string;
       globalBudgetUsd?: string;
@@ -826,6 +831,10 @@ const evalCmd = program
             limit: opts.limit ? Number(opts.limit) : undefined,
           },
           concurrency: Number(opts.concurrency),
+          repeat:
+            opts.repeat !== undefined && Number.isFinite(Number(opts.repeat))
+              ? Math.max(1, Math.min(50, Math.floor(Number(opts.repeat))))
+              : 1,
           globalMaxCostUsd: opts.globalBudgetUsd ? Number(opts.globalBudgetUsd) : undefined,
           budget: {
             ...(opts.budgetUsd ? { maxCostUsd: Number(opts.budgetUsd) } : {}),

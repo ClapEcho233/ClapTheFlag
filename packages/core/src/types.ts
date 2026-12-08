@@ -373,6 +373,21 @@ export interface SessionTreeNodeRecord {
   createdAt: string;
 }
 
+export interface EvalChallengeStabilityStats {
+  challengeId: string;
+  name: string;
+  category: ChallengeCategory;
+  trials: number;
+  solved: number;
+  passRate: number;
+  stability: "stable_pass" | "flaky" | "stable_fail";
+  minDurationMs: number;
+  medianDurationMs: number;
+  maxDurationMs: number;
+  avgCostUsd: number;
+  failureReasons: Record<string, number>;
+}
+
 export interface EvalRunSummary {
   evalRunId: string;
   name: string;
@@ -391,6 +406,18 @@ export interface EvalRunSummary {
   citationRejectCount: number;
   contestedCount?: number;
   failureBreakdown: Record<string, number>;
+  /** Number of distinct challenges evaluated (differs from totalChallenges when repeat > 1) */
+  uniqueChallenges?: number;
+  /** Number of distinct challenges that passed ALL trials (k === N) */
+  consistentPassCount?: number;
+  /** Number of distinct challenges with mixed outcomes (0 < k < N) */
+  flakyCount?: number;
+  /** Number of distinct challenges that failed ALL trials (k === 0) */
+  consistentFailCount?: number;
+  /** Fraction of distinct challenges that passed ALL trials (Pass^N) */
+  passAllRate?: number;
+  /** Per-challenge stability & duration-variance breakdown (sorted by flakiness then name) */
+  perChallenge?: EvalChallengeStabilityStats[];
 }
 
 export interface EvalChallengeDiffRow {
@@ -399,6 +426,10 @@ export interface EvalChallengeDiffRow {
   category: ChallengeCategory;
   statusA?: JobStatus;
   statusB?: JobStatus;
+  solvedA?: number;
+  trialsA?: number;
+  solvedB?: number;
+  trialsB?: number;
   costA?: number;
   costB?: number;
   durationMsA?: number;

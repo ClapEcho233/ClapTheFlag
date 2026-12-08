@@ -200,6 +200,7 @@ function mergeInjectionRisk(a: InjectionRisk, b: InjectionRisk): InjectionRisk {
  */
 export function createMemoryBridgeExtension(ctx: CtfExtensionContext): ExtensionFactory {
   const callStartByCallId = new Map<string, number>();
+  let injectedToolChoiceThisTurn = false;
 
   const isSubagent = (ctx.depth ?? 0) >= 1;
 
@@ -338,7 +339,29 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       };
     });
 
+    pi.on("before_provider_request", (event, extCtx) => {
+      injectedToolChoiceThisTurn = false;
+      if (
+        !ctx.shared.forceToolChoiceNextTurn ||
+        ctx.shared.toolChoiceRequiredUnsupported ||
+        ctx.shared.blockAllToolsForWrapUp
+      ) {
+        return;
+      }
+      if (extCtx.model?.api !== "openai-completions") return;
+      const p = event.payload as Record<string, unknown> | undefined;
+      if (!p || typeof p !== "object") return;
+      if (!Array.isArray(p.tools) || p.tools.length === 0) return;
+      injectedToolChoiceThisTurn = true;
+      return {
+        ...p,
+        tool_choice: "required",
+      };
+    });
+
     pi.on("tool_call", async (event) => {
+      ctx.shared.forceToolChoiceNextTurn = false;
+      ctx.shared.lastTurnFailedToolChoiceRequired = false;
       callStartByCallId.set(event.toolCallId, Date.now());
     });
 
@@ -478,8 +501,22 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
     pi.on("turn_end", async (event, extCtx) => {
       // Ignore watchdog-aborted, provider-errored, or 0-tool length-truncated turns so they never burn
       // maxTurnsPerWorker, corrupt lastCleanLeafId, or pollute StallDetector/Memory with truncated output.
-      const msgObj = event.message as { stopReason?: string; content?: unknown } | undefined;
+      const msgObj = event.message as { stopReason?: string; errorMessage?: string; content?: unknown } | undefined;
       const stopReason = msgObj?.stopReason;
+      const wasToolChoiceInjected = injectedToolChoiceThisTurn;
+      injectedToolChoiceThisTurn = false;
+      ctx.shared.lastTurnFailedToolChoiceRequired = false;
+      if (
+        wasToolChoiceInjected &&
+        stopReason === "error" &&
+        typeof msgObj?.errorMessage === "string" &&
+        /(?:400|bad.?request|invalid|unsupported|not.?support|tool_choice)/i.test(msgObj.errorMessage) &&
+        /(?:tool_choice|required|400|bad.?request)/i.test(msgObj.errorMessage)
+      ) {
+        ctx.shared.toolChoiceRequiredUnsupported = true;
+        ctx.shared.lastTurnFailedToolChoiceRequired = true;
+      }
+      ctx.shared.forceToolChoiceNextTurn = false;
       const isLengthNoTool =
         stopReason === "length" &&
         event.toolResults.length === 0 &&
@@ -558,21 +595,57 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       }
 
       // Deliver incremental Memory Agent alerts (corrections, live hints, racing peer verified facts)
-      // mid-run before the next turn instead of waiting for session.prompt() to restart.
+      // and one-time deterministic candidate-flag verification nudges in a SINGLE steer message so
+      // steering queues never delay one behind the other (and prose-only stops still receive the flag nudge).
       if (
-        event.toolResults.length > 0 &&
         !ctx.shared.acceptedFlag &&
         !ctx.shared.pendingRollback &&
         !ctx.shared.stallInterruptReason
       ) {
-        const midRunAlert = ctx.memory.consumePendingAlerts(ctx.workerId, {
-          skipExternalSharedFacts: isSubagent,
-        });
-        if (midRunAlert) {
+        const steerParts: string[] = [];
+        if (event.toolResults.length > 0) {
+          const midRunAlert = ctx.memory.consumePendingAlerts(ctx.workerId, {
+            skipExternalSharedFacts: isSubagent,
+          });
+          if (midRunAlert) {
+            steerParts.push(midRunAlert);
+          }
+        }
+
+        // Deterministic anti-paralysis nudge: if a clean candidate flag matching the challenge pattern was
+        // observed in tool output and has gone 1+ turns without being submitted or rejected, nudge once.
+        if (!isSubagent && ctx.shared.observedCleanFlags.size > 0) {
+          ctx.shared.observedFlagFirstSeenTurn ??= new Map();
+          ctx.shared.nudgedCandidateFlags ??= new Set();
+          const dueCandidates: Array<{ flag: string; traceId: string }> = [];
+          for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
+            if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
+            if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
+            const firstTurn = ctx.shared.observedFlagFirstSeenTurn.get(flag);
+            if (firstTurn === undefined) {
+              ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
+            } else if (cumulativeTurn - firstTurn >= 1) {
+              dueCandidates.push({ flag, traceId });
+            }
+          }
+          if (dueCandidates.length > 0) {
+            const toNudge = dueCandidates.slice(-3);
+            for (const c of toNudge) ctx.shared.nudgedCandidateFlags.add(c.flag);
+            const listing = toNudge
+              .map((c) => `\`${c.flag}\` (trace ${c.traceId})`)
+              .join(", ");
+            steerParts.push(
+              `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared in tool output: ${listing}. ` +
+                `Call \`submit_flag\` immediately to verify — submission is zero-cost and non-destructive; never withhold a derived flag solely because its text looks unusual or repetitive.`,
+            );
+          }
+        }
+
+        if (steerParts.length > 0) {
           await pi.sendMessage(
             {
               customType: "memory_alert",
-              content: midRunAlert,
+              content: steerParts.join("\n\n"),
               display: false,
             },
             { deliverAs: "steer" },

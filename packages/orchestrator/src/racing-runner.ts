@@ -39,6 +39,7 @@ import {
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
+  capOracleThinkingLevel,
   consultMidRaceMicroOracle,
   formatOraclePlanForRacer,
   harvestRecentTraces,
@@ -55,6 +56,7 @@ import {
   createSandboxUpgrader,
   extractAllowedTargetHosts,
   formatThinkingSalvageBlock,
+  isDistinctModelTier,
   performTaintedBranchRollback,
   raceWithHardAbort,
   resolveSafeLowThinking,
@@ -127,7 +129,15 @@ export interface RaceExecutionOutcome {
   failureReason?: string;
 }
 
-function capInteractiveFrontierThinking(sel: ResolvedModelSelection): ThinkingLevel {
+function capInteractiveFrontierThinking(
+  sel: ResolvedModelSelection,
+  stdSel?: ResolvedModelSelection,
+): ThinkingLevel {
+  // When frontier shares the same model as standard at a higher thinking tier (e.g. DeepSeek-Flash high -> xhigh),
+  // preserve the configured tier instead of collapsing it back down to `low`.
+  if (stdSel && sel.label === stdSel.label && sel.thinkingLevel !== stdSel.thinkingLevel) {
+    return sel.thinkingLevel === "off" ? resolveSafeLowThinking(sel) : sel.thinkingLevel;
+  }
   // Empirically probed on BigModel glm-5.3: "low" finishes cleanly (~15-28s) whereas "medium" frequently
   // exceeds 45s+ per turn, and "off" omits `reasoning_effort` (upgrading Z.AI models to unbounded "max").
   if (sel.thinkingLevel === "off") return resolveSafeLowThinking(sel);
@@ -144,38 +154,42 @@ function selectHybridFrontierModels(
   const frontier = modelPool.getFrontierPool();
   const std = modelPool.getTier("standard");
   const chosen: ResolvedModelSelection[] = [];
+  const stdLevel =
+    std.thinkingLevel === "high" || std.thinkingLevel === "xhigh"
+      ? std.thinkingLevel
+      : resolveSafeLowThinking(std);
 
-  // Racer #1: Interactive Frontier (`glm-5.3`, low thinking) inheriting L0's warm container & verified traces!
+  // Racer #1: Interactive Frontier inheriting L0's warm container & verified traces!
   if (frontier[0]) {
     chosen.push({
       model: frontier[0].model,
-      thinkingLevel: capInteractiveFrontierThinking(frontier[0]),
+      thinkingLevel: capInteractiveFrontierThinking(frontier[0], std),
       label: frontier[0].label,
     });
   }
 
-  // Racer #2: Clean-room orthogonal Flash (`glm-5.3-flash`, safe low thinking) exploring an independent vector!
+  // Racer #2: Clean-room orthogonal standard worker exploring an independent vector!
   if (chosen.length < desiredCount) {
     chosen.push({
       model: std.model,
-      thinkingLevel: resolveSafeLowThinking(std),
+      thinkingLevel: stdLevel,
       label: std.label,
     });
   }
 
-  // Racer #3+: additional unique Frontier models (if configured) or Flash
+  // Racer #3+: additional unique Frontier models (if configured) or standard
   for (let i = 1; i < frontier.length && chosen.length < desiredCount; i++) {
     const f = frontier[i]!;
     chosen.push({
       model: f.model,
-      thinkingLevel: capInteractiveFrontierThinking(f),
+      thinkingLevel: capInteractiveFrontierThinking(f, std),
       label: f.label,
     });
   }
   while (chosen.length < desiredCount) {
     chosen.push({
       model: std.model,
-      thinkingLevel: resolveSafeLowThinking(std),
+      thinkingLevel: stdLevel,
       label: std.label,
     });
   }
@@ -187,17 +201,17 @@ function selectFlashSwarmModels(
   desiredCount: number,
 ): ResolvedModelSelection[] {
   const std = modelPool.getTier("standard");
-  // Scale low-cost Flash in parallel at crisp `low` thinking across all workers:
-  // `medium` consistently triggers CoT spirals on Flash Racer #2 (`text-sender`/`ezmaze`),
-  // while orthogonal Oracle blueprints + warm vs clean containers provide real strategy diversity.
-  const safeLow = resolveSafeLowThinking(std);
-  const diversityLevels: ThinkingLevel[] = [safeLow, safeLow, safeLow, safeLow];
+  // Honor explicit strong-thinking standard tiers (`high`/`xhigh`, e.g. 201 tok/s DeepSeek-Flash) so workers
+  // keep full reasoning fidelity and avoid low-thinking hallucinations; keep legacy `low`/`medium` at safe low.
+  const targetLevel: ThinkingLevel =
+    std.thinkingLevel === "high" || std.thinkingLevel === "xhigh"
+      ? std.thinkingLevel
+      : resolveSafeLowThinking(std);
   const chosen: ResolvedModelSelection[] = [];
   for (let i = 0; i < desiredCount; i++) {
-    const level = diversityLevels[i % diversityLevels.length] ?? std.thinkingLevel;
     chosen.push({
       model: std.model,
-      thinkingLevel: level,
+      thinkingLevel: targetLevel,
       label: std.label,
     });
   }
@@ -383,7 +397,7 @@ export class RacingSolverRunner {
       opts.enableAdaptiveFrontierPromotion &&
         racerMode === "flash_swarm" &&
         frontierCandidate &&
-        frontierCandidate.label !== stdTierSel.label,
+        isDistinctModelTier(frontierCandidate, stdTierSel),
     );
     let oracleUsedFallback = Boolean(
       racerMode === "flash_swarm" &&
@@ -446,6 +460,11 @@ export class RacingSolverRunner {
           }
         | undefined,
     ): boolean => {
+      const remSecForPreempt = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
+      const minPreemptRemSec = Math.min(22, budget.maxDurationSec * 0.12);
+      if (remSecForPreempt < minPreemptRemSec) {
+        return false;
+      }
       const isFrontier = activeRacerIsFrontier.get(racerId) ?? false;
       if (
         isFrontier ||
@@ -723,6 +742,8 @@ export class RacingSolverRunner {
               }
 
               if (consultRes.brief && !raceExited && !raceAbort.signal.aborted && !acceptedFlag) {
+                // Fresh Oracle #1 blueprints supersede any pre-Oracle-1 deferred WRONG_FLAG consultation
+                pendingWrongFlagTrigger = undefined;
                 for (const [racerId, racerSession] of activeRacerSessions.entries()) {
                   if (oracle1DeliveredWorkers.has(racerId)) continue;
                   const rIdx = activeRacerIndex.get(racerId) ?? 0;
@@ -833,22 +854,22 @@ export class RacingSolverRunner {
       },
     ): Promise<void> => {
       const isWrongFlag = Boolean(triggerOpts?.isWrongFlag);
-      if (oracle1InFlight) {
-        if (isWrongFlag && triggerOpts && !raceAbort.signal.aborted && !acceptedFlag) {
+      if (oracle1InFlight || midRaceOracleInFlight) {
+        if (isWrongFlag && triggerOpts && !raceExited && !raceAbort.signal.aborted && !acceptedFlag) {
           pendingWrongFlagTrigger = { reason: triggerReason, opts: triggerOpts };
         }
         return;
       }
       if (
+        raceExited ||
         hasInteractiveFrontierRacer ||
-        midRaceOracleInFlight ||
         raceAbort.signal.aborted ||
         acceptedFlag
       ) {
         return;
       }
       // Allow 1 dedicated high-signal WRONG_FLAG debugging consultation even if a generic midpoint/stall
-      // checkpoint already fired earlier (WRONG_FLAG Micro-Oracle takes ~8s/$0.007 and fixes near-miss solves).
+      // checkpoint already fired earlier (WRONG_FLAG Micro-Oracle fixes near-miss solves).
       if (isWrongFlag) {
         if (wrongFlagOracleSucceeded) return;
       } else {
@@ -856,13 +877,21 @@ export class RacingSolverRunner {
       }
       const frontierSel = modelPool.getFrontierPool()[0];
       const stdSel = modelPool.getTier("standard");
-      if (!frontierSel || frontierSel.label === stdSel.label) return;
+      if (!frontierSel || !isDistinctModelTier(frontierSel, stdSel)) return;
       const remainingSec = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
       const remainingCostRatio =
         budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
-      const minRemSec = isWrongFlag ? Math.min(25, minMicroOracleRemainingSec) : minMicroOracleRemainingSec;
+      const minRemSec = isWrongFlag ? Math.min(35, minMicroOracleRemainingSec) : minMicroOracleRemainingSec;
       const minCostRatio = isWrongFlag ? 0.12 : 0.22;
       if (remainingSec < minRemSec || remainingCostRatio < minCostRatio) return;
+
+      const effectiveMicroTier = capOracleThinkingLevel(frontierSel, stdSel);
+      const isStrongMicroTier =
+        effectiveMicroTier === "high" || effectiveMicroTier === "xhigh";
+      const dynamicMicroTimeoutMs = Math.min(
+        isStrongMicroTier ? 65_000 : 40_000,
+        Math.max(15_000, Math.floor((remainingSec - 20) * 1000)),
+      );
 
       midRaceOracleInFlight = true;
       if (!isWrongFlag) {
@@ -874,10 +903,11 @@ export class RacingSolverRunner {
         if (!triggerOpts?.skipFlush) {
           memory.refreshDeterministicBriefs();
         }
-        if (raceAbort.signal.aborted || acceptedFlag) return;
+        if (raceExited || raceAbort.signal.aborted || acceptedFlag) return;
         const res = await consultMidRaceMicroOracle({
           jobId,
           spec,
+          timeoutMs: dynamicMicroTimeoutMs,
           memory,
           repos,
           modelPool,
@@ -930,6 +960,11 @@ export class RacingSolverRunner {
         // Non-fatal; allow 1 retry if attempts < 2
       } finally {
         midRaceOracleInFlight = false;
+        const queuedWrongFlag = pendingWrongFlagTrigger;
+        if (queuedWrongFlag && !raceExited && !oracle1InFlight && !raceAbort.signal.aborted && !acceptedFlag) {
+          pendingWrongFlagTrigger = undefined;
+          void maybeTriggerMidRaceOracle(queuedWrongFlag.reason, queuedWrongFlag.opts);
+        }
       }
     };
 
@@ -945,7 +980,7 @@ export class RacingSolverRunner {
     armWallTimer();
     const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
 
-    const midpointRatio = adaptiveFrontierEnabled ? 0.55 : 0.62;
+    const midpointRatio = 0.55;
     const checkMidpointMicroOracle = () => {
       if (raceAbort.signal.aborted || acceptedFlag || hasInteractiveFrontierRacer || oracle1InFlight) return;
       if (midRaceOracleSucceeded || midRaceOracleInFlight || midRaceOracleAttempts >= 2) return;
@@ -954,12 +989,12 @@ export class RacingSolverRunner {
       const raceElapsedSec = (now - raceStartedAtMs) / 1000;
       const sinceOracle1Sec = oracle1ResolvedAtMs > 0 ? (now - oracle1ResolvedAtMs) / 1000 : raceElapsedSec;
       const remainingSec = budget.maxDurationSec - elapsedSec;
-      // Require BOTH >= midpointRatio overall elapsed, >= 50s inside Racing, AND >= 35s since Oracle #1 resolved
+      // Require BOTH >= midpointRatio overall elapsed, >= 40s inside Racing, AND >= 25s since Oracle #1 resolved
       // so racers execute Oracle #1's blueprints before spending the generic midpoint check.
       if (
         elapsedSec >= budget.maxDurationSec * midpointRatio &&
-        raceElapsedSec >= 50 &&
-        sinceOracle1Sec >= 35 &&
+        raceElapsedSec >= 40 &&
+        sinceOracle1Sec >= 25 &&
         remainingSec >= minMicroOracleRemainingSec
       ) {
         const curTraceCount = repos.toolTraces.countByJob(jobId);
@@ -973,22 +1008,21 @@ export class RacingSolverRunner {
 
     const midpointTargetMs = Math.max(
       startedAtMs + budget.maxDurationSec * 1000 * midpointRatio - Date.now(),
-      raceStartedAtMs + 50_000 - Date.now(),
+      raceStartedAtMs + 40_000 - Date.now(),
     );
     const midpointTimer =
       midpointTargetMs > 0
         ? setTimeout(() => checkMidpointMicroOracle(), midpointTargetMs)
-        : setTimeout(() => checkMidpointMicroOracle(), 15_000);
+        : setTimeout(() => checkMidpointMicroOracle(), 10_000);
 
-    // Decoupled timers: 0ms midpoint check every 15s; relaxed 60s async memory checkpoint so background
-    // curation stops contending with foreground Flash Racers for BigModel's concurrency slots.
+    // Decoupled timers: 0ms midpoint check every 8s; 45s async memory checkpoint paired with 6-trace write-only curation.
     const midpointPollInterval = setInterval(() => {
       checkMidpointMicroOracle();
-    }, 15_000);
+    }, 8_000);
     const syncInterval = setInterval(() => {
       if (raceAbort.signal.aborted || acceptedFlag) return;
       void memory.flushSharedGroundTruth("racing_checkpoint");
-    }, 60_000);
+    }, 45_000);
     const racerSandboxes = new Set<SandboxHandle>();
     const trackSandbox = (sb: SandboxHandle | undefined) => {
       if (sb) racerSandboxes.add(sb);
@@ -1159,29 +1193,39 @@ export class RacingSolverRunner {
         let frontierPromotedBaseCostUsd = 0;
         let keepThinkingStripped = false;
         let prevSemanticLoopBlocks = 0;
-        const stdLabel = stdTierSel.label;
         let isFrontierRacer =
-          modelSel.label !== stdLabel ||
+          isDistinctModelTier(modelSel, stdTierSel) ||
           (racerMode === "hybrid_frontier" && racerIdx === 0) ||
           racerMode === "heterogeneous";
+        const isStrongWorkerThinking = () =>
+          activeModelSel.thinkingLevel === "high" || activeModelSel.thinkingLevel === "xhigh";
         const isHeavyReasoningTask =
           spec.category === "crypto" ||
           spec.category === "pwn" ||
           spec.category === "rev" ||
+          (spec.category as string) === "reverse" ||
           imageProfile === "ctf-crypto" ||
           imageProfile === "ctf-rev-pwn";
-        // Empirically calibrated non-inflating Flash ceilings (across 454 toolUse turns, only 1/454 = 0.22%
-        // exceeded 10.5k thinking chars, while 0/6 post-spiral 12.5k turns recovered!):
-        // - Separate shorter `firstDeltaMs` catches 0-char hung streams (`pcapin` R2 50s hang) early
-        // - Generous wall headroom prevents clipping active slower valid streams before char cap
-        // - Frontier ceilings (`13.5k -> 16.5k`) sit strictly above Flash heavy (`11k -> 10.5k`)
-        const getRacerWatchdogLimits = (frontier: boolean) => ({
-          baseMs: frontier ? 65_000 : isHeavyReasoningTask ? 60_000 : 52_000,
-          baseChars: frontier ? 13_500 : isHeavyReasoningTask ? 11_000 : 10_000,
-          recoveryMs: frontier ? 80_000 : isHeavyReasoningTask ? 60_000 : 52_000,
-          recoveryChars: frontier ? 16_500 : isHeavyReasoningTask ? 10_500 : 9_500,
-          firstDeltaMs: frontier ? 45_000 : 32_000,
-        });
+        // Calibrate racer watchdog caps cleanly to thinking strength & model speed:
+        // - Strong-thinking fast models (`high`/`xhigh` @ ~201 tok/s DeepSeek-Flash): 30k/85s heavy (24k/70s rec),
+        //   22k/65s normal (18k/55s rec), 25s firstDelta — eliminates mid-sentence truncation of valid derivations!
+        // - Legacy low-thinking models (`low` @ 40-67 tok/s glm-5.3-flash): 11k/60s heavy (10.5k/60s rec), 10k/52s normal
+        const getRacerWatchdogLimits = (frontier: boolean) =>
+          isStrongWorkerThinking()
+            ? {
+                baseMs: frontier ? 90_000 : isHeavyReasoningTask ? 85_000 : 65_000,
+                baseChars: frontier ? 34_000 : isHeavyReasoningTask ? 30_000 : 22_000,
+                recoveryMs: frontier ? 85_000 : isHeavyReasoningTask ? 70_000 : 55_000,
+                recoveryChars: frontier ? 28_000 : isHeavyReasoningTask ? 24_000 : 18_000,
+                firstDeltaMs: frontier ? 30_000 : 25_000,
+              }
+            : {
+                baseMs: frontier ? 65_000 : isHeavyReasoningTask ? 60_000 : 52_000,
+                baseChars: frontier ? 13_500 : isHeavyReasoningTask ? 11_000 : 10_000,
+                recoveryMs: frontier ? 80_000 : isHeavyReasoningTask ? 60_000 : 52_000,
+                recoveryChars: frontier ? 16_500 : isHeavyReasoningTask ? 10_500 : 9_500,
+                firstDeltaMs: frontier ? 45_000 : 32_000,
+              };
         const initialLimits = getRacerWatchdogLimits(isFrontierRacer);
         let racerWatchdogMs = initialLimits.baseMs;
         let racerWatchdogChars = initialLimits.baseChars;
@@ -1536,7 +1580,7 @@ export class RacingSolverRunner {
             return false;
           }
           const fromModel = currentModelLabel;
-          const safeLevel = capInteractiveFrontierThinking(frontierCandidate);
+          const safeLevel = capInteractiveFrontierThinking(frontierCandidate, stdTierSel);
           try {
             await session.setModel(frontierCandidate.model);
             session.setThinkingLevel(safeLevel);
@@ -1598,7 +1642,10 @@ export class RacingSolverRunner {
           sharedState.stallInterruptTrigger = undefined;
           await session.waitForIdle().catch(() => {});
           const fromModel = currentModelLabel;
-          const safeFlashLevel = resolveSafeLowThinking(stdTierSel);
+          const safeFlashLevel =
+            stdTierSel.thinkingLevel === "high" || stdTierSel.thinkingLevel === "xhigh"
+              ? stdTierSel.thinkingLevel
+              : resolveSafeLowThinking(stdTierSel);
           try {
             await session.setModel(stdTierSel.model);
             session.setThinkingLevel(safeFlashLevel);
@@ -1619,6 +1666,9 @@ export class RacingSolverRunner {
           hasInteractiveFrontierRacer = true;
           effectiveBaselineThinking = safeFlashLevel;
           restoreRacerThinking = undefined;
+          unlockToolTurnsRemaining = 0;
+          sharedState.stripThinkingNextTurn = false;
+          sharedState.forceToolChoiceNextTurn = false;
           consecutiveRacerWatchdogs = 0;
           racerWatchdogStreaks.set(workerId, 0);
           lastWatchdogSalvage = "";
@@ -1864,6 +1914,7 @@ export class RacingSolverRunner {
                 break;
               }
             } catch (err) {
+              sharedState.forceToolChoiceNextTurn = false;
               if (
                 !raceAbort.signal.aborted &&
                 !acceptedFlag &&
@@ -1935,8 +1986,12 @@ export class RacingSolverRunner {
               const dedupedParts = [...new Set(combinedParts)];
               const arrivedOracle = dedupedParts.join("\n\n");
               const freshTail = watchdog.getLastThinkingTail(1_200, msgCountBefore);
+              const carryPriorWatchdogSalvage =
+                prevWasWatchdogPrompt && !watchdog.getCurrentTurnStats().promptSawToolExec
+                  ? lastWatchdogSalvage
+                  : "";
               const salvagedBlock =
-                formatThinkingSalvageBlock(freshTail) || formatThinkingSalvageBlock(lastWatchdogSalvage);
+                formatThinkingSalvageBlock(freshTail) || formatThinkingSalvageBlock(carryPriorWatchdogSalvage);
               if (arrivedOracle) {
                 lastWatchdogSalvage = "";
                 // If abort fired during async `_preparePrompt()` before `runAgentLoop` pushed the non-watchdog
@@ -1964,6 +2019,18 @@ export class RacingSolverRunner {
                 nextPrompt = `Continue executing the architect guidance above immediately with ONE concise tool call.${salvagedBlock}`;
                 continue;
               }
+            }
+
+            if (
+              sharedState.lastTurnFailedToolChoiceRequired &&
+              !watchdog.didFire() &&
+              !sharedState.pendingRollback &&
+              !sharedState.stallInterruptReason &&
+              !control?.hasPendingAction(workerId)
+            ) {
+              sharedState.lastTurnFailedToolChoiceRequired = false;
+              await session.waitForIdle().catch(() => {});
+              continue;
             }
 
             const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
@@ -2156,22 +2223,28 @@ export class RacingSolverRunner {
                   break;
                 }
               }
-              if (watchdogRecoveries >= 10) break;
-              // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so a racer
-              // never gets trapped bouncing back into medium thinking spirals and dying early!
+              const maxWatchdogRecoveries = isStrongWorkerThinking() ? 5 : 10;
+              if (watchdogRecoveries >= maxWatchdogRecoveries) break;
+              if (sharedState.turnIndex === 0 && watchdogRecoveries >= 4) break;
+              // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so legacy medium
+              // racers never bounce back into spirals (never permanently downgrade explicit `high` baseline!).
               if (watchdogRecoveries >= 2 && effectiveBaselineThinking === "medium") {
                 effectiveBaselineThinking = "low";
               }
-              if (!isFrontierRacer && watchdogRecoveries >= 2) {
-                // Sticky thinking-strip on Flash racers after 2 total spirals prevents repeat re-ignition
+              if (!isFrontierRacer && !isStrongWorkerThinking() && watchdogRecoveries >= 2) {
+                // Sticky thinking-strip on legacy low-tier Flash racers after 2 total spirals
                 keepThinkingStripped = true;
               }
               if (consecutiveRacerWatchdogs >= (isFrontierRacer ? 2 : 1)) {
                 if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
-                unlockToolTurnsRemaining = 2;
-                // Strip prior assistant thinking blocks and strictly enforce BigModel-safe `low` thinking
-                // (NEVER `"off"` on forced-thinking Z.AI models where omitting `reasoning_effort` upgrades to `"max"`!).
-                sharedState.stripThinkingNextTurn = true;
+                // Step down at most ONE tier (`high` -> `low`, NEVER `off`/hallucinatory!) for 1 forced-tool
+                // recovery turn (`tool_choice="required"`), preserving KV cache on Abort #1 and restoring `high`
+                // right after the tool call finishes!
+                unlockToolTurnsRemaining = isStrongWorkerThinking() ? 1 : 2;
+                if (watchdogRecoveries >= 2 || !isStrongWorkerThinking()) {
+                  sharedState.stripThinkingNextTurn = true;
+                }
+                sharedState.forceToolChoiceNextTurn = true;
                 try {
                   session.setThinkingLevel(resolveSafeLowThinking(activeModelSel));
                 } catch {
@@ -2251,7 +2324,7 @@ export class RacingSolverRunner {
                 session.setThinkingLevel(safeOpThinking);
                 activeModelSel = { ...pendingAction.selection, thinkingLevel: safeOpThinking };
                 currentModelLabel = pendingAction.selection.label;
-                isFrontierRacer = pendingAction.selection.label !== stdLabel;
+                isFrontierRacer = isDistinctModelTier(pendingAction.selection, stdTierSel);
                 activeRacerIsFrontier.set(workerId, isFrontierRacer);
                 if (isFrontierRacer) {
                   hasInteractiveFrontierRacer = true;
@@ -2351,23 +2424,22 @@ export class RacingSolverRunner {
               continue;
             }
 
-            // Early-giveup continuation nudge for racers that already made tool progress
+            // Early-giveup continuation nudge for racers that already made tool progress (>= 25s left)
             const remCostRatio =
               budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
-            const remTimeRatio =
-              budget.maxDurationSec > 0
-                ? (budget.maxDurationSec - (Date.now() - startedAtMs) / 1000) / budget.maxDurationSec
-                : 0;
+            const remTimeSec = Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000);
+            const remTimeRatio = budget.maxDurationSec > 0 ? remTimeSec / budget.maxDurationSec : 0;
             if (
               sharedState.turnIndex >= 1 &&
               racerEarlyGiveupNudges < 2 &&
-              remCostRatio > 0.15 &&
-              remTimeRatio > 0.15 &&
+              remCostRatio > 0.12 &&
+              remTimeSec >= 25 &&
               sharedState.turnIndex < budget.maxTurnsPerWorker
             ) {
               racerEarlyGiveupNudges += 1;
+              sharedState.forceToolChoiceNextTurn = true;
               nextPrompt =
-                `You stopped without calling \`submit_flag\` while ${(remTimeRatio * 100).toFixed(0)}% of wall-clock budget remains. ` +
+                `You stopped without calling \`submit_flag\` while ${Math.round(remTimeSec)}s (${(remTimeRatio * 100).toFixed(0)}%) of wall-clock budget remains. ` +
                 `Keep testing your assigned exploit plan empirically via tools and submit the verified flag once recovered.`;
               continue;
             }

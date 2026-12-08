@@ -3,6 +3,7 @@ import {
   nowIso,
   type AppConfig,
   type ClapEventBus,
+  type EvalChallengeStabilityStats,
   type EvalRunSummary,
   type Repositories,
   type SolveBudget,
@@ -30,6 +31,8 @@ export interface RunEvalOptions {
   strategyMode?: SolveStrategyMode;
   racingWorkers?: number;
   concurrency?: number;
+  /** Number of repeated independent trials per challenge (default: 1; round-robin scheduled) */
+  repeat?: number;
   globalMaxCostUsd?: number;
   budget?: Partial<SolveBudget>;
   stallConfig?: Partial<StallDetectorConfig>;
@@ -54,7 +57,15 @@ export class EvalRunner {
   private readonly racingSolver = new RacingSolverRunner();
 
   async run(opts: RunEvalOptions): Promise<{ summary: EvalRunSummary; results: SolveChallengeResult[] }> {
-    const challenges = await opts.adapter.listChallenges(opts.filter);
+    const baseChallenges = await opts.adapter.listChallenges(opts.filter);
+    const rawRepeat = opts.repeat ?? 1;
+    const repeatCount = Number.isFinite(rawRepeat) ? Math.max(1, Math.min(50, Math.floor(rawRepeat))) : 1;
+    // Schedule trials in round-robin order [A, B, C, A, B, C, ...] to spread time/API variance
+    // evenly and avoid concurrent collisions on identical challenge target builds.
+    const challenges =
+      repeatCount > 1
+        ? Array.from({ length: repeatCount }, () => baseChallenges).flat()
+        : baseChallenges;
     const evalRunId = opts.evalRunId ?? createId("run");
     const strategyMode: SolveStrategyMode =
       opts.strategyMode ?? opts.appConfig.models.defaults.strategyMode ?? "progressive";
@@ -81,6 +92,8 @@ export class EvalRunner {
         strategyMode,
         racingWorkers: opts.racingWorkers,
         concurrency: maxConcurrency,
+        repeat: repeatCount,
+        uniqueChallenges: baseChallenges.length,
         globalMaxCostUsd,
         filter: opts.filter,
         budget: opts.budget,
@@ -219,6 +232,70 @@ export function summarizeEvalRun(evalRunId: string, repos: Repositories): EvalRu
   const avgDurationMs =
     durations.length > 0 ? durations.reduce((a, b) => a + b, 0) / durations.length : 0;
 
+  // Per-challenge stability & duration-variance aggregation (essential for repeat > 1 runs)
+  const grouped = new Map<string, typeof jobs>();
+  for (const job of jobs) {
+    const arr = grouped.get(job.challengeId);
+    if (arr) arr.push(job);
+    else grouped.set(job.challengeId, [job]);
+  }
+
+  const perChallenge: EvalChallengeStabilityStats[] = [];
+  let consistentPassCount = 0;
+  let flakyCount = 0;
+  let consistentFailCount = 0;
+
+  for (const [challengeId, groupJobs] of grouped.entries()) {
+    const first = groupJobs[0]!;
+    const trials = groupJobs.length;
+    const solved = groupJobs.filter((j) => j.status === "solved").length;
+    const passRate = trials > 0 ? solved / trials : 0;
+    const stability: EvalChallengeStabilityStats["stability"] =
+      solved === trials ? "stable_pass" : solved === 0 ? "stable_fail" : "flaky";
+    if (stability === "stable_pass") consistentPassCount += 1;
+    else if (stability === "flaky") flakyCount += 1;
+    else consistentFailCount += 1;
+
+    const durs = groupJobs.map((j) => j.durationMs);
+    const failureReasons: Record<string, number> = {};
+    for (const j of groupJobs) {
+      if (j.status !== "solved") {
+        const r = j.failureReason ?? j.status;
+        failureReasons[r] = (failureReasons[r] ?? 0) + 1;
+      }
+    }
+    const costSum = groupJobs.reduce((acc, j) => acc + j.totalCostUsd, 0);
+    perChallenge.push({
+      challengeId,
+      name: first.challenge.name,
+      category: first.challenge.category,
+      trials,
+      solved,
+      passRate,
+      stability,
+      minDurationMs: durs.length > 0 ? Math.min(...durs) : 0,
+      medianDurationMs: median(durs),
+      maxDurationMs: durs.length > 0 ? Math.max(...durs) : 0,
+      avgCostUsd: trials > 0 ? costSum / trials : 0,
+      failureReasons,
+    });
+  }
+
+  const stabilityOrder: Record<EvalChallengeStabilityStats["stability"], number> = {
+    flaky: 0,
+    stable_fail: 1,
+    stable_pass: 2,
+  };
+  perChallenge.sort(
+    (a, b) =>
+      stabilityOrder[a.stability] - stabilityOrder[b.stability] ||
+      a.category.localeCompare(b.category) ||
+      a.name.localeCompare(b.name),
+  );
+
+  const uniqueChallenges = perChallenge.length;
+  const passAllRate = uniqueChallenges > 0 ? consistentPassCount / uniqueChallenges : 0;
+
   return {
     evalRunId,
     name: run.name,
@@ -237,17 +314,33 @@ export function summarizeEvalRun(evalRunId: string, repos: Repositories): EvalRu
     citationRejectCount,
     contestedCount,
     failureBreakdown,
+    uniqueChallenges,
+    consistentPassCount,
+    flakyCount,
+    consistentFailCount,
+    passAllRate,
+    perChallenge,
   };
 }
 
 export function formatEvalSummaryMarkdown(summary: EvalRunSummary): string {
   const pct = (n: number) => `${(n * 100).toFixed(1)}%`;
+  const hasRepeats = (summary.perChallenge ?? []).some((c) => c.trials > 1);
   const lines: string[] = [
     `# Eval Summary: ${summary.name} (\`${summary.evalRunId}\`)`,
     ``,
     `- **Source**: \`${summary.source}\` | **Strategy**: \`${summary.strategyMode}\``,
-    `- **Solved**: **${summary.solvedCount} / ${summary.totalChallenges}** (${pct(summary.passRate)})`,
-    `- **Cost**: $${summary.totalCostUsd.toFixed(4)} total (avg $${summary.avgCostUsd.toFixed(4)}/chall, Memory Agent: $${summary.memoryCostUsd.toFixed(4)})`,
+    `- **Solved**: **${summary.solvedCount} / ${summary.totalChallenges}** (${pct(summary.passRate)})${
+      hasRepeats && summary.uniqueChallenges
+        ? ` across ${summary.uniqueChallenges} unique challenge(s)`
+        : ""
+    }`,
+    ...(hasRepeats && summary.uniqueChallenges
+      ? [
+          `- **Stability (Pass^N)**: **${summary.consistentPassCount ?? 0} / ${summary.uniqueChallenges}** (${pct(summary.passAllRate ?? 0)}) stable pass | **${summary.flakyCount ?? 0}** flaky | **${summary.consistentFailCount ?? 0}** stable fail`,
+        ]
+      : []),
+    `- **Cost**: $${summary.totalCostUsd.toFixed(4)} total (avg $${summary.avgCostUsd.toFixed(4)}/trial, Memory Agent: $${summary.memoryCostUsd.toFixed(4)})`,
     `- **Duration**: median ${(summary.medianDurationMs / 1000).toFixed(1)}s | avg ${(summary.avgDurationMs / 1000).toFixed(1)}s`,
     `- **Citation Gate Rejects**: ${summary.citationRejectCount}`,
     ``,
@@ -258,6 +351,26 @@ export function formatEvalSummaryMarkdown(summary: EvalRunSummary): string {
 
   for (const [cat, st] of Object.entries(summary.byCategory)) {
     lines.push(`| ${cat} | ${st.solved} | ${st.total} | ${pct(st.passRate)} |`);
+  }
+
+  if (hasRepeats && summary.perChallenge && summary.perChallenge.length > 0) {
+    lines.push(
+      ``,
+      `## Stability & Variance (Per-Challenge)`,
+      `| Challenge | Category | Solved | Pass@1 | Stability | Duration (min / med / max) | Avg Cost |`,
+      `| :--- | :--- | ---: | ---: | :---: | ---: | ---: |`,
+    );
+    const badge: Record<EvalChallengeStabilityStats["stability"], string> = {
+      stable_pass: "STABLE PASS",
+      flaky: "FLAKY",
+      stable_fail: "STABLE FAIL",
+    };
+    for (const c of summary.perChallenge) {
+      const durStr = `${(c.minDurationMs / 1000).toFixed(1)}s / ${(c.medianDurationMs / 1000).toFixed(1)}s / ${(c.maxDurationMs / 1000).toFixed(1)}s`;
+      lines.push(
+        `| ${c.name} | ${c.category} | ${c.solved}/${c.trials} | ${pct(c.passRate)} | ${badge[c.stability]} | ${durStr} | $${c.avgCostUsd.toFixed(4)} |`,
+      );
+    }
   }
 
   if (Object.keys(summary.guardrailCounts).length > 0) {

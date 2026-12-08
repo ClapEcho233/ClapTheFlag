@@ -529,7 +529,7 @@ export function attachProviderConcurrencyLimiter(
     if (
       msg.stopReason === "error" &&
       typeof msg.errorMessage === "string" &&
-      /(?:429|\b1302\b|rate.?limit|速率限制)/i.test(msg.errorMessage)
+      /(?:429|\b503\b|\b1302\b|rate.?limit|service.?unavailable|overloaded|速率限制)/i.test(msg.errorMessage)
     ) {
       // Step down offending per-model concurrency & apply brief provider spacing nudge on account-wide 429/1302
       if (limiter.hasExplicitPolicy(modelKey)) {

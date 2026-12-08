@@ -157,6 +157,16 @@ export interface CtfExtensionContext {
     hadTaintThisTurn: boolean;
     /** When true, context hook strips prior assistant thinking blocks for 1 turn so providers obey thinking=off unlock */
     stripThinkingNextTurn?: boolean;
+    /** When true, before_provider_request injects tool_choice="required" for 1 recovery turn on openai-completions */
+    forceToolChoiceNextTurn?: boolean;
+    /** Sticky fallback flag set if provider rejects tool_choice="required" with HTTP 400 */
+    toolChoiceRequiredUnsupported?: boolean;
+    /** Transient signal set on turn_end when an injected tool_choice="required" turn failed so runner retries once without it */
+    lastTurnFailedToolChoiceRequired?: boolean;
+    /** Candidate flags already nudged for zero-cost submit_flag verification (at most once per candidate) */
+    nudgedCandidateFlags?: Set<string>;
+    /** Turn index when each clean candidate flag was first observed in tool output */
+    observedFlagFirstSeenTurn?: Map<string, number>;
     taintWindow?: TaintWindowState;
     pendingRollback?: PendingRollbackRequest;
     nextBranchSummary?: string;

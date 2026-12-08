@@ -21,6 +21,7 @@ import {
   createPhase2ExtensionFactories,
   createSandboxTools,
   createSharedExtensionState,
+  inspectInjection,
   type CtfExtensionContext,
 } from "@claptheflag/pi-extensions";
 import {
@@ -29,6 +30,7 @@ import {
 } from "@claptheflag/sandbox";
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
+  capOracleThinkingLevel,
   consultFrontierOracle,
   formatOraclePlanForRacer,
   harvestWorkspaceSourceSnippets,
@@ -44,6 +46,7 @@ import {
   createSandboxUpgrader,
   extractAllowedTargetHosts,
   formatThinkingSalvageBlock,
+  isDistinctModelTier,
   performTaintedBranchRollback,
   raceWithHardAbort,
   resolveSafeLowThinking,
@@ -269,6 +272,7 @@ export class ProgressiveSolverRunner {
             desiredPlans: number;
             hardBudgetMs: number;
             waitForBeforeTurn0: boolean;
+            isStrongOracleBudget?: boolean;
           }
         | undefined;
 
@@ -500,7 +504,7 @@ export class ProgressiveSolverRunner {
               escalationLevel === 0 &&
               hadVeryRecentProgress &&
               evalRes.trigger === "branch_time_share" &&
-              elapsedSec < budget.maxDurationSec * 0.36
+              elapsedSec < budget.maxDurationSec * 0.42
             ) {
               return undefined;
             }
@@ -588,18 +592,39 @@ export class ProgressiveSolverRunner {
         spec.category === "crypto" ||
         spec.category === "pwn" ||
         spec.category === "rev" ||
+        (spec.category as string) === "reverse" ||
         sandbox.imageProfile === "ctf-crypto" ||
         sandbox.imageProfile === "ctf-rev-pwn";
-      // Empirically calibrated on Flash (`p95 = 6.6k` chars across healthy turns): trim doomed 15k/68s spirals
-      // down to 10.5k/48s (heavy) and 9.5k/44s (normal) while carrying over the salvaged reasoning tail on `low`.
-      const maxSingleTurnNoToolMs = opts.maxSingleTurnNoToolMs ?? (isHeavyReasoningTask ? 48_000 : 44_000);
-      const maxThinkingCharsNoTool = opts.maxThinkingCharsNoTool ?? (isHeavyReasoningTask ? 10_500 : 9_500);
+      const isStrongL0Thinking =
+        solverModelSel.thinkingLevel === "high" || solverModelSel.thinkingLevel === "xhigh";
+      // Calibrate L0 watchdog caps to thinking strength & model speed:
+      // - Strong-thinking fast models (`high`/`xhigh` @ ~201 tok/s DeepSeek-Flash): 28k/80s heavy, 22k/65s normal
+      // - Legacy low-thinking models (`low` @ 40-67 tok/s glm-5.3-flash): 10.5k/48s heavy, 9.5k/44s normal
+      const maxSingleTurnNoToolMs =
+        opts.maxSingleTurnNoToolMs ??
+        (isStrongL0Thinking
+          ? isHeavyReasoningTask
+            ? 80_000
+            : 65_000
+          : isHeavyReasoningTask
+            ? 48_000
+            : 44_000);
+      const maxThinkingCharsNoTool =
+        opts.maxThinkingCharsNoTool ??
+        (isStrongL0Thinking
+          ? isHeavyReasoningTask
+            ? 28_000
+            : 22_000
+          : isHeavyReasoningTask
+            ? 10_500
+            : 9_500);
       const maxEarlyGiveupNudges = opts.maxEarlyGiveupNudges ?? 2;
 
       const watchdog = attachLlmTurnWatchdog({
         session,
         maxSingleTurnNoToolMs,
         maxThinkingCharsNoTool,
+        ...(isStrongL0Thinking ? { firstDeltaTimeoutMs: 25_000 } : {}),
         shouldSuppress: () => Boolean(timedOut || control?.cancelled || control?.paused || sharedState.acceptedFlag),
       });
 
@@ -617,7 +642,26 @@ export class ProgressiveSolverRunner {
         repos.memory.getBrief(jobId, "shared_ground_truth")?.markdown ??
         memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
 
-      let nextPrompt = buildInitialUserPrompt(spec, reconReport.summary, initialBrief, targetHandle);
+      // Deterministically pre-load up to 6KB of clean (injection-free) priority-ranked original source snippets
+      // into L0 Turn-0 so multi-file challenges align on Tier-0 code immediately across every repeated trial.
+      let l0PreloadedSources: string | undefined;
+      try {
+        const harvestedTurn0 = await harvestWorkspaceSourceSnippets(sandbox, 6_000, solverWallAbort.signal);
+        const origRaw = harvestedTurn0.originalOnly.trim();
+        if (origRaw && origRaw.length <= 6_400 && inspectInjection(origRaw).injectionRisk === "none") {
+          l0PreloadedSources = origRaw;
+        }
+      } catch {
+        // Non-fatal; L0 can always read files via tools
+      }
+
+      let nextPrompt = buildInitialUserPrompt(
+        spec,
+        reconReport.summary,
+        initialBrief,
+        targetHandle,
+        l0PreloadedSources,
+      );
       let taintedRollbacksUsed = 0;
       let escalatedToRacing = false;
       let racingWorkersOverride: number | undefined = opts.racingWorkers;
@@ -700,17 +744,20 @@ export class ProgressiveSolverRunner {
             escalatedToRacing = true;
             return true;
           }
-          // Tight remaining time/budget: upgrade L0 in-place to Frontier (low thinking) without destroying context!
+          // Tight remaining time/budget: upgrade L0 in-place to Frontier without destroying context!
           if (primaryFrontierSel && !isRunningOnFrontier && postCostRatio >= 0.1) {
             await upgradeInPlaceToFrontier(
               `In-place Frontier takeover (${reasonText})`,
               `[FRONTIER TAKEOVER] Upgraded in-place to ${primaryFrontierSel.label} with ${(postTimeRatio * 100).toFixed(0)}% time left (${reasonText}). ` +
                 `Review verified facts & workspace scripts, fix the root bug empirically with tools, and submit the verified flag.`,
             );
-            try {
-              session.setThinkingLevel(resolveSafeLowThinking(primaryFrontierSel));
-            } catch {
-              // ignore
+            // Keep strong same-model Frontier tiering (`high`/`xhigh`), while capping distinct slower Frontier models to `low` under tight time
+            if (primaryFrontierSel.label !== solverModelSel.label) {
+              try {
+                session.setThinkingLevel(resolveSafeLowThinking(primaryFrontierSel));
+              } catch {
+                // ignore
+              }
             }
             return false;
           }
@@ -723,14 +770,32 @@ export class ProgressiveSolverRunner {
         memory.refreshDeterministicBriefs();
 
         // Adaptive Async / Pipelined Oracle #1 (Option B2):
-        // When ample budget/time remain and Frontier is distinct from Flash (no same-model slot contention),
-        // defer Oracle #1 execution across the Racing handoff so warm Racer #1 iterates immediately while
+        // Enable whenever Frontier differs from standard (either distinct model OR distinct higher thinking tier
+        // on a high-concurrency provider with >= 6 slots like Qoder), so warm Racer #1 iterates immediately while
         // Racer #2 pre-boots its clean container in parallel and awaits Plan #2 before Turn-0.
-        // Tight remaining budgets (<28% cost or <25% time) or CLAPTHEFLAG_ASYNC_ORACLE=0 use the sync path.
         const asyncOracleEnabled = process.env.CLAPTHEFLAG_ASYNC_ORACLE !== "0";
-        const hasDistinctFrontier = Boolean(
-          primaryFrontierSel && primaryFrontierSel.label !== solverModelSel.label,
+        const allStats = modelPool.concurrencyLimiter?.getStats();
+        const solverProviderName = solverModelSel.label.includes("/")
+          ? solverModelSel.label.slice(0, solverModelSel.label.indexOf("/"))
+          : "";
+        const modelCap = allStats?.[solverModelSel.label]?.maxConcurrent;
+        const providerCap = solverProviderName ? allStats?.[solverProviderName]?.maxConcurrent : undefined;
+        const definedCaps = [modelCap, providerCap].filter(
+          (v): v is number => typeof v === "number" && v > 0,
         );
+        const effectiveSolverConcurrency =
+          !modelPool.concurrencyLimiter || definedCaps.length === 0
+            ? Number.POSITIVE_INFINITY
+            : Math.min(...definedCaps);
+        const hasDistinctFrontier = Boolean(
+          primaryFrontierSel &&
+            isDistinctModelTier(primaryFrontierSel, solverModelSel) &&
+            (primaryFrontierSel.label !== solverModelSel.label || effectiveSolverConcurrency >= 6),
+        );
+        const oracleThinkingTier = primaryFrontierSel
+          ? capOracleThinkingLevel(primaryFrontierSel, solverModelSel)
+          : "low";
+        const isStrongOracleBudget = oracleThinkingTier === "high" || oracleThinkingTier === "xhigh";
         if (
           asyncOracleEnabled &&
           hasDistinctFrontier &&
@@ -742,17 +807,24 @@ export class ProgressiveSolverRunner {
         ) {
           oracleConsulted = true;
           const remMsNow = Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
+          const elapsedSecNow = (Date.now() - solveStartedAtMs) / 1000;
           const oracleStallReason =
             lastL0SalvagedTail.length >= 80
               ? `${reasonText}\nL0 Partial Analysis Tail: ${lastL0SalvagedTail.slice(-600)}`
               : reasonText;
-          const oracleHardBudgetMs = Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
-          const waitForBeforeTurn0 = Boolean(callOpts?.fromWatchdog && l0CodeExecTurns < 5);
+          const oracleHardBudgetMs = isStrongOracleBudget
+            ? Math.min(115_000, Math.max(45_000, Math.floor(remMsNow * 0.42)))
+            : Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
+          // Only gate warm Racer #1 Turn-0 on early low-activity watchdog spirals (never after L0 already explored late)
+          const waitForBeforeTurn0 = Boolean(
+            callOpts?.fromWatchdog && l0CodeExecTurns < 3 && elapsedSecNow < budget.maxDurationSec * 0.2,
+          );
           pendingOraclePlan = {
             stallReason: oracleStallReason,
             desiredPlans: desiredSwarmWorkers,
             hardBudgetMs: oracleHardBudgetMs,
             waitForBeforeTurn0,
+            isStrongOracleBudget,
           };
           escalationLevel = 3;
           eventBus.emit("worker.escalated", {
@@ -774,7 +846,9 @@ export class ProgressiveSolverRunner {
             lastL0SalvagedTail.length >= 80
               ? `${reasonText}\nL0 Partial Analysis Tail: ${lastL0SalvagedTail.slice(-600)}`
               : reasonText;
-          const oracleHardBudgetMs = Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
+          const oracleHardBudgetMs = isStrongOracleBudget
+            ? Math.min(115_000, Math.max(45_000, Math.floor(remMsNow * 0.42)))
+            : Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
           const oracleAbort = new AbortController();
           const onWallForOracle = () => oracleAbort.abort();
           if (solverWallAbort.signal.aborted) {
@@ -801,7 +875,7 @@ export class ProgressiveSolverRunner {
               }),
               {
                 signal: oracleAbort.signal,
-                hardTimeoutMs: oracleHardBudgetMs + 38_000,
+                hardTimeoutMs: oracleHardBudgetMs + (isStrongOracleBudget ? 75_000 : 38_000),
                 abortGraceMs: 6_000,
                 onAbort: () => oracleAbort.abort(),
               },
@@ -864,11 +938,16 @@ export class ProgressiveSolverRunner {
           return true;
         }
 
-        // Tight remaining time/budget: stay in-place on low-cost Flash (safe low thinking) and execute Oracle Plan 1 immediately!
+        // Tight remaining time/budget: stay in-place on Flash and execute Oracle Plan 1 immediately!
         escalationLevel = 2;
         recentConcreteProgress.length = 0;
+        restoreThinkingLevelAfterUnlock = undefined;
+        const tightStayThinking =
+          solverModelSel.thinkingLevel === "high" || solverModelSel.thinkingLevel === "xhigh"
+            ? solverModelSel.thinkingLevel
+            : resolveSafeLowThinking(solverModelSel);
         try {
-          session.setThinkingLevel(resolveSafeLowThinking(solverModelSel));
+          session.setThinkingLevel(tightStayThinking);
         } catch {
           // ignore
         }
@@ -960,6 +1039,7 @@ export class ProgressiveSolverRunner {
               break;
             }
           } catch (err) {
+            sharedState.forceToolChoiceNextTurn = false;
             if (
               !sharedState.acceptedFlag &&
               !timedOut &&
@@ -973,6 +1053,8 @@ export class ProgressiveSolverRunner {
               // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard
               if (isRunningOnFrontier && frontierErrorFallbacksUsed < 2) {
                 frontierErrorFallbacksUsed += 1;
+                restoreThinkingLevelAfterUnlock = undefined;
+                pendingRestoreModelAfterUnlock = undefined;
                 await session.setModel(solverModelSel.model);
                 session.setThinkingLevel(solverModelSel.thinkingLevel);
                 currentModelLabel = solverModelSel.label;
@@ -998,6 +1080,18 @@ export class ProgressiveSolverRunner {
           const turnWatchdogFired = watchdog.didFire() || hitLengthTruncatedNoTool;
           const turnWatchdogReason = hitLengthTruncatedNoTool ? "thinking_spiral" : watchdog.getReason();
 
+          if (
+            sharedState.lastTurnFailedToolChoiceRequired &&
+            !turnWatchdogFired &&
+            !sharedState.pendingRollback &&
+            !sharedState.stallInterruptReason &&
+            !control?.hasPendingAction(workerId)
+          ) {
+            sharedState.lastTurnFailedToolChoiceRequired = false;
+            await session.waitForIdle().catch(() => {});
+            continue;
+          }
+
           // Detect resolved non-retryable provider errors (`stopReason === "error"` does not throw from session.prompt)
           const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
           if (
@@ -1009,6 +1103,8 @@ export class ProgressiveSolverRunner {
           ) {
             if (escalationLevel >= 2 && frontierErrorFallbacksUsed < 2) {
               frontierErrorFallbacksUsed += 1;
+              restoreThinkingLevelAfterUnlock = undefined;
+              pendingRestoreModelAfterUnlock = undefined;
               await session.waitForIdle().catch(() => {});
               await session.setModel(solverModelSel.model);
               session.setThinkingLevel(solverModelSel.thinkingLevel);
@@ -1073,6 +1169,8 @@ export class ProgressiveSolverRunner {
             await session.waitForIdle().catch(() => {});
             if (pendingAction.type === "switch_model") {
               const fromModel = currentModelLabel;
+              restoreThinkingLevelAfterUnlock = undefined;
+              pendingRestoreModelAfterUnlock = undefined;
               await session.setModel(pendingAction.selection.model);
               session.setThinkingLevel(pendingAction.selection.thinkingLevel);
               currentModelLabel = pendingAction.selection.label;
@@ -1265,10 +1363,17 @@ export class ProgressiveSolverRunner {
               continue;
             }
 
-            // On early non-Frontier L0 Abort #1 (before escalation threshold), strip prior thinking blocks
-            // and keep BigModel-safe `low` thinking while carrying over the salvaged reasoning tail!
+            // On early non-Frontier L0 Abort #1: step down at most to `low` (never `off`/hallucinatory!)
+            // and force a concrete tool call via `tool_choice="required"` without wiping KV cache on Abort #1;
+            // restore the original strong thinking tier (`high`) on the next `turn_end`!
             if (!isRunningOnFrontier) {
-              sharedState.stripThinkingNextTurn = true;
+              if (!restoreThinkingLevelAfterUnlock && solverModelSel.thinkingLevel !== "low") {
+                restoreThinkingLevelAfterUnlock = solverModelSel.thinkingLevel;
+              }
+              if (consecutiveWatchdogAborts >= 2) {
+                sharedState.stripThinkingNextTurn = true;
+              }
+              sharedState.forceToolChoiceNextTurn = true;
               try {
                 session.setThinkingLevel(resolveSafeLowThinking(solverModelSel));
               } catch {
@@ -1558,23 +1663,22 @@ export class ProgressiveSolverRunner {
             }
           }
 
-          // Case C: Premature stop after >= 1 tool turn while > 20% time & cost remain -> nudge continuation
+          // Case C: Premature stop after >= 1 tool turn while >= 25s & > 15% cost remain -> force continuation
           const curCost = getCurrentCostUsd();
           const remCostRatio = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curCost) / budget.maxCostUsd : 0;
-          const remTimeRatio =
-            budget.maxDurationSec > 0
-              ? (budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000) / budget.maxDurationSec
-              : 0;
+          const remTimeSec = Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000);
+          const remTimeRatio = budget.maxDurationSec > 0 ? remTimeSec / budget.maxDurationSec : 0;
           if (
             sharedState.turnIndex >= 1 &&
             earlyGiveupNudgesUsed < maxEarlyGiveupNudges &&
-            remCostRatio > 0.2 &&
-            remTimeRatio > 0.2 &&
+            remCostRatio > 0.15 &&
+            remTimeSec >= 25 &&
             sharedState.turnIndex < budget.maxTurnsPerWorker
           ) {
             earlyGiveupNudgesUsed += 1;
+            sharedState.forceToolChoiceNextTurn = true;
             nextPrompt =
-              `You stopped without calling \`submit_flag\`, and ${(remTimeRatio * 100).toFixed(0)}% of wall-clock budget remains. ` +
+              `You stopped without calling \`submit_flag\`, and ${Math.round(remTimeSec)}s (${(remTimeRatio * 100).toFixed(0)}%) of wall-clock budget remains. ` +
               `Continue testing your strongest hypothesis empirically via tools and submit the verified flag once recovered.`;
             continue;
           }
@@ -1787,7 +1891,7 @@ export class ProgressiveSolverRunner {
                   }),
                   {
                     signal: oracleAbort.signal,
-                    hardTimeoutMs: plan.hardBudgetMs + 38_000,
+                    hardTimeoutMs: plan.hardBudgetMs + (plan.isStrongOracleBudget ? 60_000 : 45_000),
                     abortGraceMs: 6_000,
                     onAbort: () => oracleAbort.abort(),
                   },
@@ -1849,10 +1953,10 @@ export class ProgressiveSolverRunner {
             "    for root, dirs, files in os.walk('/work'):",
             "        rel_root = os.path.relpath(root, '/work')",
             "        if rel_root == '.':",
-            "            dirs[:] = [d for d in dirs if d not in SKIP_TOP]",
+            "            dirs[:] = [d for d in sorted(dirs) if d not in SKIP_TOP]",
             "        else:",
-            "            dirs[:] = [d for d in dirs if d not in {'__pycache__', 'node_modules', '.git'}]",
-            "        for fn in files:",
+            "            dirs[:] = [d for d in sorted(dirs) if d not in {'__pycache__', 'node_modules', '.git'}]",
+            "        for fn in sorted(files):",
             "            p = os.path.join(root, fn)",
             "            rel = os.path.relpath(p, '/work')",
             "            orig = os.path.join('/work/.orig', rel)",
@@ -1875,6 +1979,8 @@ export class ProgressiveSolverRunner {
             "            depth = 0 if rel_tmp == '.' else rel_tmp.count(os.sep) + 1",
             "            if depth == 0:",
             "                dirs[:] = [d for d in sorted(dirs) if not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
+            "            elif depth < 2:",
+            "                dirs[:] = [d for d in sorted(dirs) if not d.startswith('.') and d not in {'__pycache__', 'node_modules'}]",
             "            else:",
             "                dirs[:] = []",
             "            for fn in sorted(files):",
