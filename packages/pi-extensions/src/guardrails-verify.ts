@@ -247,10 +247,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
       const hasEmptyAbort = messages.some((m) => isEmptyNoToolStop(m));
       const hasAdjacentWatchdog = messages.some((_, idx) => isSupersededWatchdogAt(messages, idx));
-      // Proactively prune only severely bloated thinking blocks (>9,000 chars) from assistant messages
+      // Proactively prune only pathological thinking blocks (>32,000 chars) from assistant messages
       // strictly older than the latest 2 assistant turns: preserves server-side KV cache on healthy
-      // 4k-7k reasoning turns (r31 showed 3,500c actively busted -2.3k..-2.6k prefix tokens mid-run!).
-      const BLOATED_THINKING_CHARS = 9_000;
+      // 10k-27k strong-thinking turns (r35 telemetry proved 9,000c caused 10 cache busts totaling -89k tokens!).
+      const BLOATED_THINKING_CHARS = 32_000;
       const assistantIndices: number[] = [];
       for (let i = 0; i < messages.length; i++) {
         if (messages[i]?.role === "assistant") assistantIndices.push(i);
@@ -416,7 +416,11 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         finalRisk,
       );
 
-      const skipCuration = isSubagent || SKIP_MEMORY_CURATION_TOOLS.has(event.toolName);
+      const isTrivialWriteEditAck =
+        (event.toolName === "write" || event.toolName === "edit") &&
+        !event.isError &&
+        rawText.length < 140;
+      const skipCuration = isSubagent || SKIP_MEMORY_CURATION_TOOLS.has(event.toolName) || isTrivialWriteEditAck;
       const now = nowIso();
       const rawDetailExit = (event.details as { exitCode?: unknown } | undefined)?.exitCode;
       const parsedExit =
@@ -612,21 +616,23 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           }
         }
 
-        // Deterministic anti-paralysis nudge: if a clean candidate flag matching the challenge pattern was
-        // observed in tool output and has gone 1+ turns without being submitted or rejected, nudge once.
-        if (!isSubagent && ctx.shared.observedCleanFlags.size > 0) {
+        // Zero-delay deterministic anti-paralysis nudge: if a clean candidate flag matching the challenge pattern
+        // appeared in tool output (or a verified solver script write/edit) and submit_flag was NOT called this turn,
+        // nudge IMMEDIATELY (no 1-turn lag that lets workers detour or collide with late Oracles!).
+        const didSubmitThisTurn = event.toolResults.some(
+          (r) => (r as { toolName?: string } | undefined)?.toolName === "submit_flag",
+        );
+        if (!isSubagent && !didSubmitThisTurn && ctx.shared.observedCleanFlags.size > 0) {
           ctx.shared.observedFlagFirstSeenTurn ??= new Map();
           ctx.shared.nudgedCandidateFlags ??= new Set();
           const dueCandidates: Array<{ flag: string; traceId: string }> = [];
           for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
             if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
             if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
-            const firstTurn = ctx.shared.observedFlagFirstSeenTurn.get(flag);
-            if (firstTurn === undefined) {
+            if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
               ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
-            } else if (cumulativeTurn - firstTurn >= 1) {
-              dueCandidates.push({ flag, traceId });
             }
+            dueCandidates.push({ flag, traceId });
           }
           if (dueCandidates.length > 0) {
             const toNudge = dueCandidates.slice(-3);
@@ -635,8 +641,8 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
               .map((c) => `\`${c.flag}\` (trace ${c.traceId})`)
               .join(", ");
             steerParts.push(
-              `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared in tool output: ${listing}. ` +
-                `Call \`submit_flag\` immediately to verify — submission is zero-cost and non-destructive; never withhold a derived flag solely because its text looks unusual or repetitive.`,
+              `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared: ${listing}. ` +
+                `Call \`submit_flag\` IMMEDIATELY on your VERY NEXT turn (you may invoke \`submit_flag\` IN PARALLEL with any verification command in the same turn — submission is zero-cost and non-destructive; never delay submission to write a cleanup/emulation script first or doubt unusual text).`,
             );
           }
         }
@@ -1045,24 +1051,76 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         sigByCallId.delete(event.toolCallId);
       }
 
-      // Track objective per-turn progress independently of async Memory Agent latency
+      // Track objective per-turn progress independently of async Memory Agent latency:
+      // - Bare `write`/`edit` resets same-signature loop history, but does NOT set `turnHadConcreteProgress`
+      //   on its own (closes the 2-turn `edit -> fail -> edit -> fail` StallDetector blind spot!).
+      // - ACI inspection tools require a novel signature so repeated identical probes cannot stall-reset forever.
       if (!effectiveIsError) {
-        if (
-          event.toolName === "write" ||
-          event.toolName === "edit" ||
-          (bashCmd && /(?:>\s*(?:\/work|\/tmp|\S+\.(?:py|sage|c|sh))\b|\b(?:patchelf|tee|sed\s+-i|chmod\s+\+x)\b)/.test(bashCmd))
+        if (event.toolName === "write" || event.toolName === "edit") {
+          loopTracker.resetOnMutation();
+          // Also sniff clean non-placeholder candidate flags written into solver scripts after >=3 empirical turns
+          // (e.g. `assert flag == "HTB{...}"`) when outside any prompt-injection taint window, skipping comments & test fixtures!
+          if (
+            (ctx.depth ?? 0) === 0 &&
+            !ctx.shared.taintWindow &&
+            ctx.shared.turnIndex >= 3 &&
+            ctx.shared.observedCleanFlags.size < 50
+          ) {
+            const inp = event.input as
+              | { content?: string; newText?: string; edits?: Array<{ newText?: string }> }
+              | undefined;
+            const writtenPayloads: string[] = [];
+            if (typeof inp?.content === "string") writtenPayloads.push(inp.content);
+            if (typeof inp?.newText === "string") writtenPayloads.push(inp.newText);
+            if (Array.isArray(inp?.edits)) {
+              for (const ed of inp.edits) {
+                if (typeof ed?.newText === "string") writtenPayloads.push(ed.newText);
+              }
+            }
+            const joinedWritten = writtenPayloads.join("\n");
+            if (joinedWritten.length > 0 && joinedWritten.length <= 32_000) {
+              for (const line of joinedWritten.split("\n")) {
+                const trimLine = line.trim();
+                if (!trimLine || trimLine.startsWith("#") || trimLine.startsWith("//") || trimLine.startsWith("/*")) {
+                  continue;
+                }
+                if (/\b(?:test|mock|dummy|fake|sample|example|placeholder)[a-z0-9_]*\s*[:=]/i.test(trimLine)) {
+                  continue;
+                }
+                for (const cand of sniffCandidateFlags(trimLine, ctx.challenge.flagPattern)) {
+                  if (
+                    !looksLikeStaticCommentFlag(joinedWritten, cand) &&
+                    !ctx.shared.rejectedFlags.has(cand) &&
+                    !ctx.shared.honeypotFlags.has(cand) &&
+                    !ctx.shared.observedCleanFlags.has(cand)
+                  ) {
+                    ctx.shared.observedCleanFlags.set(cand, traceId);
+                  }
+                }
+              }
+            }
+          }
+        } else if (
+          bashCmd &&
+          /(?:>\s*(?:\/work|\/tmp|\S+\.(?:py|sage|c|sh))\b|\b(?:patchelf|tee|sed\s+-i|chmod\s+\+x)\b)/.test(bashCmd)
         ) {
           loopTracker.resetOnMutation();
+          ctx.shared.turnHadConcreteProgress = true;
+        } else if (
+          event.toolName === "upgrade_sandbox" ||
+          event.toolName === "spawn_subagent"
+        ) {
           ctx.shared.turnHadConcreteProgress = true;
         } else if (
           event.toolName === "ghidra_decompile" ||
           event.toolName === "gdb_probe" ||
           event.toolName === "browser_eval" ||
-          event.toolName === "http_probe" ||
-          event.toolName === "upgrade_sandbox" ||
-          event.toolName === "spawn_subagent"
+          event.toolName === "http_probe"
         ) {
-          ctx.shared.turnHadConcreteProgress = true;
+          if (!sig || !ctx.shared.seenSuccessSignatures.has(sig)) {
+            if (sig) ctx.shared.seenSuccessSignatures.add(sig);
+            ctx.shared.turnHadConcreteProgress = true;
+          }
         } else if (
           sig &&
           !ctx.shared.seenSuccessSignatures.has(sig) &&

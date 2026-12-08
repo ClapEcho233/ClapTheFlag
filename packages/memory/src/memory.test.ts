@@ -1630,6 +1630,104 @@ describe("@claptheflag/memory", () => {
     expect(ans).toBe("SHOULD_NOT_BE_CONSUMED_BY_CURATION");
     expect(llmCalls).toBe(3);
 
+    // R36: Brief salience ranks dynamic solver empirical discoveries strictly ahead of static Phase 0 recon metadata
+    const tRecon = createId("tc");
+    repos.toolTraces.insert({
+      id: tRecon,
+      jobId,
+      workerId,
+      turnIndex: 2,
+      toolName: "recon_probe",
+      argsJson: "{}",
+      rawOutput: "/work/target.bin",
+      exitCode: 0,
+      signalScore: 5,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const tDyn = createId("tc");
+    repos.toolTraces.insert({
+      id: tDyn,
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: "{}",
+      rawOutput: "AES_KEY_RECOVERED=0xdeadbeef",
+      exitCode: 0,
+      signalScore: 5,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "environment",
+      topic: "binary:/work/target.bin",
+      claim: "Static recon binary dump " + "X".repeat(400),
+      citations: [{ traceId: tRecon, exactQuote: "/work/target.bin" }],
+      sourceWorkerId: workerId,
+    });
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "aes_key",
+      claim: "Recovered dynamic AES_KEY_RECOVERED=0xdeadbeef",
+      citations: [{ traceId: tDyn, exactQuote: "AES_KEY_RECOVERED=0xdeadbeef" }],
+      sourceWorkerId: workerId,
+    });
+    const brief = memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"], 400);
+    expect(brief.indexOf("AES_KEY_RECOVERED=0xdeadbeef")).toBeGreaterThan(-1);
+    expect(brief.indexOf("AES_KEY_RECOVERED=0xdeadbeef")).toBeLessThan(brief.indexOf("Static recon binary dump"));
+    // R36: listRecentUncurated returns newest uncurated traces in chronological order
+    const newest = repos.toolTraces.listRecentUncurated(jobId, 1);
+    expect(newest).toHaveLength(1);
+    expect(newest[0]?.id).toBe(tDyn);
+    // R36: upsertEntry dedup preserves distinct workers' artifacts, never erases contested rows, and keeps attempt_failed history
+    const r2 = createId("wrk");
+    repos.workers.create({
+      id: r2,
+      jobId,
+      role: "racer",
+      modelId: "faux/r2",
+      piSessionFile: "/tmp/r2.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const peerArt = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "aes_key",
+      claim: "Peer discovered AES_KEY_RECOVERED=0xdeadbeef IV",
+      citations: [{ traceId: tDyn, exactQuote: "AES_KEY_RECOVERED=0xdeadbeef" }],
+      sourceWorkerId: r2,
+    });
+    expect(peerArt.ok).toBe(true);
+    const aesEntries = repos.memory.listLedgerByJob(jobId).filter((e) => e.topic === "aes_key");
+    expect(aesEntries).toHaveLength(2);
+    // Contested entry must NOT be overwritten by a subsequent topic-matched upsert
+    const firstAesId = aesEntries[0]!.id;
+    expect(memory.ledger.contestEntry(jobId, firstAesId, "Disproved old key").ok).toBe(true);
+    memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "aes_key",
+      claim: "New AES_KEY_RECOVERED=0xdeadbeef after contest",
+      citations: [{ traceId: tDyn, exactQuote: "AES_KEY_RECOVERED=0xdeadbeef" }],
+      sourceWorkerId: workerId,
+    });
+    expect(repos.memory.getLedgerById(firstAesId)?.epistemicStatus).toBe("contested");
+
     memory.dispose();
     db.close();
   });

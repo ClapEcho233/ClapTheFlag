@@ -21,6 +21,7 @@ Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
 - ENVIRONMENT CONSTRAINTS: All worker containers are AIR-GAPPED (NEVER prescribe \`pip install\`/\`apt install\`/\`npm install\`). Worker #1 reuses the warm L0 container; Worker #2+ runs in a CLEAN container where L0's generated files live under \`/work/.prior_solver/\` (and L0's \`/tmp/*\` artifacts under \`/work/.prior_solver/_tmp/\`).
 - ZERO-COST VERIFICATION RULE: NEVER declare an empirically inverted/verified multi-stage flag concatenation a "deadEnd" solely because the text looks unusual or repetitive — instruct workers to call \`submit_flag\` immediately to verify empirically!
+- ET_REL RELOCATION RULE: On relocatable ELF objects (\`.ko\`/\`.o\`), raw \`objdump -dr\` \`R_X86_64_PC32\` addends are biased by \`-(next_rip - reloc_off)\` (e.g. \`buffer+0x2\` at Δ=4 means \`buffer[6]\`, NOT \`buffer[2]\`). NEVER contradict \`ghidra_decompile\` symbol/array offsets using raw PC32 addends!
 - Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. Never transcribe huge numeric/hex constants (>40 chars like 1024-bit RSA moduli) verbatim into JSON — cite their variable/file name instead. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
 - Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; make Step 1 a fast 1-second empirical check — e.g. \`http_probe(requests=[...], diff_from_first=true)\` / \`gdb_probe\` or a tiny local unit test — before coding a full exploit; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='overview'/'disasm')\`) — NOT vague advice like "analyze the binary more carefully".
@@ -119,9 +120,12 @@ export function capOracleThinkingLevel(
   stdSel?: ResolvedModelSelection,
 ): ThinkingLevel {
   const level = sel.thinkingLevel;
-  // When frontier uses the same model as standard at a higher thinking tier
-  // (e.g. DeepSeek-Flash high -> xhigh/max, or low -> high), preserve the configured higher tier!
+  // When frontier uses the same model as standard at a higher thinking tier:
+  // preserve `high` (strong thinking, ~16-30s direct JSON), while capping `xhigh`/`max` -> `high`
+  // because r35 telemetry proved `xhigh` had 0/9 direct JSON (burning 79-109s in distiller fallback
+  // and parking Clean Racer #2 idle for 69-106s)!
   if (stdSel && sel.label === stdSel.label && level !== stdSel.thinkingLevel) {
+    if (level === "xhigh") return "high";
     if (level === "off") return resolveSafeLowThinking(sel);
     return level;
   }
@@ -528,9 +532,11 @@ export function harvestRecentTraces(
   try {
     // Always fetch the MOST RECENT 120 traces (oldest->newest), never oldest-first!
     const traces = repos.toolTraces.listRecentByJob(jobId, 120);
-    const metaTools = new Set(["propose_note", "ask_memory", "read_trace"]);
+    // Exclude `recon_probe` (already summarized in Living Memory Brief) so its sig=6 never evicts
+    // actual solver breakthroughs like `ghidra_decompile` or AES decryption from tight handoff windows!
+    const skipTools = new Set(["propose_note", "ask_memory", "read_trace", "recon_probe"]);
     const interesting = traces.filter((t) => {
-      if (metaTools.has(t.toolName)) return false;
+      if (skipTools.has(t.toolName)) return false;
       const trimmedLen = t.rawOutput?.trim().length ?? 0;
       if (trimmedLen === 0) return false;
       // Drop trivial write/edit acknowledgement lines so real execution traces fit in window
@@ -550,36 +556,46 @@ export function harvestRecentTraces(
       picked.push(t);
     };
 
-    // 1) Focus worker's last 3 traces (e.g. exact WRONG_FLAG worker) get top priority;
-    //    when focusWorkerId is omitted (midpoint/stall O2), reserve the latest 2 traces from EACH
-    //    distinct recent worker so one noisy racer never evicts its peer's breakthrough!
+    // 1) Focus worker's last 3 traces NEWEST-FIRST (so the newest breakthrough trace is always kept
+    //    before an older noisy hex dump can exhaust maxTotalChars!); when focusWorkerId is omitted,
+    //    reserve the latest 2 traces NEWEST-FIRST from each of the 3 most recently active workers.
     if (focusWorkerId) {
-      const focusTraces = interesting.filter((t) => t.workerId === focusWorkerId).slice(-3);
+      const focusTraces = interesting.filter((t) => t.workerId === focusWorkerId).slice(-3).reverse();
       for (const t of focusTraces) addTrace(t);
     } else {
-      // Deduplicate newest-to-oldest so the 3 most recently active workers are always reserved
       const workerIds = [...new Set(interesting.slice(-24).reverse().map((t) => t.workerId))];
       for (const wid of workerIds.slice(0, 3)) {
-        const perWorker = interesting.filter((t) => t.workerId === wid).slice(-2);
+        const perWorker = interesting.filter((t) => t.workerId === wid).slice(-2).reverse();
         for (const t of perWorker) addTrace(t);
       }
     }
 
-    // 2) Top 3 highest-signal traces across recent history (high signalScore >= 4)
+    // 2) Always reserve the latest rich inspection trace (`ghidra_decompile`/`gdb_probe`) so neither
+    //    Racer #1 nor Oracle #1 ever goes blind to decompilation or crash triage!
+    for (let i = interesting.length - 1; i >= 0; i--) {
+      const t = interesting[i]!;
+      if (t.toolName === "ghidra_decompile" || t.toolName === "gdb_probe") {
+        addTrace(t);
+        break;
+      }
+    }
+
+    // 3) Top 3 highest-signal traces across recent history (high signalScore >= 4)
     const highSignal = [...interesting]
       .filter((t) => (t.signalScore ?? 0) >= 4)
       .sort((a, b) => (b.signalScore ?? 0) - (a.signalScore ?? 0) || (indexById.get(b.id) ?? 0) - (indexById.get(a.id) ?? 0))
       .slice(0, 3);
     for (const t of highSignal) addTrace(t);
 
-    // 3) Fill with most recent traces across all workers (up to 9 total candidates)
-    for (const t of interesting.slice(-7).reverse()) {
-      if (picked.length >= 9) break;
+    // 4) Fill with most recent traces across all workers (up to 10 total candidates)
+    for (const t of interesting.slice(-8).reverse()) {
+      if (picked.length >= 10) break;
       addTrace(t);
     }
 
     // Format in priority order first to fit maxTotalChars, then sort chosen entries chronologically
     const chosenFormatted: Array<{ order: number; entry: string }> = [];
+    const maxSingleTraceChars = maxTotalChars >= 1_200 ? Math.floor(maxTotalChars * 0.55) : maxTotalChars;
     let used = 0;
     for (const t of picked) {
       const raw = (t.rawOutput ?? "").trim();
@@ -589,9 +605,9 @@ export function harvestRecentTraces(
         t.toolName === "http_probe" ||
         t.toolName === "browser_eval" ||
         t.toolName === "read";
-      const perTraceCap = isRichInspect ? 2_600 : 1_600;
-      const headCap = isRichInspect ? 1_550 : 950;
-      const tailCap = isRichInspect ? 950 : 550;
+      const perTraceCap = Math.min(isRichInspect ? 2_600 : 1_600, Math.max(480, maxSingleTraceChars - 180));
+      const headCap = Math.floor(perTraceCap * 0.6);
+      const tailCap = Math.max(160, perTraceCap - headCap - 20);
       const snippet =
         raw.length > perTraceCap
           ? `${raw.slice(0, headCap)}\n...\n${raw.slice(-tailCap)}`
@@ -1002,12 +1018,13 @@ export async function consultFrontierOracle(
   const initialThinking = capOracleThinkingLevel(frontierSel, stdSel);
   const isStrongOracleThinking = initialThinking === "high" || initialThinking === "xhigh";
   // Calibrate Oracle #1 caps to thinking tier:
-  // - Strong-thinking fast models (`high`/`xhigh` @ ~200 tok/s, e.g. DeepSeek-Flash): 36k chars (~65-73s) + 85s timeout
-  // - Legacy flagship low thinking (`low` @ 40-67 tok/s, e.g. glm-5.3): 14k chars + 54s timeout
-  const maxTotalMs = Math.max(30_000, opts.maxTotalMs ?? (isStrongOracleThinking ? 115_000 : 74_000));
-  const preTextTimeoutMs = opts.timeoutMs ?? (isStrongOracleThinking ? 85_000 : 54_000);
-  const streamFinishGraceMs = opts.streamFinishGraceMs ?? (isStrongOracleThinking ? 25_000 : 28_000);
-  const maxThinkingChars = opts.maxThinkingChars ?? (isStrongOracleThinking ? 36_000 : 14_000);
+  // - Strong-thinking fast models (`high` @ ~200 tok/s DeepSeek-Flash): 20k chars / 45s pre-text / 65s total
+  //   (direct JSON finishes in ~16-30s; avoids 95s distiller stalls while Clean Racer #2 waits!)
+  // - Legacy flagship low thinking (`low` @ 40-67 tok/s glm-5.3): 14k chars + 54s timeout
+  const maxTotalMs = Math.max(30_000, opts.maxTotalMs ?? (isStrongOracleThinking ? 65_000 : 74_000));
+  const preTextTimeoutMs = opts.timeoutMs ?? (isStrongOracleThinking ? 45_000 : 54_000);
+  const streamFinishGraceMs = opts.streamFinishGraceMs ?? (isStrongOracleThinking ? 20_000 : 28_000);
+  const maxThinkingChars = opts.maxThinkingChars ?? (isStrongOracleThinking ? 20_000 : 14_000);
 
   if (opts.signal?.aborted) {
     return {
@@ -1353,7 +1370,7 @@ export async function consultFrontierOracle(
       // pure-formatter distiller a dedicated queue+stream grace window (40s for strong-thinking models, 26s legacy)
       // so deterministic raw-draft salvage is never wiped out even with text-stream finish grace!
       if (hasDraft) {
-        oracleDeadlineMs = Math.max(oracleDeadlineMs, Date.now() + (isStrongOracleThinking ? 40_000 : 26_000));
+        oracleDeadlineMs = Math.max(oracleDeadlineMs, Date.now() + (isStrongOracleThinking ? 28_000 : 26_000));
       }
       const distillPrompt = hasDraft
         ? [
@@ -1396,10 +1413,19 @@ export async function consultFrontierOracle(
           ? parseFrontierOracleResponse(fallback.reply, fbLabel)
           : null;
       if (fbBrief && (!brief || fbBrief.plans.length > brief.plans.length)) {
-        brief =
+        const draftPrefix =
+          hasDraft && first.aborted
+            ? "[DISTILLED FROM PARTIAL DRAFT — verify Step 1 empirically with a tiny 10-line local test before full implementation] "
+            : "";
+        const mergedDiag =
           brief && brief.diagnosis && fbBrief.plans.length > 0
-            ? { ...fbBrief, diagnosis: brief.diagnosis, modelLabel: `${brief.modelLabel}+${stdSel.label}` }
-            : fbBrief;
+            ? brief.diagnosis
+            : `${draftPrefix}${fbBrief.diagnosis}`;
+        brief = {
+          ...fbBrief,
+          diagnosis: mergedDiag,
+          modelLabel: brief && brief.diagnosis && fbBrief.plans.length > 0 ? `${brief.modelLabel}+${stdSel.label}` : fbBrief.modelLabel,
+        };
         usedModelLabel = brief.modelLabel;
       } else {
         fallbackOutcome = opts.signal?.aborted
@@ -1521,6 +1547,8 @@ export interface MidRaceMicroOracleOptions {
   timeoutMs?: number;
   /** Optional abort signal (e.g. raceAbort.signal) so in-flight micro-Oracle cancels immediately when a racer wins */
   signal?: AbortSignal;
+  /** Skip writing `oracle:mid_race_correction` to SQLite inside this call (caller persists only if not stale). */
+  skipLedgerWrite?: boolean;
 }
 
 export interface MidRaceMicroOracleResult {
@@ -1558,6 +1586,8 @@ export function sliceHeadTailDraft(draft: string, headChars = 2_000, tailChars =
 const MICRO_ORACLE_SYSTEM_PROMPT = `You are a concise Senior CTF Debugger giving a single ultra-focused mid-race correction to active parallel workers.
 Rules:
 - Diagnose the EXACT technical mistake causing the WRONG_FLAG or stall (e.g., byte endianness/order, relocation offset, off-by-one, padding/encoding, payload escaping, wrong sink/parameter, or skipped constraint) based strictly on the empirical traces below.
+- ET_REL RELOCATION RULE: On relocatable ELF objects (\`.ko\`/\`.o\`), raw \`objdump -dr\` \`R_X86_64_PC32\` addends are biased by \`-(next_rip - reloc_off)\`; NEVER contradict \`ghidra_decompile\` symbol/array offsets using raw PC32 addends!
+- ZERO-COST VERIFICATION RULE: NEVER tell workers to withhold or distrust an empirically inverted candidate flag solely because its text looks unusual or repetitive — tell them to verify via \`submit_flag\` immediately.
 - Preserve observed decoded fragments/keys/addresses verbatim; tag any unverified guess as [unverified].
 - Reply in 4-6 compact bullet points (<= 220 words total):
   1) Root bug in current attempt
@@ -1797,8 +1827,8 @@ export async function consultMidRaceMicroOracle(
   let modelLabel = frontierSel.label;
   const frontierThinking = capOracleThinkingLevel(frontierSel, stdSel);
   const isStrongMicro = frontierThinking === "high" || frontierThinking === "xhigh";
-  const microTimeoutMs = opts.timeoutMs ?? (isStrongMicro ? 65_000 : 40_000);
-  const microThinkCap = isStrongMicro ? 26_000 : 12_000;
+  const microTimeoutMs = opts.timeoutMs ?? (isStrongMicro ? 40_000 : 40_000);
+  const microThinkCap = isStrongMicro ? 16_000 : 12_000;
 
   let first = await runOnce(
     frontierSel,
@@ -1891,26 +1921,28 @@ export async function consultMidRaceMicroOracle(
   if (correction && !opts.signal?.aborted) {
     const clipped = correction.slice(0, 1600);
     let ledgerEntry: { id: string; revision: number; epistemicStatus: "inferred" } | undefined;
-    try {
-      const upserted = opts.memory.ledger.upsertEntry({
-        jobId: opts.jobId,
-        scope: "shared_ground_truth",
-        epistemicStatus: "inferred",
-        kind: "hint",
-        topic: "oracle:mid_race_correction",
-        claim: `[MID-RACE ORACLE CORRECTION via ${modelLabel}] ${clipped}`,
-        citations: [],
-        actor: "memory_agent",
-      });
-      if (upserted.ok) {
-        ledgerEntry = {
-          id: upserted.entry.id,
-          revision: upserted.entry.revision,
+    if (!opts.skipLedgerWrite) {
+      try {
+        const upserted = opts.memory.ledger.upsertEntry({
+          jobId: opts.jobId,
+          scope: "shared_ground_truth",
           epistemicStatus: "inferred",
-        };
+          kind: "hint",
+          topic: "oracle:mid_race_correction",
+          claim: `[MID-RACE ORACLE CORRECTION via ${modelLabel}] ${clipped}`,
+          citations: [],
+          actor: "memory_agent",
+        });
+        if (upserted.ok) {
+          ledgerEntry = {
+            id: upserted.entry.id,
+            revision: upserted.entry.revision,
+            epistemicStatus: "inferred",
+          };
+        }
+      } catch {
+        // Non-fatal
       }
-    } catch {
-      // Non-fatal
     }
     return {
       correction: clipped,

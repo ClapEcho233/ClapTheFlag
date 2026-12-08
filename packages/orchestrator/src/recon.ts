@@ -398,20 +398,26 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         .join(",");
       metaTags.push(`gadgets={${gStr}}`);
     }
-    const desc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
-    keyObservations.push(`Binary: ${desc.slice(0, 280)}`);
-    if (bin.elfType === "ET_REL" || /\.(?:ko|o)$/i.test(bin.path)) {
+    const isRelocatableObj = bin.elfType === "ET_REL" || /\.(?:ko|o)$/i.test(bin.path);
+    const etRelNote = isRelocatableObj
+      ? ` [ET_REL RELOCATABLE OBJECT: raw objdump -dr shows unresolved PC32 addends biased by -(next_rip - reloc_off); run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically)!]`
+      : "";
+    const baseDesc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
+    keyObservations.push(`Binary: ${baseDesc.slice(0, 280)}`);
+    if (isRelocatableObj) {
       keyObservations.push(
         `Actionable RE Note: ${bin.path} is a relocatable ELF (ET_REL) — raw objdump shows unresolved PC32 relocations. Run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically).`,
       );
     }
+    const ledgerPrefixBudget = isRelocatableObj ? Math.max(120, 620 - etRelNote.length) : 620;
+    const ledgerClaim = `${baseDesc.slice(0, ledgerPrefixBudget)}${etRelNote}`.trim();
     memory.ledger.upsertEntry({
       jobId,
       scope: "shared_ground_truth",
       epistemicStatus: "observed",
       kind: "environment",
       topic: `binary:${bin.path}`,
-      claim: desc.slice(0, 560),
+      claim: ledgerClaim,
       citations: [{ traceId, exactQuote: bin.path }],
       sourceWorkerId: workerId,
       actor: "recon",

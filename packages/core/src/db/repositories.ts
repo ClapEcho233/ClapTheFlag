@@ -234,6 +234,7 @@ export interface Repositories {
     insert(record: ToolTraceRecord): void;
     getById(id: string): ToolTraceRecord | undefined;
     listUncurated(jobId: string, limit?: number): ToolTraceRecord[];
+    listRecentUncurated(jobId: string, limit?: number): ToolTraceRecord[];
     countUncurated(jobId: string): number;
     countByJob(jobId: string): number;
     markCurated(traceIds: string[], curatedAt?: string): void;
@@ -301,14 +302,24 @@ export interface Repositories {
   };
 }
 
-/** Sanitizes arbitrary free-text into safe FTS5 quoted tokens. */
+const FTS_STOPWORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by", "can", "could",
+  "did", "do", "does", "for", "from", "had", "has", "have", "how", "if", "in", "into", "is",
+  "it", "its", "of", "on", "or", "our", "out", "should", "so", "that", "the", "their", "them",
+  "then", "there", "these", "they", "this", "to", "was", "we", "were", "what", "when", "where",
+  "which", "who", "why", "will", "with", "would", "you", "your",
+]);
+
+/** Sanitizes arbitrary free-text into safe FTS5 quoted tokens (filtering English stopwords). */
 function tokenizeForFts(raw: string): string[] {
-  return raw
+  const all = raw
     .replace(/[^\p{L}\p{N}_./:-]+/gu, " ")
     .trim()
     .split(/\s+/)
-    .filter((t) => t.length >= 2)
-    .slice(0, 12);
+    .filter((t) => t.length >= 2);
+  const meaningful = all.filter((t) => !FTS_STOPWORDS.has(t.toLowerCase()));
+  const picked = meaningful.length > 0 ? meaningful : all;
+  return [...new Set(picked)].slice(0, 20);
 }
 
 function toSafeFtsQuery(raw: string, joiner: "AND" | "OR" = "OR"): string {
@@ -378,6 +389,7 @@ export function createRepositories(db: SqliteDatabase): Repositories {
       citations_json = excluded.citations_json,
       falsifiable_by = excluded.falsifiable_by,
       contradicts_id = excluded.contradicts_id,
+      source_worker_id = COALESCE(excluded.source_worker_id, memory_ledger.source_worker_id),
       revision = memory_ledger.revision + 1,
       updated_at = excluded.updated_at
   `);
@@ -647,6 +659,14 @@ export function createRepositories(db: SqliteDatabase): Repositories {
           )
           .all(jobId, limit) as Record<string, unknown>[];
         return rows.map(mapTraceRow);
+      },
+      listRecentUncurated(jobId, limit = 10) {
+        const rows = db
+          .prepare(
+            `SELECT * FROM tool_traces WHERE job_id = ? AND curated_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+          )
+          .all(jobId, limit) as Record<string, unknown>[];
+        return rows.reverse().map(mapTraceRow);
       },
       countUncurated(jobId) {
         const row = db

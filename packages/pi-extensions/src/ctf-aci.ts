@@ -468,7 +468,21 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       const execTimeoutMs = Math.min(95_000, baseExecMs + Math.max(0, missingItems.length - 1) * 8_000);
       const pyTimeoutSec = Math.max(25, Math.floor(execTimeoutMs / 1000) - 5);
       const analysisTimeoutSec = isWarmKnown ? 24 : Math.min(26, Math.max(18, pyTimeoutSec - 30));
-      const maxOutputBytes = Math.min(512_000, Math.max(64_000, missingItems.length * 36_000));
+      // Generous stdout cap so large decompiled functions/batches are never bisected mid-JSON by HeadTailBuffer
+      const maxOutputBytes = Math.min(1_024_000, Math.max(256_000, missingItems.length * 96_000));
+
+      // Negative-cache fast-fail: if this exact binary SHA already timed out Ghidra in this job,
+      // don't let Racer #2 waste another 62s timing out on the same huge Rust/Go binary!
+      const negCacheKey =
+        ctx.jobId && verifiedSha ? `${ctx.jobId}::${verifiedSha}::GHIDRA_TIMEOUT` : undefined;
+      if (negCacheKey && hostGhidraResultCache.has(negCacheKey)) {
+        resolveAllError(
+          hostGhidraResultCache.get(negCacheKey)!.text,
+          124,
+          true,
+        );
+        return;
+      }
 
       const payloadB64 = Buffer.from(
         JSON.stringify({
@@ -492,13 +506,28 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
 
       if (res.timedOut) {
-        resolveAllError(
+        const timeoutMsg =
           `${rawOut || "(empty ghidra_decompile output)"}\n[GHIDRA TIMEOUT after ${Math.round(execTimeoutMs / 1000)}s] ` +
-            `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
-            `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`,
-          res.exitCode,
-          true,
-        );
+          `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
+          `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
+        let timeoutSha = verifiedSha;
+        if (ctx.jobId && !timeoutSha) {
+          try {
+            const shaRes = await ctx.sandbox.exec(
+              `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | cut -c1-32`,
+              { timeoutMs: 4_000, maxOutputBytes: 256 },
+            );
+            const cand = shaRes.stdout.trim().split(/\s+/)[0] ?? "";
+            if (/^[0-9a-f]{32}$/i.test(cand)) timeoutSha = cand.toLowerCase();
+          } catch {
+            // Non-fatal
+          }
+        }
+        if (ctx.jobId && timeoutSha) {
+          hostGhidraKnownJobs.add(ctx.jobId);
+          setHostGhidraCacheEntry(`${ctx.jobId}::${timeoutSha}::GHIDRA_TIMEOUT`, { ok: false, text: timeoutMsg });
+        }
+        resolveAllError(timeoutMsg, res.exitCode, true);
         return;
       }
 
@@ -517,16 +546,33 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
       if (parsed && parsed.results && typeof parsed.results === "object") {
         const sha = (parsed.binary_sha256 ?? verifiedSha)?.toLowerCase();
-        hostGhidraKnownContainers.add(containerPathKey);
+        const resultValues = Object.values(parsed.results);
+        const anyOk = resultValues.some((r) => Boolean(r?.ok));
+        const isPyTimeout =
+          !parsed.ok &&
+          !anyOk &&
+          resultValues.length === 0 &&
+          /timed out/i.test(parsed.error ?? "");
+        if (anyOk) {
+          hostGhidraKnownContainers.add(containerPathKey);
+        }
         if (ctx.jobId && sha && /^[0-9a-f]{16,}$/i.test(sha)) {
           hostGhidraKnownJobs.add(ctx.jobId);
-          for (const item of missingItems) {
-            const r = parsed.results[item.id];
-            if (r && r.ok && r.text) {
-              setHostGhidraCacheEntry(
-                `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::${item.key}`,
-                { ok: true, text: r.text },
-              );
+          if (isPyTimeout) {
+            const pyTimeoutMsg =
+              `${parsed.error ?? "ERROR: Ghidra headless timed out"}\n[GHIDRA TIMEOUT] ` +
+              `Binary '${batch.binaryPath}' timed out in Ghidra headless. ` +
+              `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
+            setHostGhidraCacheEntry(`${ctx.jobId}::${sha}::GHIDRA_TIMEOUT`, { ok: false, text: pyTimeoutMsg });
+          } else {
+            for (const item of missingItems) {
+              const r = parsed.results[item.id];
+              if (r && r.ok && r.text) {
+                setHostGhidraCacheEntry(
+                  `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::${item.key}`,
+                  { ok: true, text: r.text },
+                );
+              }
             }
           }
         }
@@ -857,12 +903,13 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       );
     }
 
-    // Conditionally mount stdlib `http_probe` ONLY for web/HTTP targets (including subagents),
-    // saving ~2KB of tool schema per turn on offline/crypto/pwn/rev jobs.
+    // Conditionally mount stdlib `http_probe` for web/HTTP targets or upgradeable sandboxes with a target host/port
+    // (keeps offline/pure-local crypto/pwn/rev prompts lean while ensuring `upgrade_sandbox("ctf-web")` works immediately).
     if (
       ctx.sandbox.imageProfile === "ctf-web" ||
       ctx.challenge?.category === "web" ||
-      Boolean(ctx.challenge?.target?.url)
+      Boolean(ctx.challenge?.target?.url) ||
+      (Boolean(ctx.upgradeSandbox) && Boolean(ctx.challenge?.target?.host && ctx.challenge?.target?.port))
     ) {
       pi.registerTool(
         defineTool({

@@ -76,13 +76,14 @@ export class TmuxTtyManager {
     } else if (options?.pressEnter !== false) {
       sendParts.push(`tmux send-keys -t ${shellQuote(session)} Enter`);
     }
+    const settlePollsNeeded = waitMs >= 2000 ? 5 : 3;
     const adaptivePoll =
       `_chg=0; _st=0; _prev="$_before"; for _i in $(seq 1 ${maxPolls}); do sleep 0.15; ` +
       `_d="$(tmux display-message -p -t ${shellQuote(session)} '#{pane_dead}' 2>/dev/null || echo 1)"; ` +
       `_cur="$(tmux capture-pane -p -J -t ${shellQuote(session)} -S -${lines} 2>/dev/null)"; ` +
       `[ "$_d" = "1" ] && break; ` +
       `if [ "$_cur" != "$_before" ]; then _chg=1; fi; ` +
-      `if [ "$_chg" = "1" ] && [ "$_cur" = "$_prev" ]; then _st=$((_st+1)); [ $_st -ge 2 ] && break; else _st=0; fi; ` +
+      `if [ "$_chg" = "1" ] && [ "$_cur" = "$_prev" ]; then _st=$((_st+1)); [ $_st -ge ${settlePollsNeeded} ] && break; else _st=0; fi; ` +
       `_prev="$_cur"; done`;
     const sendChain =
       sendParts.length > 0

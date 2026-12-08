@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -151,9 +152,9 @@ def parse_maps(pid, bin_basename):
                 base_name = os.path.basename(path) if path else ""
                 if path and (base_name == bin_basename or path == CFG["exec_binary"]):
                     bases.setdefault("pie", lo)
-                elif re.search(r"(^|/)libc[-.\d]*\.so", path):
+                elif re.search(r"(^|/)libc(?:[-._][-\w.]*)?\.so\b", path):
                     bases.setdefault("libc", lo)
-                elif re.search(r"(^|/)ld[-.\d]*\.so", path):
+                elif re.search(r"(^|/)ld(?:[-._][-\w.]*)?\.so\b", path):
                     bases.setdefault("ld", lo)
                 elif path == "[heap]":
                     bases.setdefault("heap", lo)
@@ -180,7 +181,7 @@ def annotate_addr(val, regions, bases):
             label = os.path.basename(path) if path and not path.startswith("[") else (path or "anon")
             if "pie" in bases and label == os.path.basename(CFG["exec_binary"]):
                 notes.append(f"pie+0x{val - bases['pie']:x}")
-            elif "libc" in bases and re.search(r"^libc[-.\d]*\.so", label):
+            elif "libc" in bases and re.search(r"^libc(?:[-._][-\w.]*)?\.so\b", label):
                 notes.append(f"libc+0x{val - bases['libc']:x}")
             else:
                 notes.append(f"{label}+0x{val - lo:x}")
@@ -207,7 +208,7 @@ def read_reg(name):
     except Exception:
         return None
 
-def dump_state(header_label):
+def dump_state(header_label, include_inspect=True):
     pid = get_pid()
     regions, bases = parse_maps(pid, os.path.basename(CFG["exec_binary"]))
     arch, ptr_sz = detect_arch()
@@ -299,13 +300,14 @@ def dump_state(header_label):
                 log("  " + bl)
 
     # User inspect commands
-    for icmd in CFG.get("inspect_cmds") or []:
-        icmd = str(icmd).strip()
-        if not icmd:
-            continue
-        log(f"\n## Inspect: {icmd}")
-        res = safe_exec(icmd).strip()
-        log(res[:2500] if res else "(empty)")
+    if include_inspect:
+        for icmd in CFG.get("inspect_cmds") or []:
+            icmd = str(icmd).strip()
+            if not icmd:
+                continue
+            log(f"\n## Inspect: {icmd}")
+            res = safe_exec(icmd).strip()
+            log(res[:2500] if res else "(empty)")
 
 
 safe_exec("set pagination off")
@@ -313,6 +315,9 @@ safe_exec("set confirm off")
 safe_exec("set debuginfod enabled off")
 safe_exec("set disable-randomization off")
 safe_exec("set print elements 64")
+safe_exec("handle SIGALRM nostop noprint ignore")
+safe_exec("handle SIGPIPE nostop noprint pass")
+safe_exec("set follow-fork-mode parent")
 if CFG.get("env"):
     for k, v in CFG["env"].items():
         safe_exec(f"set environment {k} = {v}")
@@ -321,7 +326,18 @@ run_args = CFG.get("run_args_str", "")
 bps = CFG.get("breakpoints") or []
 has_rel_bp = any(re.match(r"^\*?\+0x[0-9a-fA-F]+$", str(b).strip()) for b in bps)
 
-if has_rel_bp:
+is_script_mode = CFG.get("action") == "script" and bool(CFG.get("inspect_cmds") or []) and not bps
+if is_script_mode:
+    for icmd in (CFG.get("inspect_cmds") or [])[:12]:
+        icmd = str(icmd).strip()
+        if not icmd:
+            continue
+        log(f"\n## Script: {icmd}")
+        res = safe_exec(icmd).strip()
+        log(res[:2500] if res else "(empty)")
+    if get_pid():
+        dump_state("script_end", include_inspect=False)
+elif has_rel_bp:
     start_out = safe_exec(f"starti {run_args}".strip())
     pid0 = get_pid()
     _, bases0 = parse_maps(pid0, os.path.basename(CFG["exec_binary"]))
@@ -342,25 +358,26 @@ else:
             safe_exec(f"b {b}")
     stop_out = safe_exec(f"run {run_args}".strip())
 
-stop_summary = " | ".join(
-    ln.strip() for ln in stop_out.splitlines()
-    if ln.strip()
-    and "Using host libthread_db" not in ln
-    and ("Program received" in ln or "Breakpoint" in ln or "exited" in ln or "SIG" in ln)
-)[:240]
-if not stop_summary:
-    clean_lines = [ln.strip() for ln in stop_out.splitlines() if ln.strip() and "Using host libthread_db" not in ln]
-    stop_summary = (clean_lines[-1] if clean_lines else "stopped")[:240]
+if not is_script_mode:
+    stop_summary = " | ".join(
+        ln.strip() for ln in stop_out.splitlines()
+        if ln.strip()
+        and "Using host libthread_db" not in ln
+        and ("Program received" in ln or "Breakpoint" in ln or "exited" in ln or "SIG" in ln)
+    )[:240]
+    if not stop_summary:
+        clean_lines = [ln.strip() for ln in stop_out.splitlines() if ln.strip() and "Using host libthread_db" not in ln]
+        stop_summary = (clean_lines[-1] if clean_lines else "stopped")[:240]
 
-if get_pid():
-    dump_state(f"STOP: {stop_summary}")
-else:
-    log(f"=== PROCESS EXITED: {stop_summary} ===")
-    for icmd in CFG.get("inspect_cmds") or []:
-        icmd = str(icmd).strip()
-        if icmd:
-            log(f"\n## Inspect: {icmd}")
-            log(safe_exec(icmd).strip()[:1500])
+    if get_pid():
+        dump_state(f"STOP: {stop_summary}")
+    else:
+        log(f"=== PROCESS EXITED: {stop_summary} ===")
+        for icmd in CFG.get("inspect_cmds") or []:
+            icmd = str(icmd).strip()
+            if icmd:
+                log(f"\n## Inspect: {icmd}")
+                log(safe_exec(icmd).strip()[:1500])
 
 with open(__RESULT_PATH__, "w", encoding="utf-8") as rf:
     rf.write("\n".join(OUT_LINES))
@@ -483,15 +500,27 @@ def main() -> None:
             "-x", str(driver_path),
             str(exec_bin),
         ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=timeout_sec,
-            )
+            proc_stdout, proc_stderr = proc.communicate(timeout=timeout_sec)
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
             print(f"ERROR: gdb_probe timed out after {timeout_sec}s (program likely blocked waiting for more stdin or infinite loop — send trailing newline/EOF, set a breakpoint, or shorten input).")
             if stdout_path.is_file():
                 po = stdout_path.read_bytes()[-1000:].decode("utf-8", errors="replace").strip()
@@ -505,7 +534,7 @@ def main() -> None:
         if result_path.is_file():
             out_parts.append(result_path.read_text(encoding="utf-8", errors="replace").strip())
         else:
-            diag = (proc.stdout + "\n" + proc.stderr).strip()[-2000:]
+            diag = ((proc_stdout or "") + "\n" + (proc_stderr or "")).strip()[-2000:]
             out_parts.append(f"ERROR: gdb_probe produced no structured result (rc={proc.returncode})\n{diag}")
 
         if stdout_path.is_file():

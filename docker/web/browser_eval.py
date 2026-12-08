@@ -337,10 +337,16 @@ def main() -> None:
                     pass
 
             final_resp = latest_doc_resp[0] or resp
+            # Put high-signal evaluation results, errors, dialogs, cookies & storage FIRST so head+tail
+            # output compaction NEVER deletes `evalResult` or error diagnostics behind large DOM/network blobs!
             result = {
                 "finalUrl": page.url,
                 "status": final_resp.status if final_resp else None,
-                "responseHeaders": dict(final_resp.headers) if final_resp else {},
+                "evalResult": eval_result,
+                "evalError": eval_error,
+                "actionErrors": action_errors,
+                "pageErrors": page_errors,
+                "dialogs": dialogs,
                 "cookies": [
                     {
                         "name": c["name"],
@@ -354,13 +360,9 @@ def main() -> None:
                     for c in context.cookies()
                 ],
                 "storage": storage_summary,
-                "dom": dom_summary,
-                "evalResult": eval_result,
-                "evalError": eval_error,
-                "actionErrors": action_errors,
-                "pageErrors": page_errors,
-                "dialogs": dialogs,
                 "console": console_logs,
+                "responseHeaders": dict(final_resp.headers) if final_resp else {},
+                "dom": dom_summary,
                 "network": network_events,
                 "screenshots": screenshots,
             }

@@ -191,12 +191,51 @@ export function createSandboxOperations(
         );
         return { exitCode: 124 };
       }
+      // Deterministic SIGSEGV non-empty artifact check: dumpers like `monodis`/`objdump`/`tshark` sometimes
+      // crash on teardown (rc=139) AFTER writing valid output, causing `&&` chains to short-circuit silently!
+      if (res.exitCode === 139) {
+        const outMatches = [
+          ...command.matchAll(/(?:--output(?:=|\s+)|(?:^|\s)-o\s*|(?:^|\s|\d)>{1,2}\s*)['"]?((?:\/work|\/tmp|\.?\/)[^\s'";|&><]+|[^\s'";|&><]+\.[a-z0-9]{1,6})['"]?/gi),
+        ]
+          .map((m) => m[1]!)
+          .filter((p) => p !== "/dev/null" && !p.startsWith("/dev/") && !/^&\d+$/.test(p));
+        const uniquePaths = [...new Set(outMatches)].slice(0, 2);
+        if (uniquePaths.length > 0) {
+          try {
+            const checkCmd = uniquePaths
+              .map(
+                (p) =>
+                  `if [ -f ${shellQuote(p)} ] && [ -s ${shellQuote(p)} ]; then printf '%s:%s\\n' ${shellQuote(p)} "$(stat -Lc '%s' -- ${shellQuote(p)} 2>/dev/null || wc -c < ${shellQuote(p)})"; fi`,
+              )
+              .join("; ");
+            const st = await sandbox.exec(checkCmd, { cwd: cwd || "/work", timeoutMs: 2_500, maxOutputBytes: 512 });
+            const lines = st.stdout
+              .trim()
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean);
+            if (lines.length > 0) {
+              execOpts.onData(
+                Buffer.from(
+                  `\n[NOTE] Command exited 139 (SIGSEGV), but output file(s) already exist and are non-empty (${lines.join(", ")} bytes) — inspect them before discarding!\n`,
+                  "utf8",
+                ),
+              );
+            }
+          } catch {
+            // Non-fatal
+          }
+        }
+      }
       return { exitCode: res.exitCode };
     },
   };
 
   const read: ReadOperations = {
     async readFile(absPath) {
+      if (pendingMutations.size > 0) {
+        await Promise.allSettled([...pendingMutations]);
+      }
       // Fast size pre-check inside real containers before streaming multi-hundred-MB files over SSH getArchive
       if (!IMAGE_EXT_RE.test(absPath)) {
         try {
@@ -236,8 +275,16 @@ export function createSandboxOperations(
       }
       return buf;
     },
-    access: (absPath) => sandbox.access(absPath),
+    async access(absPath) {
+      if (pendingMutations.size > 0) {
+        await Promise.allSettled([...pendingMutations]);
+      }
+      return sandbox.access(absPath);
+    },
     async detectImageMimeType(absPath) {
+      if (pendingMutations.size > 0) {
+        await Promise.allSettled([...pendingMutations]);
+      }
       // Fast path: only probe files with image extensions or sniff first 32 bytes via base64 head
       // (avoids transferring multi-MB text/binary files twice over SSH).
       if (IMAGE_EXT_RE.test(absPath)) {
@@ -591,6 +638,12 @@ export function createSandboxTools(
     execute: async (...args: Parameters<ToolDefinition["execute"]>) =>
       ops.trackMutation(
         (async () => {
+          const rawParamPath = ((args[1] ?? {}) as { path?: string }).path?.replace(/^@/, "");
+          const canonicalTargetPath = rawParamPath
+            ? rawParamPath.startsWith("/")
+              ? posix.normalize(rawParamPath)
+              : posix.normalize(posix.join("/work", rawParamPath))
+            : "";
           try {
             return await baseEditTool.execute(...args);
           } catch (err) {
@@ -600,12 +653,7 @@ export function createSandboxTools(
               oldText?: string;
               edits?: Array<{ oldText?: string }>;
             };
-            const targetPath = params.path?.startsWith("/")
-              ? params.path
-              : params.path
-                ? `/work/${params.path.replace(/^\.\//, "")}`
-                : "";
-            const cached = targetPath ? ops.lastEditFileBuf.get(targetPath) : undefined;
+            const cached = canonicalTargetPath ? ops.lastEditFileBuf.get(canonicalTargetPath) : undefined;
             const needle = params.edits?.[0]?.oldText ?? params.oldText ?? "";
             if (cached && needle && /could not find|not unique|multiple occurrences/i.test(msg)) {
               const hint = findClosestLineRangeHint(cached, needle);
@@ -615,7 +663,9 @@ export function createSandboxTools(
             }
             throw err;
           } finally {
-            ops.lastEditFileBuf.clear();
+            if (canonicalTargetPath) {
+              ops.lastEditFileBuf.delete(canonicalTargetPath);
+            }
           }
         })(),
       ),

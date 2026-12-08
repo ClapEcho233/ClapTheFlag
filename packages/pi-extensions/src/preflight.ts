@@ -14,7 +14,23 @@ export interface BashPreflightOptions {
 }
 
 const ORIG_MUTATE_RE =
-  /(?:\b(?:rm|mv|chmod|chown|truncate|tee|sed\s+-i)\b[^;&|\n]*\/work\/\.orig\b|\bdd\b[^;&|\n]*\bof=\s*\/work\/\.orig\b|[>]{1,2}\s*\/work\/\.orig\b)/;
+  /(?:\b(?:rm|mv|chmod|chown|truncate|tee|sed\s+-i)\b[^;&|\n]*['"]?\/work\/\.orig\b|\bdd\b[^;&|\n]*\bof=\s*['"]?\/work\/\.orig\b|[>]{1,2}\s*['"]?\/work\/\.orig\b)/;
+
+function stripHeredocBodiesOnly(command: string): string {
+  const lines = command.split("\n");
+  const out: string[] = [];
+  let delim: string | null = null;
+  for (const line of lines) {
+    if (delim !== null) {
+      if (line.trim() === delim) delim = null;
+      continue;
+    }
+    out.push(line);
+    const hd = line.match(/<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?(?:\s|$|;|&&|\|\|)/);
+    if (hd?.[1]) delim = hd[1];
+  }
+  return out.join("\n");
+}
 
 const DESTRUCTIVE_RM_RE =
   /\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r[a-zA-Z]*)\s+(?:\/work\/?(?:\s|$|\*)|\/(?:\s|$))/;
@@ -89,8 +105,9 @@ export function checkBashPreflight(
 
   const unquoted = stripQuotedAndHeredocs(trimmed);
 
-  // 1. Protect immutable /work/.orig original attachments backup (reads/copies/dd if= FROM /work/.orig are allowed)
-  if (ORIG_MUTATE_RE.test(trimmed)) {
+  // 1. Protect immutable /work/.orig original attachments backup (reads/copies/dd if= FROM /work/.orig are allowed);
+  //    strip heredoc bodies so embedded Python scripts mentioning `/work/.orig` don't false-block, while still blocking quoted paths!
+  if (ORIG_MUTATE_RE.test(stripHeredocBodiesOnly(trimmed))) {
     return {
       blocked: true,
       category: "cmd_hallucination",
@@ -533,10 +550,26 @@ export function classifyErrorFingerprint(
   if (!isError && toolName && CONTENT_READ_TOOLS.has(toolName)) {
     return null;
   }
-  // On exit code 0: ignore remote server tracebacks from curl/wget/nc probes and expected SIGSEGV inside gdb/strace!
+  // On exit code 0: ignore remote server tracebacks from curl/wget/nc probes, expected SIGSEGV inside gdb/strace,
+  // and harmless Permission denied / No such file chatter from recursive find/grep/rg scans!
   if (!isError) {
     if (command && REMOTE_NET_PROBE_RE.test(command)) {
       return null;
+    }
+    if (command && /^\s*(?:find|grep|rg|ls|du)\b/.test(command)) {
+      const cmdUnquoted = stripQuotedAndHeredocs(command);
+      const hasExecFlag = /\s-exec(?:dir)?\b/.test(cmdUnquoted);
+      const hasChainedNonScan = /(?:&&|\|\||;|\n)\s*(?!true\b|:\s*$|\s*$)(?:find|grep|rg|ls|du|head|tail|wc|sort|cut|awk\b)?/.test(cmdUnquoted) &&
+        cmdUnquoted
+          .split(/(?:&&|\|\||;|\n)/)
+          .slice(1)
+          .some((seg) => {
+            const s = seg.trim();
+            return s.length > 0 && !/^(?:true|:|find|grep|rg|ls|du|head|tail|wc|sort|cut|awk)\b/.test(s);
+          });
+      if (!hasExecFlag && !hasChainedNonScan) {
+        return null;
+      }
     }
     if (
       (command && /\b(?:gdb|strace|ltrace)\b/.test(command)) ||
@@ -578,12 +611,47 @@ interface LoopEntry {
   errorFingerprint: string | null;
 }
 
+function extractCommandFamily(signature: string): string {
+  if (!signature.startsWith("bash:")) return signature.split(":", 1)[0] ?? signature;
+  let rest = signature.slice(5).trim();
+  // Strip signature namespace prefixes (`probe:`, `script:`) and trailing `#<hash>`
+  rest = rest.replace(/^(?:probe|script):/, "").replace(/#[0-9a-f]{6,}$/i, "").trim();
+  // Walk past leading `cd <dir> &&` / `cd <dir>;` segments so wrapped commands resolve to the real command
+  while (/^cd\s+[^;&|\n]+(?:&&|;)\s*/.test(rest)) {
+    rest = rest.replace(/^cd\s+[^;&|\n]+(?:&&|;)\s*/, "").trim();
+  }
+  // Strip env assignments, `env`, `sudo`, and `timeout <N>` wrappers
+  rest = rest
+    .replace(/^(?:(?:sudo|env)\s+|(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)|(?:timeout\s+(?:-[a-zA-Z]+\s+\S+\s+)*\S+\s+))+/g, "")
+    .trim();
+  const primaryStage = (rest.split(/[|;&\n]/, 1)[0] ?? rest).trim();
+  const tokens = primaryStage.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return "bash";
+  const bin = tokens[0]!;
+  // For interpreters (`python3 -u solve.py`, `sage exp.sage`), skip flag tokens to find the positional script target
+  if (/^(?:python3?|sage|node|bash|sh|ruby|perl|php|go|gcc|g\+\+)$/.test(bin)) {
+    for (let i = 1; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok === "-c" || tok === "-e" || tok === "-m") {
+        return `bash:${bin} ${tok}`;
+      }
+      if (tok.startsWith("-")) {
+        if (/^-[WXOo]$/.test(tok) && i + 1 < tokens.length) i += 1;
+        continue;
+      }
+      return `bash:${bin} ${tok}`;
+    }
+  }
+  return `bash:${bin}`;
+}
+
 export class SemanticLoopTracker {
   private readonly history: LoopEntry[] = [];
   private readonly windowSize: number;
   private readonly repeatThreshold: number;
   private readonly persistentThreshold: number;
   private lastPersistentError: string | null = null;
+  private lastPersistentFamily: string | null = null;
   private persistentErrorCount = 0;
 
   constructor(windowSize = 6, repeatThreshold = 4, persistentThreshold = 5) {
@@ -601,7 +669,7 @@ export class SemanticLoopTracker {
   /**
    * Returns a warning/block reason if calling `signature` again would exceed repeatThreshold
    * recent failures with the SAME error fingerprint (or if the exact same normalized error
-   * has persisted >= persistentThreshold consecutive runs even across script edits).
+   * has persisted >= persistentThreshold consecutive runs of the same command family across script edits).
    */
   wouldLoop(signature: string): { isLoop: boolean; count: number; lastError?: string } {
     const recent = this.history.slice(-this.windowSize);
@@ -617,15 +685,18 @@ export class SemanticLoopTracker {
         };
       }
     }
+    const family = extractCommandFamily(signature);
     if (
       signature.startsWith("bash:") &&
       this.lastPersistentError !== null &&
+      this.lastPersistentFamily === family &&
       this.persistentErrorCount >= this.persistentThreshold
     ) {
       const count = this.persistentErrorCount;
       const err = `${this.lastPersistentError} (persisted across edits)`;
       // Reset streak after firing once so the worker can execute its pivoted command after adjusting approach
       this.persistentErrorCount = 0;
+      this.lastPersistentFamily = null;
       return {
         isLoop: true,
         count,
@@ -648,13 +719,16 @@ export class SemanticLoopTracker {
       this.history.shift();
     }
     if (toolName !== "write" && toolName !== "edit") {
+      const family = extractCommandFamily(signature);
       if (errorFingerprint === null) {
         this.lastPersistentError = null;
+        this.lastPersistentFamily = null;
         this.persistentErrorCount = 0;
-      } else if (errorFingerprint === this.lastPersistentError) {
+      } else if (errorFingerprint === this.lastPersistentError && family === this.lastPersistentFamily) {
         this.persistentErrorCount += 1;
       } else {
         this.lastPersistentError = errorFingerprint;
+        this.lastPersistentFamily = family;
         this.persistentErrorCount = 1;
       }
     }

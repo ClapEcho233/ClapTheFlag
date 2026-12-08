@@ -210,6 +210,22 @@ export class ProgressiveSolverRunner {
       // 4b. Upgrade sandbox only if Phase 0 probe discovered a different specialized image (already verified available)
       if (reconReport.recommendedImage !== sandbox.imageProfile) {
         const prevSandbox = sandbox;
+        // Preserve Phase-0 `/tmp/pwn_env` patched binary + bundled libc/ld across Phase-0 image upgrade!
+        let pwnEnvTar: Buffer | undefined;
+        try {
+          const pwnRes = await prevSandbox.exec(
+            "[ -d /tmp/pwn_env ] && tar -C /tmp -czf /tmp/_ctf_pwn_env.tar.gz pwn_env 2>/dev/null",
+            { timeoutMs: 8_000 },
+          );
+          if (pwnRes.exitCode === 0) {
+            const buf = await prevSandbox.readFile("/tmp/_ctf_pwn_env.tar.gz").catch(() => undefined);
+            if (buf && buf.length > 0 && buf.length <= 12 * 1024 * 1024) {
+              pwnEnvTar = buf;
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
         sandbox = await sandboxProvider.create({
           jobId,
           workerId,
@@ -220,6 +236,17 @@ export class ProgressiveSolverRunner {
         });
         if (prepared.attachmentsDir) {
           await sandbox.uploadDirectory(prepared.attachmentsDir, "/work");
+        }
+        if (pwnEnvTar && pwnEnvTar.length > 0) {
+          try {
+            await sandbox.writeFile("/tmp/_ctf_pwn_env.tar.gz", pwnEnvTar);
+            await sandbox.exec(
+              "tar -C /tmp -xzf /tmp/_ctf_pwn_env.tar.gz 2>/dev/null && rm -f /tmp/_ctf_pwn_env.tar.gz",
+              { timeoutMs: 8_000 },
+            );
+          } catch {
+            // Non-fatal
+          }
         }
         await prevSandbox.destroy();
         repos.workers.update(workerId, { sandboxId: sandbox.id });
@@ -425,6 +452,7 @@ export class ProgressiveSolverRunner {
           }
         },
         onTurnEnd: (turnInfo) => {
+          const wasPostWatchdog = consecutiveWatchdogAborts > 0;
           if (turnInfo.toolCount > 0) {
             consecutiveWatchdogAborts = 0;
             sharedState.stripThinkingNextTurn = false;
@@ -499,12 +527,30 @@ export class ProgressiveSolverRunner {
             ) {
               return undefined;
             }
+            // Milestone-aware L0 grace: keep fast 32% escalation for stuck/spiraling tasks, extend to 42% for
+            // active progress, and extend to 50% when error-free & actively converging (not post-watchdog AND
+            // non-edit execution succeeded, new ledger facts beyond Phase-0 were observed, or an unsubmitted clean flag exists)!
+            let hasUnsubmittedCleanFlag = false;
+            for (const cand of sharedState.observedCleanFlags.keys()) {
+              if (!sharedState.rejectedFlags.has(cand) && !sharedState.honeypotFlags.has(cand)) {
+                hasUnsubmittedCleanFlag = true;
+                break;
+              }
+            }
+            const isActivelyConvergingL0 =
+              hadVeryRecentProgress &&
+              !turnInfo.hadError &&
+              !wasPostWatchdog &&
+              (hasUnsubmittedCleanFlag ||
+                turnInfo.hadConcreteProgress ||
+                observedVerifiedCount > initialObservedCount);
+            const l0GraceRatio = isActivelyConvergingL0 ? 0.50 : 0.42;
             if (
               isSwarmPolicy &&
               escalationLevel === 0 &&
               hadVeryRecentProgress &&
               evalRes.trigger === "branch_time_share" &&
-              elapsedSec < budget.maxDurationSec * 0.42
+              elapsedSec < budget.maxDurationSec * l0GraceRatio
             ) {
               return undefined;
             }
@@ -598,14 +644,15 @@ export class ProgressiveSolverRunner {
       const isStrongL0Thinking =
         solverModelSel.thinkingLevel === "high" || solverModelSel.thinkingLevel === "xhigh";
       // Calibrate L0 watchdog caps to thinking strength & model speed:
-      // - Strong-thinking fast models (`high`/`xhigh` @ ~201 tok/s DeepSeek-Flash): 28k/80s heavy, 22k/65s normal
+      // - Strong-thinking fast models (`high`/`xhigh` @ ~201 tok/s DeepSeek-Flash): 28k/65s heavy (preserves valid
+      //   24k-27k RE/math turns!), 20k/55s normal; recovery turns tighten sharply to 14k/40s (12k/35s normal)!
       // - Legacy low-thinking models (`low` @ 40-67 tok/s glm-5.3-flash): 10.5k/48s heavy, 9.5k/44s normal
       const maxSingleTurnNoToolMs =
         opts.maxSingleTurnNoToolMs ??
         (isStrongL0Thinking
           ? isHeavyReasoningTask
-            ? 80_000
-            : 65_000
+            ? 65_000
+            : 55_000
           : isHeavyReasoningTask
             ? 48_000
             : 44_000);
@@ -614,7 +661,7 @@ export class ProgressiveSolverRunner {
         (isStrongL0Thinking
           ? isHeavyReasoningTask
             ? 28_000
-            : 22_000
+            : 20_000
           : isHeavyReasoningTask
             ? 10_500
             : 9_500);
@@ -813,7 +860,7 @@ export class ProgressiveSolverRunner {
               ? `${reasonText}\nL0 Partial Analysis Tail: ${lastL0SalvagedTail.slice(-600)}`
               : reasonText;
           const oracleHardBudgetMs = isStrongOracleBudget
-            ? Math.min(115_000, Math.max(45_000, Math.floor(remMsNow * 0.42)))
+            ? Math.min(70_000, Math.max(40_000, Math.floor(remMsNow * 0.34)))
             : Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
           // Only gate warm Racer #1 Turn-0 on early low-activity watchdog spirals (never after L0 already explored late)
           const waitForBeforeTurn0 = Boolean(
@@ -847,7 +894,7 @@ export class ProgressiveSolverRunner {
               ? `${reasonText}\nL0 Partial Analysis Tail: ${lastL0SalvagedTail.slice(-600)}`
               : reasonText;
           const oracleHardBudgetMs = isStrongOracleBudget
-            ? Math.min(115_000, Math.max(45_000, Math.floor(remMsNow * 0.42)))
+            ? Math.min(70_000, Math.max(40_000, Math.floor(remMsNow * 0.34)))
             : Math.min(74_000, Math.max(36_000, Math.floor(remMsNow * 0.34)));
           const oracleAbort = new AbortController();
           const onWallForOracle = () => oracleAbort.abort();
@@ -1017,10 +1064,15 @@ export class ProgressiveSolverRunner {
                     maxSingleTurnNoToolMs: Math.max(maxSingleTurnNoToolMs, 110_000),
                     maxThinkingCharsNoTool: Math.max(maxThinkingCharsNoTool, 26_000),
                   }
-              : {
-                  maxSingleTurnNoToolMs,
-                  maxThinkingCharsNoTool,
-                };
+              : consecutiveWatchdogAborts >= 1 && isStrongL0Thinking
+                ? {
+                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, isHeavyReasoningTask ? 40_000 : 35_000),
+                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, isHeavyReasoningTask ? 14_000 : 12_000),
+                  }
+                : {
+                    maxSingleTurnNoToolMs,
+                    maxThinkingCharsNoTool,
+                  };
           const promptGuard = watchdog.beginPrompt(promptLimits);
 
           try {
@@ -1327,7 +1379,7 @@ export class ProgressiveSolverRunner {
             const salvagedBlock = formatThinkingSalvageBlock(salvagedTail);
 
             // Escalate L0 Flash on 2 total L0 spirals (or immediately on 1 spiral if zero code/probe tools
-            // have executed yet after reading attachments — saves ~55s of doomed L0 re-spirals — or >=28% elapsed).
+            // have executed yet — including Turn-0 preloaded-source spirals! — or >=28% elapsed).
             const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
             const shouldEscalateOnWatchdog =
               !isFrontierFirst &&
@@ -1335,7 +1387,7 @@ export class ProgressiveSolverRunner {
               (consecutiveWatchdogAborts >= 2 ||
                 (isSwarmPolicy &&
                   (watchdogRecoveriesUsed >= 2 ||
-                    (l0CodeExecTurns === 0 && sharedState.turnIndex >= 1 && l0ElapsedSec >= 40) ||
+                    (l0CodeExecTurns === 0 && l0ElapsedSec >= 40) ||
                     (consecutiveWatchdogAborts >= 1 && l0ElapsedSec >= budget.maxDurationSec * 0.28))));
             if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
@@ -1421,11 +1473,12 @@ export class ProgressiveSolverRunner {
               turnWatchdogReason === "thinking_spiral"
                 ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
                 : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
+            const compactRecoverySalvage = formatThinkingSalvageBlock(salvagedTail.slice(-900));
             nextPrompt = pendingRestoreModelAfterUnlock
-              ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}.${salvagedBlock}` +
+              ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}.${compactRecoverySalvage}` +
                 `Execute ONE concrete empirical tool call right now (e.g. probe the target or run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
-              : `[TURN WATCHDOG] Your previous LLM turn ${detail}.${salvagedBlock}` +
-                `Continue directly from your partial notes above — do NOT re-derive from scratch. Emit ONE short concrete tool call (\`write\`/\`bash\`/\`http_probe\`/\`gdb_probe\`) right now.`;
+              : `[TURN WATCHDOG] Your previous LLM turn ${detail}.${compactRecoverySalvage}` +
+                `STOP trying to derive the full solution in your head! Your ONLY goal on this turn is ONE fast empirical tool call (<=20 lines of Python/bash to probe the live target or test a tiny toy-parameter instance in /work/probe.py). Keep reasoning under 200 words and call a tool immediately.`;
             continue;
           }
 
@@ -1945,11 +1998,39 @@ export class ProgressiveSolverRunner {
             "import os, tarfile",
             "SKIP_TOP = {'.orig', '.logs', '.prior_solver', 'node_modules', '__pycache__', '.git'}",
             "MAX_FILE = 2 * 1024 * 1024",
-            "MAX_TOTAL = 6 * 1024 * 1024",
-            "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s'}",
+            "MAX_TOTAL = 12 * 1024 * 1024",
+            "TMP_EXTS = {'.py','.c','.cc','.cpp','.h','.sh','.js','.ts','.sage','.rb','.pl','.il','.txt','.json','.exe','.bin','.out','.go','.rs','.php','.sql','.asm','.s','.pcap','.png','.db','.ko','.elf','.pyc','.key','.pem'}",
             "added = 0",
             "total = 0",
             "with tarfile.open('/tmp/_ctf_work_l3.tar.gz', 'w:gz', compresslevel=1) as tf:",
+            "    # Pack `/tmp/pwn_env` atomically (all-or-nothing, using lstat so symlinks count 0B) BEFORE `/work`",
+            "    # so Racer #2 never receives a half-packed pwn_env missing libc.so.6!",
+            "    if os.path.isdir('/tmp/pwn_env'):",
+            "        pwn_items = []",
+            "        pwn_bytes = 0",
+            "        pwn_ok = True",
+            "        for proot, pdirs, pfiles in os.walk('/tmp/pwn_env'):",
+            "            pdirs.sort()",
+            "            for pfn in sorted(pfiles):",
+            "                pp = os.path.join(proot, pfn)",
+            "                try:",
+            "                    lst = os.lstat(pp)",
+            "                    sz = 0 if os.path.islink(pp) else lst.st_size",
+            "                    if sz > 6 * 1024 * 1024 or pwn_bytes + sz > 8 * 1024 * 1024:",
+            "                        pwn_ok = False",
+            "                        break",
+            "                    pwn_items.append((pp, os.path.relpath(pp, '/tmp'), sz))",
+            "                    pwn_bytes += sz",
+            "                except OSError:",
+            "                    pwn_ok = False",
+            "                    break",
+            "            if not pwn_ok:",
+            "                break",
+            "        if pwn_ok and pwn_items and total + pwn_bytes <= MAX_TOTAL:",
+            "            for pp, arc_sub, sz in pwn_items:",
+            "                tf.add(pp, arcname=os.path.join('_tmp', arc_sub), recursive=False)",
+            "                total += sz",
+            "                added += 1",
             "    for root, dirs, files in os.walk('/work'):",
             "        rel_root = os.path.relpath(root, '/work')",
             "        if rel_root == '.':",
@@ -1978,7 +2059,7 @@ export class ProgressiveSolverRunner {
             "            rel_tmp = os.path.relpath(root, '/tmp')",
             "            depth = 0 if rel_tmp == '.' else rel_tmp.count(os.sep) + 1",
             "            if depth == 0:",
-            "                dirs[:] = [d for d in sorted(dirs) if not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
+            "                dirs[:] = [d for d in sorted(dirs) if d != 'pwn_env' and not (d.startswith('_ctf_') or d.startswith('tmux-') or d.startswith('ghidra') or d.startswith('.') or d.startswith('hsperfdata'))]",
             "            elif depth < 2:",
             "                dirs[:] = [d for d in sorted(dirs) if not d.startswith('.') and d not in {'__pycache__', 'node_modules'}]",
             "            else:",
@@ -2006,7 +2087,7 @@ export class ProgressiveSolverRunner {
           const packRes = await sandbox.exec(deltaPackCmd, { timeoutMs: 15_000, signal: handoffAbort.signal });
           if (packRes.exitCode === 0 && !packRes.stdout.includes("delta_files=0 ")) {
             const buf = await sandbox.readFile("/tmp/_ctf_work_l3.tar.gz");
-            if (buf.length > 0 && buf.length <= 8 * 1024 * 1024) {
+            if (buf.length > 0 && buf.length <= 14 * 1024 * 1024) {
               priorWorkTar = buf;
             }
           }

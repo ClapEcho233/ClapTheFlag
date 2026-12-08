@@ -3864,7 +3864,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     }
   });
 
-  it("capOracleThinkingLevel preserves higher thinking tier on same-model frontier (e.g. DeepSeek-Flash low->high) while capping cross-model flagship to low", () => {
+  it("capOracleThinkingLevel preserves high tier on same-model frontier (capping xhigh->high for crisp JSON) while capping cross-model flagship to low", () => {
     const fakeModel = { id: "DeepSeek-Flash", reasoning: true } as never;
     const std = { model: fakeModel, thinkingLevel: "low" as const, label: "qoder/DeepSeek-Flash" };
     const sameHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "qoder/DeepSeek-Flash" };
@@ -3872,9 +3872,119 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     const crossHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "bigmodel/glm-5.3" };
 
     expect(capOracleThinkingLevel(sameHigh, std)).toBe("high");
-    expect(capOracleThinkingLevel(sameXhigh, std)).toBe("xhigh");
+    expect(capOracleThinkingLevel(sameXhigh, std)).toBe("high");
     expect(capOracleThinkingLevel(crossHigh, std)).toBe("low");
     expect(capOracleThinkingLevel(crossHigh)).toBe("low");
+  });
+
+  it("harvestRecentTraces excludes recon_probe, prioritizes newest breakthrough trace ahead of older hex dumps, and retains ghidra_decompile (r36)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-harvest-r36-"));
+    try {
+      const db = openDatabase(join(tmp, "test.db"));
+      const repos = createRepositories(db);
+      const jid = createId("job");
+      const wid = createId("wrk");
+      const ts = nowIso();
+      repos.jobs.create({
+        id: jid,
+        challengeId: "local:harvest-r36",
+        challenge: {
+          id: "local:harvest-r36",
+          source: "local",
+          name: "harvest-r36",
+          category: "rev",
+          description: "test",
+          flagPattern: "flag\\{.+\\}",
+          metadata: {},
+        },
+        strategyMode: "progressive",
+        imageProfile: "ctf-rev-pwn",
+        status: "solving",
+        totalCostUsd: 0,
+        memoryCostUsd: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        durationMs: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      repos.workers.create({
+        id: wid,
+        jobId: jid,
+        role: "solver",
+        modelId: "qoder/DeepSeek-Flash",
+        piSessionFile: "/tmp/h.jsonl",
+        status: "running",
+        costUsd: 0,
+        turns: 0,
+        createdAt: ts,
+        updatedAt: ts,
+      });
+      // 1. High-signal recon_probe (must be excluded so it never eats handoff budget!)
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId: jid,
+        workerId: wid,
+        turnIndex: 0,
+        toolName: "recon_probe",
+        argsJson: "{}",
+        rawOutput: "RECON_NOISE_SHOULD_BE_EXCLUDED " + "R".repeat(2000),
+        exitCode: 0,
+        signalScore: 6,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      // 2. Earlier ghidra_decompile output (must be preserved!)
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId: jid,
+        workerId: wid,
+        turnIndex: 1,
+        toolName: "ghidra_decompile",
+        argsJson: '{"action":"decompile"}',
+        rawOutput: "GHIDRA_DECOMP_OK: buffer[6] << 0x10;",
+        exitCode: 0,
+        signalScore: 4,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      // 3. Large noisy hex dump (older than final breakthrough)
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId: jid,
+        workerId: wid,
+        turnIndex: 2,
+        toolName: "bash",
+        argsJson: '{"command":"xxd dump.bin"}',
+        rawOutput: "OLD_HEX_DUMP " + "A".repeat(4000),
+        exitCode: 0,
+        signalScore: 2,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+      // 4. Newest AES breakthrough trace
+      repos.toolTraces.insert({
+        id: createId("tc"),
+        jobId: jid,
+        workerId: wid,
+        turnIndex: 3,
+        toolName: "bash",
+        argsJson: '{"command":"python3 decrypt.py"}',
+        rawOutput: "DECRYPTED_BREAKTHROUGH_OK: infoback;0;secret",
+        exitCode: 0,
+        signalScore: 3,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+
+      const digest = harvestRecentTraces(repos, jid, 1_600);
+      expect(digest).not.toContain("RECON_NOISE_SHOULD_BE_EXCLUDED");
+      expect(digest).toContain("DECRYPTED_BREAKTHROUGH_OK");
+      expect(digest).toContain("GHIDRA_DECOMP_OK");
+      db.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("summarizeEvalRun & diffEvalRuns compute per-challenge Pass^N stability, flakiness, and multi-trial deltas", () => {

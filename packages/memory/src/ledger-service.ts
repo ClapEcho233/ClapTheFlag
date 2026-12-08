@@ -122,24 +122,28 @@ export class MemoryLedgerService {
     const now = nowIso();
     let existing = input.id ? this.repos.memory.getLedgerById(input.id) : undefined;
     // Deduplicate repeating singleton/topic rows when caller omits explicit `id`
-    // so repeated `sniffed_flag`, `workspace_files`, `target_probe`, or `oracle:*` updates never evict earlier ground truth.
-    if (
-      !existing &&
-      !input.id &&
-      (input.topic === "sniffed_flag" ||
-        input.topic === "workspace_files" ||
-        input.topic === "target_probe" ||
-        input.topic.startsWith("oracle:") ||
-        input.topic.startsWith("wrong_flag:") ||
-        input.kind === "environment")
-    ) {
+    // without ever crossing kinds, erasing `contested` alerts, destroying `attempt_failed` history,
+    // or letting one Racing peer silently overwrite another peer's discovery under a generic topic.
+    const isStrictSingletonTopic =
+      input.topic === "sniffed_flag" ||
+      input.topic === "workspace_files" ||
+      input.topic === "target_probe" ||
+      input.topic.startsWith("oracle:") ||
+      input.topic.startsWith("wrong_flag:") ||
+      input.kind === "environment";
+    const isSameWorkerTopicDedup =
+      input.kind === "artifact" || input.kind === "vulnerability" || input.kind === "ruled_out";
+    if (!existing && !input.id && (isStrictSingletonTopic || isSameWorkerTopicDedup)) {
       const sameScope = this.repos.memory.listLedgerByJob(input.jobId, { scopes: [input.scope] });
       for (let i = sameScope.length - 1; i >= 0; i--) {
         const row = sameScope[i]!;
+        const sameWorkerRequired = input.topic === "sniffed_flag" || !isStrictSingletonTopic;
         if (
           row.epistemicStatus !== "superseded" &&
+          row.epistemicStatus !== "contested" &&
+          row.kind === input.kind &&
           row.topic === input.topic &&
-          (input.topic !== "sniffed_flag" || row.sourceWorkerId === input.sourceWorkerId)
+          (!sameWorkerRequired || row.sourceWorkerId === input.sourceWorkerId)
         ) {
           existing = row;
           break;
@@ -381,13 +385,25 @@ export class MemoryLedgerService {
         hungry.push(b);
       }
     }
-    // Pass 2: distribute surplus from short/empty sections across hungry sections
-    if (surplus > 0 && hungry.length > 0) {
+    // Pass 2: iteratively distribute surplus from short/saturated sections across remaining hungry sections
+    for (let pass = 0; pass < 3 && surplus > 0 && hungry.length > 0; pass += 1) {
+      const stillHungry: typeof sectionBlocks = [];
       const hungryWeight = hungry.reduce((sum, b) => sum + b.sec.weight, 0) || 1;
+      let nextSurplus = 0;
       for (const b of hungry) {
         const extra = Math.floor((surplus * b.sec.weight) / hungryWeight);
-        b.alloc = Math.min(b.naturalLen, b.alloc + extra);
+        const need = Math.max(0, b.naturalLen - b.alloc);
+        if (extra >= need) {
+          b.alloc = b.naturalLen;
+          nextSurplus += extra - need;
+        } else {
+          b.alloc += extra;
+          stillHungry.push(b);
+        }
       }
+      surplus = nextSurplus;
+      hungry.length = 0;
+      hungry.push(...stillHungry);
     }
 
     const out: string[] = [headerBlock];
@@ -440,12 +456,27 @@ export class MemoryLedgerService {
     }
 
     const byNewest = (a: MemoryLedgerEntry, b: MemoryLedgerEntry): number =>
-      b.updatedAt.localeCompare(a.updatedAt) || b.revision - a.revision;
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.revision - a.revision ||
+      a.topic.localeCompare(b.topic) ||
+      a.id.localeCompare(b.id);
 
     const groundTruthPriority = (e: MemoryLedgerEntry): number => {
       if (e.topic === "target_probe") return 0;
-      if (e.kind === "cve_lead" || e.topic.startsWith("cve:")) return 1;
-      if (e.kind === "vulnerability" || e.epistemicStatus === "verified") return 2;
+      if (e.kind === "cve_lead" || e.topic.startsWith("cve:") || e.kind === "candidate_flag" || e.topic === "sniffed_flag") return 1;
+      // Rank dynamic solver-discovered verified/observed facts, artifacts & vulnerabilities strictly AHEAD of static
+      // Phase-0 metadata so Racing's 650-token brief never evicts empirical L0 breakthroughs behind recon dumps.
+      const isStaticPhase0Topic =
+        e.topic.startsWith("binary:") ||
+        e.topic === "bundled_libs" ||
+        e.topic === "pwn_env" ||
+        e.topic === "web_topology" ||
+        e.topic === "web_routes" ||
+        e.topic === "crypto_overview" ||
+        e.topic === "pcap_summary" ||
+        e.topic === "archive_contents" ||
+        e.topic === "workspace_files";
+      if (!isStaticPhase0Topic) return 2;
       if (
         e.topic.startsWith("binary:") ||
         e.topic === "bundled_libs" ||
@@ -629,7 +660,37 @@ export class MemoryLedgerService {
     const contested = entries.filter((e) => e.epistemicStatus === "contested");
 
     const byNewest = (a: MemoryLedgerEntry, b: MemoryLedgerEntry): number =>
-      b.updatedAt.localeCompare(a.updatedAt) || b.revision - a.revision;
+      b.updatedAt.localeCompare(a.updatedAt) ||
+      b.revision - a.revision ||
+      a.topic.localeCompare(b.topic) ||
+      a.id.localeCompare(b.id);
+
+    const cleanRoomGroundTruthPriority = (e: MemoryLedgerEntry): number => {
+      if (e.topic === "target_probe") return 0;
+      if (e.kind === "cve_lead" || e.topic.startsWith("cve:") || e.kind === "candidate_flag" || e.topic === "sniffed_flag") return 1;
+      const isStaticPhase0 =
+        e.topic.startsWith("binary:") ||
+        e.topic === "bundled_libs" ||
+        e.topic === "pwn_env" ||
+        e.topic === "web_topology" ||
+        e.topic === "web_routes" ||
+        e.topic === "crypto_overview" ||
+        e.topic === "pcap_summary" ||
+        e.topic === "archive_contents" ||
+        e.topic === "workspace_files";
+      if (!isStaticPhase0) return 2;
+      if (
+        e.topic.startsWith("binary:") ||
+        e.topic === "bundled_libs" ||
+        e.topic === "pwn_env" ||
+        e.topic === "web_topology" ||
+        e.topic === "web_routes"
+      ) {
+        return 3;
+      }
+      if (e.topic === "workspace_files") return 8;
+      return 4;
+    };
 
     return this.renderBudgetedSections(
       [
@@ -639,7 +700,11 @@ export class MemoryLedgerService {
       [
         { title: "[CONTESTED / DO NOT REPEAT]", weight: 0.15, items: contested.sort(byNewest) },
         { title: "[HINTS]", weight: 0.15, items: hints.sort(byNewest) },
-        { title: "[OBSERVED / VERIFIED GROUND TRUTH]", weight: 0.45, items: groundTruth.sort(byNewest) },
+        {
+          title: "[OBSERVED / VERIFIED GROUND TRUTH]",
+          weight: 0.45,
+          items: groundTruth.sort((a, b) => cleanRoomGroundTruthPriority(a) - cleanRoomGroundTruthPriority(b) || byNewest(a, b)),
+        },
         { title: "[RULED OUT — PROVEN]", weight: 0.12, items: ruledOut.sort(byNewest) },
         { title: "[ATTEMPTED — FAILED (OBJECTIVE LOG)]", weight: 0.13, items: failedAttempts.sort(byNewest) },
       ],

@@ -1020,8 +1020,8 @@ describe("@claptheflag/pi-extensions", () => {
     ];
     expect(await mbContextHandler!({ messages: normalMsgs })).toBeUndefined();
 
-    // Healthy 4,200c thinking stays unpruned to protect server-side KV cache prefix stability (R31.1)
-    const mediumStr = "m".repeat(4_200);
+    // Healthy 18,000c strong-thinking block stays unpruned to protect server-side KV cache prefix stability (R36)
+    const mediumStr = "m".repeat(18_000);
     const mediumMsgs = [
       { role: "user", content: "solve" },
       { role: "assistant", content: [{ type: "thinking", thinking: mediumStr }, { type: "toolCall", name: "bash" }] },
@@ -1030,8 +1030,8 @@ describe("@claptheflag/pi-extensions", () => {
     ];
     expect(await mbContextHandler!({ messages: mediumMsgs })).toBeUndefined();
 
-    // Severely bloated (>9,000c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
-    const bloatedStr = "x".repeat(9_600);
+    // Pathologically bloated (>32,000c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
+    const bloatedStr = "x".repeat(34_000);
     const bloatedMsgs = [
       { role: "user", content: "solve" },
       { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "bash" }] },
@@ -1515,16 +1515,11 @@ describe("@claptheflag/pi-extensions", () => {
     shared.forceToolChoiceNextTurn = true;
     expect(beforeReq({ payload: basePayload }, { model: { api: "openai-completions" } })).toBeUndefined();
 
-    // 2. Clean observed candidate flag triggers ONE [UNSUBMITTED CANDIDATE FLAG] steer after 1 turn,
-    //    even if the worker stops in prose without calling tools (`toolResults: []`)!
+    // 2. Clean observed candidate flag triggers ONE [UNSUBMITTED CANDIDATE FLAG] steer IMMEDIATELY
+    //    (zero-delay on the same turn when submit_flag was NOT invoked, including prose-only stops)!
     shared.observedCleanFlags.set("SEKAI{6001337SEKAIPL@YER}", "tc_cand_1");
     await turnEnd(
-      { message: { stopReason: "toolUse", content: [] }, toolResults: [{ toolCallId: "1" }], messageEntryId: "m1" },
-      { abort: () => {} },
-    );
-    expect(sentSteers.length).toBe(0); // first seen turn records turnIndex=1
-    await turnEnd(
-      { message: { stopReason: "stop", content: [{ type: "text", text: "looks fake" }] }, toolResults: [], messageEntryId: "m2" },
+      { message: { stopReason: "stop", content: [{ type: "text", text: "looks fake" }] }, toolResults: [], messageEntryId: "m1" },
       { abort: () => {} },
     );
     expect(sentSteers.length).toBe(1);
@@ -1532,10 +1527,25 @@ describe("@claptheflag/pi-extensions", () => {
     expect(sentSteers[0]).toContain("SEKAI{6001337SEKAIPL@YER}");
     // Subsequent turn does NOT re-spam the same candidate
     await turnEnd(
-      { message: { stopReason: "toolUse", content: [] }, toolResults: [{ toolCallId: "3" }], messageEntryId: "m3" },
+      { message: { stopReason: "toolUse", content: [] }, toolResults: [{ toolCallId: "2" }], messageEntryId: "m2" },
       { abort: () => {} },
     );
     expect(sentSteers.length).toBe(1);
+
+    // 3. SemanticLoopTracker cross-mutation persistentErrorCount scopes strictly to command family (never blocks pivoted probes)
+    const famTracker = new SemanticLoopTracker(6, 4, 3);
+    for (let i = 0; i < 3; i++) {
+      famTracker.recordOutcome("bash:cd /work && python3 -u exp.py", "EOFError: unexpected EOF", true, "bash", "cd /work && python3 -u exp.py");
+      famTracker.resetOnMutation();
+    }
+    expect(famTracker.wouldLoop("bash:cd /work && ls -la").isLoop).toBe(false);
+    expect(famTracker.wouldLoop("bash:cd /work && python3 -u exp.py").isLoop).toBe(true);
+    // Quoted `/work/.orig` mutation remains blocked while heredocs mentioning `/work/.orig` stay allowed
+    expect(checkBashPreflight('rm -rf "/work/.orig/chall"').blocked).toBe(true);
+    expect(checkBashPreflight("cat <<'EOF'\n# rm /work/.orig/chall\nEOF").blocked).toBe(false);
+    // Exit-0 scan-tool exemption does NOT mask chained non-scan failures
+    expect(classifyErrorFingerprint("bash: ./chall: No such file or directory", false, "bash", "ls -la && ./chall || true")).not.toBeNull();
+    expect(classifyErrorFingerprint("find: '/proc/1': Permission denied", false, "bash", "find /work -name '*.py'")).toBeNull();
 
     memory.dispose();
     db.close();
