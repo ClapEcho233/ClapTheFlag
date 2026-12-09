@@ -258,11 +258,11 @@ export function computeSignalScore(
   let score = 1;
   // Urgent high-signal events (>= 8) trigger immediate out-of-band Memory Agent curation ONLY for actual injection risk
   if (injectionRisk !== "none") score += 7;
-  // Candidate flag regex hits are notable (+2); on execution tools (not raw `read`), also reward genuine
-  // partial literal flag prefix fragments (e.g. `PREFIX{part1` without closing `}` yet, excluding placeholders
-  // and quoted code literals) with +3 so multi-stage breakthroughs cross `highSignal >= 4`!
+  // Candidate flag regex hits are notable (+3 -> sig=4, crossing highSignal >= 4); on execution tools (not raw
+  // `read`), also reward genuine partial literal flag prefix fragments (e.g. `PREFIX{part1` without closing `}`)
+  // with +3 so multi-stage breakthroughs cross `highSignal >= 4` cleanly without inversion!
   if (sniffCandidateFlags(rawText, flagPattern).length > 0) {
-    score += 2;
+    score += 3;
   } else if (toolName !== "read" && toolName !== "write" && toolName !== "edit") {
     const isCaseInsensitive = /^\(\?[a-z]*i[a-z]*\)/.test(flagPattern.trim());
     const cleanedPat = flagPattern.trim().replace(/^\(\?[imsux-]+\)/, "").replace(/^\^/, "");
@@ -317,7 +317,7 @@ export function computeSignalScore(
   ) {
     score += 2;
   }
-  return score;
+  return injectionRisk === "none" ? Math.min(score, 7) : score;
 }
 
 // Match actual local secret exfiltration via network clients (shell subshell/pipe/file-upload/env interpolation),

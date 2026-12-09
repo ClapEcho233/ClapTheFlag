@@ -64,13 +64,17 @@ async function ensureReconProbeStaged(sandbox: SandboxHandle): Promise<boolean> 
   return task;
 }
 
+interface AnchoredComponent extends DetectedComponent {
+  quoteAnchor?: string;
+}
+
 /**
  * Extracts `(product, version)` pairs from HTTP response headers such as
  * `Server: Apache/2.4.49 (Unix)` or `X-Powered-By: PHP/8.1.25`.
  */
-function extractComponentsFromHttpHeaders(headers?: Record<string, string>): DetectedComponent[] {
+function extractComponentsFromHttpHeaders(headers?: Record<string, string>): AnchoredComponent[] {
   if (!headers) return [];
-  const out: DetectedComponent[] = [];
+  const out: AnchoredComponent[] = [];
   const seen = new Set<string>();
   const headerKeys = ["server", "x-powered-by", "x-aspnet-version", "x-generator"];
 
@@ -83,7 +87,12 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
         const k = `asp.net@${m[1]!}`;
         if (!seen.has(k)) {
           seen.add(k);
-          out.push({ product: "asp.net", version: m[1]!, sourceFile: `http_header:${key}` });
+          out.push({
+            product: "asp.net",
+            version: m[1]!,
+            sourceFile: `http_header:${key}`,
+            quoteAnchor: m[1]!.length >= 3 ? m[1]! : `"x-aspnet-version"`,
+          });
         }
       }
       continue;
@@ -94,22 +103,27 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Det
       const k = `${product}@${version}`;
       if (seen.has(k)) continue;
       seen.add(k);
-      out.push({ product, version, sourceFile: `http_header:${key}` });
+      out.push({
+        product,
+        version,
+        sourceFile: `http_header:${key}`,
+        quoteAnchor: m[0]!.length >= 3 ? m[0]! : version,
+      });
     }
   }
   return out;
 }
 
-function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedComponent[] {
-  const out: DetectedComponent[] = [];
+function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): AnchoredComponent[] {
+  const out: AnchoredComponent[] = [];
   const seen = new Set<string>();
-  const add = (product: string, version: string, sourceFile: string) => {
+  const add = (product: string, version: string, sourceFile: string, quoteAnchor?: string) => {
     const p = product.trim().toLowerCase();
     const v = version.trim();
     const k = `${p}@${v}`;
     if (!p || !v || seen.has(k)) return;
     seen.add(k);
-    out.push({ product: p, version: v, sourceFile });
+    out.push({ product: p, version: v, sourceFile, quoteAnchor });
   };
   const banner = probe.targetProbe?.banner ?? "";
   if (banner) {
@@ -117,7 +131,7 @@ function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedCo
     for (const m of banner.matchAll(/([A-Za-z][A-Za-z0-9.-]{1,24})[/_ ]([0-9]+\.[0-9]+(?:[._-][0-9A-Za-z]+|p[0-9]+)*)/g)) {
       const prod = m[1]!.toLowerCase();
       if (prod === "ssh" || prod === "http") continue;
-      add(prod, m[2]!, "tcp_banner");
+      add(prod, m[2]!, "tcp_banner", m[0]!);
     }
   }
   for (const lib of probe.bundledLibs ?? []) {
@@ -125,7 +139,7 @@ function extractComponentsFromBannerAndLibs(probe: ReconProbeResult): DetectedCo
       lib.glibcSemver ??
       /(?:GLIBC|version)\s+([0-9]+\.[0-9]+)/i.exec(lib.glibcVersion ?? "")?.[1];
     if (cleanVer) {
-      add("glibc", cleanVer, lib.path);
+      add("glibc", cleanVer, lib.path, cleanVer.length >= 3 ? cleanVer : lib.path);
     }
   }
   return out;
@@ -182,7 +196,14 @@ function recommendImageFromProbe(
   probe: ReconProbeResult,
 ): SandboxImageProfile {
   const base = selectInitialImageProfile(inferredCategory);
-  if (base === "ctf-crypto" && probe.binaries.length > 0) {
+  const hasCryptoBinary =
+    probe.binaries.length > 0 ||
+    (probe.archives ?? []).some(
+      (a) =>
+        a.sampleMembers.some((m) => /\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(m.name)) ||
+        (a.artifactExts ?? []).some((e) => /^\.(exe|dll|elf|so|ko|pyc|apk|dex|wasm)$/i.test(e)),
+    );
+  if (base === "ctf-crypto" && hasCryptoBinary) {
     // Binary-only crypto RE challenges (compiled ELF/PE with ZERO original source code) need Ghidra/gdb/angr;
     // ctf-rev-pwn already includes pycryptodome/z3/sympy/numpy/pwntools from ctf-base!
     const SOURCE_EXT_RE = /\.(py|sage|rs|c|cc|cpp|h|hpp|go|js|ts|java|rb|php|sol)$/i;
@@ -423,17 +444,30 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       metaTags.push(`gadgets={${gStr}}`);
     }
     const isRelocatableObj = bin.elfType === "ET_REL" || /\.(?:ko|o)$/i.test(bin.path);
+    const binFileEntry = probe.files.find((f) => f.path === bin.path);
+    const isStrippedUserElf =
+      !isRelocatableObj &&
+      Boolean(bin.stripped) &&
+      !bin.static &&
+      !/busybox/i.test(bin.path) &&
+      (!binFileEntry || binFileEntry.sizeBytes <= 2_000_000);
     const etRelNote = isRelocatableObj
-      ? ` [ET_REL RELOCATABLE OBJECT: raw objdump -dr shows unresolved PC32 addends biased by -(next_rip - reloc_off); run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically)!]`
-      : "";
+      ? ` [ET_REL RELOCATABLE OBJECT: raw objdump -dr shows unresolved PC32 addends biased by -(next_rip - reloc_off); run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically; upgrade_sandbox('ctf-rev-pwn') first if not already in ctf-rev-pwn)!]`
+      : isStrippedUserElf
+        ? ` [STRIPPED ELF: inspect via ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST when in ctf-rev-pwn (returns call graph, main, and auto-exported top helpers) before black-box guessing or raw objdump sweeps!]`
+        : "";
     const baseDesc = `${bin.path} (${metaTags.join(", ")}) ${bin.checksec ?? ""}`.trim();
     keyObservations.push(`Binary: ${baseDesc.slice(0, 280)}`);
     if (isRelocatableObj) {
       keyObservations.push(
-        `Actionable RE Note: ${bin.path} is a relocatable ELF (ET_REL) — raw objdump shows unresolved PC32 relocations. Run ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically).`,
+        `Actionable RE Note: ${bin.path} is a relocatable ELF (ET_REL) — raw objdump shows unresolved PC32 relocations. Use ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (~20s, resolves all relocations automatically).`,
+      );
+    } else if (isStrippedUserElf) {
+      keyObservations.push(
+        `Actionable RE Note: ${bin.path} is a stripped ELF binary — use ghidra_decompile(binary_path='${bin.path}', action='overview') FIRST (when in ctf-rev-pwn) BEFORE black-box guessing or raw objdump sweeps.`,
       );
     }
-    const ledgerPrefixBudget = isRelocatableObj ? Math.max(120, 620 - etRelNote.length) : 620;
+    const ledgerPrefixBudget = etRelNote ? Math.max(120, 620 - etRelNote.length) : 620;
     const ledgerClaim = `${baseDesc.slice(0, ledgerPrefixBudget)}${etRelNote}`.trim();
     memory.ledger.upsertEntry({
       jobId,
@@ -557,13 +591,19 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     if (probe.webTopology.composeServices?.length) {
       parts.push(`services=[${probe.webTopology.composeServices.join(", ")}]`);
     }
-    if (probe.webTopology.proxyRoutes?.length) {
-      parts.push(`proxy=[${probe.webTopology.proxyRoutes.slice(0, 14).join("; ")}]`);
+    if (probe.webTopology.stackHints?.length) {
+      parts.push(`stack=[${probe.webTopology.stackHints.slice(0, 6).join("; ")}]`);
     }
-    const quoteAnchor = probe.webTopology.composeServices?.[0] ?? probe.webTopology.proxyRoutes?.[0];
+    if (probe.webTopology.proxyRoutes?.length) {
+      parts.push(`proxy=[${probe.webTopology.proxyRoutes.slice(0, 18).join("; ")}]`);
+    }
+    const quoteAnchor =
+      probe.webTopology.composeServices?.[0] ??
+      probe.webTopology.proxyRoutes?.[0] ??
+      probe.webTopology.stackHints?.[0];
     if (parts.length > 0 && quoteAnchor) {
-      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 750)}`;
-      keyObservations.push(claim.slice(0, 260));
+      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 900)}`;
+      keyObservations.push(claim.slice(0, 320));
       memory.ledger.upsertEntry({
         jobId,
         scope: "shared_ground_truth",
@@ -636,22 +676,40 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
   const bannerLibComponents = extractComponentsFromBannerAndLibs(probe);
 
   const componentTraceIds = new Map<string, string>();
+  const componentQuoteAnchors = new Map<string, string>();
   const allComponents: DetectedComponent[] = [];
   const seenComp = new Set<string>();
-  const registerComp = (c: DetectedComponent, tid: string) => {
+  const registerComp = (c: AnchoredComponent, tid: string, defaultAnchor: string) => {
     const k = `${c.product.toLowerCase()}@${c.version}`;
     if (seenComp.has(k)) return;
     seenComp.add(k);
-    allComponents.push(c);
+    allComponents.push({ product: c.product, version: c.version, sourceFile: c.sourceFile });
     componentTraceIds.set(k, tid);
+    const safeVersion =
+      c.version.replace(/\s+/g, "").length >= 3 && !c.version.includes('"') && !c.version.includes("\\")
+        ? c.version
+        : undefined;
+    const preferred =
+      c.quoteAnchor && c.quoteAnchor.replace(/\s+/g, "").length >= 3
+        ? c.quoteAnchor
+        : safeVersion ?? defaultAnchor;
+    componentQuoteAnchors.set(k, preferred);
   };
-  for (const c of probe.components) registerComp(c, traceId);
-  for (const hc of headerComponents) registerComp(hc, traceId);
-  for (const blc of bannerLibComponents) registerComp(blc, traceId);
+  for (const c of probe.components) {
+    registerComp(
+      { ...c, quoteAnchor: `"version": ${JSON.stringify(c.version)}` },
+      traceId,
+      `"version": ${JSON.stringify(c.version)}`,
+    );
+  }
+  for (const hc of headerComponents) registerComp(hc, traceId, `${hc.product}/${hc.version}`);
+  for (const blc of bannerLibComponents) registerComp(blc, traceId, blc.sourceFile.length >= 3 ? blc.sourceFile : `"${blc.version}"`);
 
   if (allComponents.length <= 5) {
     for (const comp of allComponents) {
-      const cid = componentTraceIds.get(`${comp.product.toLowerCase()}@${comp.version}`) ?? traceId;
+      const ck = `${comp.product.toLowerCase()}@${comp.version}`;
+      const cid = componentTraceIds.get(ck) ?? traceId;
+      const quote = componentQuoteAnchors.get(ck) ?? `"version": ${JSON.stringify(comp.version)}`;
       keyObservations.push(`Component: ${comp.product}@${comp.version} (${comp.sourceFile})`);
       memory.ledger.upsertEntry({
         jobId,
@@ -660,14 +718,16 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         kind: "environment",
         topic: `component:${comp.product}`,
         claim: `Detected ${comp.product} version ${comp.version} in ${comp.sourceFile}`,
-        citations: [{ traceId: cid, exactQuote: comp.version }],
+        citations: [{ traceId: cid, exactQuote: quote }],
         sourceWorkerId: workerId,
         actor: "recon",
       });
     }
   } else {
     const firstComp = allComponents[0]!;
-    const firstCid = componentTraceIds.get(`${firstComp.product.toLowerCase()}@${firstComp.version}`) ?? traceId;
+    const firstCk = `${firstComp.product.toLowerCase()}@${firstComp.version}`;
+    const firstCid = componentTraceIds.get(firstCk) ?? traceId;
+    const firstQuote = componentQuoteAnchors.get(firstCk) ?? `"version": ${JSON.stringify(firstComp.version)}`;
     const compSummary = allComponents
       .slice(0, 15)
       .map((c) => `${c.product}@${c.version}`)
@@ -681,7 +741,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       kind: "environment",
       topic: "detected_components",
       claim: `Detected ${allComponents.length} software components: ${compSummary}${suffix}`,
-      citations: [{ traceId: firstCid, exactQuote: firstComp.version }],
+      citations: [{ traceId: firstCid, exactQuote: firstQuote }],
       sourceWorkerId: workerId,
       actor: "recon",
     });
@@ -701,7 +761,9 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
           if (!hit.versionMatched || recordedCves.has(hit.entry.cveId)) continue;
           recordedCves.add(hit.entry.cveId);
           const e = hit.entry;
-          const cid = componentTraceIds.get(`${comp.product.toLowerCase()}@${comp.version}`) ?? traceId;
+          const ck = `${comp.product.toLowerCase()}@${comp.version}`;
+          const cid = componentTraceIds.get(ck) ?? traceId;
+          const quote = componentQuoteAnchors.get(ck) ?? `"version": ${JSON.stringify(comp.version)}`;
           const leadText =
             `${e.cveId} matches ${comp.product}@${comp.version} (affected ${e.affectedVersions}` +
             `${e.cvss !== undefined ? `, CVSS ${e.cvss.toFixed(1)}` : ""}): ${e.summary}` +
@@ -714,7 +776,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
             kind: "cve_lead",
             topic: `cve:${e.cveId}`,
             claim: leadText,
-            citations: [{ traceId: cid, exactQuote: comp.version }],
+            citations: [{ traceId: cid, exactQuote: quote }],
             sourceWorkerId: workerId,
             actor: "recon",
           });
@@ -779,6 +841,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       }
       if (tp.httpStatus === undefined && tp.bannerBytes !== undefined) {
         const frameBits = [`bytes=${tp.bannerBytes}`];
+        if (tp.bannerRequiresNewline) frameBits.push("no_unsolicited_banner=true(replied_after_newline)");
         if (tp.immediateEofOnConnect) frameBits.push("IMMEDIATE_EOF_ON_CONNECT");
         else if (tp.closedByPeer !== undefined) frameBits.push(tp.closedByPeer ? "eof=closed" : "eof=waiting_input");
         if (tp.sessionState) frameBits.push(`state=${tp.sessionState}`);
@@ -868,12 +931,23 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
 
   const cryptoToolchainNote =
     recommendedImage === "ctf-crypto"
-      ? " [toolchain: /usr/local/bin/sage (sage -python in /opt/sage-env); C/C++ math headers/libs: -I/opt/sage-env/include -I/opt/sage-env/include/flint -L/opt/sage-env/lib -Wl,-rpath,/opt/sage-env/lib]"
+      ? ` [toolchain: /usr/local/bin/sage (sage -python in /opt/sage-env); C/C++ math headers/libs: -I/opt/sage-env/include -I/opt/sage-env/include/flint -L/opt/sage-env/lib -Wl,-rpath,/opt/sage-env/lib${probe.binaries.length > 0 ? "; local binary tools available now: gdb_probe/gdb/objdump/readelf/radare2 (or upgrade_sandbox('ctf-rev-pwn') for Ghidra/angr)" : ""}]`
+      : "";
+  const webParityNote =
+    recommendedImage === "ctf-web" &&
+    probe.webTopology &&
+    ((probe.webTopology.proxyRoutes?.length ?? 0) > 0 || (probe.webTopology.stackHints?.length ?? 0) > 0)
+      ? ` [web-proxy parity: /opt/ctf-venv packages are solver tools, NOT the remote target's backend runtime — do not search / for target server packages; probe proxy-vs-backend behavior empirically on TARGET_URL via http_probe(raw_path/wire_mode/http_version/extra_headers/raw_http, diff_from_first=true)]`
+      : "";
+  const reElfHint =
+    recommendedImage === "ctf-rev-pwn" &&
+    keyObservations.some((o) => /is a stripped ELF binary|relocatable ELF/i.test(o))
+      ? ` [re-binary: stripped/relocatable ELF detected — run ghidra_decompile(action='overview') on Turn 1 FIRST]`
       : "";
   const report: ReconReport = {
     inferredCategory,
     recommendedImage,
-    summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}${cryptoToolchainNote}`,
+    summary: `Recon complete (${inferredCategory}, image=${recommendedImage}): ${probe.rawSummary}${cryptoToolchainNote}${webParityNote}${reElfHint}`,
     keyObservations,
     detectedComponents: allComponents,
     probeTraceId: traceId,

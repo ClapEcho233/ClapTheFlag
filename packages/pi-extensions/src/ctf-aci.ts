@@ -34,7 +34,7 @@ const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_STAGED_FAST_JAVA = `${GHIDRA_STAGE_DIR}/FastAnalysisPreset.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v6";
+const GHIDRA_HOST_CACHE_VERSION = "v8";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -46,7 +46,7 @@ const stagedGhidraContainers = new Map<string, Promise<boolean>>();
 let hostGdbProbeAsset: Buffer | null | undefined;
 const stagedGdbContainers = new Map<string, Promise<boolean>>();
 /**
- * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v5::${itemKey}`.
+ * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v8::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
  * even across fresh containers or copied paths (`/tmp/`, `/work/.prior_solver/`), while tracking warm
  * container projects strictly per `(containerId, binaryPath)` so cold containers always get full cold timeouts!
@@ -331,7 +331,7 @@ function normalizeGhidraItems(params: {
   }
   return {
     items: uniqueTargets.map((t) => ({
-      key: `${params.action}|${t}|${limit}`,
+      key: `${params.action}|${t}|${params.action === "decompile" ? 0 : limit}`,
       action: params.action,
       target: t,
       limit,
@@ -406,18 +406,27 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         }
       }
 
-      // Host-side job-scoped SHA-256 cache lookup across ANY path in this job (including `/tmp/` or `.prior_solver/`)
+      // Host-side job-scoped SHA-256 cache lookup across ANY path in this job (including `/tmp/` or `.prior_solver/`),
+      // plus check whether a restored `/tmp/ghidra_cache/<sha>/project/.ready` exists inside this container!
       const hostCachedByKey = new Map<string, { ok: boolean; cached: boolean; text: string }>();
       let verifiedSha: string | undefined;
+      const containerPathKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
       if (ctx.jobId && hostGhidraKnownJobs.has(ctx.jobId)) {
         try {
           const shaRes = await ctx.sandbox.exec(
-            `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | cut -c1-32`,
+            `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | { read -r s _ && s=$(printf %.32s "$s") && r=0 && [ -n "$s" ] && [ -f "/tmp/ghidra_cache/$s/project/.ready" ] && r=1; printf '%s %s\\n' "$s" "$r"; }`,
             { timeoutMs: 8_000, maxOutputBytes: 256 },
           );
-          const candidate = shaRes.stdout.trim().split(/\s+/)[0] ?? "";
+          const parts = shaRes.stdout.trim().split(/\s+/);
+          const candidate = parts[0] ?? "";
+          const hasLocalReady = parts[1] === "1";
           if (/^[0-9a-f]{32}$/i.test(candidate)) {
             verifiedSha = candidate.toLowerCase();
+            if (hasLocalReady) {
+              hostGhidraKnownContainers.add(containerPathKey);
+            } else {
+              hostGhidraKnownContainers.delete(containerPathKey);
+            }
             for (const item of uniqueItems) {
               const hit = hostGhidraResultCache.get(
                 `${ctx.jobId}::${verifiedSha}::${GHIDRA_HOST_CACHE_VERSION}::${item.key}`,
@@ -429,6 +438,50 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           }
         } catch {
           // Non-fatal; fall through to container execution
+        }
+      }
+
+      // Materialize exported files referenced by host-cache hits (both direct `decompile`/`disasm`
+      // hits AND `overview` auto-exported main/helper `.c` files) inside the current container if missing,
+      // so Clean Racer #2 can immediately `grep`/`sed`/`read` large functions without hitting Ghidra!
+      const filesToMaterialize = new Map<string, string>();
+      for (const hit of hostCachedByKey.values()) {
+        const m = /^\/\/ Full output saved \([^)]+\): (\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+)\s/.exec(hit.text);
+        if (m?.[1]) {
+          const nlIdx = hit.text.indexOf("\n");
+          const cleanBody = nlIdx >= 0 ? hit.text.slice(nlIdx + 1) : hit.text;
+          filesToMaterialize.set(m[1], cleanBody);
+        }
+        if (ctx.jobId && verifiedSha && hit.text.includes("## Auto-Exported Full Pseudo-C Files")) {
+          const autoRe =
+            /^- (.+?) \(\d+ lines, \d+ chars\): (\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+)$/gm;
+          let am: RegExpExecArray | null;
+          while ((am = autoRe.exec(hit.text)) !== null) {
+            const fnName = am[1]!.trim();
+            const expPath = am[2]!;
+            if (filesToMaterialize.has(expPath)) continue;
+            const autoHit = hostGhidraResultCache.get(
+              `${ctx.jobId}::${verifiedSha}::${GHIDRA_HOST_CACHE_VERSION}::decompile|${fnName}|0`,
+            );
+            if (autoHit?.text) {
+              const nlIdx = autoHit.text.startsWith("// Full output saved (") ? autoHit.text.indexOf("\n") : -1;
+              const cleanBody = nlIdx >= 0 ? autoHit.text.slice(nlIdx + 1) : autoHit.text;
+              filesToMaterialize.set(expPath, cleanBody);
+            }
+          }
+        }
+      }
+      for (const [expPath, cleanBody] of filesToMaterialize) {
+        try {
+          const existsRes = await ctx.sandbox.exec(`[ -f ${shellQuote(expPath)} ] && echo 1 || echo 0`, {
+            timeoutMs: 3_000,
+            maxOutputBytes: 32,
+          });
+          if (existsRes.stdout.trim() !== "1") {
+            await ctx.sandbox.writeFile(expPath, cleanBody + (cleanBody.endsWith("\n") ? "" : "\n"));
+          }
+        } catch {
+          // Non-fatal
         }
       }
 
@@ -462,7 +515,6 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       // a fresh Racer #2 container never inherits L0's warm timeout on an uncached function query,
       // while capping cold imports at 62s (normal C/kernel binaries finish in 3-14s; prevents large
       // static Rust/Go binaries like network-tools from burning >100s returning empty output).
-      const containerPathKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
       const isWarmKnown = hostGhidraKnownContainers.has(containerPathKey);
       const baseExecMs = isWarmKnown ? 50_000 : 62_000;
       const execTimeoutMs = Math.min(95_000, baseExecMs + Math.max(0, missingItems.length - 1) * 8_000);
@@ -537,6 +589,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         binary_sha256?: string;
         project_ready?: boolean;
         results?: Record<string, { ok: boolean; cached: boolean; text: string }>;
+        auto_cached?: Record<string, string>;
       } | null = null;
       try {
         const jsonLine = res.stdout.trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
@@ -573,6 +626,16 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::${item.key}`,
                   { ok: true, text: r.text },
                 );
+              }
+            }
+            if (parsed.auto_cached && typeof parsed.auto_cached === "object") {
+              for (const [fnName, expText] of Object.entries(parsed.auto_cached)) {
+                if (fnName && typeof expText === "string" && expText.trim()) {
+                  setHostGhidraCacheEntry(
+                    `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::decompile|${fnName}|0`,
+                    { ok: true, text: expText },
+                  );
+                }
               }
             }
           }
@@ -627,7 +690,14 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
     };
 
     try {
-      const crossContainerLockKey = ctx.jobId ? `${ctx.jobId}::${batch.binaryPath}` : undefined;
+      // Serialize across containers ONLY when this container hasn't warmed the binary yet (prevents
+      // redundant cold imports / populates host cache first); once warm, let separate racer containers
+      // execute disjoint Ghidra queries in parallel locked strictly per `(containerId, binaryPath)`!
+      const containerWarmKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
+      const crossContainerLockKey =
+        ctx.jobId && !hostGhidraKnownContainers.has(containerWarmKey)
+          ? `${ctx.jobId}::${batch.binaryPath}`
+          : undefined;
       if (crossContainerLockKey) {
         await withHostJobBinaryLock(crossContainerLockKey, () => withBinaryLock(batchKey, runLockedBatch));
       } else {
@@ -920,10 +990,17 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           label: "Raw non-normalizing batched HTTP probe & response differ",
           description:
             "Send 1-30 HTTP requests in one fast stdlib call (works in ANY container profile). " +
-            "Preserves raw paths verbatim by default (`preserve_path=true` — never normalizes `/../`, `/..;/`, `%2f`, `//`), " +
-            "supports raw wire HTTP (`raw_http`) for smuggling/duplicate headers, persistent cookie jars (`session_name`), and automatic status/length/body diffing (`baseline_label` or `diff_from_first=true`).",
+            "Three modes: (1) standard `path` (non-normalizing `/../`, `/..;/`, `%2f`, `//` over http.client, auto-falling back to raw socket on non-RFC chars/schemes); " +
+            "(2) wire-faithful `raw_path` / `wire_mode` / `http_version` / `extra_headers` for arbitrary request-targets (absolute-URI, malformed scheme, control bytes, non-standard headers/methods); " +
+            "(3) `raw_http` / `raw_http_b64` + optional batch `keep_alive=true` for framing/pipelining/smuggling over a shared TCP/TLS socket. " +
+            "Supports persistent cookie jars (`session_name`) and automatic status, reason-phrase, proxy-header, length, and normalized-body diffing (`baseline_label` or `diff_from_first=true`).",
           promptSnippet:
-            "Batched raw non-normalizing HTTP prober with persistent cookie jars, raw wire HTTP, and baseline response diffing",
+            "Batched raw non-normalizing HTTP prober with wire-faithful raw_path/raw_http, keep_alive socket reuse, cookie jars, and status/reason/header/body diffing",
+          promptGuidelines: [
+            "Call `http_probe` directly as a tool — NEVER `import http_probe` in Python scripts.",
+            "For standard origin-form probes (`/..;/x`, `%2f`), pass `path`. For absolute-URI targets (`http://host/x`, `http:///x`), non-slash targets, control bytes, whitespace, or custom HTTP versions/headers, ALWAYS use `raw_path` (or `wire_mode=true` / `raw_http` / `raw_http_b64`) with `base_url`.",
+            "Set `keep_alive=true` when testing connection-reused follow-up requests, pipelining, or request-smuggling desync across requests in one batch.",
+          ],
           parameters: Type.Object({
             base_url: Type.Optional(
               Type.String({ description: "Optional base URL (defaults to TARGET_URL env var if omitted)" }),
@@ -937,21 +1014,66 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             diff_from_first: Type.Optional(
               Type.Boolean({ description: "If true, diff all subsequent requests against the first request" }),
             ),
+            keep_alive: Type.Optional(
+              Type.Boolean({
+                description:
+                  "If true, send sequential requests in this batch over one persistent TCP/TLS socket (auto-reconnecting on server close) to test HTTP/1.1 connection reuse, pipelining, or smuggling desync",
+              }),
+            ),
             max_body_chars: Type.Optional(Type.Number({ minimum: 80, maximum: 4000 })),
             timeout_sec: Type.Optional(Type.Number({ minimum: 1, maximum: 20 })),
             requests: Type.Array(
               Type.Object({
                 label: Type.Optional(Type.String()),
                 method: Type.Optional(Type.String({ description: "HTTP method (default GET)" })),
-                path: Type.Optional(Type.String({ description: "Raw request path (e.g. '/..;/admin') or full http(s):// URL" })),
+                path: Type.Optional(
+                  Type.String({
+                    description:
+                      "Origin-form raw path (e.g. '/..;/admin') or full http(s):// URL to connect to. For raw absolute-URI request-targets sent TO base_url (e.g. 'http:///admin' or 'http://other/path'), use `raw_path` instead.",
+                  }),
+                ),
+                raw_path: Type.Optional(
+                  Type.String({
+                    description:
+                      "Exact request-target sent verbatim on the HTTP request line over raw TCP/TLS socket to `base_url` (zero normalization, no slash prepend, no #fragment/scheme/whitespace stripping — use for absolute-URI targets, malformed schemes, spaces/tabs/control bytes)",
+                  }),
+                ),
+                wire_mode: Type.Optional(
+                  Type.Boolean({
+                    description:
+                      "Send request over raw TCP/TLS socket bypassing http.client RFC validation (auto-enabled when raw_path, http_version, omit_host, preserve_method_case, or non-RFC path characters are used)",
+                  }),
+                ),
+                http_version: Type.Optional(
+                  Type.String({ description: "HTTP protocol version token in wire_mode (default 'HTTP/1.1', e.g. 'HTTP/1.0')" }),
+                ),
+                preserve_method_case: Type.Optional(
+                  Type.Boolean({ description: "If true, send method string verbatim without uppercasing" }),
+                ),
+                omit_default_headers: Type.Optional(
+                  Type.Boolean({ description: "If true, omit default User-Agent and Accept headers" }),
+                ),
+                omit_host: Type.Optional(
+                  Type.Boolean({ description: "If true in wire_mode, do not auto-insert Host header" }),
+                ),
                 headers: Type.Optional(Type.Record(Type.String(), Type.String())),
                 extra_headers: Type.Optional(
-                  Type.Array(Type.String(), { maxItems: 16, description: "Raw 'Name: Value' headers (allows duplicates)" }),
+                  Type.Array(Type.String(), {
+                    maxItems: 16,
+                    description:
+                      "Raw 'Name: Value' header lines (allows duplicate header names, whitespace anomalies, or malformed syntax; preserved byte-for-byte in wire_mode)",
+                  }),
                 ),
                 body: Type.Optional(Type.String()),
                 body_b64: Type.Optional(Type.String()),
                 raw_http: Type.Optional(
                   Type.String({ description: "Raw wire HTTP request sent directly over TCP/TLS socket" }),
+                ),
+                raw_http_b64: Type.Optional(
+                  Type.String({ description: "Base64-encoded raw bytes sent verbatim over TCP/TLS socket (exact byte fidelity)" }),
+                ),
+                preserve_line_endings: Type.Optional(
+                  Type.Boolean({ description: "If true for raw_http, do NOT convert bare LF (\\n) to CRLF (\\r\\n)" }),
                 ),
                 preserve_path: Type.Optional(
                   Type.Boolean({ description: "Default true: send exact raw path without dot-segment normalization" }),
@@ -1005,7 +1127,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           label: "Decompile binary via cached Ghidra Headless",
           description:
             "Analyze and decompile an ELF/PE binary or kernel module (.ko/.o) using cached Ghidra Headless. " +
-            "Use action='overview' first to get top non-thunk functions, non-standard executable sections (.text2), .init_array constructors, and decompiled main/entry in ONE JVM run. " +
+            "Use action='overview' first to get top non-thunk functions, call graph from main, non-standard executable sections (.text2), .init_array constructors, declaration-trimmed previews of main + top 2 helper/table functions, and full exported `.c` files under `/tmp/ghidra_cache/.../exports/` in ONE JVM run. " +
             "Pass targets=['fn1','fn2',...] (or comma-separated target) for 'decompile', 'xrefs' (works on functions AND data symbols/addresses like DAT_... or 0x...), or 'disasm' (post-relocation disassembly with resolved symbol+offset operands).",
           promptSnippet:
             "Inspect binary overview (top functions, constructors, main), list functions, batch-decompile to pseudo-C, disassemble with resolved relocations, or query function/data xrefs via cached Ghidra Headless",

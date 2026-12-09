@@ -26,6 +26,7 @@ import {
   capOracleThinkingLevel,
   consultAntiConvergenceBrief,
   consultFrontierOracle,
+  consultMidRaceMicroOracle,
   formatOraclePlanForRacer,
   harvestRecentTraces,
   harvestWorkerLatestScripts,
@@ -35,8 +36,11 @@ import { inferRequestPriority } from "./model-factory.js";
 import {
   buildCompactionSettingsForModels,
   buildInitialUserPrompt,
+  computeWatchdogTurnLimits,
+  detectDegenerateThinkingLoop,
   isContentFilterProviderError,
   isTransientProviderError,
+  isTruncatedToolArgsError,
 } from "./solver-common.js";
 import { runPhase0Recon } from "./recon.js";
 import { createSubagentSpawner } from "./subagent-runner.js";
@@ -4623,6 +4627,416 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("enforces progressive watchdog ladder, loop detection, anti-convergence headroom, and HTTP-scoped traversal fingerprinting (r39)", async () => {
+    // 1. detectDegenerateThinkingLoop: 0 FP on 28k varied mathematical prose or PKCS#1 hex padding, true on macro/micro repetition loops
+    const variedProse = Array.from(
+      { length: 400 },
+      (_, i) =>
+        `Step ${i}: check polynomial ring mod p_${i}=${i * 7919 + 17}, determinant d_${i}=${(i * i + 3 * i) % 997}, residue r_${i}=0x${(i * 1337).toString(16)}. `,
+    ).join("");
+    expect(variedProse.length).toBeGreaterThan(24_000);
+    expect(detectDegenerateThinkingLoop(variedProse)).toBe(false);
+
+    const pkcsHexProse = `${variedProse.slice(0, 8_000)} Padding block: 0001${"ff".repeat(90)}003031300d060960864801650304020105000420 ${variedProse.slice(8_000, 12_000)}`;
+    expect(detectDegenerateThinkingLoop(pkcsHexProse)).toBe(false);
+
+    const macroLoop =
+      "Wait let me check the modulus wrap-around condition for exponent e=65537 and compute the exact bit shift boundary. ".repeat(
+        80,
+      );
+    expect(detectDegenerateThinkingLoop(macroLoop)).toBe(true);
+
+    // 2. computeWatchdogTurnLimits: unified strong-thinking progressive ladder vs strict loop clamp & remainingWallMs clamp
+    const baseStrong = computeWatchdogTurnLimits({ isStrongThinking: true, consecutiveAborts: 0 });
+    const rec1Strong = computeWatchdogTurnLimits({ isStrongThinking: true, consecutiveAborts: 1 });
+    const rec1Frontier = computeWatchdogTurnLimits({ isStrongThinking: true, isFrontier: true, consecutiveAborts: 1 });
+    const rec2Strong = computeWatchdogTurnLimits({ isStrongThinking: true, consecutiveAborts: 2 });
+    const rec3Strong = computeWatchdogTurnLimits({ isStrongThinking: true, consecutiveAborts: 3 });
+    const clampedWall = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 2,
+      remainingWallMs: 50_000,
+    });
+    const loopStrong = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 1,
+      lastAbortWasLoop: true,
+    });
+    expect(baseStrong.maxThinkingCharsNoTool).toBe(28_000);
+    expect(rec1Strong.maxThinkingCharsNoTool).toBe(34_000);
+    expect(rec1Strong.maxSingleTurnNoToolMs).toBe(85_000);
+    expect(rec1Strong.stripThinkingNextTurn).toBe(false);
+    expect(rec1Strong.salvageMaxChars).toBe(1_600);
+    expect(rec1Frontier.maxThinkingCharsNoTool).toBe(36_000);
+    expect(rec1Frontier.maxSingleTurnNoToolMs).toBe(95_000);
+    expect(rec2Strong.maxThinkingCharsNoTool).toBe(40_000);
+    expect(rec2Strong.stripThinkingNextTurn).toBe(true);
+    expect(rec3Strong.maxThinkingCharsNoTool).toBe(46_000);
+    expect(clampedWall.maxSingleTurnNoToolMs).toBe(45_000);
+    expect(loopStrong.maxThinkingCharsNoTool).toBe(16_000);
+    expect(loopStrong.stripThinkingNextTurn).toBe(true);
+    expect(loopStrong.salvageMaxChars).toBe(0);
+
+    // 3. buildDeterministicL0DeadEndSummary: filesystem `cd ../foo` must NOT false-tag HTTP traversal
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const l0Id = createId("wrk");
+    const ts = nowIso();
+    const spec = {
+      id: "local:r39-test",
+      source: "local" as const,
+      name: "r39-test",
+      category: "web" as const,
+      description: "Test",
+      flagPattern: "CTF\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: spec.id,
+      challenge: spec,
+      strategyMode: "progressive",
+      imageProfile: "ctf-web",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: l0Id,
+      jobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r39.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 2,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: createId("tc"),
+      jobId,
+      workerId: l0Id,
+      turnIndex: 0,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "cd /tmp/../work && python3 /tmp/helper.py" }),
+      rawOutput: "helper output ok\n",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const nonHttpSummary = buildDeterministicL0DeadEndSummary(repos, jobId, l0Id, "stalled", []);
+    expect(nonHttpSummary.methodFamilies).not.toContain("HTTP path-normalization / encoding sweeps");
+    expect(nonHttpSummary.scriptsTouched.some((s) => s.includes("helper.py"))).toBe(true);
+
+    // Ordinary HTTP call containing `http://` scheme must NOT false-match double-slash path normalization!
+    repos.toolTraces.insert({
+      id: createId("tc"),
+      jobId,
+      workerId: l0Id,
+      turnIndex: 1,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({ base_url: "http://127.0.0.1:8080", requests: [{ path: "/login" }] }),
+      rawOutput: "HTTP 200 OK\n",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const plainHttpSummary = buildDeterministicL0DeadEndSummary(repos, jobId, l0Id, "stalled", []);
+    expect(plainHttpSummary.methodFamilies).not.toContain("HTTP path-normalization / encoding sweeps");
+
+    repos.toolTraces.insert({
+      id: createId("tc"),
+      jobId,
+      workerId: l0Id,
+      turnIndex: 2,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({ requests: [{ path: "/public/../admin" }] }),
+      rawOutput: "HTTP 403 Forbidden\n",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const httpSummary = buildDeterministicL0DeadEndSummary(repos, jobId, l0Id, "stalled", []);
+    expect(httpSummary.methodFamilies).toContain("HTTP path-normalization / encoding sweeps");
+
+    // 4. consultAntiConvergenceBrief: succeeds on 5,000c varied thinking (> old 3.5k cap) + regex-salvages malformed JSON
+    const faux = fauxProvider({
+      provider: "faux-r39-ac",
+      models: [{ id: "std-high", contextWindow: 128_000, maxTokens: 4096, reasoning: true }],
+    });
+    const rt = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    rt.registerNativeProvider(faux.provider);
+    const origStreamSimple = rt.streamSimple.bind(rt);
+    rt.streamSimple = (model, context, options) => {
+      if (model.id !== "std-high") return origStreamSimple(model, context, options);
+      const s = createAssistantMessageEventStream();
+      const thinking5k = variedProse.slice(0, 5_200);
+      // Intentionally unescaped inner quote inside racer1Fix to exercise regex salvage fallback!
+      const replyJson =
+        `{"l0Trap":"L0 only tested URL path normalization","untestedRecoveries":["partial_key_0x1234"],` +
+        `"forbiddenMethods":["path-normalization"],"racer1Fix":"Check "raw" HTTP/1.0 framing",` +
+        `"racer2Plan":{"title":"Protocol Framing Pivot","angle":"Test raw wire framing vs backend parser","step1Probe":"Send wire_mode HTTP/1.0 request","verifyCheck":"Non-403 status"}}`;
+      const msg = {
+        ...fauxAssistantMessage(replyJson),
+        provider: model.provider,
+        model: model.id,
+        content: [
+          { type: "thinking" as const, thinking: thinking5k },
+          { type: "text" as const, text: replyJson },
+        ],
+      };
+      queueMicrotask(() => {
+        s.push({ type: "start", partial: msg });
+        s.push({ type: "thinking_start", contentIndex: 0, partial: msg });
+        s.push({ type: "thinking_delta", contentIndex: 0, delta: thinking5k, partial: msg });
+        s.push({ type: "thinking_end", contentIndex: 0, content: thinking5k, partial: msg });
+        s.push({ type: "text_start", contentIndex: 1, partial: msg });
+        s.push({ type: "text_delta", contentIndex: 1, delta: replyJson, partial: msg });
+        s.push({ type: "text_end", contentIndex: 1, content: replyJson, partial: msg });
+        s.push({ type: "done", reason: "stop", message: msg });
+        s.end(msg);
+      });
+      return s;
+    };
+    const appCfg = loadAppConfig();
+    const pool = await ModelPool.create(appCfg.models, {
+      modelRuntime: rt,
+      fast: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r39-ac/std-high" },
+      standard: { model: faux.getModel(), thinkingLevel: "high", label: "faux-r39-ac/std-high" },
+      memory: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r39-ac/std-high" },
+      frontier: [{ model: faux.getModel(), thinkingLevel: "xhigh", label: "faux-r39-ac/std-high" }],
+    });
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge: spec,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime: rt,
+      maxAsyncCostUsd: 0,
+    });
+    const acRes = await consultAntiConvergenceBrief({
+      jobId,
+      spec,
+      reconReport: {
+        inferredCategory: "web",
+        recommendedImage: "ctf-web",
+        summary: "Recon complete",
+        keyObservations: [],
+        detectedComponents: [],
+        probeTraceId: "tc_probe",
+      },
+      memory,
+      repos,
+      modelPool: pool,
+      l0WorkerId: l0Id,
+      stallReason: "stalled after 2 turns",
+      rejectedFlags: [],
+    });
+    expect(acRes.brief).toBeDefined();
+    expect(acRes.brief?.l0Trap).toContain("URL path normalization");
+    expect(acRes.brief?.racer2Plan.title).toBe("Protocol Framing Pivot");
+    expect(acRes.thinkingChars).toBeGreaterThanOrEqual(5_000);
+    expect(acRes.fallbackReason).toBeUndefined();
+
+    // 5. buildInitialUserPrompt surfaces Container Profile at top metadata
+    const promptWithProfile = buildInitialUserPrompt(spec, "recon", "brief", undefined, undefined, {
+      imageProfile: "ctf-rev-pwn",
+    });
+    expect(promptWithProfile).toContain("- **Container Profile**: `ctf-rev-pwn`");
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("enforces case-preserving 0%-FP loop detection, Chinese truncated-tool-args retry, and zero raw-draft Micro-Oracle leak (r40)", async () => {
+    // 1. detectDegenerateThinkingLoop: 0% FP on >=6.5k-char mixed-case token tables, Ghidra maps, zero/NOP runs, and HTTP summaries
+    const variedPrefix = Array.from(
+      { length: 90 },
+      (_, i) =>
+        `Step ${i}: check address 0x${(0x401000 + i * 37).toString(16)}, compute crc=${(i * 2654435761) >>> 0}, inspect table slot ${i % 19}.`,
+    ).join(" ");
+    const mixedCaseTokens: string[] = [];
+    const baseWord = "bananas";
+    for (let i = 0; i < 128; i++) {
+      let tok = "";
+      for (let b = 0; b < baseWord.length; b++) {
+        tok += (i >> b) & 1 ? baseWord[b]!.toUpperCase() : baseWord[b]!;
+      }
+      mixedCaseTokens.push(tok);
+    }
+    const mixedCaseProse =
+      `${variedPrefix}\nAnalyzing case-encoded binary token table across 128 distinct symbols:\n` +
+      mixedCaseTokens.map((t, i) => `tok[${i}]=${t}`).join(" ") +
+      `\nNow mapping each 7-bit case pattern back to ASCII opcodes and checking VM stack transitions.`;
+    expect(mixedCaseProse.length).toBeGreaterThan(6_500);
+    expect(detectDegenerateThinkingLoop(mixedCaseProse)).toBe(false);
+
+    const ghidraMap =
+      `${variedPrefix}\nReviewing Ghidra function table:\n` +
+      Array.from(
+        { length: 45 },
+        (_, i) =>
+          `  - FUN_0010${(0x1000 + i * 0x40).toString(16)} @ 0x0010${(0x1000 + i * 0x40).toString(16)} (size=${80 + i * 7}B) calls DAT_0010${(0x4000 + i * 8).toString(16)}`,
+      ).join("\n") +
+      `\nChecking main xref chain.`;
+    expect(ghidraMap.length).toBeGreaterThan(6_500);
+    expect(detectDegenerateThinkingLoop(ghidraMap)).toBe(false);
+
+    const nopAndZeroProse =
+      `${variedPrefix}\nInspecting ELF padding and NOP sled before shellcode:\n` +
+      `bytes: ${"00 ".repeat(64)}\n` +
+      `disasm: ${"nop; ".repeat(60)}\n` +
+      `Comparing 4 proxy probes: 403 Forbidden (nginx), 403 Forbidden (nginx), 403 Forbidden (nginx), 403 Forbidden (nginx).`;
+    expect(nopAndZeroProse.length).toBeGreaterThan(6_500);
+    expect(detectDegenerateThinkingLoop(nopAndZeroProse)).toBe(false);
+
+    // True positives (>=6k chars): 1-word loop, 12-word loop, 150-word paragraph loop, and dense symbol loop
+    expect(detectDegenerateThinkingLoop("wait ".repeat(1400))).toBe(true);
+    expect(
+      detectDegenerateThinkingLoop(
+        "Let me recompute the exact byte offset in the struct header again. ".repeat(120),
+      ),
+    ).toBe(true);
+    const para150 = Array.from({ length: 150 }, (_, i) => `clause${i}_val${(i * 17) % 97}`).join(" ") + ". ";
+    expect(detectDegenerateThinkingLoop(para150.repeat(8))).toBe(true);
+    expect(detectDegenerateThinkingLoop("===>[RETRY]===>[RETRY]".repeat(320))).toBe(true);
+
+    // 2. Transient + truncated tool-args provider error classification (Chinese proxy & English variants)
+    const zhTrunc = "上游工具参数被截断或不是合法 JSON；本轮未完整结束，请重试，不会重复已发送的输出。";
+    expect(isTransientProviderError(zhTrunc)).toBe(true);
+    expect(isTruncatedToolArgsError(zhTrunc)).toBe(true);
+    expect(isTransientProviderError("tool call arguments were truncated before valid JSON")).toBe(true);
+    expect(isTruncatedToolArgsError("tool call arguments were truncated before valid JSON")).toBe(true);
+    expect(isTransientProviderError("HTTP 401 Unauthorized invalid_api_key")).toBe(false);
+    expect(isTransientProviderError("400 code 1301 content_filter")).toBe(false);
+    expect(isTruncatedToolArgsError("HTTP 503 service unavailable")).toBe(false);
+
+    // 3. consultMidRaceMicroOracle: NEVER leaks [Raw Senior Debugger Draft] when both Attempt 1 and distiller return no usable text
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const wId = createId("wrk");
+    const ts = nowIso();
+    const spec = {
+      id: "local:r40-micro-test",
+      source: "local" as const,
+      name: "r40-micro-test",
+      category: "rev" as const,
+      description: "Test micro oracle",
+      flagPattern: "CTF\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: spec.id,
+      challenge: spec,
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wId,
+      jobId,
+      role: "racer",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r40-micro.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 4,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+
+    const faux = fauxProvider({
+      provider: "faux-r40-micro",
+      models: [{ id: "std-empty", contextWindow: 128_000, maxTokens: 4096, reasoning: true }],
+    });
+    const rt = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    rt.registerNativeProvider(faux.provider);
+    const origStream = rt.streamSimple.bind(rt);
+    rt.streamSimple = (model, context, options) => {
+      if (model.id !== "std-empty") return origStream(model, context, options);
+      const s = createAssistantMessageEventStream();
+      const rawThinking = "Let me carefully trace every possible branch and check helper functions...";
+      const msg = {
+        ...fauxAssistantMessage(""),
+        provider: model.provider,
+        model: model.id,
+        content: [{ type: "thinking" as const, thinking: rawThinking }],
+      };
+      queueMicrotask(() => {
+        s.push({ type: "start", partial: msg });
+        s.push({ type: "thinking_start", contentIndex: 0, partial: msg });
+        s.push({ type: "thinking_delta", contentIndex: 0, delta: rawThinking, partial: msg });
+        s.push({ type: "thinking_end", contentIndex: 0, content: rawThinking, partial: msg });
+        s.push({ type: "done", reason: "length", message: msg });
+        s.end(msg);
+      });
+      return s;
+    };
+    const appCfg = loadAppConfig();
+    const pool = await ModelPool.create(appCfg.models, {
+      modelRuntime: rt,
+      fast: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r40-micro/std-empty" },
+      standard: { model: faux.getModel(), thinkingLevel: "high", label: "faux-r40-micro/std-empty" },
+      memory: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r40-micro/std-empty" },
+      frontier: [{ model: faux.getModel(), thinkingLevel: "xhigh", label: "faux-r40-micro/std-empty" }],
+    });
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge: spec,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime: rt,
+      maxAsyncCostUsd: 0,
+    });
+    const microRes = await consultMidRaceMicroOracle({
+      jobId,
+      spec,
+      memory,
+      repos,
+      modelPool: pool,
+      focusWorkerId: wId,
+      triggerReason: "no concrete progress",
+      rejectedFlags: [],
+      allowSameTier: true,
+    });
+    expect(microRes.correction).toBeUndefined();
+    expect(String(microRes.correction ?? "")).not.toContain("[Raw Senior Debugger Draft]");
 
     memory.dispose();
     db.close();

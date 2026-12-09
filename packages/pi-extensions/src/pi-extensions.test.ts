@@ -2073,6 +2073,115 @@ describe("@claptheflag/pi-extensions", () => {
     );
     expect(sentSteers).toHaveLength(1);
 
+    // 4. r39: Real `/work/probe.py` execution trace is NOT excluded from empirical provenance, and full flag
+    //    hits score sig >= 4 (no inversion vs partial literal prefix)!
+    repos.toolTraces.insert({
+      id: "tc_live_probe",
+      jobId,
+      workerId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/probe.py" }),
+      rawOutput: "remote_part=zeta88delta\n",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    await turnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [{ type: "thinking", thinking: "Recovered CTF{zeta88delta} from live probe." }],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "m4",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(2);
+    expect(sentSteers[1]).toContain("CTF{zeta88delta}");
+    expect(computeSignalScore("bash", "Found CTF{full_match_123}!", "CTF\\{[^}]+\\}", "none")).toBeGreaterThanOrEqual(4);
+
+    // 5. r40: Earlier clean assembly is NOT masked by a later self-doubt sentence ("looks garbled"), AND
+    //    grounded candidate is persisted in `shared.groundedAssembledFlags` AND works cross-worker at turn 1!
+    const racerId = createId("wrk");
+    repos.workers.create({
+      id: racerId,
+      jobId,
+      role: "racer",
+      modelId: "faux/racer",
+      piSessionFile: "/tmp/racer-r40.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 1,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    // Add 1 more clean trace so the job has >=4 clean traces for turn-1 cross-worker provenance
+    repos.toolTraces.insert({
+      id: "tc_stage3",
+      jobId,
+      workerId,
+      turnIndex: 4,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/check.py" }),
+      rawOutput: "piece_c=kappa55sigma\n",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const racerSteers: string[] = [];
+    let racerTurnEnd!: (ev: any, ctxApi: any) => Promise<any>;
+    const racerShared = createSharedExtensionState();
+    racerShared.turnIndex = 1;
+    const racerPi: any = {
+      on(ev: string, fn: any) {
+        if (ev === "turn_end") racerTurnEnd = fn;
+      },
+      registerTool() {},
+      sendMessage(msg: any) {
+        racerSteers.push(String(msg.content ?? ""));
+      },
+    };
+    const racerCtx: CtfExtensionContext = {
+      jobId,
+      workerId: racerId,
+      challenge,
+      budget: { ...DEFAULT_SOLVE_BUDGET, maxDurationSec: 300 },
+      sandbox: new MockSandboxHandle("ctf-rev-pwn"),
+      memory,
+      repos,
+      eventBus,
+      depth: 0,
+      startedAtMs: Date.now(),
+      shared: racerShared,
+      verifyFlag: async () => ({ accepted: false, reason: "nope" }),
+    };
+    createMemoryBridgeExtension(racerCtx)(racerPi);
+    await racerTurnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [
+            {
+              type: "thinking",
+              thinking:
+                "Assembled flag from L0 stages: CTF{alpha77_kappa55sigma}. Wait, does CTF{alpha77_kappa55sigma} look garbled?",
+            },
+          ],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "r1",
+      },
+      { abort: () => {} },
+    );
+    expect(racerSteers).toHaveLength(1);
+    expect(racerSteers[0]).toContain("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]");
+    expect(racerSteers[0]).toContain("CTF{alpha77_kappa55sigma}");
+    expect(racerShared.groundedAssembledFlags?.has("CTF{alpha77_kappa55sigma}")).toBe(true);
+
     memory.dispose();
     db.close();
   });

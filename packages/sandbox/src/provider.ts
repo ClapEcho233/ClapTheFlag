@@ -537,7 +537,7 @@ export class DockerSandboxHandle implements SandboxHandle {
         // Unpack locally on remote host directly into container (0 SSH bytes transferred!)
         await runSshCommand(
           this.remoteSsh,
-          `docker exec -i '${this.containerId}' tar -C ${shellQuote(abs)} -xzf - < '${cachedPath}'`,
+          `docker exec -i '${this.containerId}' tar --no-same-owner -C ${shellQuote(abs)} -xzf - < '${cachedPath}'`,
           undefined,
           45_000,
         );
@@ -718,7 +718,7 @@ export class DockerSandboxProvider implements SandboxProvider {
 
     await container.start();
 
-    return new DockerSandboxHandle(
+    const handle = new DockerSandboxHandle(
       sandboxId,
       container,
       options.imageProfile,
@@ -727,6 +727,84 @@ export class DockerSandboxProvider implements SandboxProvider {
       this.config.backend === "remote_ssh" ? this.config.remoteSsh : undefined,
       this.config.backend === "remote_ssh" ? this.remoteAttachCache : undefined,
     );
+
+    // Install an extraction-safe `/usr/local/bin/tar` wrapper v2 (if not already baked into the image)
+    // so `tar xzf` / `tar -xzf` inside cap-dropped root containers never fails with exit 2 (`Cannot change ownership`).
+    try {
+      const tarWrapper = [
+        "#!/bin/sh",
+        "# ctf-tar-wrapper-v2",
+        "REAL_TAR=/usr/bin/tar",
+        "[ -x \"$REAL_TAR\" ] || REAL_TAR=/bin/tar",
+        "is_extract=0; other_mode=0; explicit_owner=0; old_cluster=0; skip_next=0",
+        "case \"${1-}\" in",
+        "  ''|-*) ;;",
+        "  *)",
+        "    case \"$1\" in",
+        "      *[!A-Za-z0-9]*) ;;",
+        "      *)",
+        "        s=\"$1\"",
+        "        while [ -n \"$s\" ]; do",
+        "          c=${s%\"${s#?}\"}; s=${s#?}",
+        "          case \"$c\" in",
+        "            x) is_extract=1; old_cluster=1 ;;",
+        "            c|t|r|u|d|A) other_mode=1 ;;",
+        "            o) explicit_owner=1 ;;",
+        "          esac",
+        "        done",
+        "        ;;",
+        "    esac",
+        "    ;;",
+        "esac",
+        "for arg in \"$@\"; do",
+        "  if [ \"$skip_next\" -eq 1 ]; then skip_next=0; continue; fi",
+        "  case \"$arg\" in",
+        "    --) break ;;",
+        "    --same-owner|--no-same-owner) explicit_owner=1 ;;",
+        "    --extract|--get) is_extract=1 ;;",
+        "    --create|--list|--append|--update|--diff|--compare|--concatenate|--catenate|--delete) other_mode=1 ;;",
+        "    --file|--directory|--files-from|--exclude-from|--use-compress-program|--blocking-factor|--tape-length|--label|--newer|--listed-incremental|--starting-file|--checkpoint-action) skip_next=1 ;;",
+        "    --*) ;;",
+        "    -?*)",
+        "      s=${arg#-}",
+        "      while [ -n \"$s\" ]; do",
+        "        c=${s%\"${s#?}\"}; s=${s#?}",
+        "        case \"$c\" in",
+        "          x) is_extract=1 ;;",
+        "          c|t|r|u|d|A) other_mode=1 ;;",
+        "          o) explicit_owner=1 ;;",
+        "          f|C|T|X|I|b|L|V|N|g|K)",
+        "            if [ -z \"$s\" ]; then skip_next=1; fi",
+        "            break",
+        "            ;;",
+        "        esac",
+        "      done",
+        "      ;;",
+        "  esac",
+        "done",
+        "if [ \"$is_extract\" -eq 1 ] && [ \"$other_mode\" -eq 0 ] && [ \"$explicit_owner\" -eq 0 ]; then",
+        "  if [ \"$old_cluster\" -eq 1 ]; then first=\"$1\"; shift; exec \"$REAL_TAR\" \"o${first}\" \"$@\"; fi",
+        "  exec \"$REAL_TAR\" --no-same-owner \"$@\"",
+        "fi",
+        "exec \"$REAL_TAR\" \"$@\"",
+        "",
+      ].join("\n");
+      const checkRes = await handle.exec(
+        "grep -q 'ctf-tar-wrapper-v2' /usr/local/bin/tar 2>/dev/null && [ -x /usr/local/bin/tar ] && echo 1 || echo 0",
+        {
+          timeoutMs: 3_000,
+          maxOutputBytes: 32,
+        },
+      );
+      if (checkRes.stdout.trim() !== "1") {
+        await handle.writeFile("/usr/local/bin/tar", tarWrapper);
+        await handle.exec("chmod 755 /usr/local/bin/tar", { timeoutMs: 3_000, maxOutputBytes: 64 });
+      }
+    } catch {
+      // Non-fatal
+    }
+
+    return handle;
   }
 
   close(): void {

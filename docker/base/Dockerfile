@@ -76,8 +76,65 @@ RUN python3 -m venv /opt/ctf-venv \
 RUN curl -fsSL https://gef.blah.cat/py -o /root/.gdbinit-gef.py \
     && echo "source /root/.gdbinit-gef.py" > /root/.gdbinit || true
 
-# Deterministic Phase 0 recon probe (read-only)
-RUN mkdir -p /opt/claptheflag /work /work/.logs /work/.orig
+# Deterministic Phase 0 recon probe (read-only) + extraction-safe tar wrapper for cap-dropped containers
+RUN mkdir -p /opt/claptheflag /work /work/.logs /work/.orig \
+    && printf '%s\n' \
+      '#!/bin/sh' \
+      '# ctf-tar-wrapper-v2' \
+      'REAL_TAR=/usr/bin/tar' \
+      '[ -x "$REAL_TAR" ] || REAL_TAR=/bin/tar' \
+      'is_extract=0; other_mode=0; explicit_owner=0; old_cluster=0; skip_next=0' \
+      'case "${1-}" in' \
+      '  ""|-*) ;;' \
+      '  *)' \
+      '    case "$1" in' \
+      '      *[!A-Za-z0-9]*) ;;' \
+      '      *)' \
+      '        s="$1"' \
+      '        while [ -n "$s" ]; do' \
+      '          c=${s%"${s#?}"}; s=${s#?}' \
+      '          case "$c" in' \
+      '            x) is_extract=1; old_cluster=1 ;;' \
+      '            c|t|r|u|d|A) other_mode=1 ;;' \
+      '            o) explicit_owner=1 ;;' \
+      '          esac' \
+      '        done' \
+      '        ;;' \
+      '    esac' \
+      '    ;;' \
+      'esac' \
+      'for arg in "$@"; do' \
+      '  if [ "$skip_next" -eq 1 ]; then skip_next=0; continue; fi' \
+      '  case "$arg" in' \
+      '    --) break ;;' \
+      '    --same-owner|--no-same-owner) explicit_owner=1 ;;' \
+      '    --extract|--get) is_extract=1 ;;' \
+      '    --create|--list|--append|--update|--diff|--compare|--concatenate|--catenate|--delete) other_mode=1 ;;' \
+      '    --file|--directory|--files-from|--exclude-from|--use-compress-program|--blocking-factor|--tape-length|--label|--newer|--listed-incremental|--starting-file|--checkpoint-action) skip_next=1 ;;' \
+      '    --*) ;;' \
+      '    -?*)' \
+      '      s=${arg#-}' \
+      '      while [ -n "$s" ]; do' \
+      '        c=${s%"${s#?}"}; s=${s#?}' \
+      '        case "$c" in' \
+      '          x) is_extract=1 ;;' \
+      '          c|t|r|u|d|A) other_mode=1 ;;' \
+      '          o) explicit_owner=1 ;;' \
+      '          f|C|T|X|I|b|L|V|N|g|K)' \
+      '            if [ -z "$s" ]; then skip_next=1; fi' \
+      '            break' \
+      '            ;;' \
+      '        esac' \
+      '      done' \
+      '      ;;' \
+      '  esac' \
+      'done' \
+      'if [ "$is_extract" -eq 1 ] && [ "$other_mode" -eq 0 ] && [ "$explicit_owner" -eq 0 ]; then' \
+      '  if [ "$old_cluster" -eq 1 ]; then first="$1"; shift; exec "$REAL_TAR" "o${first}" "$@"; fi' \
+      '  exec "$REAL_TAR" --no-same-owner "$@"' \
+      'fi' \
+      'exec "$REAL_TAR" "$@"' \
+      > /usr/local/bin/tar && chmod 755 /usr/local/bin/tar
 COPY recon_probe.py /opt/claptheflag/recon_probe.py
 RUN chmod 555 /opt/claptheflag/recon_probe.py
 

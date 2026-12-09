@@ -157,6 +157,8 @@ export interface CtfExtensionContext {
     honeypotFlags: Set<string>;
     /** Clean, non-tainted candidate flags observed in this worker's own tool traces (flag -> traceId) */
     observedCleanFlags: Map<string, string>;
+    /** Empirically grounded piecewise candidate flags assembled by this worker (flag -> supporting traceIds) */
+    groundedAssembledFlags?: Map<string, string[]>;
     acceptedFlag?: string;
     lastCleanLeafId?: string;
     hadTaintThisTurn: boolean;
@@ -199,13 +201,15 @@ export interface CtfExtensionContext {
 export function createSharedExtensionState(
   initialCleanLeafId?: string,
   sharedRejectedFlags?: Set<string>,
+  sharedHoneypotFlags?: Set<string>,
 ): CtfExtensionContext["shared"] {
   return {
     turnIndex: 0,
     traceByCallId: new Map(),
     rejectedFlags: sharedRejectedFlags ?? new Set(),
-    honeypotFlags: new Set(),
+    honeypotFlags: sharedHoneypotFlags ?? new Set(),
     observedCleanFlags: new Map(),
+    groundedAssembledFlags: new Map(),
     lastCleanLeafId: initialCleanLeafId,
     hadTaintThisTurn: false,
     subagentCallsUsed: 0,

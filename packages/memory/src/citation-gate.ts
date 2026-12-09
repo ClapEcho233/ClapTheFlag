@@ -15,7 +15,7 @@ const ANSI_ESCAPE_RE =
 const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 // Strip truncation markers injected by MemoryAgent.formatTracesBatch so quotes spanning a preview still work cleanly
-const TRUNCATION_MARKER_RE = /\s*\.\.\.\[truncated\s+\d+\s+chars\]\.\.\.\s*/gi;
+const TRUNCATION_MARKER_RE = /\s*\.\.\.\[(?:preview\s+)?truncated\s+\d+\s+chars(?:\s*[—-][^\]]*)?\]\.\.\.\s*/gi;
 
 export function stripAnsiAndControl(text: string): string {
   return text
@@ -272,7 +272,13 @@ function unescapePythonBytesRepr(text: string): string {
 
 function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: string): boolean {
   const cleanedQuote = normQuote.replace(TRUNCATION_MARKER_RE, " ... ").replace(/\s+/g, " ").trim();
-  if (normOutput.includes(cleanedQuote)) {
+  const hadTruncMarker = cleanedQuote !== normQuote;
+  const nonDotLen = cleanedQuote.replace(/[.\s…]+/g, "").length;
+  // Guard against quotes consisting solely of a host truncation marker collapsing to `"..."` (or `: ...`)
+  // and accidentally matching literal `"..."` text inside raw_output — while still allowing genuine short
+  // literal dotted quotes like `"1.0"`, `"../"`, `".so"` when no truncation marker was stripped!
+  const allowDirectSubstr = nonDotLen >= (hadTruncMarker ? 3 : 1);
+  if (allowDirectSubstr && normOutput.includes(cleanedQuote)) {
     return true;
   }
   if (matchesOrderedEllipsis(normOutput, cleanedQuote)) {
@@ -285,8 +291,9 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
   if (/[{[\":,]/.test(cleanedQuote)) {
     const tightOutput = normalizeJsonPunctuation(normOutput);
     const tightQuote = normalizeJsonPunctuation(cleanedQuote);
+    const tightNonDotLen = tightQuote.replace(/[.\s…]+/g, "").length;
     if (tightQuote.length >= 4) {
-      if (tightOutput.includes(tightQuote)) return true;
+      if (tightNonDotLen >= (hadTruncMarker ? 3 : 1) && tightOutput.includes(tightQuote)) return true;
       if (matchesOrderedEllipsis(tightOutput, tightQuote)) return true;
     }
   }
@@ -486,8 +493,9 @@ export function traceContainsCitationQuote(
       if (Array.isArray(parsed.requests)) {
         for (const r of parsed.requests) {
           if (r && typeof r === "object") {
-            const rq = r as { path?: unknown; label?: unknown; raw_http?: unknown };
+            const rq = r as { path?: unknown; raw_path?: unknown; label?: unknown; raw_http?: unknown };
             if (typeof rq.path === "string") argTexts.push(rq.path);
+            if (typeof rq.raw_path === "string") argTexts.push(rq.raw_path);
             if (typeof rq.label === "string") argTexts.push(rq.label);
             if (typeof rq.raw_http === "string") argTexts.push(rq.raw_http);
           }
@@ -513,28 +521,60 @@ export function traceContainsCitationQuote(
   return false;
 }
 
-function findClosestLineHint(rawOutput: string, normQuote: string): string | undefined {
-  const tokens = normQuote
-    .toLowerCase()
-    .split(/[^a-z0-9_./:-]+/)
+function findClosestLineHint(rawOutput: string, normQuote: string): { line: string; diffNote?: string } | undefined {
+  const rawTokens = normQuote
+    .split(/[^A-Za-z0-9_./:-]+/)
     .filter((t) => t.length >= 3);
-  if (tokens.length === 0) return undefined;
+  const uniqueLower = [...new Set(rawTokens.map((t) => t.toLowerCase()))];
+  if (uniqueLower.length === 0) return undefined;
+  const uniqueExact = [...new Set(rawTokens)];
+  const prefixProbe = normQuote.slice(0, Math.min(24, normQuote.length));
+  const prefixProbeLower = prefixProbe.toLowerCase();
   let bestLine: string | undefined;
   let bestScore = 0;
   for (const rawLine of stripAnsiAndControl(rawOutput).split("\n")) {
-    const line = rawLine.trim();
+    const line = rawLine.replace(/\s+/g, " ").trim();
     if (line.length < 3) continue;
     const lower = line.toLowerCase();
     let score = 0;
-    for (const tok of tokens) {
+    for (const tok of uniqueLower) {
       if (lower.includes(tok)) score += 1;
+    }
+    if (score === 0) continue;
+    for (const tok of uniqueExact) {
+      if (line.includes(tok)) score += 0.5;
+    }
+    if (prefixProbe.length >= 6 && lower.includes(prefixProbeLower)) {
+      score += 3;
+      if (line.includes(prefixProbe)) score += 2;
     }
     if (score > bestScore) {
       bestScore = score;
       bestLine = line;
     }
   }
-  return bestScore > 0 && bestLine ? bestLine.slice(0, 120) : undefined;
+  if (bestScore <= 0 || !bestLine) return undefined;
+
+  // Compute first character divergence when the closest line contains a case-insensitive or partial prefix match
+  let diffNote: string | undefined;
+  const lineLower = bestLine.toLowerCase();
+  const qLower = normQuote.toLowerCase();
+  const anchorLen = Math.min(12, qLower.length);
+  if (anchorLen >= 4) {
+    const startIdx = lineLower.indexOf(qLower.slice(0, anchorLen));
+    if (startIdx >= 0) {
+      let k = 0;
+      while (k < normQuote.length && startIdx + k < bestLine.length && normQuote[k] === bestLine[startIdx + k]) {
+        k++;
+      }
+      if (k < normQuote.length) {
+        const qCtx = normQuote.slice(Math.max(0, k - 8), Math.min(normQuote.length, k + 14));
+        const lCtx = bestLine.slice(Math.max(0, startIdx + k - 8), Math.min(bestLine.length, startIdx + k + 14));
+        diffNote = ` (first diff at char ${k}: quote "...${qCtx}..." vs trace "...${lCtx}...")`;
+      }
+    }
+  }
+  return { line: bestLine.slice(0, 120), diffNote };
 }
 
 export interface CitationValidationOptions {
@@ -630,7 +670,7 @@ export function validateCitations(
     });
     if (!matched) {
       const closest = findClosestLineHint(trace.rawOutput, normQuote);
-      const hintSuffix = closest ? ` Closest line in trace: "${closest}"` : "";
+      const hintSuffix = closest ? ` Closest line in trace: "${closest.line}"${closest.diffNote ?? ""}` : "";
       let otherTraceHint = "";
       if (normQuote.replace(/\s+/g, "").length >= 9) {
         const recent = repos.toolTraces.listRecentByJob(jobId, 20);
@@ -670,9 +710,12 @@ export function validateCitations(
           otherTraceHint = ` (found verbatim in trace '${uniqueAlt}' instead)`;
         }
       }
+      const truncMarkerHint = /^(?:\.\.\.)?\[?(?:preview\s+)?truncated\s+\d+\s+chars/i.test(normQuote)
+        ? ` (note: "...[preview truncated N chars]..." is a host preview marker, not part of raw_output — quote real text from the visible head/tail lines instead)`
+        : "";
       return reject(
         "CITATION_MISMATCH",
-        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'.${otherTraceHint}${hintSuffix}`,
+        `Quote "${normQuote.slice(0, 80)}" was NOT found verbatim in raw_output of trace '${citation.traceId}'.${otherTraceHint}${truncMarkerHint}${hintSuffix}`,
       );
     }
 

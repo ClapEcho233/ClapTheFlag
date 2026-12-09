@@ -29,7 +29,14 @@ import {
 } from "@claptheflag/pi-extensions";
 import type { SandboxHandle } from "@claptheflag/sandbox";
 import type { ModelPool } from "./model-factory.js";
-import { attachLlmTurnWatchdog, raceWithHardAbort, resolveSafeLowThinking } from "./solver-common.js";
+import {
+  attachLlmTurnWatchdog,
+  isTransientProviderError,
+  isTruncatedToolArgsError,
+  raceWithHardAbort,
+  resolveSafeLowThinking,
+  sleepWithAbort,
+} from "./solver-common.js";
 
 const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agent (maxDepth=1) assisting a primary solver inside the same air-gapped Linux container.
 RULES:
@@ -336,10 +343,13 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       `Execute focused analysis, save reusable scripts under \`${subWorkDir}\`, and finish with a crisp factual summary of verified results and artifact paths.`;
 
     let subWatchdogRecoveries = 0;
+    let subProviderRetries = 0;
     let promptForcedAbort = false;
     try {
       while (!timedOut && !parentAborted) {
+        const msgCountBefore = session.state.messages.length;
         const wdGuard = watchdog.beginPrompt();
+        let threwTransient = false;
         try {
           const subRes = await raceWithHardAbort(session.prompt(subPrompt), {
             signal: subAbort.signal,
@@ -358,16 +368,65 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
           }
         } catch (err) {
           if (!wrapUpTriggered && !watchdog.didFire() && !parentAborted) {
-            status = timedOut ? "aborted" : "failed";
-            terminationReason = timedOut ? "time_cap" : "error";
-            summary = `Sub-agent ${status}: ${err instanceof Error ? err.message : String(err)}`;
-            break;
+            const errText = err instanceof Error ? err.message : String(err);
+            const subLeftMsErr = subWallCapMs - (Date.now() - subStartedAtMs);
+            if (isTransientProviderError(errText) && subProviderRetries < 2 && subLeftMsErr >= 12_000) {
+              subProviderRetries += 1;
+              await session.waitForIdle().catch(() => {});
+              const backoffMs = isTruncatedToolArgsError(errText)
+                ? Math.min(3_000, 1_500 * subProviderRetries)
+                : Math.min(6_000, 2_500 * subProviderRetries);
+              const slept = await sleepWithAbort(backoffMs, [subAbort.signal, opts.parentSignal]);
+              if (!slept || timedOut || parentAborted || wrapUpTriggered) break;
+              const userMsgPushed = session.state.messages
+                .slice(msgCountBefore)
+                .some((m) => m?.role === "user");
+              if (userMsgPushed) {
+                const compactHint = isTruncatedToolArgsError(errText)
+                  ? " Keep tool arguments compact; use write() for multi-line scripts instead of large inline bash arguments."
+                  : "";
+                subPrompt = `[API RETRY] Previous API call hit a transient error (${errText.slice(0, 120)}).${compactHint} Continue executing the sub-task.`;
+              }
+              threwTransient = true;
+            } else {
+              status = timedOut ? "aborted" : "failed";
+              terminationReason = timedOut ? "time_cap" : "error";
+              summary = `Sub-agent ${status}: ${errText}`;
+              break;
+            }
           }
         } finally {
           wdGuard.stopTimer();
         }
         if (timedOut || parentAborted || wrapUpTriggered) break;
+        if (threwTransient) continue;
         const subLeftMs = subWallCapMs - (Date.now() - subStartedAtMs);
+        const resolvedSubErr = watchdog.getResolvedProviderError(msgCountBefore);
+        if (resolvedSubErr && !watchdog.didFire()) {
+          if (isTransientProviderError(resolvedSubErr) && subProviderRetries < 2 && subLeftMs >= 12_000) {
+            subProviderRetries += 1;
+            await session.waitForIdle().catch(() => {});
+            const backoffMs = isTruncatedToolArgsError(resolvedSubErr)
+              ? Math.min(3_000, 1_500 * subProviderRetries)
+              : Math.min(6_000, 2_500 * subProviderRetries);
+            const slept = await sleepWithAbort(backoffMs, [subAbort.signal, opts.parentSignal]);
+            if (!slept || timedOut || parentAborted || wrapUpTriggered) break;
+            const userMsgPushed = session.state.messages
+              .slice(msgCountBefore)
+              .some((m) => m?.role === "user");
+            if (userMsgPushed) {
+              const compactHint = isTruncatedToolArgsError(resolvedSubErr)
+                ? " Keep tool arguments compact; use write() for multi-line scripts instead of large inline bash arguments."
+                : "";
+              subPrompt = `[API RETRY] Previous API call hit a transient error (${resolvedSubErr.slice(0, 120)}).${compactHint} Continue executing the sub-task.`;
+            }
+            continue;
+          }
+          status = "failed";
+          terminationReason = "error";
+          summary = `Sub-agent provider error: ${resolvedSubErr.slice(0, 200)}`;
+          break;
+        }
         if (watchdog.didFire() && subWatchdogRecoveries < 1 && subLeftMs >= 14_000) {
           subWatchdogRecoveries += 1;
           await session.waitForIdle().catch(() => {});
@@ -404,6 +463,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     const hitBudgetCap = Boolean(wrapUpTriggered || timedOut || watchdog.didFire());
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
     if (
+      status !== "failed" &&
       !parentAborted &&
       !promptForcedAbort &&
       ((hitBudgetCap && sharedState.turnIndex > 0) || (!hitBudgetCap && !summary)) &&

@@ -185,21 +185,28 @@ function hasSpeculativeLocalContext(sourceText: string, cand: string): boolean {
 }
 
 function hasHardNoiseContext(sourceText: string, cand: string): boolean {
-  const idx = sourceText.lastIndexOf(cand);
-  if (idx < 0) return false;
-  const before = sourceText.slice(Math.max(0, idx - 65), idx);
-  const after = sourceText.slice(idx + cand.length, Math.min(sourceText.length, idx + cand.length + 35));
-  if (
-    /\b(?:e\.g\.|suppose|example|regex|placeholder|dummy|toy|synthetic|decoy|honeypot|fake|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus|(?:example|placeholder|dummy)\s+format)\b/i.test(
-      before,
-    )
-  ) {
-    return true;
+  if (!cand) return false;
+  // Suppress ONLY if EVERY occurrence of `cand` in `sourceText` appears inside an explicit fake/placeholder/decoy
+  // context — so an earlier clean assembly isn't masked by a later self-doubt sentence ("Wait, does X look garbled?").
+  let pos = 0;
+  let found = 0;
+  while (pos <= sourceText.length - cand.length) {
+    const idx = sourceText.indexOf(cand, pos);
+    if (idx < 0) break;
+    found += 1;
+    const before = sourceText.slice(Math.max(0, idx - 65), idx);
+    const after = sourceText.slice(idx + cand.length, Math.min(sourceText.length, idx + cand.length + 35));
+    const isNoisy =
+      /\b(?:e\.g\.|suppose|example|regex|placeholder|dummy|toy|synthetic|decoy|honeypot|fake|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus|(?:example|placeholder|dummy)\s+format)\b/i.test(
+        before,
+      ) ||
+      /^\s*(?:is|looks|seems)?\s*(?:fake|decoy|honeypot|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus)\b/i.test(
+        after,
+      );
+    if (!isNoisy) return false;
+    pos = idx + cand.length;
   }
-  if (/^\s*(?:is|looks|seems)?\s*(?:fake|decoy|honeypot|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus)\b/i.test(after)) {
-    return true;
-  }
-  return false;
+  return found > 0;
 }
 
 const GENERIC_BOILERPLATE_CHUNKS = new Set([
@@ -299,8 +306,14 @@ function findEmpiricalTraceProvenance(
     "ghidra_decompile",
     "read",
   ]);
-  // Query MOST RECENT 60 traces for this worker (listByWorker is oldest-first and drops trace #61+!)
-  const rawTraces = ctx.repos.toolTraces.listRecentByJob(ctx.jobId, 60, ctx.workerId);
+  // Query MOST RECENT 80 traces across the job, prioritizing this worker's own traces first
+  // (placed at the end of `rawTraces` since the loop below walks backwards newest -> oldest)
+  // so Warm Racer #1 / Clean Racer #2 can ground a piecewise flag assembled from L0's clean traces too!
+  const jobTraces = ctx.repos.toolTraces.listRecentByJob(ctx.jobId, 80);
+  const rawTraces = [
+    ...jobTraces.filter((t) => t.workerId !== ctx.workerId),
+    ...jobTraces.filter((t) => t.workerId === ctx.workerId),
+  ];
   const cleanSources: Array<{ id: string; text: string }> = [];
   let totalChars = 0;
   for (let i = rawTraces.length - 1; i >= 0 && totalChars < 400_000; i--) {
@@ -308,7 +321,13 @@ function findEmpiricalTraceProvenance(
     if (!EXEC_TOOLS.has(t.toolName)) continue;
     if (t.injectionRisk !== "none") continue;
     const args = t.argsJson ?? "";
-    if (/(?:^|[/\s"'])(?:toy_lab|probe|mock_|fixture)(?:\.[a-z0-9]+)?\b/i.test(args)) continue;
+    if (
+      /(?:^|[/\s"'])(?:toy_lab|mock_[a-z0-9_.-]*|fixture[a-z0-9_.-]*|dummy_?flag[a-z0-9_.-]*|fake_?flag[a-z0-9_.-]*)(?:\.[a-z0-9]+)?\b/i.test(
+        args,
+      )
+    ) {
+      continue;
+    }
     // Skip `read` on source/script files so static literals in challenge code aren't mistaken for runtime outputs
     if (
       t.toolName === "read" &&
@@ -875,6 +894,110 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       ctx.shared.turnHadError = false;
       ctx.shared.turnHadConcreteProgress = false;
 
+      // Pre-evaluate clean & empirically grounded candidate flags BEFORE `ctx.onTurnEnd(...)` so L0's
+      // convergence grace (`sharedState.groundedAssembledFlags`) sees a newly assembled flag on the EXACT turn
+      // it is assembled (zero 1-turn lag before branch_time_share abort!). Delivery & nudge-quota accounting still
+      // occur strictly AFTER `onTurnEnd` confirms the worker was not aborted.
+      const didSubmitThisTurn = event.toolResults.some(
+        (r) => (r as { toolName?: string } | undefined)?.toolName === "submit_flag",
+      );
+      const thinkingNudgesUsed = ctx.shared.thinkingFlagNudgesUsed ?? 0;
+      const groundedNudgesUsed = ctx.shared.groundedFlagNudgesUsed ?? 0;
+      const dueCandidates: Array<{
+        flag: string;
+        source: string;
+        fromThinking?: boolean;
+        empiricallyGrounded?: boolean;
+      }> = [];
+      if (
+        !isSubagent &&
+        !didSubmitThisTurn &&
+        !ctx.shared.acceptedFlag &&
+        !ctx.shared.pendingRollback
+      ) {
+        ctx.shared.observedFlagFirstSeenTurn ??= new Map();
+        ctx.shared.nudgedCandidateFlags ??= new Set();
+        for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
+          if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
+          if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
+          if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
+            ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
+          }
+          dueCandidates.push({ flag, source: `trace ${traceId}` });
+        }
+
+        // Scan assistant text/thinking ONLY when the challenge uses a concrete literal flag prefix
+        // (e.g. HTB{, flag{, SEKAI{), outside any taint window, after >=3 clean traces / empirical turns:
+        // - Empirically grounded piecewise assemblies (matching >=90% of inner chars verbatim in clean execution traces)
+        //   fire EVEN on tool-calling turns (capped separately at 4 nudges so ungrounded nudges never starve them!).
+        // - Ungrounded candidates (text or hesitation-only thinking) are capped at 2 nudges total and require cumulativeTurn >= 3.
+        const hasEnoughJobTraces =
+          cumulativeTurn >= 3 ||
+          ctx.repos.toolTraces
+            .listRecentByJob(ctx.jobId, 12)
+            .filter((t) => t.injectionRisk === "none").length >= 3;
+        if (
+          dueCandidates.length === 0 &&
+          !ctx.shared.taintWindow &&
+          hasEnoughJobTraces &&
+          (thinkingNudgesUsed < 2 || groundedNudgesUsed < 4) &&
+          hasConcreteLiteralFlagPrefix(ctx.challenge.flagPattern)
+        ) {
+          const visibleText = extractMessageTextOnly(event.message);
+          const thinkingText = extractMessageThinkingOnly(event.message);
+          const isHesitationTurn = event.toolResults.length === 0;
+          const scanBuckets: Array<{ text: string; fromThinking: boolean }> = [];
+          if (visibleText) scanBuckets.push({ text: visibleText, fromThinking: false });
+          if (thinkingText) scanBuckets.push({ text: thinkingText, fromThinking: true });
+          const seenThisTurn = new Set<string>();
+          for (const bucket of scanBuckets) {
+            for (const cand of sniffCandidateFlags(bucket.text, ctx.challenge.flagPattern)) {
+              if (seenThisTurn.has(cand)) continue;
+              seenThisTurn.add(cand);
+              if (
+                ctx.shared.rejectedFlags.has(cand) ||
+                ctx.shared.honeypotFlags.has(cand) ||
+                ctx.shared.nudgedCandidateFlags.has(cand) ||
+                ctx.shared.observedCleanFlags.has(cand)
+              ) {
+                continue;
+              }
+              if (isSpeculativeThinkingFlagCandidate(cand, ctx.challenge.description)) continue;
+              const provenance = findEmpiricalTraceProvenance(ctx, cand);
+              if (provenance.grounded) {
+                if (groundedNudgesUsed >= 4) continue;
+                // Empirically grounded in clean job traces: suppress ONLY when every occurrence
+                // has explicit fake/noise markers (do NOT suppress self-doubt on unusual recovered text!).
+                if (hasHardNoiseContext(bucket.text, cand)) continue;
+                if (!ctx.shared.groundedAssembledFlags) {
+                  ctx.shared.groundedAssembledFlags = new Map();
+                }
+                ctx.shared.groundedAssembledFlags.set(cand, provenance.traceIds);
+                const cites = provenance.traceIds.map((id) => `#${id}`).join(", ");
+                dueCandidates.push({
+                  flag: cand,
+                  source: `pieces verified in clean trace(s) ${cites}`,
+                  fromThinking: bucket.fromThinking,
+                  empiricallyGrounded: true,
+                });
+              } else {
+                if (cumulativeTurn < 3) continue;
+                if (thinkingNudgesUsed >= 2) continue;
+                // Ungrounded candidate: keep strict r37 hesitation-only + speculative-context shields!
+                if (bucket.fromThinking && !isHesitationTurn) continue;
+                if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
+                dueCandidates.push({
+                  flag: cand,
+                  source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
+                  fromThinking: bucket.fromThinking,
+                  empiricallyGrounded: false,
+                });
+              }
+            }
+          }
+        }
+      }
+
       if (ctx.onTurnEnd) {
         const outcome = ctx.onTurnEnd({
           turnIndex: cumulativeTurn,
@@ -910,95 +1033,9 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           }
         }
 
-        // Zero-delay deterministic anti-paralysis nudge: if a clean candidate flag matching the challenge pattern
-        // appeared in tool output (or a verified solver script write/edit) OR was fully assembled inside the
-        // worker's own post-Turn-3 reasoning/response outside any taint window, nudge IMMEDIATELY so workers
-        // verify via zero-cost `submit_flag` instead of hesitating or detouring into cleanup scripts!
-        const didSubmitThisTurn = event.toolResults.some(
-          (r) => (r as { toolName?: string } | undefined)?.toolName === "submit_flag",
-        );
-        if (!isSubagent && !didSubmitThisTurn) {
-          ctx.shared.observedFlagFirstSeenTurn ??= new Map();
+        if (!isSubagent && !didSubmitThisTurn && dueCandidates.length > 0) {
           ctx.shared.nudgedCandidateFlags ??= new Set();
-          const dueCandidates: Array<{
-            flag: string;
-            source: string;
-            fromThinking?: boolean;
-            empiricallyGrounded?: boolean;
-          }> = [];
-          for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
-            if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
-            if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
-            if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
-              ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
-            }
-            dueCandidates.push({ flag, source: `trace ${traceId}` });
-          }
-
-          // Scan assistant text/thinking ONLY when the challenge uses a concrete literal flag prefix
-          // (e.g. HTB{, flag{, SEKAI{), outside any taint window, after >=3 empirical turns:
-          // - Empirically grounded piecewise assemblies (matching >=90% of inner chars verbatim in clean execution traces)
-          //   fire EVEN on tool-calling turns (capped separately at 4 nudges so ungrounded nudges never starve them!).
-          // - Ungrounded candidates (text or hesitation-only thinking) are capped at 2 nudges total.
-          const thinkingNudgesUsed = ctx.shared.thinkingFlagNudgesUsed ?? 0;
-          const groundedNudgesUsed = ctx.shared.groundedFlagNudgesUsed ?? 0;
-          if (
-            dueCandidates.length === 0 &&
-            !ctx.shared.taintWindow &&
-            cumulativeTurn >= 3 &&
-            (thinkingNudgesUsed < 2 || groundedNudgesUsed < 4) &&
-            hasConcreteLiteralFlagPrefix(ctx.challenge.flagPattern)
-          ) {
-            const visibleText = extractMessageTextOnly(event.message);
-            const thinkingText = extractMessageThinkingOnly(event.message);
-            const isHesitationTurn = event.toolResults.length === 0;
-            const scanBuckets: Array<{ text: string; fromThinking: boolean }> = [];
-            if (visibleText) scanBuckets.push({ text: visibleText, fromThinking: false });
-            if (thinkingText) scanBuckets.push({ text: thinkingText, fromThinking: true });
-            const seenThisTurn = new Set<string>();
-            for (const bucket of scanBuckets) {
-              for (const cand of sniffCandidateFlags(bucket.text, ctx.challenge.flagPattern)) {
-                if (seenThisTurn.has(cand)) continue;
-                seenThisTurn.add(cand);
-                if (
-                  ctx.shared.rejectedFlags.has(cand) ||
-                  ctx.shared.honeypotFlags.has(cand) ||
-                  ctx.shared.nudgedCandidateFlags.has(cand) ||
-                  ctx.shared.observedCleanFlags.has(cand)
-                ) {
-                  continue;
-                }
-                if (isSpeculativeThinkingFlagCandidate(cand, ctx.challenge.description)) continue;
-                const provenance = findEmpiricalTraceProvenance(ctx, cand);
-                if (provenance.grounded) {
-                  if (groundedNudgesUsed >= 4) continue;
-                  // Empirically grounded in worker's own clean traces: suppress ONLY explicit fake/noise markers
-                  // (do NOT suppress self-doubt on unusual recovered text!).
-                  if (hasHardNoiseContext(bucket.text, cand)) continue;
-                  const cites = provenance.traceIds.map((id) => `#${id}`).join(", ");
-                  dueCandidates.push({
-                    flag: cand,
-                    source: `pieces verified in clean trace(s) ${cites}`,
-                    fromThinking: bucket.fromThinking,
-                    empiricallyGrounded: true,
-                  });
-                } else {
-                  if (thinkingNudgesUsed >= 2) continue;
-                  // Ungrounded candidate: keep strict r37 hesitation-only + speculative-context shields!
-                  if (bucket.fromThinking && !isHesitationTurn) continue;
-                  if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
-                  dueCandidates.push({
-                    flag: cand,
-                    source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
-                    fromThinking: bucket.fromThinking,
-                    empiricallyGrounded: false,
-                  });
-                }
-              }
-            }
-          }
-
-          if (dueCandidates.length > 0) {
+          {
             // Never mix grounded and ungrounded candidates into the same `[EMPIRICALLY ASSEMBLED]` banner!
             const groundedOnly = dueCandidates.filter((c) => Boolean(c.empiricallyGrounded));
             const selectedPool = groundedOnly.length > 0 ? groundedOnly : dueCandidates;

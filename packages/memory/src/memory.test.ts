@@ -1880,6 +1880,131 @@ describe("@claptheflag/memory", () => {
     // Worker-private section appears at most once
     expect(compactMd.split("PKCS7 unpad off-by-one").length - 1).toBe(1);
 
+    // r39: Mixed-case citation mismatch includes case-sensitive closest-line tie-breaking & first-diff char hint
+    const tMixed = createId("tc");
+    repos.toolTraces.insert({
+      id: tMixed,
+      jobId,
+      workerId,
+      turnIndex: 5,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/parse.py" }),
+      rawOutput:
+        "1 20 ['bananas', 'bananas', 'bananas', 'bananas']\n" +
+        "0 50 ['banAnas', 'baNanas', 'baNANAs', 'banAnAS']\n",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const missRes = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "mixed_case_tokens",
+      claim: "Observed mixed-case token list on line 0",
+      citations: [{ traceId: tMixed, exactQuote: "0 50 ['banAnas', 'baNanas', 'baNANAs', 'banANAS'" }],
+      sourceWorkerId: workerId,
+    });
+    expect(missRes.ok).toBe(false);
+    if (!missRes.ok) {
+      expect(missRes.reason).toContain("first diff at char");
+      expect(missRes.reason).toContain("banAnAS");
+    }
+
+    // r40: Host truncation markers ("...[preview truncated N chars]..." or "truncated N chars") must NEVER pass
+    // Citation Gate via `"..."` collapse even when raw_output contains literal `"..."`!
+    const tWithEllipsis = createId("tc");
+    repos.toolTraces.insert({
+      id: tWithEllipsis,
+      jobId,
+      workerId,
+      turnIndex: 6,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/dump.py" }),
+      rawOutput: "HEADER_ANCHOR_OK ... waiting for next packet ... TAIL_ANCHOR_DONE\n",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const bareTruncRes = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "bad_trunc_quote_1",
+      claim: "Truncated dump",
+      citations: [{ traceId: tWithEllipsis, exactQuote: "...[truncated 129819 chars]..." }],
+      sourceWorkerId: workerId,
+    });
+    expect(bareTruncRes.ok).toBe(false);
+    if (!bareTruncRes.ok) {
+      expect(bareTruncRes.reason).toContain("host preview marker");
+    }
+    const barePreviewTruncRes = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "bad_trunc_quote_2",
+      claim: "Truncated dump 2",
+      citations: [
+        {
+          traceId: tWithEllipsis,
+          exactQuote: "...[preview truncated 129819 chars — host preview marker, do not quote]...",
+        },
+      ],
+      sourceWorkerId: workerId,
+    });
+    expect(barePreviewTruncRes.ok).toBe(false);
+    if (!barePreviewTruncRes.ok) {
+      expect(barePreviewTruncRes.reason).toContain("host preview marker");
+    }
+    const spanTruncRes = memory.ledger.upsertEntry({
+      jobId,
+      scope: "shared_ground_truth",
+      epistemicStatus: "observed",
+      kind: "artifact",
+      topic: "valid_spanning_quote",
+      claim: "Observed header and tail anchors",
+      citations: [
+        {
+          traceId: tWithEllipsis,
+          exactQuote:
+            "HEADER_ANCHOR_OK ...[preview truncated 129819 chars — host preview marker, do not quote]... TAIL_ANCHOR_DONE",
+        },
+      ],
+      sourceWorkerId: workerId,
+    });
+    expect(spanTruncRes.ok).toBe(true);
+
+    // Valid short literal dotted quotes ("1.0") pass, while `: ...[preview truncated ...]` cannot bypass via JSON tightQuote!
+    const tDotted = createId("tc");
+    repos.toolTraces.insert({
+      id: tDotted,
+      jobId,
+      workerId,
+      turnIndex: 7,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "curl -i http://127.0.0.1/" }),
+      rawOutput: 'HTTP/1.0 200 OK\n{"note": "..."}\n',
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(validateCitations(repos, jobId, [{ traceId: tDotted, exactQuote: "1.0" }]).ok).toBe(true);
+    expect(
+      validateCitations(repos, jobId, [
+        {
+          traceId: tDotted,
+          exactQuote: ': ...[preview truncated 500 chars — host preview marker, do not quote]...',
+        },
+      ]).ok,
+    ).toBe(false);
+
     memory.dispose();
     db.close();
   });

@@ -152,6 +152,7 @@ export interface ReconProbeResult {
   webTopology?: {
     composeServices?: string[];
     proxyRoutes?: string[];
+    stackHints?: string[];
   };
   webRoutes?: Array<{
     path: string;
@@ -205,6 +206,7 @@ export interface ReconProbeResult {
     bodySnippet?: string;
     banner?: string;
     bannerBytes?: number;
+    bannerRequiresNewline?: boolean;
     closedByPeer?: boolean;
     immediateEofOnConnect?: boolean;
     sessionState?: "static" | "ephemeral_per_connection";

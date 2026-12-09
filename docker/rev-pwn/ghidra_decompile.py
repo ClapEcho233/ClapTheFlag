@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -21,9 +22,43 @@ from typing import Any
 
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HOME", "/opt/ghidra")) / "support" / "analyzeHeadless"
 CACHE_ROOT = Path(os.environ.get("GHIDRA_CACHE_DIR", "/tmp/ghidra_cache"))
-CACHE_SCHEMA_VERSION = "v6"
+CACHE_SCHEMA_VERSION = "v8"
 CANONICAL_PROG_NAME = "program_bin"
 VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm", "search_strings"}
+
+
+def export_query_text(
+    base_dir: Path,
+    action: str,
+    target: str,
+    body: str,
+    limit: int = 0,
+    overwrite: bool = True,
+) -> str:
+    """Save full decompile/disasm text to /tmp/ghidra_cache/<sha>/exports/ and prepend a 1-line header
+    so large functions (>24KB) stay 100% greppable/sliceable via bash/read even after tool truncation."""
+    if action not in ("decompile", "disasm"):
+        return body
+    exports_dir = base_dir / "exports"
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", (target or "target").strip())[:48].strip("_") or "target"
+    th = hashlib.sha256(f"{action}|{target}|{limit if action == 'disasm' else 0}".encode("utf-8")).hexdigest()[:8]
+    ext = "c" if action == "decompile" else "asm"
+    exp_path = exports_dir / f"{action}_{safe}_{th}.{ext}"
+    clean_body = body
+    if clean_body.startswith("// Full output saved ("):
+        _, _, rest = clean_body.partition("\n")
+        clean_body = rest
+    try:
+        if overwrite or not exp_path.is_file():
+            atomic_write_text(exp_path, clean_body + ("\n" if not clean_body.endswith("\n") else ""))
+        nlines = clean_body.count("\n") + 1
+        header = (
+            f"// Full output saved ({nlines} lines, {len(clean_body)} chars): {exp_path} "
+            f"(use bash grep/sed/python3 or read(offset,limit) for slices)\n"
+        )
+        return header + clean_body
+    except Exception:
+        return body
 
 
 def resolve_script_dir() -> str:
@@ -43,7 +78,8 @@ def sha256_file(path: Path) -> str:
 
 
 def query_cache_path(results_dir: Path, action: str, target: str, limit: int) -> Path:
-    key = f"{CACHE_SCHEMA_VERSION}|{action}|{target}|{limit}"
+    eff_limit = 0 if action == "decompile" else limit
+    key = f"{CACHE_SCHEMA_VERSION}|{action}|{target}|{eff_limit}"
     qh = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
     return results_dir / f"{qh}.json"
 
@@ -112,7 +148,7 @@ def run_ghidra_batch(
     queries: list[dict[str, Any]],
     analysis_timeout_sec: int,
     run_timeout_sec: int,
-) -> tuple[dict[str, dict[str, Any]], str | None]:
+) -> tuple[dict[str, dict[str, Any]], dict[str, str], str | None]:
     base_dir = CACHE_ROOT / digest
     results_dir = base_dir / "results"
     proj_dir = base_dir / "project"
@@ -120,22 +156,43 @@ def run_ghidra_batch(
     results_dir.mkdir(parents=True, exist_ok=True)
 
     resolved: dict[str, dict[str, Any]] = {}
+    auto_cached: dict[str, str] = {}
     misses: list[dict[str, Any]] = []
+
+    def _hydrate_overview_auto_cached(overview_text: str) -> None:
+        if "## Auto-Exported Full Pseudo-C Files" not in overview_text:
+            return
+        for m_auto in re.finditer(
+            r"^- (.+?) \(\d+ lines, \d+ chars\): (/tmp/ghidra_cache/[0-9a-f]+/exports/[A-Za-z0-9_.-]+)$",
+            overview_text,
+            re.MULTILINE,
+        ):
+            fn_name = m_auto.group(1).strip()
+            if not fn_name or fn_name in auto_cached:
+                continue
+            cp_auto = query_cache_path(results_dir, "decompile", fn_name, 0)
+            auto_hit = read_cached_result(cp_auto)
+            if auto_hit is not None:
+                exp_txt = export_query_text(base_dir, "decompile", fn_name, auto_hit["text"], 0, overwrite=False)
+                auto_cached[fn_name] = exp_txt
 
     # 1. Lockless fast path: serve already-cached queries directly from SHA-256 disk cache
     for q in queries:
         cp = query_cache_path(results_dir, q["action"], q["target"], q["limit"])
         hit = read_cached_result(cp)
         if hit is not None:
-            resolved[q["id"]] = {"ok": True, "cached": True, "text": hit["text"]}
+            txt = export_query_text(base_dir, q["action"], q["target"], hit["text"], q["limit"], overwrite=False)
+            resolved[q["id"]] = {"ok": True, "cached": True, "text": txt}
+            if q["action"] == "overview":
+                _hydrate_overview_auto_cached(txt)
         else:
             misses.append(q)
 
     if not misses:
-        return resolved, None
+        return resolved, auto_cached, None
 
     if not GHIDRA_HEADLESS.exists():
-        return resolved, f"ERROR: Ghidra analyzeHeadless not found at {GHIDRA_HEADLESS}"
+        return resolved, auto_cached, f"ERROR: Ghidra analyzeHeadless not found at {GHIDRA_HEADLESS}"
 
     # 2. Container-side exclusive lock per binary SHA-256
     lock_path = base_dir / "project.lock"
@@ -149,12 +206,15 @@ def run_ghidra_batch(
             cp = query_cache_path(results_dir, q["action"], q["target"], q["limit"])
             hit = read_cached_result(cp)
             if hit is not None:
-                resolved[q["id"]] = {"ok": True, "cached": True, "text": hit["text"]}
+                txt = export_query_text(base_dir, q["action"], q["target"], hit["text"], q["limit"], overwrite=False)
+                resolved[q["id"]] = {"ok": True, "cached": True, "text": txt}
+                if q["action"] == "overview":
+                    _hydrate_overview_auto_cached(txt)
             else:
                 still_missing.append(q)
 
         if not still_missing:
-            return resolved, None
+            return resolved, auto_cached, None
 
         pgid_file = base_dir / "java.pgid"
         cleanup_orphan_java(pgid_file, digest)
@@ -249,6 +309,40 @@ def run_ghidra_batch(
 
             any_output = False
             salvaged = 0
+            # Collect any side-exported full decompiles emitted by `overview` (main + top 2 helpers)
+            auto_export_lines: list[str] = []
+            for sf in sorted(Path(out_dir).glob("auto_decompile__*.out")):
+                try:
+                    sraw = sf.read_text(encoding="utf-8", errors="replace")
+                    fn_name, _, full_body = sraw.partition("\n")
+                    fn_name = fn_name.strip()
+                    full_clean = full_body.strip()
+                    if not fn_name or not full_clean or fn_name in auto_cached:
+                        continue
+                    exp_txt = export_query_text(base_dir, "decompile", fn_name, full_clean, 0, overwrite=True)
+                    auto_cached[fn_name] = exp_txt
+                    cp_auto = query_cache_path(results_dir, "decompile", fn_name, 0)
+                    atomic_write_text(cp_auto, json.dumps({
+                        "ok": True,
+                        "action": "decompile",
+                        "target": fn_name,
+                        "limit": 0,
+                        "text": exp_txt,
+                    }))
+                    first_hdr = exp_txt.splitlines()[0] if exp_txt else ""
+                    m_exp = re.search(r"Full output saved \(([^)]+)\): (\S+)", first_hdr)
+                    if m_exp:
+                        auto_export_lines.append(f"- {fn_name} ({m_exp.group(1)}): {m_exp.group(2)}")
+                except Exception:
+                    pass
+
+            auto_export_footer = (
+                "\n\n## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n"
+                + "\n".join(auto_export_lines)
+                if auto_export_lines
+                else ""
+            )
+
             for q in still_missing:
                 of = Path(out_dir) / f"{q['id']}.out"
                 if of.is_file():
@@ -256,7 +350,15 @@ def run_ghidra_batch(
                     raw = of.read_text(encoding="utf-8", errors="replace")
                     status, _, body = raw.partition("\n")
                     ok = status.strip() == "OK" and bool(body.strip())
-                    resolved[q["id"]] = {"ok": ok, "cached": False, "text": body.strip() or "(empty output)"}
+                    body_clean = body.strip()
+                    if ok and q["action"] == "overview" and auto_export_footer:
+                        body_clean = body_clean + auto_export_footer
+                    exported_text = (
+                        export_query_text(base_dir, q["action"], q["target"], body_clean, q["limit"], overwrite=True)
+                        if ok
+                        else (body_clean or "(empty output)")
+                    )
+                    resolved[q["id"]] = {"ok": ok, "cached": False, "text": exported_text}
                     if ok:
                         salvaged += 1
                         cp = query_cache_path(results_dir, q["action"], q["target"], q["limit"])
@@ -265,7 +367,7 @@ def run_ghidra_batch(
                             "action": q["action"],
                             "target": q["target"],
                             "limit": q["limit"],
-                            "text": body.strip(),
+                            "text": exported_text,
                         }))
 
             if not is_cached_project:
@@ -280,17 +382,17 @@ def run_ghidra_batch(
 
             if timed_out:
                 if salvaged > 0:
-                    return resolved, (
+                    return resolved, auto_cached, (
                         f"ERROR: Ghidra headless timed out after {run_timeout_sec}s "
                         f"(salvaged {salvaged}/{len(still_missing)} queries)"
                     )
-                return resolved, f"ERROR: Ghidra headless timed out after {run_timeout_sec}s"
+                return resolved, auto_cached, f"ERROR: Ghidra headless timed out after {run_timeout_sec}s"
 
             if not any_output:
                 diag = "\n".join(p for p in [stderr[-1500:].strip(), stdout[-1500:].strip()] if p)
-                return resolved, f"ERROR: Ghidra headless exited {proc.returncode}\n{diag}"
+                return resolved, auto_cached, f"ERROR: Ghidra headless exited {proc.returncode}\n{diag}"
 
-            return resolved, None
+            return resolved, auto_cached, None
         finally:
             pgid_file.unlink(missing_ok=True)
             shutil.rmtree(out_dir, ignore_errors=True)
@@ -326,7 +428,7 @@ def main() -> None:
             sys.exit(1)
         digest = sha256_file(bin_path)
         queries = payload.get("queries", [])
-        results, err = run_ghidra_batch(
+        results, auto_cached, err = run_ghidra_batch(
             bin_path, digest, queries,
             analysis_timeout_sec=int(payload.get("analysis_timeout", args.analysis_timeout)),
             run_timeout_sec=int(payload.get("timeout", args.timeout)),
@@ -337,6 +439,7 @@ def main() -> None:
             "binary_sha256": digest,
             "project_ready": project_ready,
             "results": results,
+            **({"auto_cached": auto_cached} if auto_cached else {}),
             **({"error": err} if err else {}),
         }
         print(json.dumps(out))
@@ -357,7 +460,7 @@ def main() -> None:
         else [args.target or "-"]
     )
     queries = [{"id": f"q{i}", "action": args.action, "target": t, "limit": args.limit} for i, t in enumerate(targets)]
-    results, err = run_ghidra_batch(bin_path, digest, queries, args.analysis_timeout, args.timeout)
+    results, _auto_cached, err = run_ghidra_batch(bin_path, digest, queries, args.analysis_timeout, args.timeout)
     if err and not results:
         print(err, file=sys.stderr)
         sys.exit(1)

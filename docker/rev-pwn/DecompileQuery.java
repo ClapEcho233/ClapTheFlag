@@ -32,6 +32,7 @@ import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.Instruction;
 import ghidra.program.model.listing.InstructionIterator;
+import ghidra.program.model.listing.Listing;
 import ghidra.program.model.listing.StackFrame;
 import ghidra.program.model.listing.Variable;
 import ghidra.program.database.mem.AddressSourceInfo;
@@ -69,7 +70,64 @@ public class DecompileQuery extends GhidraScript {
         "object::", "miniz_oxide::", "hashbrown::", "panic_unwind::",
         "__gnu_cxx::", "__cxxabiv1::", "operator new", "operator delete",
         "_ZN3std", "_ZN4core", "_ZN5alloc", "_ZN5gimli", "_ZN9addr2line",
+        "_ZNSt", "_ZNKSt", "_ZSt", "_ZN9__gnu_cxx",
     };
+
+    private boolean isInitCsuStub(Function f) {
+        if (f == null) return false;
+        String name = f.getName();
+        if ("__libc_csu_init".equals(name) || "__libc_csu_fini".equals(name)) return true;
+        // Structurally detect stripped __libc_csu_init (small <=200B function referencing .init_array / .init)
+        if (f.getBody().getNumAddresses() > 256) return false;
+        Memory mem = currentProgram.getMemory();
+        AddressIterator srcIter = currentProgram.getReferenceManager()
+            .getReferenceSourceIterator(f.getBody(), true);
+        while (srcIter.hasNext()) {
+            Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
+            for (Reference r : refs) {
+                Address to = r.getToAddress();
+                if (to == null) continue;
+                MemoryBlock blk = mem.getBlock(to);
+                if (blk != null && (".init_array".equals(blk.getName()) || ".init".equals(blk.getName()) || ".fini_array".equals(blk.getName()))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private int[] countFunctionSignals(Function f) {
+        int rodataStrings = 0;
+        int callees = 0;
+        Set<Address> seenData = new HashSet<>();
+        Set<Address> seenCalls = new HashSet<>();
+        Memory mem = currentProgram.getMemory();
+        Listing listing = currentProgram.getListing();
+        AddressIterator srcIter = currentProgram.getReferenceManager()
+            .getReferenceSourceIterator(f.getBody(), true);
+        while (srcIter.hasNext()) {
+            Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
+            for (Reference r : refs) {
+                Address to = r.getToAddress();
+                if (to == null) continue;
+                if (r.getReferenceType().isCall()) {
+                    if (seenCalls.add(to)) callees++;
+                } else if (to.isMemoryAddress() && seenData.add(to)) {
+                    Data d = listing.getDefinedDataAt(to);
+                    if (d != null && d.hasStringValue()) {
+                        rodataStrings++;
+                    } else {
+                        MemoryBlock blk = mem.getBlock(to);
+                        if (blk != null && (blk.getName().contains("rodata") || blk.getName().equals(".data.rel.ro"))) {
+                            String s = extractPrintableStringAt(to, 24);
+                            if (s != null && s.length() >= 3) rodataStrings++;
+                        }
+                    }
+                }
+            }
+        }
+        return new int[] { rodataStrings, callees };
+    }
 
     private boolean isStdlibOrCrt(Function f) {
         if (f == null) return true;
@@ -157,6 +215,52 @@ public class DecompileQuery extends GhidraScript {
             out.append("\n## Notable Referenced Strings\n");
             for (String sl : strLines) out.append(sl);
         }
+        // General fallback when security/UI keyword hits are sparse (e.g. stripped VM/parser/interpreter/protocol ELFs):
+        // rank user functions by distinct referenced .rodata strings and print 2-3 sample strings per function.
+        if (strLines.size() < 4) {
+            Map<Function, LinkedHashSet<String>> fnStrings = new LinkedHashMap<>();
+            Iterator<Data> allStrs = currentProgram.getListing().getDefinedData(true);
+            int scanned = 0;
+            while (allStrs.hasNext() && scanned < 2500) {
+                Data d = allStrs.next();
+                if (!d.hasStringValue()) continue;
+                scanned++;
+                Object val = d.getValue();
+                if (val == null) continue;
+                String s = val.toString().replace("\r", "\\r").replace("\n", "\\n").trim();
+                if (s.length() < 3 || s.length() > 80) continue;
+                ReferenceIterator refs = currentProgram.getReferenceManager().getReferencesTo(d.getMinAddress());
+                while (refs.hasNext()) {
+                    Function caller = getFunctionContaining(refs.next().getFromAddress());
+                    if (caller == null || caller.isThunk() || caller.isExternal() || isStdlibOrCrt(caller) || isInitCsuStub(caller)) {
+                        continue;
+                    }
+                    LinkedHashSet<String> set = fnStrings.computeIfAbsent(caller, k -> new LinkedHashSet<>());
+                    if (set.size() < 32) {
+                        set.add(s.length() > 36 ? s.substring(0, 36) + "..." : s);
+                    }
+                }
+            }
+            if (!fnStrings.isEmpty()) {
+                List<Map.Entry<Function, LinkedHashSet<String>>> ranked = new ArrayList<>(fnStrings.entrySet());
+                ranked.sort((a, b) -> {
+                    int cmp = Integer.compare(b.getValue().size(), a.getValue().size());
+                    if (cmp != 0) return cmp;
+                    return Long.compare(b.getKey().getBody().getNumAddresses(), a.getKey().getBody().getNumAddresses());
+                });
+                out.append("\n## Top String-Referencing User Functions\n");
+                int limitFns = Math.min(8, ranked.size());
+                for (int i = 0; i < limitFns; i++) {
+                    Function f = ranked.get(i).getKey();
+                    List<String> samples = new ArrayList<>(ranked.get(i).getValue());
+                    if (samples.size() > 3) samples = samples.subList(0, 3);
+                    out.append(String.format("  0x%s %-24s (size=%d, str_refs=%d): %s\n",
+                        f.getEntryPoint().toString(), displayFuncName(f),
+                        f.getBody().getNumAddresses(), ranked.get(i).getValue().size(),
+                        String.join(" | ", samples.stream().map(x -> "\"" + x + "\"").toArray(String[]::new))));
+                }
+            }
+        }
         return out.toString();
     }
 
@@ -170,21 +274,59 @@ public class DecompileQuery extends GhidraScript {
         return sharedIfc;
     }
 
+    private Boolean cachedIsRelocatable = null;
+
+    private boolean isRelocatableProgram() {
+        if (cachedIsRelocatable != null) return cachedIsRelocatable;
+        boolean reloc = false;
+        try {
+            String elfType = currentProgram.getOptions("Program Information").getString("ELF File Type", "");
+            if (elfType != null && !elfType.isEmpty()) {
+                String low = elfType.toLowerCase();
+                reloc = low.contains("reloc") || low.contains("et_rel");
+                cachedIsRelocatable = reloc;
+                return reloc;
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            String fmt = currentProgram.getExecutableFormat();
+            if (fmt != null && fmt.toLowerCase().contains("reloc")) {
+                reloc = true;
+            }
+        } catch (Exception ignored) {
+        }
+        cachedIsRelocatable = reloc;
+        return reloc;
+    }
+
     private String formatElfOffset(Address addr) {
         if (addr == null) return "?";
-        long off = addr.getOffset() - currentProgram.getImageBase().getOffset();
-        String rva = off >= 0 ? ("0x" + Long.toHexString(off)) : ("-0x" + Long.toHexString(-off));
+        long imgBase = currentProgram.getImageBase().getOffset();
+        MemoryBlock blk = currentProgram.getMemory().getBlock(addr);
+        // On relocatable objects (ET_REL .ko/.o), Ghidra lays out .text at imageBase + 0x40 (synthetic);
+        // printing addr - imageBase as `elf_off` misleads objdump --start-address into mid-instruction desync!
+        boolean isRelocatable = isRelocatableProgram();
+        String primary;
+        if (isRelocatable && blk != null) {
+            long secOff = addr.getOffset() - blk.getStart().getOffset();
+            primary = blk.getName() + "+0x" + Long.toHexString(Math.max(0, secOff));
+        } else {
+            long off = addr.getOffset() - imgBase;
+            primary = off >= 0 ? ("0x" + Long.toHexString(off)) : ("-0x" + Long.toHexString(-off));
+        }
         try {
             AddressSourceInfo src = currentProgram.getMemory().getAddressSourceInfo(addr);
             if (src != null && src.getFileOffset() >= 0) {
                 long foff = src.getFileOffset();
-                if (foff != off) {
-                    return rva + ", file_off=0x" + Long.toHexString(foff);
+                long off = addr.getOffset() - imgBase;
+                if (isRelocatable || foff != off) {
+                    return primary + ", file_off=0x" + Long.toHexString(foff);
                 }
             }
         } catch (Exception ignored) {
         }
-        return rva;
+        return primary;
     }
 
     private Address parseHexAddressWithBaseFallback(String rawTarget) {
@@ -468,7 +610,7 @@ public class DecompileQuery extends GhidraScript {
         }
     }
 
-    private String decompileOne(Function f, int timeoutSec, int maxChars) {
+    private String decompileRaw(Function f, int timeoutSec) {
         StringBuilder sb = new StringBuilder();
         sb.append("// Function: ").append(displayFuncName(f))
           .append(" @ 0x").append(f.getEntryPoint().toString())
@@ -476,14 +618,7 @@ public class DecompileQuery extends GhidraScript {
           .append(", size=").append(f.getBody().getNumAddresses()).append(")\n");
         DecompileResults res = getDecompiler().decompileFunction(f, timeoutSec, monitor);
         if (res != null && res.decompileCompleted() && res.getDecompiledFunction() != null) {
-            String code = res.getDecompiledFunction().getC();
-            if (maxChars > 0 && code.length() > maxChars) {
-                sb.append(code, 0, maxChars)
-                  .append("\n/* ... truncated at ").append(maxChars)
-                  .append(" chars; call action='decompile' on this function for full output ... */\n");
-            } else {
-                sb.append(code);
-            }
+            sb.append(res.getDecompiledFunction().getC());
             sb.append(formatStackLayoutFooter(f));
             sb.append(formatReferencedDataFooter(f));
             return sb.toString();
@@ -491,12 +626,87 @@ public class DecompileQuery extends GhidraScript {
         return null;
     }
 
+    private boolean isPureDeclarationBlock(String block) {
+        if (block == null || block.isEmpty()) return false;
+        int declCount = 0;
+        for (String rawLine : block.split("\n")) {
+            String t = rawLine.trim();
+            if (t.isEmpty() || t.startsWith("//") || t.startsWith("/*") || t.startsWith("*")) {
+                continue;
+            }
+            if (!t.endsWith(";")) return false;
+            if (t.contains("}") || t.contains("{") || t.contains(" = ")
+                    || t.startsWith("if ") || t.startsWith("if(")
+                    || t.startsWith("for ") || t.startsWith("for(")
+                    || t.startsWith("while ") || t.startsWith("while(")
+                    || t.startsWith("switch ") || t.startsWith("switch(")
+                    || t.startsWith("return ") || t.equals("return;")
+                    || t.startsWith("goto ") || t.equals("break;") || t.equals("continue;")) {
+                return false;
+            }
+            declCount++;
+        }
+        return declCount >= 6;
+    }
+
+    private String formatOverviewPreview(String fullDecomp, int maxChars) {
+        if (fullDecomp == null || maxChars <= 0 || fullDecomp.length() <= maxChars) {
+            return fullDecomp;
+        }
+        // In Ghidra C output, local declarations live between the opening '{' and the first blank line '\n\n'.
+        // Strictly verify the slice precedes the function's closing '}' and contains ONLY variable declarations
+        // so zero-local functions NEVER have executable code omitted!
+        int braceIdx = fullDecomp.indexOf("\n{\n");
+        if (braceIdx < 0) braceIdx = fullDecomp.indexOf("{\n");
+        if (braceIdx >= 0) {
+            int openBrace = fullDecomp.indexOf('{', braceIdx);
+            int nlAfterBrace = openBrace >= 0 ? fullDecomp.indexOf('\n', openBrace) : -1;
+            int bodyStart = nlAfterBrace >= 0 ? nlAfterBrace + 1 : -1;
+            int blankIdx = bodyStart > 0 ? fullDecomp.indexOf("\n\n", bodyStart) : -1;
+            int closeBrace = bodyStart > 0 ? fullDecomp.indexOf("\n}\n", bodyStart) : -1;
+            if (bodyStart > 0 && blankIdx > bodyStart
+                    && (closeBrace < 0 || blankIdx < closeBrace)
+                    && (blankIdx - bodyStart) > 1200) {
+                String declSlice = fullDecomp.substring(bodyStart, blankIdx);
+                if (isPureDeclarationBlock(declSlice)) {
+                    int declLines = 1;
+                    for (int i = 0; i < declSlice.length(); i++) {
+                        if (declSlice.charAt(i) == '\n') declLines++;
+                    }
+                    String prefix = fullDecomp.substring(0, bodyStart)
+                        + "  /* ... " + declLines + " local declaration lines omitted; see full export file ... */\n";
+                    String execPart = fullDecomp.substring(blankIdx + 2);
+                    int avail = Math.max(400, maxChars - prefix.length());
+                    if (execPart.length() > avail) {
+                        return prefix + execPart.substring(0, avail)
+                            + "\n/* ... truncated at " + maxChars + " chars; see auto-exported .c file or call action='decompile' ... */\n";
+                    }
+                    return prefix + execPart;
+                }
+            }
+        }
+        return fullDecomp.substring(0, maxChars)
+            + "\n/* ... truncated at " + maxChars + " chars; see auto-exported .c file or call action='decompile' ... */\n";
+    }
+
+    private String decompileOne(Function f, int timeoutSec, int maxChars) {
+        String full = decompileRaw(f, timeoutSec);
+        if (full == null) return null;
+        return maxChars > 0 ? formatOverviewPreview(full, maxChars) : full;
+    }
+
+    private String lastEntryTrampolineNote = null;
+    private Address lastResolvedMainAddr = null;
+
     private List<Function> pickOverviewTargets(List<Function> nonThunks) {
+        lastEntryTrampolineNote = null;
+        lastResolvedMainAddr = null;
         List<Function> out = new ArrayList<>();
         // 1. Named main / entry symbol (unwrap thin Rust `main` -> `<crate>::main` shim!)
         for (Function f : nonThunks) {
             if (MAIN_NAMES.contains(f.getName())) {
                 out.add(f);
+                lastResolvedMainAddr = f.getEntryPoint();
                 if (f.getBody().getNumAddresses() < 96) {
                     // Check for referenced user crate::main (e.g. Rust lang_start trampoline)
                     AddressIterator srcIter = currentProgram.getReferenceManager()
@@ -504,11 +714,14 @@ public class DecompileQuery extends GhidraScript {
                     while (srcIter.hasNext() && out.size() < 2) {
                         Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
                         for (Reference r : refs) {
-                            Function cand = getFunctionAt(r.getToAddress());
+                            Address to = r.getToAddress();
+                            if (to == null) continue;
+                            Function cand = getFunctionAt(to);
                             if (cand != null && !cand.isExternal() && !cand.isThunk()
                                     && !cand.equals(f) && !isStdlibOrCrt(cand)
                                     && cand.getBody().getNumAddresses() > 16) {
                                 out.add(cand);
+                                lastResolvedMainAddr = cand.getEntryPoint();
                                 break;
                             }
                         }
@@ -517,6 +730,7 @@ public class DecompileQuery extends GhidraScript {
                         for (Function uf : nonThunks) {
                             if (!uf.equals(f) && !isStdlibOrCrt(uf) && displayFuncName(uf).endsWith("::main")) {
                                 out.add(uf);
+                                lastResolvedMainAddr = uf.getEntryPoint();
                                 break;
                             }
                         }
@@ -525,7 +739,7 @@ public class DecompileQuery extends GhidraScript {
                 return out;
             }
         }
-        // 2. Entry point (_start / entry / external entry) + first referenced real function (stripped ELF)
+        // 2. Entry point (_start / entry / external entry) + resolved real main (stripped ELF)
         Function entryFn = resolveFunction("entry");
         if (entryFn == null) entryFn = resolveFunction("_start");
         if (entryFn == null) {
@@ -539,28 +753,203 @@ public class DecompileQuery extends GhidraScript {
             }
         }
         if (entryFn != null) {
-            out.add(entryFn);
-            AddressIterator srcIter = currentProgram.getReferenceManager()
-                .getReferenceSourceIterator(entryFn.getBody(), true);
-            while (srcIter.hasNext()) {
-                Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
+            // Resolve real `main` from `_start`: on stripped GCC ELFs, `_start` loads __libc_csu_fini (r8),
+            // __libc_csu_init (rcx), and main (rdi) BEFORE `call __libc_start_main`. Scan instructions in order:
+            // prefer the function reference loaded into arg0 (RDI/EDI/X0/R0/A0), else the LAST non-call,
+            // non-CSU function reference immediately preceding `CALL __libc_start_main` / `__uClibc_main`,
+            // else a direct call target for freestanding `_start` binaries!
+            Function arg0Candidate = null;
+            Function lastPreStartMain = null;
+            Function firstDirectCall = null;
+            InstructionIterator insIter = currentProgram.getListing().getInstructions(entryFn.getBody(), true);
+            while (insIter.hasNext()) {
+                Instruction inst = insIter.next();
+                String repr = inst.toString().toUpperCase();
+                int commaIdx = repr.indexOf(',');
+                String dstOp = commaIdx > 0 ? repr.substring(0, commaIdx) : repr;
+                boolean isStartMainCall = false;
+                Reference[] refs = inst.getReferencesFrom();
+                if (refs == null) continue;
                 for (Reference r : refs) {
-                    Function candidate = getFunctionAt(r.getToAddress());
-                    if (candidate != null && !candidate.isExternal() && !candidate.isThunk()
-                            && !candidate.equals(entryFn) && !CRT_SKIP.contains(candidate.getName())
-                            && candidate.getBody().getNumAddresses() > 16) {
-                        out.add(candidate);
-                        return out;
+                    Address to = r.getToAddress();
+                    if (to == null) continue;
+                    Function targetFn = getFunctionAt(to);
+                    if (targetFn != null) {
+                        String tn = targetFn.getName();
+                        if (tn.contains("libc_start_main") || tn.contains("uClibc_main")) {
+                            isStartMainCall = true;
+                        }
+                    }
+                    Symbol sym = currentProgram.getSymbolTable().getPrimarySymbol(to);
+                    if (sym != null) {
+                        String sn = sym.getName();
+                        if (sn.contains("libc_start_main") || sn.contains("uClibc_main")) {
+                            isStartMainCall = true;
+                        }
                     }
                 }
+                if (isStartMainCall) {
+                    break;
+                }
+                boolean loadsArg0 = dstOp.matches(".*\\b(?:RDI|EDI|X0|R0|A0)\\b.*");
+                for (Reference r : refs) {
+                    Address to = r.getToAddress();
+                    if (to == null) continue;
+                    Function candidate = getFunctionAt(to);
+                    if (candidate == null || candidate.isExternal() || candidate.isThunk()
+                            || candidate.equals(entryFn) || CRT_SKIP.contains(candidate.getName())
+                            || isInitCsuStub(candidate)) {
+                        continue;
+                    }
+                    long candSz = candidate.getBody().getNumAddresses();
+                    if (r.getReferenceType().isCall()) {
+                        if (candSz > 16 && firstDirectCall == null) firstDirectCall = candidate;
+                        continue;
+                    }
+                    if (loadsArg0 && candSz >= 4) {
+                        arg0Candidate = candidate;
+                    }
+                    if (candSz > 16) {
+                        lastPreStartMain = candidate;
+                    }
+                }
+            }
+            Function resolvedMain = arg0Candidate != null
+                ? arg0Candidate
+                : (lastPreStartMain != null ? lastPreStartMain : firstDirectCall);
+            if (resolvedMain != null) {
+                lastResolvedMainAddr = resolvedMain.getEntryPoint();
+                // Skip decompiling tiny CRT `_start` boilerplate when `main` is resolved
+                if (entryFn.getBody().getNumAddresses() <= 160) {
+                    lastEntryTrampolineNote = "// Entry trampoline: " + displayFuncName(entryFn)
+                        + " @ 0x" + entryFn.getEntryPoint().toString()
+                        + " -> " + displayFuncName(resolvedMain)
+                        + " @ 0x" + resolvedMain.getEntryPoint().toString() + "\n";
+                    out.add(resolvedMain);
+                } else {
+                    out.add(entryFn);
+                    out.add(resolvedMain);
+                }
+            } else {
+                out.add(entryFn);
             }
             return out;
         }
         // 3. Fallback (e.g. .o / .ko / .so): largest non-thunk function
         if (!nonThunks.isEmpty()) {
             out.add(nonThunks.get(0));
+            lastResolvedMainAddr = nonThunks.get(0).getEntryPoint();
         }
         return out;
+    }
+
+    private List<Function> getDirectUserCallees(Function caller) {
+        if (caller == null) return new ArrayList<>();
+        LinkedHashMap<Address, Function> callees = new LinkedHashMap<>();
+        AddressIterator srcIter = currentProgram.getReferenceManager()
+            .getReferenceSourceIterator(caller.getBody(), true);
+        while (srcIter.hasNext()) {
+            Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(srcIter.next());
+            for (Reference r : refs) {
+                if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
+                Address to = r.getToAddress();
+                if (to == null) continue;
+                Function tgt = getFunctionAt(to);
+                if (tgt == null || tgt.isExternal() || tgt.isThunk() || tgt.equals(caller)
+                        || isStdlibOrCrt(tgt) || isInitCsuStub(tgt)) {
+                    continue;
+                }
+                callees.putIfAbsent(tgt.getEntryPoint(), tgt);
+            }
+        }
+        return new ArrayList<>(callees.values());
+    }
+
+    private String formatUserCallGraph(List<Function> displayList, Function primaryMain, Map<Address, int[]> sigCache) {
+        LinkedHashSet<Function> roots = new LinkedHashSet<>();
+        if (primaryMain != null && !isStdlibOrCrt(primaryMain)) {
+            roots.add(primaryMain);
+        }
+        for (Function f : displayList) {
+            if (roots.size() >= 7) break;
+            if (f.getBody().getNumAddresses() >= 200 && !isInitCsuStub(f)) {
+                roots.add(f);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        int edgesShown = 0;
+        for (Function root : roots) {
+            List<Function> callees = getDirectUserCallees(root);
+            if (callees.isEmpty()) continue;
+            callees.sort((a, b) -> {
+                int sa = sigCache.computeIfAbsent(a.getEntryPoint(), k -> countFunctionSignals(a))[0];
+                int sbStr = sigCache.computeIfAbsent(b.getEntryPoint(), k -> countFunctionSignals(b))[0];
+                int cmpHasStr = Boolean.compare(sbStr > 0, sa > 0);
+                if (cmpHasStr != 0) return cmpHasStr;
+                int cmpStr = Integer.compare(sbStr, sa);
+                if (cmpStr != 0) return cmpStr;
+                return Long.compare(b.getBody().getNumAddresses(), a.getBody().getNumAddresses());
+            });
+            List<String> parts = new ArrayList<>();
+            int cap = Math.min(8, callees.size());
+            for (int i = 0; i < cap; i++) {
+                Function c = callees.get(i);
+                int cStr = sigCache.computeIfAbsent(c.getEntryPoint(), k -> countFunctionSignals(c))[0];
+                parts.add(String.format("%s (%dB%s)", displayFuncName(c), c.getBody().getNumAddresses(),
+                    cStr > 0 ? ", str=" + cStr : ""));
+            }
+            sb.append(String.format("  %s -> %s%s\n",
+                displayFuncName(root), String.join(", ", parts),
+                callees.size() > cap ? " (+" + (callees.size() - cap) + " more)" : ""));
+            edgesShown++;
+        }
+        if (edgesShown == 0) return "";
+        return "\n## Call Graph (Main & Top User Functions -> User Callees)\n" + sb.toString();
+    }
+
+    private List<Function> pickOverviewHelpers(
+        List<Function> userFns,
+        Function primaryMain,
+        Set<Address> alreadyPicked,
+        Map<Address, int[]> sigCache
+    ) {
+        Set<Address> mainReachable = new HashSet<>();
+        if (primaryMain != null) {
+            List<Function> hop1 = getDirectUserCallees(primaryMain);
+            for (Function f1 : hop1) {
+                mainReachable.add(f1.getEntryPoint());
+                for (Function f2 : getDirectUserCallees(f1)) {
+                    mainReachable.add(f2.getEntryPoint());
+                }
+            }
+        }
+        // Bound scan on huge static Go/C++ binaries to main-reachable functions + top 200 largest userFns
+        List<Function> cands = new ArrayList<>();
+        int scannedNonReachable = 0;
+        for (Function f : userFns) {
+            boolean isReachable = mainReachable.contains(f.getEntryPoint());
+            if (!isReachable && scannedNonReachable >= 200) continue;
+            long sz = f.getBody().getNumAddresses();
+            if (alreadyPicked.contains(f.getEntryPoint()) || isStdlibOrCrt(f) || isInitCsuStub(f)) continue;
+            if (sz < 256 || sz > 25000) continue;
+            if (!isReachable) scannedNonReachable++;
+            int[] sig = sigCache.computeIfAbsent(f.getEntryPoint(), k -> countFunctionSignals(f));
+            // Generically skip tiny stringless container/allocator helpers
+            if (sig[0] == 0 && sz < 400) continue;
+            cands.add(f);
+        }
+        cands.sort((a, b) -> {
+            long scoreA = (mainReachable.contains(a.getEntryPoint()) ? 1000L : 0L)
+                + Math.min(sigCache.computeIfAbsent(a.getEntryPoint(), k -> countFunctionSignals(a))[0], 100) * 10L
+                + Math.min(a.getBody().getNumAddresses(), 12000L) / 20L;
+            long scoreB = (mainReachable.contains(b.getEntryPoint()) ? 1000L : 0L)
+                + Math.min(sigCache.computeIfAbsent(b.getEntryPoint(), k -> countFunctionSignals(b))[0], 100) * 10L
+                + Math.min(b.getBody().getNumAddresses(), 12000L) / 20L;
+            int cmp = Long.compare(scoreB, scoreA);
+            if (cmp != 0) return cmp;
+            return Long.compare(b.getBody().getNumAddresses(), a.getBody().getNumAddresses());
+        });
+        return cands.size() > 2 ? cands.subList(0, 2) : cands;
     }
 
     private String formatSpecialSectionsAndConstructors(List<Function> nonThunks) {
@@ -655,11 +1044,27 @@ public class DecompileQuery extends GhidraScript {
         return sb.toString();
     }
 
-    private String formatInstructionLine(Instruction inst) {
+    private String formatInstructionLine(Instruction inst, Address fnBase) {
         String repr = CodeUnitFormat.DEFAULT.getRepresentationString(inst);
+        StringBuilder bytesHex = new StringBuilder();
+        try {
+            byte[] raw = inst.getBytes();
+            int n = Math.min(raw.length, 10);
+            for (int i = 0; i < n; i++) {
+                if (i > 0) bytesHex.append(' ');
+                bytesHex.append(String.format("%02x", raw[i] & 0xff));
+            }
+            if (raw.length > n) bytesHex.append("..");
+        } catch (Exception ignored) {
+        }
+        String fnRel = "";
+        if (fnBase != null) {
+            long d = inst.getAddress().getOffset() - fnBase.getOffset();
+            if (d >= 0) fnRel = ", fn+0x" + Long.toHexString(d);
+        }
         StringBuilder line = new StringBuilder();
-        line.append(String.format("0x%s (+%s):  %s",
-            inst.getAddress().toString(), formatElfOffset(inst.getAddress()), repr));
+        line.append(String.format("0x%s (%s%s) [%s]:  %s",
+            inst.getAddress().toString(), formatElfOffset(inst.getAddress()), fnRel, bytesHex.toString(), repr));
         Reference[] refs = inst.getReferencesFrom();
         if (refs != null && refs.length > 0) {
             Set<String> refNotes = new LinkedHashSet<>();
@@ -684,7 +1089,7 @@ public class DecompileQuery extends GhidraScript {
         return line.toString();
     }
 
-    private String[] executeQuery(String action, String target, int limit, String displayName, int decompTimeoutSec) {
+    private String[] executeQuery(String action, String target, int limit, String displayName, int decompTimeoutSec, File sideOutDir) {
         StringBuilder sb = new StringBuilder();
         if (action.equals("overview")) {
             List<Function> nonThunks = new ArrayList<>();
@@ -717,32 +1122,88 @@ public class DecompileQuery extends GhidraScript {
                 sb.append("(Note: Ghidra VAs include base=0x").append(currentProgram.getImageBase().toString())
                   .append("; pass either Ghidra VA or ELF offset to decompile/xrefs/disasm)\n");
             }
+            List<Function> autoTargets = pickOverviewTargets(nonThunks);
+            Map<Address, int[]> sigCache = new LinkedHashMap<>();
+            Function primaryMain = lastResolvedMainAddr != null ? getFunctionAt(lastResolvedMainAddr) : (autoTargets.isEmpty() ? null : autoTargets.get(autoTargets.size() - 1));
             sb.append(userFns.isEmpty()
                 ? "\n## Top Non-Thunk Functions (by size)\n"
                 : "\n## Top User/App Functions (by size; stdlib/CRT omitted from top list)\n");
             int shown = Math.min(limit, displayList.size());
             for (int i = 0; i < shown; i++) {
                 Function f = displayList.get(i);
-                sb.append(String.format("0x%s (elf_off=%-8s)  %-38s  size=%d\n",
+                int[] sig = sigCache.computeIfAbsent(f.getEntryPoint(), k -> countFunctionSignals(f));
+                String tag = (lastResolvedMainAddr != null && lastResolvedMainAddr.equals(f.getEntryPoint())
+                    && lastEntryTrampolineNote != null) ? " [entry->main]" : "";
+                sb.append(String.format("0x%s (off=%-14s)  %-34s  size=%-6d str=%-3d calls=%d%s\n",
                     f.getEntryPoint().toString(), formatElfOffset(f.getEntryPoint()),
-                    displayFuncName(f), f.getBody().getNumAddresses()));
+                    displayFuncName(f), f.getBody().getNumAddresses(), sig[0], sig[1], tag));
             }
             if (displayList.size() > shown || !stdFns.isEmpty()) {
                 sb.append(String.format("... (%d more user functions, %d stdlib/crt functions; use list_functions with filter= or search_strings)\n",
                     Math.max(0, displayList.size() - shown), stdFns.size()));
             }
+            sb.append(formatUserCallGraph(displayList, primaryMain, sigCache));
             sb.append(formatSpecialSectionsAndConstructors(nonThunks));
             sb.append(formatSecurityImportsAndStrings());
-            List<Function> autoTargets = pickOverviewTargets(nonThunks);
+
+            Set<Address> alreadyPicked = new HashSet<>();
+            for (Function f : autoTargets) alreadyPicked.add(f.getEntryPoint());
+            List<Function> helperTargets = pickOverviewHelpers(displayList, primaryMain, alreadyPicked, sigCache);
+            long overviewDecompStartMs = System.currentTimeMillis();
+            long overviewDecompCapMs = 18000L;
+            int sideIdx = 0;
+            Set<String> exportedNames = new HashSet<>();
+
             if (!autoTargets.isEmpty()) {
                 sb.append("\n## Entry / Main Decompilation\n");
+                if (lastEntryTrampolineNote != null) {
+                    sb.append(lastEntryTrampolineNote);
+                }
                 for (Function f : autoTargets) {
-                    String code = decompileOne(f, Math.min(20, decompTimeoutSec), 8000);
-                    if (code != null) {
-                        sb.append(code).append("\n");
+                    long remMs = overviewDecompCapMs - (System.currentTimeMillis() - overviewDecompStartMs);
+                    if (remMs < 3000L) break;
+                    int perTimeout = (int) Math.min(Math.min(12, decompTimeoutSec), Math.max(3L, remMs / 1000L));
+                    String full = decompileRaw(f, perTimeout);
+                    if (full != null) {
+                        if (sideOutDir != null) {
+                            String exportKey = displayFuncName(f);
+                            if (exportedNames.add(exportKey)) {
+                                try {
+                                    writeUtf8(new File(sideOutDir, "auto_decompile__" + (sideIdx++) + ".out"),
+                                        exportKey + "\n" + full);
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                        sb.append(formatOverviewPreview(full, 6000)).append("\n");
                     } else {
-                        sb.append("// Decompilation timed out or failed for ").append(f.getName()).append("\n");
+                        sb.append("// Decompilation timed out or failed for ").append(displayFuncName(f)).append("\n");
                     }
+                }
+            }
+            if (!helperTargets.isEmpty()) {
+                StringBuilder helperSb = new StringBuilder();
+                for (Function hf : helperTargets) {
+                    long remMs = overviewDecompCapMs - (System.currentTimeMillis() - overviewDecompStartMs);
+                    if (remMs < 4000L) break;
+                    int perTimeout = (int) Math.min(Math.min(7, decompTimeoutSec), Math.max(3L, remMs / 1000L));
+                    String full = decompileRaw(hf, perTimeout);
+                    if (full != null) {
+                        if (sideOutDir != null) {
+                            String exportKey = displayFuncName(hf);
+                            if (exportedNames.add(exportKey)) {
+                                try {
+                                    writeUtf8(new File(sideOutDir, "auto_decompile__" + (sideIdx++) + ".out"),
+                                        exportKey + "\n" + full);
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                        helperSb.append(formatOverviewPreview(full, 3000)).append("\n");
+                    }
+                }
+                if (helperSb.length() > 0) {
+                    sb.append("\n## Top Helper / Table Function Decompilation\n").append(helperSb);
                 }
             }
             return new String[] { "OK", sb.toString() };
@@ -878,7 +1339,7 @@ public class DecompileQuery extends GhidraScript {
                 InstructionIterator it = currentProgram.getListing().getInstructions(f.getBody(), true);
                 int n = 0;
                 while (it.hasNext() && n < maxInst) {
-                    sb.append(formatInstructionLine(it.next())).append("\n");
+                    sb.append(formatInstructionLine(it.next(), f.getEntryPoint())).append("\n");
                     n++;
                 }
                 if (it.hasNext()) {
@@ -895,7 +1356,7 @@ public class DecompileQuery extends GhidraScript {
             InstructionIterator it = currentProgram.getListing().getInstructions(addr, true);
             int n = 0;
             while (it.hasNext() && n < maxInst) {
-                sb.append(formatInstructionLine(it.next())).append("\n");
+                sb.append(formatInstructionLine(it.next(), addr)).append("\n");
                 n++;
             }
             if (n == 0) {
@@ -1029,11 +1490,11 @@ public class DecompileQuery extends GhidraScript {
                     String action = parts[1];
                     int limit = Integer.parseInt(parts[2]);
                     String target = parts[3];
-                    String[] res = executeQuery(action, target, limit, displayName, decompTimeout);
+                    String[] res = executeQuery(action, target, limit, displayName, decompTimeout, outDir);
                     writeUtf8(new File(outDir, qid + ".out"), res[0] + "\n" + res[1]);
                 }
             } else if (args.length >= 4) {
-                String[] res = executeQuery(args[0], args[1], Integer.parseInt(args[2]), currentProgram.getName(), 30);
+                String[] res = executeQuery(args[0], args[1], Integer.parseInt(args[2]), currentProgram.getName(), 30, null);
                 writeUtf8(new File(args[3]), res[1]);
             } else {
                 throw new IllegalArgumentException("Expected 4 args");
