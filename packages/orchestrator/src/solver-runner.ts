@@ -42,14 +42,19 @@ import { RacingSolverRunner, type PendingFrontierOracleHandle } from "./racing-r
 import { runPhase0Recon, selectInitialImageProfile } from "./recon.js";
 import {
   attachLlmTurnWatchdog,
+  buildCompactionSettingsForModels,
   buildInitialUserPrompt,
   createSandboxUpgrader,
   extractAllowedTargetHosts,
   formatThinkingSalvageBlock,
+  isContentFilterProviderError,
   isDistinctModelTier,
+  isTransientProviderError,
   performTaintedBranchRollback,
   raceWithHardAbort,
+  recoverFromContentFilterReset,
   resolveSafeLowThinking,
+  sleepWithAbort,
   SOLVER_SYSTEM_PROMPT,
   type SolveChallengeOptions,
   type SolveChallengeResult,
@@ -176,10 +181,15 @@ export class ProgressiveSolverRunner {
       let oracleCostUsd = 0;
       let racerCostAcc = 0;
 
+      const liveTargetEndpoint = targetHandle
+        ? { url: targetHandle.url, host: targetHandle.host, port: targetHandle.port }
+        : undefined;
+
       // 3. Spin up dedicated Memory Agent
       memory = new MemoryAgentRuntime({
         jobId,
         challenge: spec,
+        liveTarget: liveTargetEndpoint,
         repos,
         eventBus,
         model: memoryModelSel.model,
@@ -374,7 +384,7 @@ export class ProgressiveSolverRunner {
         jobId,
         parentWorkerId: workerId,
         challenge: spec,
-        sandbox,
+        sandbox: swappableSandbox,
         memory,
         repos,
         eventBus,
@@ -413,6 +423,7 @@ export class ProgressiveSolverRunner {
         jobId,
         workerId,
         challenge: spec,
+        liveTarget: liveTargetEndpoint,
         budget,
         sandbox: swappableSandbox,
         memory,
@@ -455,6 +466,7 @@ export class ProgressiveSolverRunner {
           const wasPostWatchdog = consecutiveWatchdogAborts > 0;
           if (turnInfo.toolCount > 0) {
             consecutiveWatchdogAborts = 0;
+            l0FrontierConsecutiveErrors = 0;
             sharedState.stripThinkingNextTurn = false;
             if (
               turnInfo.toolSignatures.some(
@@ -588,7 +600,11 @@ export class ProgressiveSolverRunner {
         resourceLoader: loader,
         sessionManager,
         settingsManager: SettingsManager.inMemory({
-          compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 20_000 },
+          compaction: buildCompactionSettingsForModels([
+            solverModelSel.model,
+            ...modelPool.getFrontierPool().map((s) => s.model),
+            modelPool.getTier("fast").model,
+          ]),
           retry: {
             enabled: true,
             maxRetries: 8,
@@ -634,12 +650,15 @@ export class ProgressiveSolverRunner {
         },
       });
 
+      const isCryptoMathTask =
+        spec.category === "crypto" || reconReport.inferredCategory === "crypto";
       const isHeavyReasoningTask =
-        spec.category === "crypto" ||
+        isCryptoMathTask ||
+        sandbox.imageProfile === "ctf-crypto" ||
+        reconReport.recommendedImage === "ctf-crypto" ||
         spec.category === "pwn" ||
         spec.category === "rev" ||
         (spec.category as string) === "reverse" ||
-        sandbox.imageProfile === "ctf-crypto" ||
         sandbox.imageProfile === "ctf-rev-pwn";
       const isStrongL0Thinking =
         solverModelSel.thinkingLevel === "high" || solverModelSel.thinkingLevel === "xhigh";
@@ -708,6 +727,7 @@ export class ProgressiveSolverRunner {
         initialBrief,
         targetHandle,
         l0PreloadedSources,
+        { cryptoMathPhase1: isCryptoMathTask && Boolean(l0PreloadedSources?.trim()) },
       );
       let taintedRollbacksUsed = 0;
       let escalatedToRacing = false;
@@ -716,6 +736,9 @@ export class ProgressiveSolverRunner {
       let earlyGiveupNudgesUsed = 0;
       let frontierErrorFallbacksUsed = 0;
       let l0ProviderRetries = 0;
+      let l0ContentFilterRecoveries = 0;
+      let l0FrontierConsecutiveErrors = 0;
+      let cryptoEmpLabBootstrapped = false;
 
       const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
         escalationLevel = 2;
@@ -834,15 +857,45 @@ export class ProgressiveSolverRunner {
           !modelPool.concurrencyLimiter || definedCaps.length === 0
             ? Number.POSITIVE_INFINITY
             : Math.min(...definedCaps);
-        const hasDistinctFrontier = Boolean(
-          primaryFrontierSel &&
-            isDistinctModelTier(primaryFrontierSel, solverModelSel) &&
-            (primaryFrontierSel.label !== solverModelSel.label || effectiveSolverConcurrency >= 6),
-        );
         const oracleThinkingTier = primaryFrontierSel
           ? capOracleThinkingLevel(primaryFrontierSel, solverModelSel)
           : "low";
         const isStrongOracleBudget = oracleThinkingTier === "high" || oracleThinkingTier === "xhigh";
+        // Same-model tool-less Oracle parity guard: when Frontier uses the exact same model AND effective
+        // thinking tier as L0 (e.g. standard=high, frontier=xhigh capped->high), a tool-less 1-shot Oracle
+        // has strictly less capability than tool-using Racers. Skip dead-air Oracle #1 and launch orthogonal
+        // high-thinking Racers immediately!
+        const hasToollessOracleAdvantage = Boolean(
+          primaryFrontierSel &&
+            (primaryFrontierSel.label !== solverModelSel.label ||
+              oracleThinkingTier !== solverModelSel.thinkingLevel),
+        );
+        const hasDistinctFrontier = Boolean(
+          hasToollessOracleAdvantage &&
+            primaryFrontierSel &&
+            isDistinctModelTier(primaryFrontierSel, solverModelSel) &&
+            (primaryFrontierSel.label !== solverModelSel.label || effectiveSolverConcurrency >= 6),
+        );
+        if (
+          !hasToollessOracleAdvantage &&
+          !timedOut &&
+          !solverWallAbort.signal.aborted &&
+          remainingCostRatio >= 0.22 &&
+          remainingTimeRatio >= 0.22
+        ) {
+          oracleConsulted = true;
+          pendingOraclePlan = undefined;
+          escalationLevel = 3;
+          eventBus.emit("worker.escalated", {
+            jobId,
+            workerId,
+            level: 3,
+            action: "escalate_racing",
+            detail: `Direct ${desiredSwarmWorkers}x parallel Flash Swarm (${solverModelSel.label}, ${(remainingTimeRatio * 100).toFixed(0)}% time left; skipped same-tier tool-less Oracle #1)`,
+          });
+          escalatedToRacing = true;
+          return true;
+        }
         if (
           asyncOracleEnabled &&
           hasDistinctFrontier &&
@@ -885,8 +938,20 @@ export class ProgressiveSolverRunner {
           return true;
         }
 
-        // Restrained 1-shot high-cost consultation (fires AT MOST ONCE per job!)
-        if (!oracleConsulted && !timedOut && !solverWallAbort.signal.aborted && remainingCostRatio >= 0.15 && remainingTimeRatio >= 0.18) {
+        // Restrained 1-shot consultation (fires AT MOST ONCE per job when distinct Oracle advantage exists,
+        // OR as a last-chance fresh-context architect if budget is in the narrow [0.15..0.22) window where Racing won't launch!)
+        const allowLateFreshOracle =
+          !hasToollessOracleAdvantage &&
+          Boolean(primaryFrontierSel) &&
+          (remainingCostRatio < 0.22 || remainingTimeRatio < 0.22);
+        if (
+          (hasToollessOracleAdvantage || allowLateFreshOracle) &&
+          !oracleConsulted &&
+          !timedOut &&
+          !solverWallAbort.signal.aborted &&
+          remainingCostRatio >= 0.15 &&
+          remainingTimeRatio >= 0.18
+        ) {
           oracleConsulted = true;
           const remMsNow = Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
           const oracleStallReason =
@@ -1010,6 +1075,9 @@ export class ProgressiveSolverRunner {
           branchTimeRatioOverride: 0.45,
           minTurnsOverride: 6,
         });
+        if (oracleBrief) {
+          sharedState.activeOraclePlan = formatOraclePlanForRacer(oracleBrief, 0).slice(0, 1000);
+        }
         nextPrompt = oracleBrief
           ? `${formatOraclePlanForRacer(oracleBrief, 0)}\n\nExecute Plan #1 empirically right now and submit the verified flag.`
           : `[PROGRESS CHECK] ${reasonText}. Step back, check verified observations via \`ask_memory\`, and execute your highest-leverage exploit path decisively.`;
@@ -1018,7 +1086,6 @@ export class ProgressiveSolverRunner {
         return false;
       };
 
-      let lastCompactTurn = -99;
       try {
         while (!timedOut && !sharedState.acceptedFlag && !control?.cancelled) {
           if (control?.paused) {
@@ -1028,27 +1095,19 @@ export class ProgressiveSolverRunner {
             repos.workers.update(workerId, { status: "running" });
           }
 
-          // Proactive compaction on 1M-context models before stale tool output / thinking blocks bloat TTFB
-          const remSecBeforeTurn = budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000;
-          if (
-            remSecBeforeTurn > 60 &&
-            sharedState.turnIndex - lastCompactTurn >= 12
-          ) {
-            const ctxUsage = session.getContextUsage();
-            if (typeof ctxUsage?.tokens === "number" && ctxUsage.tokens >= 65_000) {
-              lastCompactTurn = sharedState.turnIndex;
-              try {
-                await session.compact();
-              } catch {
-                // Non-fatal
-              }
-            }
-          }
-
           const msgCountBefore = session.state.messages.length;
           // Adaptive watchdog ceilings:
-          // Give Frontier realistic space for hard derivations, while tightening Flash recovery turns.
+          // - Interactive Crypto Turn-0: 16k/42s on full `high` thinking so multi-round protocols probe live
+          //   parameters & toy behavior quickly before deep algebraic derivations (offline crypto keeps full 28k/65s!).
+          // - 1-turn `low` recovery turns tighten to 8k/25s (immediately restored to `high` on turn_end).
           const onFrontier = isRunningOnFrontier && !pendingRestoreModelAfterUnlock;
+          const isInteractiveCryptoTurn0 =
+            isCryptoMathTask &&
+            Boolean(targetHandle) &&
+            !cryptoEmpLabBootstrapped &&
+            sharedState.turnIndex === 0 &&
+            consecutiveWatchdogAborts === 0 &&
+            isStrongL0Thinking;
           const promptLimits = pendingRestoreModelAfterUnlock
             ? {
                 maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 50_000),
@@ -1066,14 +1125,20 @@ export class ProgressiveSolverRunner {
                   }
               : consecutiveWatchdogAborts >= 1 && isStrongL0Thinking
                 ? {
-                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, isHeavyReasoningTask ? 40_000 : 35_000),
-                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, isHeavyReasoningTask ? 14_000 : 12_000),
+                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 25_000),
+                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 8_000),
                   }
-                : {
-                    maxSingleTurnNoToolMs,
-                    maxThinkingCharsNoTool,
-                  };
+                : isInteractiveCryptoTurn0
+                  ? {
+                      maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 42_000),
+                      maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 16_000),
+                    }
+                  : {
+                      maxSingleTurnNoToolMs,
+                      maxThinkingCharsNoTool,
+                    };
           const promptGuard = watchdog.beginPrompt(promptLimits);
+          let promptThrewHandled = false;
 
           try {
             const promptRes = await raceWithHardAbort(session.prompt(nextPrompt), {
@@ -1102,25 +1167,100 @@ export class ProgressiveSolverRunner {
               !sharedState.pendingRollback &&
               !sharedState.stallInterruptReason
             ) {
-              // If frontier model failed on auth/quota/rate error after L2 upgrade, fall back cleanly to standard
-              if (isRunningOnFrontier && frontierErrorFallbacksUsed < 2) {
+              const errText = err instanceof Error ? err.message : String(err);
+              if (isContentFilterProviderError(errText) && l0ContentFilterRecoveries < 2) {
+                l0ContentFilterRecoveries += 1;
+                const cfRes = await recoverFromContentFilterReset({
+                  session,
+                  sessionManager,
+                  sharedState,
+                  anchorId: postReconAnchorId,
+                  jobId,
+                  workerId,
+                  spec,
+                  memory,
+                  liveTarget: liveTargetEndpoint,
+                });
+                if (cfRes.recovered) {
+                  nextPrompt = cfRes.nextPrompt;
+                  promptThrewHandled = true;
+                } else if (isRunningOnFrontier && !isFrontierFirst && frontierErrorFallbacksUsed < 2) {
+                  frontierErrorFallbacksUsed += 1;
+                  restoreThinkingLevelAfterUnlock = undefined;
+                  pendingRestoreModelAfterUnlock = undefined;
+                  await session.waitForIdle().catch(() => {});
+                  await session.setModel(solverModelSel.model);
+                  session.setThinkingLevel(solverModelSel.thinkingLevel);
+                  currentModelLabel = solverModelSel.label;
+                  isRunningOnFrontier = false;
+                  repos.workers.update(workerId, { modelId: solverModelSel.label });
+                  nextPrompt =
+                    `Frontier model encountered a content filter error (${errText.slice(0, 120)}); ` +
+                    `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically.`;
+                  promptThrewHandled = true;
+                } else {
+                  throw err;
+                }
+              } else if (isTransientProviderError(errText) && l0ProviderRetries < 5) {
+                if (isRunningOnFrontier && !isFrontierFirst) {
+                  l0FrontierConsecutiveErrors += 1;
+                  if (l0FrontierConsecutiveErrors >= 2 && frontierErrorFallbacksUsed < 2) {
+                    frontierErrorFallbacksUsed += 1;
+                    restoreThinkingLevelAfterUnlock = undefined;
+                    pendingRestoreModelAfterUnlock = undefined;
+                    await session.waitForIdle().catch(() => {});
+                    await session.setModel(solverModelSel.model);
+                    session.setThinkingLevel(solverModelSel.thinkingLevel);
+                    currentModelLabel = solverModelSel.label;
+                    isRunningOnFrontier = false;
+                    repos.workers.update(workerId, { modelId: solverModelSel.label });
+                    nextPrompt =
+                      `Frontier model encountered repeated transient API errors (${errText.slice(0, 120)}); ` +
+                      `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically.`;
+                    promptThrewHandled = true;
+                  }
+                }
+                if (!promptThrewHandled) {
+                  l0ProviderRetries += 1;
+                  await session.waitForIdle().catch(() => {});
+                  const slept = await sleepWithAbort(Math.min(12_000, 3_000 * l0ProviderRetries), [
+                    solverWallAbort.signal,
+                    control?.signal,
+                  ]);
+                  if (!slept || sharedState.acceptedFlag || timedOut || control?.cancelled) {
+                    break;
+                  }
+                  const userMsgPushed = session.state.messages
+                    .slice(msgCountBefore)
+                    .some((m) => m?.role === "user");
+                  if (sharedState.turnIndex > 0 || userMsgPushed) {
+                    nextPrompt = `[API RETRY] Previous API call hit a transient network/provider error (${errText.slice(0, 120)}). Continue solving empirically from your current progress.`;
+                  }
+                  promptThrewHandled = true;
+                }
+              } else if (isRunningOnFrontier && !isFrontierFirst && frontierErrorFallbacksUsed < 2) {
                 frontierErrorFallbacksUsed += 1;
                 restoreThinkingLevelAfterUnlock = undefined;
                 pendingRestoreModelAfterUnlock = undefined;
+                await session.waitForIdle().catch(() => {});
                 await session.setModel(solverModelSel.model);
                 session.setThinkingLevel(solverModelSel.thinkingLevel);
                 currentModelLabel = solverModelSel.label;
                 isRunningOnFrontier = false;
                 repos.workers.update(workerId, { modelId: solverModelSel.label });
                 nextPrompt =
-                  `Frontier model encountered an API error (${err instanceof Error ? err.message.slice(0, 120) : "error"}); ` +
+                  `Frontier model encountered an API error (${errText.slice(0, 120)}); ` +
                   `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically.`;
-                continue;
+                promptThrewHandled = true;
+              } else {
+                throw err;
               }
-              throw err;
             }
           } finally {
             promptGuard.stopTimer();
+          }
+          if (promptThrewHandled) {
+            continue;
           }
 
           if (sharedState.acceptedFlag || timedOut || control?.cancelled) {
@@ -1144,7 +1284,7 @@ export class ProgressiveSolverRunner {
             continue;
           }
 
-          // Detect resolved non-retryable provider errors (`stopReason === "error"` does not throw from session.prompt)
+          // Detect resolved non-retryable / transient / 1301 provider errors (`stopReason === "error"` does not throw)
           const resolvedProviderErr = watchdog.getResolvedProviderError(msgCountBefore);
           if (
             resolvedProviderErr &&
@@ -1153,48 +1293,56 @@ export class ProgressiveSolverRunner {
             !sharedState.stallInterruptReason &&
             !control?.hasPendingAction(workerId)
           ) {
-            if (escalationLevel >= 2 && frontierErrorFallbacksUsed < 2) {
-              frontierErrorFallbacksUsed += 1;
-              restoreThinkingLevelAfterUnlock = undefined;
-              pendingRestoreModelAfterUnlock = undefined;
-              await session.waitForIdle().catch(() => {});
-              await session.setModel(solverModelSel.model);
-              session.setThinkingLevel(solverModelSel.thinkingLevel);
-              currentModelLabel = solverModelSel.label;
-              isRunningOnFrontier = false;
-              repos.workers.update(workerId, { modelId: solverModelSel.label });
-              nextPrompt =
-                `Frontier model returned a provider error (${resolvedProviderErr.slice(0, 140)}); ` +
-                `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically from your current progress.`;
-              continue;
+            const isTransientErr = isTransientProviderError(resolvedProviderErr);
+            const isContentFilterErr = isContentFilterProviderError(resolvedProviderErr);
+            if (isContentFilterErr && l0ContentFilterRecoveries < 2) {
+              l0ContentFilterRecoveries += 1;
+              const cfRes = await recoverFromContentFilterReset({
+                session,
+                sessionManager,
+                sharedState,
+                anchorId: postReconAnchorId,
+                jobId,
+                workerId,
+                spec,
+                memory,
+                liveTarget: liveTargetEndpoint,
+              });
+              if (cfRes.recovered) {
+                nextPrompt = cfRes.nextPrompt;
+                continue;
+              }
             }
-            if (
-              escalationLevel < 2 &&
-              l0ProviderRetries < 2 &&
-              /(?:429|\b1302\b|rate.?limit|速率限制|\b50[0234]\b|timeout|timed out|overloaded|econn|socket|fetch failed|network|temporarily unavailable)/i.test(
-                resolvedProviderErr,
-              )
-            ) {
+            if (isRunningOnFrontier && !isFrontierFirst && frontierErrorFallbacksUsed < 2) {
+              l0FrontierConsecutiveErrors += 1;
+              if (!isTransientErr || l0FrontierConsecutiveErrors >= 2 || l0ProviderRetries >= 5) {
+                frontierErrorFallbacksUsed += 1;
+                restoreThinkingLevelAfterUnlock = undefined;
+                pendingRestoreModelAfterUnlock = undefined;
+                await session.waitForIdle().catch(() => {});
+                await session.setModel(solverModelSel.model);
+                session.setThinkingLevel(solverModelSel.thinkingLevel);
+                currentModelLabel = solverModelSel.label;
+                isRunningOnFrontier = false;
+                repos.workers.update(workerId, { modelId: solverModelSel.label });
+                nextPrompt =
+                  `Frontier model returned a provider error (${resolvedProviderErr.slice(0, 140)}); ` +
+                  `fell back to ${solverModelSel.label} (thinking=${solverModelSel.thinkingLevel}). Continue solving empirically from your current progress.`;
+                continue;
+              }
+            }
+            if (isTransientErr && l0ProviderRetries < 5) {
               l0ProviderRetries += 1;
               await session.waitForIdle().catch(() => {});
-              await new Promise<void>((resolve) => {
-                const sig = control?.signal;
-                if (sig?.aborted || timedOut) {
-                  resolve();
-                  return;
-                }
-                const t = setTimeout(() => {
-                  sig?.removeEventListener("abort", onAbort);
-                  resolve();
-                }, 3_000);
-                const onAbort = () => {
-                  clearTimeout(t);
-                  resolve();
-                };
-                sig?.addEventListener("abort", onAbort, { once: true });
-              });
-              if (sharedState.acceptedFlag || timedOut || control?.cancelled) break;
-              if (sharedState.turnIndex > 0) {
+              const slept = await sleepWithAbort(Math.min(12_000, 3_000 * l0ProviderRetries), [
+                solverWallAbort.signal,
+                control?.signal,
+              ]);
+              if (!slept || sharedState.acceptedFlag || timedOut || control?.cancelled) break;
+              const userMsgPushed = session.state.messages
+                .slice(msgCountBefore)
+                .some((m) => m?.role === "user");
+              if (sharedState.turnIndex > 0 || userMsgPushed) {
                 nextPrompt = `[API RETRY] Previous API call hit a transient error (${resolvedProviderErr.slice(0, 120)}). Continue solving empirically from your current progress.`;
               }
               continue;
@@ -1378,16 +1526,17 @@ export class ProgressiveSolverRunner {
             }
             const salvagedBlock = formatThinkingSalvageBlock(salvagedTail);
 
-            // Escalate L0 Flash on 2 total L0 spirals (or immediately on 1 spiral if zero code/probe tools
-            // have executed yet — including Turn-0 preloaded-source spirals! — or >=28% elapsed).
+            // Escalate L0 Flash on 2 total L0 spirals (or 0-code timeout: >=95s while Crypto emp_lab has not yet run,
+            // >=40s for all other categories, or >=28% elapsed).
             const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
+            const zeroCodeEscalateSec = isCryptoMathTask && !cryptoEmpLabBootstrapped ? 95 : 40;
             const shouldEscalateOnWatchdog =
               !isFrontierFirst &&
               escalationLevel < 2 &&
               (consecutiveWatchdogAborts >= 2 ||
                 (isSwarmPolicy &&
                   (watchdogRecoveriesUsed >= 2 ||
-                    (l0CodeExecTurns === 0 && l0ElapsedSec >= 40) ||
+                    (l0CodeExecTurns === 0 && (consecutiveWatchdogAborts >= 2 || l0ElapsedSec >= zeroCodeEscalateSec)) ||
                     (consecutiveWatchdogAborts >= 1 && l0ElapsedSec >= budget.maxDurationSec * 0.28))));
             if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
@@ -1415,14 +1564,68 @@ export class ProgressiveSolverRunner {
               continue;
             }
 
+            // Reactive BeforeTurn1 Fast Empirical Lab Bootstrap for Crypto/Math tasks:
+            // If Turn-0 spiraled with 0 code execution, run a bounded 22s `fast` (`low`) empirical lab probe
+            // to collect live parameters + scaled-down toy table, then inject real empirical data straight back
+            // into L0 on full `high` thinking! (Zero latency tax when Phase-1 Turn 0 executes normally.)
+            if (
+              isCryptoMathTask &&
+              !cryptoEmpLabBootstrapped &&
+              l0CodeExecTurns === 0 &&
+              consecutiveWatchdogAborts === 1 &&
+              !timedOut &&
+              !solverWallAbort.signal.aborted
+            ) {
+              cryptoEmpLabBootstrapped = true;
+              const empRemSec = budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000;
+              if (empRemSec >= 45) {
+                const empAbort = new AbortController();
+                const onWallForEmp = () => empAbort.abort();
+                solverWallAbort.signal.addEventListener("abort", onWallForEmp, { once: true });
+                const empHardTimer = setTimeout(() => empAbort.abort(), 26_000);
+                empHardTimer.unref?.();
+                try {
+                  const empRes = await spawnSubagent({
+                    goal:
+                      `MECHANICAL PHASE-1 EMPIRICAL LAB ONLY (DO NOT derive or solve the full math!). ` +
+                      `Inspect /work data files, bit-lengths, dimensions, and available crypto libraries (\`which sage; python3 -c "import gmpy2, z3, sympy, Crypto"\`). ` +
+                      `If TARGET_HOST/TARGET_PORT or TARGET_URL exists, connect once with timeout=5, save the banner/parameters (+ 1-2 trivial queries) to \`/tmp/live_sample.json\`, and print exact dimensions. ` +
+                      `If custom cipher/protocol source code is present in /work, also write & run \`/work/toy_lab.py\` (<=45 lines, placed directly at /work/toy_lab.py) running a tiny scaled-down local toy instance printing empirical input->output behavior. ` +
+                      `Return the exact observed stdout and created file paths immediately.`,
+                    context: l0PreloadedSources?.slice(0, 4_500),
+                    workingSubdir: "emp_lab",
+                    modelTier: "fast",
+                    timeoutSec: 20,
+                    maxCostUsd: Math.min(0.05, Math.max(0.02, budget.maxCostUsd * 0.08)),
+                    signal: empAbort.signal,
+                  });
+                  if (empRes.status === "completed" && empRes.summary.trim().length > 40) {
+                    consecutiveWatchdogAborts = 0;
+                    sharedState.stripThinkingNextTurn = true;
+                    sharedState.forceToolChoiceNextTurn = true;
+                    nextPrompt =
+                      `[EMPIRICAL LAB READY — PHASE 2]\n` +
+                      `Your Turn-0 pure-reasoning attempt timed out before executing code, so a fast empirical lab probe ran for you:\n\n` +
+                      `${empRes.summary.slice(0, 3_000)}\n\n` +
+                      `Now analyze the REAL empirical observations/sample above, write & run your attack script via \`bash\` (verifying on a small toy case with an \`assert\` first if non-trivial), and scale to recover the flag.`;
+                    continue;
+                  }
+                } catch {
+                  // Fall through to standard 1-turn low action-unlock recovery below
+                } finally {
+                  clearTimeout(empHardTimer);
+                  solverWallAbort.signal.removeEventListener("abort", onWallForEmp);
+                }
+              }
+            }
+
             // On early non-Frontier L0 Abort #1: step down at most to `low` (never `off`/hallucinatory!)
-            // and force a concrete tool call via `tool_choice="required"` without wiping KV cache on Abort #1;
-            // restore the original strong thinking tier (`high`) on the next `turn_end`!
+            // and force a concrete tool call via `tool_choice="required"`; restore `high` on the next `turn_end`!
             if (!isRunningOnFrontier) {
               if (!restoreThinkingLevelAfterUnlock && solverModelSel.thinkingLevel !== "low") {
                 restoreThinkingLevelAfterUnlock = solverModelSel.thinkingLevel;
               }
-              if (consecutiveWatchdogAborts >= 2) {
+              if (consecutiveWatchdogAborts >= 2 || sharedState.turnIndex > 0) {
                 sharedState.stripThinkingNextTurn = true;
               }
               sharedState.forceToolChoiceNextTurn = true;
@@ -1473,7 +1676,12 @@ export class ProgressiveSolverRunner {
               turnWatchdogReason === "thinking_spiral"
                 ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
                 : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
-            const compactRecoverySalvage = formatThinkingSalvageBlock(salvagedTail.slice(-900));
+            // Suppress unfinished abstract-math CoT salvage on repeat spirals (or interactive Crypto Turn-0) so it never re-triggers the same loop
+            const compactRecoverySalvage =
+              (isCryptoMathTask && Boolean(targetHandle) && sharedState.turnIndex === 0) ||
+              consecutiveWatchdogAborts >= 2
+                ? ""
+                : formatThinkingSalvageBlock(salvagedTail.slice(-900));
             nextPrompt = pendingRestoreModelAfterUnlock
               ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}.${compactRecoverySalvage}` +
                 `Execute ONE concrete empirical tool call right now (e.g. probe the target or run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
@@ -2144,7 +2352,7 @@ export class ProgressiveSolverRunner {
                 (appConfig.models.defaults.adaptiveFrontierPromotion ?? false)) &&
               process.env.CLAPTHEFLAG_ADAPTIVE_FRONTIER !== "0",
             oracleBrief,
-            oracleSourceSnippets,
+            oracleSourceSnippets: oracleSourceSnippets ?? l0PreloadedSources,
             pendingOracle: pendingOracleHandle,
             oracleWorkerId: workerId,
             reuseSandboxForFirstRacer,

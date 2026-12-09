@@ -1,4 +1,10 @@
+import { execFile } from "node:child_process";
+import http from "node:http";
+import { resolve } from "node:path";
+import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
+
+const execFileAsync = promisify(execFile);
 import {
   fauxAssistantMessage,
   fauxProvider,
@@ -1546,6 +1552,358 @@ describe("@claptheflag/pi-extensions", () => {
     // Exit-0 scan-tool exemption does NOT mask chained non-scan failures
     expect(classifyErrorFingerprint("bash: ./chall: No such file or directory", false, "bash", "ls -la && ./chall || true")).not.toBeNull();
     expect(classifyErrorFingerprint("find: '/proc/1': Permission denied", false, "bash", "find /work -name '*.py'")).toBeNull();
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("nudges assembled thinking candidate flags safely, enforces threshold compaction hysteresis, and verifies http_probe.py hardening (r37)", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const workerId = createId("wrk");
+    const ts = nowIso();
+    const challenge: ChallengeSpec = {
+      id: "test:r37-ext",
+      source: "local",
+      name: "r37-ext-test",
+      category: "rev",
+      description: "Recover the flag matching format SEKAI{example_demo_flag}.",
+      flagPattern: "SEKAI\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: challenge.id,
+      challenge,
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: workerId,
+      jobId,
+      role: "solver",
+      modelId: "mock/flash",
+      piSessionFile: "/tmp/r37.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const faux = fauxProvider({
+      provider: "faux-r37-ext",
+      models: [{ id: "m", contextWindow: 200_000, maxTokens: 1024 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+      maxAsyncCostUsd: 0,
+    });
+
+    const handlers = new Map<string, (ev: unknown, ctx?: unknown) => unknown>();
+    const sentSteers: string[] = [];
+    const mockPi = {
+      on: (name: string, fn: (ev: unknown, ctx?: unknown) => unknown) => handlers.set(name, fn),
+      registerTool: () => {},
+      sendMessage: async (msg: { content: string }) => {
+        sentSteers.push(msg.content);
+      },
+    };
+    const shared = createSharedExtensionState();
+    const startedAtMs = Date.now();
+    createMemoryBridgeExtension({
+      jobId,
+      workerId,
+      challenge,
+      liveTarget: { url: "http://127.0.0.1:9999" },
+      budget: { ...DEFAULT_SOLVE_BUDGET, maxDurationSec: 360 },
+      sandbox: new MockSandboxHandle("ctf-rev-pwn"),
+      memory,
+      repos,
+      eventBus,
+      startedAtMs,
+      shared,
+      verifyFlag: async () => ({ accepted: false, reason: "no" }),
+    })(mockPi as never);
+
+    const contextHandler = handlers.get("context")!;
+    const turnEnd = handlers.get("turn_end")!;
+    const beforeCompact = handlers.get("session_before_compact")!;
+
+    // 1. isEmptyNoToolStop strips empty stopReason === "error" assistant messages
+    const ctxFiltered = (await contextHandler({
+      messages: [
+        { role: "user", content: "hi" },
+        { role: "assistant", stopReason: "error", content: [] },
+        { role: "user", content: "retry" },
+      ],
+    })) as { messages: Array<{ role: string }> } | undefined;
+    expect(ctxFiltered?.messages).toHaveLength(2);
+
+    // 2. Thinking candidate flag nudge: skips turns < 3, skips placeholders/description examples, fires at turn >= 3!
+    await turnEnd(
+      { message: { stopReason: "stop", content: [{ type: "thinking", thinking: "Maybe SEKAI{6001337SEKAIPL@YER}" }] }, toolResults: [], messageEntryId: "m1" },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(0); // turn 1 < 3
+    shared.turnIndex = 2; // next turn_end becomes turn 3
+    // Placeholders & description examples must NOT fire
+    await turnEnd(
+      {
+        message: {
+          stopReason: "stop",
+          content: [
+            {
+              type: "thinking",
+              thinking: "Templates: SEKAI{<part1>} SEKAI{example_demo_flag} SEKAI{AAAAAA} SEKAI{test_flag}",
+            },
+          ],
+        },
+        toolResults: [],
+        messageEntryId: "m2",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(0);
+    // Active mid-tool-chain thinking and negated hypotheses must NOT fire
+    await turnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [{ type: "thinking", thinking: "Trying SEKAI{MID_TOOL_SCRATCH_1} before editing" }],
+        },
+        toolResults: [{ toolName: "edit" }],
+        messageEntryId: "m2b",
+      },
+      { abort: () => {} },
+    );
+    await turnEnd(
+      {
+        message: {
+          stopReason: "stop",
+          content: [{ type: "thinking", thinking: "Wait, little-endian gave wrong SEKAI{GARB4G3_OUT_99}, let me retry." }],
+        },
+        toolResults: [],
+        messageEntryId: "m2c",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(0);
+    // Genuine assembled flag on hesitation turn >= 3 outside taint window DOES fire with soft thinking steer!
+    await turnEnd(
+      {
+        message: {
+          stopReason: "stop",
+          content: [{ type: "thinking", thinking: "Combining layers gives SEKAI{6001337SEKAIPL@YER}!" }],
+        },
+        toolResults: [],
+        messageEntryId: "m3",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(1);
+    expect(sentSteers[0]).toContain("[POSSIBLE CANDIDATE FLAG IN NOTES]");
+    expect(sentSteers[0]).toContain("SEKAI{6001337SEKAIPL@YER}");
+    expect(shared.thinkingFlagNudgesUsed).toBe(1);
+    // Taint window blocks thinking nudges completely
+    shared.taintWindow = {
+      traceId: "tc_bad",
+      sourceSummary: "curl",
+      risk: "confirmed",
+      reasons: ["prompt_injection"],
+      remainingTurns: 2,
+    };
+    await turnEnd(
+      {
+        message: {
+          stopReason: "stop",
+          content: [{ type: "thinking", thinking: "Trying SEKAI{TAINTED_CAND_999}" }],
+        },
+        toolResults: [],
+        messageEntryId: "m4",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(1);
+    shared.taintWindow = undefined;
+    // Generic wildcard flagPattern must NOT false-fire on LaTeX/code in thinking blocks
+    const origPattern = challenge.flagPattern;
+    challenge.flagPattern = "[A-Za-z0-9_]+\\{[^}\\s]+\\}";
+    await turnEnd(
+      {
+        message: {
+          stopReason: "stop",
+          content: [{ type: "thinking", thinking: "Math: \\frac{a_1}{b_2} and dict{key:val} and sqrt{2024}" }],
+        },
+        toolResults: [],
+        messageEntryId: "m4b",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(1);
+    challenge.flagPattern = origPattern;
+
+    // 3. session_before_compact hysteresis: cancels threshold within <8 turns unless >=82% context,
+    //    never cancels overflow, and aborts cleanly without updating lastCompactedTurn when event.signal is aborted
+    shared.turnIndex = 10;
+    const cAborted = (await beforeCompact(
+      {
+        reason: "threshold",
+        preparation: { firstKeptEntryId: "e0", tokensBefore: 92_000 },
+        signal: AbortSignal.abort(),
+      },
+      { model: { contextWindow: 200_000 } },
+    )) as { cancel?: boolean };
+    expect(cAborted.cancel).toBe(true);
+    expect(shared.lastCompactedTurn).toBeUndefined();
+
+    const c1 = (await beforeCompact(
+      {
+        reason: "threshold",
+        preparation: { firstKeptEntryId: "e1", tokensBefore: 92_000, fileOps: { read: new Set(["/work/a.c"]), written: new Set(["/work/solve.py"]) } },
+        signal: new AbortController().signal,
+      },
+      { model: { contextWindow: 200_000 } },
+    )) as { compaction?: { summary: string; details?: { modifiedFiles: string[] } }; cancel?: boolean };
+    expect(c1.compaction?.summary).toContain("http://127.0.0.1:9999");
+    expect(c1.compaction?.details?.modifiedFiles).toContain("/work/solve.py");
+    expect(shared.lastCompactedTurn).toBe(10);
+
+    // 3 turns later (<8) at 95k (<82% of 200k) -> cancelled!
+    shared.turnIndex = 13;
+    const c2 = (await beforeCompact(
+      {
+        reason: "threshold",
+        preparation: { firstKeptEntryId: "e2", tokensBefore: 95_000 },
+        signal: new AbortController().signal,
+      },
+      { model: { contextWindow: 200_000 } },
+    )) as { cancel?: boolean };
+    expect(c2.cancel).toBe(true);
+
+    // Same turn at 170k (>=82% of 200k) -> NOT cancelled!
+    const c3 = (await beforeCompact(
+      {
+        reason: "threshold",
+        preparation: { firstKeptEntryId: "e3", tokensBefore: 170_000 },
+        signal: new AbortController().signal,
+      },
+      { model: { contextWindow: 200_000 } },
+    )) as { compaction?: { summary: string }; cancel?: boolean };
+    expect(c3.cancel).toBeUndefined();
+    expect(c3.compaction?.summary).toContain("CTF Compaction Handoff");
+
+    // 4. Live http_probe.py hardening checks against local mock HTTP server:
+    //    POST->302->GET header stripping, custom Cookie + jar merge, CSRF [SAME~dyn] + <12.5KB budget
+    const seenReqs: Array<{ method: string; url: string; headers: http.IncomingHttpHeaders }> = [];
+    let csrfCounter = 0;
+    const server = http.createServer((req, res) => {
+      seenReqs.push({ method: req.method ?? "", url: req.url ?? "", headers: req.headers });
+      if (req.url === "/login") {
+        res.writeHead(302, {
+          Location: "/dashboard",
+          "Set-Cookie": "sid=sess_real_42; Path=/",
+        });
+        res.end();
+        return;
+      }
+      if (req.url === "/dashboard") {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end(`DASH cookie=${req.headers.cookie ?? ""} cl=${req.headers["content-length"] ?? "none"}`);
+        return;
+      }
+      if (req.url?.startsWith("/csrf")) {
+        csrfCounter += 1;
+        const uuid = `12345678-1234-1234-1234-${String(csrfCounter).padStart(12, "0")}`;
+        const pad = "A".repeat(900);
+        res.writeHead(200, { "Content-Type": "text/html" });
+        res.end(
+          `<html><body><input type="hidden" name="csrf_token" value="tok_${csrfCounter}_abcdef123456">${uuid} ${req.url} ${pad}</body></html>`,
+        );
+        return;
+      }
+      res.writeHead(200);
+      res.end("ok");
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+    try {
+      const addr = server.address() as { port: number };
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      const probePy = resolve(process.cwd(), "docker/web/http_probe.py");
+      const sessName = `r37_test_${Date.now()}`;
+      const payload1 = {
+        base_url: baseUrl,
+        session_name: sessName,
+        requests: [
+          {
+            label: "post_redir",
+            method: "POST",
+            path: "/login",
+            headers: { "Content-Type": "application/x-www-form-urlencoded", "Content-Length": "7" },
+            body: "a=1&b=2",
+            follow_redirects: true,
+          },
+          {
+            label: "merge_cookie",
+            method: "GET",
+            path: "/dashboard",
+            headers: { Cookie: "role=admin" },
+          },
+        ],
+      };
+      const { stdout: out1 } = await execFileAsync(
+        "python3",
+        [probePy, "--payload-b64", Buffer.from(JSON.stringify(payload1), "utf8").toString("base64")],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(out1).toContain("cl=none");
+      expect(out1).toContain("sid=sess_real_42");
+      expect(out1).toContain("role=admin");
+      const dashAfterPost = seenReqs.find((r) => r.url === "/dashboard" && r.method === "GET");
+      expect(dashAfterPost?.headers["content-length"]).toBeUndefined();
+      expect(dashAfterPost?.headers["content-type"]).toBeUndefined();
+
+      // 25-request dynamic CSRF + UUID batch collapses to [SAME~dyn] and stays well below 12,800 chars!
+      const csrfReqs = Array.from({ length: 25 }, (_, i) => ({
+        label: `p_${i}`,
+        method: "GET",
+        path: `/csrf?id=${i}`,
+      }));
+      const { stdout: out2 } = await execFileAsync(
+        "python3",
+        [
+          probePy,
+          "--payload-b64",
+          Buffer.from(JSON.stringify({ base_url: baseUrl, diff_from_first: true, requests: csrfReqs }), "utf8").toString("base64"),
+        ],
+        { encoding: "utf8", timeout: 10_000 },
+      );
+      expect(out2).toContain("[SAME~dyn]");
+      expect(out2).not.toContain("[DIFF");
+      expect(out2.length).toBeLessThan(12_800);
+    } finally {
+      server.close();
+    }
 
     memory.dispose();
     db.close();

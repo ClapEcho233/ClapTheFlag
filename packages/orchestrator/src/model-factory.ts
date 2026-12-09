@@ -38,6 +38,7 @@ interface ProviderBucket {
   effectiveMaxConcurrent: number;
   minIntervalMs: number;
   active: number;
+  activeP0: number;
   peakActive: number;
   totalAcquired: number;
   lastLaunchAt: number;
@@ -47,6 +48,7 @@ interface ProviderBucket {
   lastRecoveryAt: number;
   spacingTimer: NodeJS.Timeout | null;
   recoveryTimer: NodeJS.Timeout | null;
+  starvationTimer: NodeJS.Timeout | null;
   queue: QueuedWaiter[];
 }
 
@@ -85,6 +87,7 @@ export class ProviderConcurrencyLimiter {
       effectiveMaxConcurrent: maxC,
       minIntervalMs: Math.max(0, Math.floor(policy.minIntervalMs ?? 0)),
       active: 0,
+      activeP0: 0,
       peakActive: 0,
       totalAcquired: 0,
       lastLaunchAt: 0,
@@ -94,6 +97,7 @@ export class ProviderConcurrencyLimiter {
       lastRecoveryAt: 0,
       spacingTimer: null,
       recoveryTimer: null,
+      starvationTimer: null,
       queue: [],
     });
   }
@@ -155,23 +159,76 @@ export class ProviderConcurrencyLimiter {
     return this.buckets.get(provider);
   }
 
-  private pickNextWaiterIndex(queue: QueuedWaiter[]): number {
-    if (queue.length <= 1) return 0;
-    const now = Date.now();
-    let bestIdx = 0;
-    let bestEffectivePriority = -Infinity;
+  private canAdmit(bucket: ProviderBucket, priority: number, enqueuedAt: number, now: number): boolean {
+    const eff = bucket.effectiveMaxConcurrent;
+    if (bucket.active >= eff) return false;
+    // Foreground interactive turns (P2) & urgent sync/Oracle/flag-submit turns (P3) always use full capacity
+    if (priority >= 2) return true;
+    if (priority === 1) {
+      // Reserve 1 foreground slot on >=4-slot providers for P2/P3, with a 15s starvation escape for P1
+      const p1Reserve = eff >= 4 ? 1 : 0;
+      if (bucket.active < eff - p1Reserve) return true;
+      return now - enqueuedAt >= 15_000;
+    }
+    // Background Async Memory (P0): leave foreground headroom (2 slots on >=6-slot, 1 on 3-5, 0 on 1-2)
+    // AND cap concurrent P0 streams at floor(eff/4) (min 1) so async curation never causes P2 head-of-line spikes.
+    const p0Reserve = eff >= 6 ? 2 : eff >= 3 ? 1 : 0;
+    const maxP0 = Math.max(1, Math.floor(eff / 4));
+    return bucket.active < eff - p0Reserve && bucket.activeP0 < maxP0;
+  }
+
+  private effectiveQueueScore(w: QueuedWaiter, now: number): number {
+    // Ceiling-bounded aging with zero priority-tier inversion:
+    //   P3 = 30 (never preempted by aged P0/P1/P2)
+    //   P2 = 20 (FIFO among P2; never preempted by P0)
+    //   P1 = 10 -> 21 after 25s (prevents subagent/watchdog starvation under continuous P2, never beats P3)
+    //   P0 =  0 -> 11 after 30s (can compete with fresh P1 after 30s, never beats P2)
+    const waitMs = Math.max(0, now - w.enqueuedAt);
+    if (w.priority >= 3) return 30;
+    if (w.priority === 2) return 20;
+    if (w.priority === 1) return waitMs >= 25_000 ? 21 : 10;
+    return waitMs >= 30_000 ? 11 : 0;
+  }
+
+  private pickNextWaiterIndex(bucket: ProviderBucket, now: number): number {
+    const queue = bucket.queue;
+    if (queue.length === 0) return -1;
+    let bestIdx = -1;
+    let bestScore = -Infinity;
     for (let i = 0; i < queue.length; i++) {
       const w = queue[i]!;
-      // Graduated aging (+1 per 15s, max +2): prevents starvation for background async Memory
-      // while ensuring it never preempts active foreground Solver/Racer/Oracle turns on short queues.
-      const agingBoost = Math.min(2, Math.floor(Math.max(0, now - w.enqueuedAt) / 15_000));
-      const agedPriority = w.priority + agingBoost;
-      if (agedPriority > bestEffectivePriority) {
-        bestEffectivePriority = agedPriority;
+      if (!this.canAdmit(bucket, w.priority, w.enqueuedAt, now)) continue;
+      const score = this.effectiveQueueScore(w, now);
+      if (score > bestScore) {
+        bestScore = score;
         bestIdx = i;
       }
     }
     return bestIdx;
+  }
+
+  private updateStarvationTimer(bucket: ProviderBucket): void {
+    if (bucket.starvationTimer) {
+      clearTimeout(bucket.starvationTimer);
+      bucket.starvationTimer = null;
+    }
+    const eff = bucket.effectiveMaxConcurrent;
+    if (bucket.queue.length === 0 || bucket.active >= eff || eff < 4) return;
+    const now = Date.now();
+    let earliestWaitMs = Infinity;
+    for (const w of bucket.queue) {
+      if (w.priority === 1 && !this.canAdmit(bucket, w.priority, w.enqueuedAt, now)) {
+        const rem = Math.max(50, w.enqueuedAt + 15_000 - now);
+        if (rem < earliestWaitMs) earliestWaitMs = rem;
+      }
+    }
+    if (Number.isFinite(earliestWaitMs)) {
+      bucket.starvationTimer = setTimeout(() => {
+        bucket.starvationTimer = null;
+        this.drain(bucket);
+      }, earliestWaitMs);
+      bucket.starvationTimer.unref?.();
+    }
   }
 
   private maybeRecoverConcurrency(bucket: ProviderBucket, now: number): void {
@@ -189,6 +246,10 @@ export class ProviderConcurrencyLimiter {
     this.maybeRecoverConcurrency(bucket, Date.now());
     while (bucket.active < bucket.effectiveMaxConcurrent && bucket.queue.length > 0) {
       const now = Date.now();
+      const nextIdx = this.pickNextWaiterIndex(bucket, now);
+      if (nextIdx === -1) {
+        break;
+      }
       const waitForSpacing = bucket.minIntervalMs > 0 ? bucket.lastLaunchAt + bucket.minIntervalMs - now : 0;
       const waitForCooldown = bucket.cooldownUntil - now;
       const waitMs = Math.max(waitForSpacing, waitForCooldown);
@@ -200,10 +261,12 @@ export class ProviderConcurrencyLimiter {
         bucket.spacingTimer.unref?.();
         return;
       }
-      const nextIdx = this.pickNextWaiterIndex(bucket.queue);
       const waiter = bucket.queue.splice(nextIdx, 1)[0]!;
       waiter.cleanupAbort?.();
       bucket.active += 1;
+      if (waiter.priority <= 0) {
+        bucket.activeP0 += 1;
+      }
       bucket.totalAcquired += 1;
       if (bucket.active > bucket.peakActive) {
         bucket.peakActive = bucket.active;
@@ -211,6 +274,7 @@ export class ProviderConcurrencyLimiter {
       bucket.lastLaunchAt = Date.now();
       waiter.resolve();
     }
+    this.updateStarvationTimer(bucket);
     // If AIMD stepped down `effectiveMaxConcurrent` and waiters are still queued, schedule a separate
     // recovery wake-up at the 45s boundary (NEVER reusing `spacingTimer`, which gates release draining!).
     if (bucket.queue.length === 0 || bucket.effectiveMaxConcurrent >= bucket.maxConcurrent) {
@@ -242,14 +306,18 @@ export class ProviderConcurrencyLimiter {
       throw new Error(`Aborted before acquiring concurrency slot for provider '${provider}'`);
     }
 
+    const priority = options?.priority ?? 1;
     const now = Date.now();
     this.maybeRecoverConcurrency(bucket, now);
     const spacingReady =
       (bucket.minIntervalMs === 0 || now - bucket.lastLaunchAt >= bucket.minIntervalMs) &&
       now >= bucket.cooldownUntil;
 
-    if (bucket.active < bucket.effectiveMaxConcurrent && bucket.queue.length === 0 && spacingReady) {
+    if (this.canAdmit(bucket, priority, now, now) && bucket.queue.length === 0 && spacingReady) {
       bucket.active += 1;
+      if (priority <= 0) {
+        bucket.activeP0 += 1;
+      }
       bucket.totalAcquired += 1;
       if (bucket.active > bucket.peakActive) {
         bucket.peakActive = bucket.active;
@@ -258,7 +326,7 @@ export class ProviderConcurrencyLimiter {
     } else {
       await new Promise<void>((resolve, reject) => {
         const waiter: QueuedWaiter = {
-          priority: options?.priority ?? 1,
+          priority,
           enqueuedAt: Date.now(),
           resolve,
           reject,
@@ -269,6 +337,7 @@ export class ProviderConcurrencyLimiter {
             if (idx >= 0) {
               bucket.queue.splice(idx, 1);
             }
+            this.updateStarvationTimer(bucket);
             reject(new Error(`Aborted while queued for provider '${provider}' concurrency slot`));
           };
           options.signal.addEventListener("abort", onAbort, { once: true });
@@ -286,6 +355,9 @@ export class ProviderConcurrencyLimiter {
       if (released) return;
       released = true;
       bucket.active = Math.max(0, bucket.active - 1);
+      if (priority <= 0) {
+        bucket.activeP0 = Math.max(0, bucket.activeP0 - 1);
+      }
       this.drain(bucket);
     };
   }
@@ -397,6 +469,49 @@ function extractSystemPromptFromContext(context: unknown): string {
   return "";
 }
 
+function extractFirstTextPart(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  for (const part of content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type !== "image" &&
+      typeof (part as { text?: unknown }).text === "string"
+    ) {
+      const txt = (part as { text: string }).text;
+      if (txt.trim().length > 0) return txt;
+    }
+  }
+  return "";
+}
+
+function isUnsubmittedCandidateFlagTurn(context: unknown): boolean {
+  if (!context || typeof context !== "object") return false;
+  const msgs = (context as { messages?: Array<{ role?: unknown; customType?: unknown; content?: unknown }> }).messages;
+  if (!Array.isArray(msgs)) return false;
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i];
+    if (!m || m.role === "system") continue;
+    if (m.role !== "user" && m.role !== "custom") return false;
+    if (m.role === "custom" && m.customType !== "memory_alert") return false;
+    const text =
+      typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content
+              .filter(
+                (p): p is { text: string } =>
+                  Boolean(p && typeof p === "object" && typeof (p as { text?: unknown }).text === "string"),
+              )
+              .map((p) => p.text)
+              .join("\n")
+          : "";
+    if (text.includes("[UNSUBMITTED CANDIDATE FLAG]")) return true;
+  }
+  return false;
+}
+
 function isWatchdogRecoveryTurn(context: unknown): boolean {
   if (!context || typeof context !== "object") return false;
   const msgs = (context as { messages?: Array<{ role?: unknown; content?: unknown }> }).messages;
@@ -413,28 +528,9 @@ function isWatchdogRecoveryTurn(context: unknown): boolean {
     // Stop at the first assistant/toolResult message: once a worker recovers and executes a tool
     // inside the same `session.prompt()` run, subsequent follow-up turns return immediately to P2!
     if (m.role !== "user") return false;
-    let firstText = "";
-    if (typeof m.content === "string") {
-      firstText = m.content;
-    } else if (Array.isArray(m.content)) {
-      for (const part of m.content) {
-        if (
-          part &&
-          typeof part === "object" &&
-          (part as { type?: unknown }).type !== "image" &&
-          typeof (part as { text?: unknown }).text === "string"
-        ) {
-          const txt = (part as { text: string }).text;
-          if (txt.trim().length > 0) {
-            firstText = txt;
-            break;
-          }
-        }
-      }
-    }
-    const trimmed = firstText.trimStart();
+    const trimmed = extractFirstTextPart(m.content).trimStart();
     if (trimmed === "[MEMORY AGENT UPDATE]" || trimmed.startsWith("[MEMORY AGENT UPDATE]\n")) continue;
-    return trimmed.startsWith("[TURN WATCHDOG]");
+    return trimmed.startsWith("[TURN WATCHDOG]") || trimmed.startsWith("[ACTION-UNLOCK TURN]");
   }
   return false;
 }
@@ -442,10 +538,14 @@ function isWatchdogRecoveryTurn(context: unknown): boolean {
 export function inferRequestPriority(context: unknown): number {
   const sys = extractSystemPromptFromContext(context).trimStart();
   // 4-tier priority hierarchy preventing priority inversion on constrained Flash concurrency caps:
-  //   3 = Urgent blocking single-shot calls (Oracle, Mid-Race Micro-Oracle, Stage-2 Classifier, Sync Memory gates)
-  //   2 = Healthy foreground interactive workers (Primary L0 Solver & Swarm Racers)
-  //   1 = Delegated Sub-Agents & `[TURN WATCHDOG]` post-spiral recovery turns (so repeat spirals never starve healthy sibling jobs)
-  //   0 = Background async Memory Agent curation (fills idle slots during bash/ghidra, never delays foreground turns)
+  //   3 = Urgent blocking single-shot calls (Oracle #1, WRONG_FLAG Micro-Oracle, Stage-2 Classifier, Sync Memory gates,
+  //       and `[UNSUBMITTED CANDIDATE FLAG]` immediate flag-verification turns that close jobs & free slots!)
+  //   2 = Healthy foreground interactive workers (Primary L0 Solver & Swarm Racers) + non-blocking background Micro-Oracle
+  //   1 = Delegated Sub-Agents & `[TURN WATCHDOG]`/`[ACTION-UNLOCK TURN]` post-spiral recovery turns
+  //   0 = Background async Memory Agent curation (fills idle slots during bash/ghidra, leaves foreground headroom)
+  if (sys.startsWith("[PRIORITY:BACKGROUND_ORACLE]")) {
+    return 2;
+  }
   if (
     sys.startsWith("You are the Senior CTF Architect Oracle") ||
     sys.startsWith("You are a concise Senior CTF Debugger") ||
@@ -464,6 +564,9 @@ export function inferRequestPriority(context: unknown): number {
   }
   if (sys.startsWith("You are the dedicated Memory Agent")) {
     return 0;
+  }
+  if (isUnsubmittedCandidateFlagTurn(context)) {
+    return 3;
   }
   if (isWatchdogRecoveryTurn(context)) {
     return 1;
@@ -919,10 +1022,16 @@ export class ModelPool {
       }
       for (const m of custom.models ?? []) {
         const modelKey = `${custom.name}/${m.id}`;
-        if (m.maxConcurrentRequests && !policies[modelKey]) {
+        const effMinInt = m.minRequestIntervalMs ?? custom.minRequestIntervalMs;
+        const providerPolicy = policies[custom.name];
+        const sameOrLooserThanProvider =
+          Boolean(providerPolicy) &&
+          (m.maxConcurrentRequests ?? 0) >= providerPolicy!.maxConcurrent &&
+          (effMinInt ?? 0) <= (providerPolicy!.minIntervalMs ?? 0);
+        if (m.maxConcurrentRequests && !policies[modelKey] && !sameOrLooserThanProvider) {
           policies[modelKey] = {
             maxConcurrent: m.maxConcurrentRequests,
-            minIntervalMs: m.minRequestIntervalMs ?? custom.minRequestIntervalMs,
+            minIntervalMs: effMinInt,
           };
         }
       }

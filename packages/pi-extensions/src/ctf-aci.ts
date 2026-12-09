@@ -535,6 +535,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         ok?: boolean;
         error?: string;
         binary_sha256?: string;
+        project_ready?: boolean;
         results?: Record<string, { ok: boolean; cached: boolean; text: string }>;
       } | null = null;
       try {
@@ -553,7 +554,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           !anyOk &&
           resultValues.length === 0 &&
           /timed out/i.test(parsed.error ?? "");
-        if (anyOk) {
+        if (anyOk && parsed.project_ready !== false) {
           hostGhidraKnownContainers.add(containerPathKey);
         }
         if (ctx.jobId && sha && /^[0-9a-f]{16,}$/i.test(sha)) {
@@ -586,7 +587,9 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               parsed!.results![id] ?? {
                 ok: false,
                 cached: false,
-                text: parsed!.error ?? "ERROR: Missing batch result",
+                text: /timed out/i.test(parsed!.error ?? "")
+                  ? `ERROR: Query '${item.action}(${item.target})' did not complete before batch timeout (${parsed!.error})`
+                  : parsed!.error ?? `ERROR: Missing batch result for '${item.action}(${item.target})'`,
               }
             );
           });
@@ -954,6 +957,9 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   Type.Boolean({ description: "Default true: send exact raw path without dot-segment normalization" }),
                 ),
                 follow_redirects: Type.Optional(Type.Boolean({ description: "Default false" })),
+                replace_cookies: Type.Optional(
+                  Type.Boolean({ description: "If true, custom headers.Cookie replaces session_name jar instead of merging" }),
+                ),
                 timeout_sec: Type.Optional(Type.Number({ minimum: 1, maximum: 20 })),
               }),
               { minItems: 1, maxItems: 30 },
@@ -968,9 +974,13 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 isError: true,
               };
             }
-            const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
             const perReq = params.timeout_sec ?? 8;
             const totalTimeoutMs = Math.min(45_000, Math.max(15_000, Math.ceil(perReq * Math.min(params.requests.length, 6) * 1000) + 5_000));
+            const maxTotalSec = Math.max(5, Math.floor((totalTimeoutMs - 3_000) / 1000));
+            const payloadB64 = Buffer.from(
+              JSON.stringify({ ...params, max_total_sec: maxTotalSec }),
+              "utf8",
+            ).toString("base64");
             const res = await ctx.sandbox.exec(
               `python3 ${shellQuote(HTTP_PROBE_STAGE_PY)} --payload-b64 ${shellQuote(payloadB64)}`,
               { timeoutMs: totalTimeoutMs, maxOutputBytes: 32_768 },

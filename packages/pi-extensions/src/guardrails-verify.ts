@@ -112,6 +112,96 @@ function extractMessageText(message: unknown): string {
   return "";
 }
 
+function extractMessageTextOnly(message: unknown): string {
+  if (!message || typeof message !== "object") return "";
+  const content = (message as { content?: unknown }).content;
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const c of content) {
+    if (!c || typeof c !== "object") continue;
+    const b = c as { type?: string; text?: string };
+    if (b.type === "text" && typeof b.text === "string" && b.text.trim()) {
+      parts.push(b.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function extractMessageThinkingOnly(message: unknown): string {
+  if (!message || typeof message !== "object") return "";
+  const content = (message as { content?: unknown }).content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const c of content) {
+    if (!c || typeof c !== "object") continue;
+    const b = c as { type?: string; thinking?: string };
+    if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
+      parts.push(b.thinking);
+    }
+  }
+  return parts.join("\n");
+}
+
+/**
+ * Returns true only when `flagPattern` starts with a concrete literal prefix before `{`
+ * (e.g., `HTB\{`, `flag\{`, `CSAW\{`, `SEKAI\{`). Generic wildcard patterns such as
+ * `[A-Za-z0-9_]+\{[^}\s]+\}` match LaTeX (`\frac{a_1}`), JSON, and code (`dict{k:v}`)
+ * so they must never drive unverified thinking/script candidate flag sniffing.
+ */
+function hasConcreteLiteralFlagPrefix(flagPattern: string): boolean {
+  let p = flagPattern.trim();
+  if (!p) return false;
+  p = p.replace(/^\(\?[imsux-]+\)/, "").replace(/^\^/, "");
+  const braceIdx = p.search(/\\?\{/);
+  if (braceIdx < 2) return false;
+  const prefix = p.slice(0, braceIdx);
+  // Allow concrete literal alternation like (?:HTB|flag) or plain literal [A-Za-z0-9_-]+
+  const ungrouped = prefix.startsWith("(?:") && prefix.endsWith(")")
+    ? prefix.slice(3, -1)
+    : prefix.startsWith("(") && prefix.endsWith(")")
+      ? prefix.slice(1, -1)
+      : prefix;
+  const alts = ungrouped.split("|");
+  return alts.length > 0 && alts.every((alt) => /^[A-Za-z0-9_-]{2,}$/.test(alt));
+}
+
+function hasSpeculativeLocalContext(sourceText: string, cand: string): boolean {
+  const idx = sourceText.indexOf(cand);
+  if (idx < 0) return false;
+  const before = sourceText.slice(Math.max(0, idx - 65), idx);
+  const after = sourceText.slice(idx + cand.length, Math.min(sourceText.length, idx + cand.length + 35));
+  if (
+    /\b(?:wrong|not|fake|decoy|garbage|garbled|corrupt(?:ed)?|incorrect|instead|e\.g\.|suppose|example|format|regex|assume|dummy|toy|synthetic|bogus|invalid)\b/i.test(
+      before,
+    )
+  ) {
+    return true;
+  }
+  if (/^\s*(?:is|looks|seems)?\s*(?:wrong|fake|decoy|garbage|garbled|incorrect|invalid)\b/i.test(after)) {
+    return true;
+  }
+  return false;
+}
+
+function isSpeculativeThinkingFlagCandidate(cand: string, challengeDescription: string): boolean {
+  if (/[<>.*?\s[\]$\\|]/.test(cand)) return true;
+  if (/(.)\1{5,}/.test(cand)) return true;
+  const openBrace = cand.indexOf("{");
+  const closeBrace = cand.lastIndexOf("}");
+  const inner = openBrace >= 0 && closeBrace > openBrace ? cand.slice(openBrace + 1, closeBrace) : cand;
+  if (inner.length < 4) return true;
+  if (
+    /(?:^|[_-])(?:example|dummy|sample|test|test_flag|placeholder|redacted|fake|your_flag|flag_here|insert|part\d|chunk\d|prefix|suffix|unknown|tbd|todo|xxx+|123456|synthetic|toy)(?:$|[_-])/i.test(
+      inner,
+    )
+  ) {
+    return true;
+  }
+  if (challengeDescription && challengeDescription.includes(cand)) return true;
+  return false;
+}
+
 function recordGuardrail(
   ctx: CtfExtensionContext,
   event: Omit<GuardrailEventRecord, "seq" | "jobId" | "workerId" | "createdAt">,
@@ -225,7 +315,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       };
       const isEmptyNoToolStop = (m: { role?: string; stopReason?: string; content?: unknown } | undefined): boolean => {
         if (m?.role !== "assistant") return false;
-        if (m.stopReason !== "aborted" && m.stopReason !== "length") return false;
+        if (m.stopReason !== "aborted" && m.stopReason !== "length" && m.stopReason !== "error") return false;
         if (!Array.isArray(m.content)) return true;
         return !m.content.some(
           (b) => b && typeof b === "object" && (b as { type?: string }).type === "toolCall",
@@ -617,33 +707,91 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         }
 
         // Zero-delay deterministic anti-paralysis nudge: if a clean candidate flag matching the challenge pattern
-        // appeared in tool output (or a verified solver script write/edit) and submit_flag was NOT called this turn,
-        // nudge IMMEDIATELY (no 1-turn lag that lets workers detour or collide with late Oracles!).
+        // appeared in tool output (or a verified solver script write/edit) OR was fully assembled inside the
+        // worker's own post-Turn-3 reasoning/response outside any taint window, nudge IMMEDIATELY so workers
+        // verify via zero-cost `submit_flag` instead of hesitating or detouring into cleanup scripts!
         const didSubmitThisTurn = event.toolResults.some(
           (r) => (r as { toolName?: string } | undefined)?.toolName === "submit_flag",
         );
-        if (!isSubagent && !didSubmitThisTurn && ctx.shared.observedCleanFlags.size > 0) {
+        if (!isSubagent && !didSubmitThisTurn) {
           ctx.shared.observedFlagFirstSeenTurn ??= new Map();
           ctx.shared.nudgedCandidateFlags ??= new Set();
-          const dueCandidates: Array<{ flag: string; traceId: string }> = [];
+          const dueCandidates: Array<{ flag: string; source: string; fromThinking?: boolean }> = [];
           for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
             if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
             if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
             if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
               ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
             }
-            dueCandidates.push({ flag, traceId });
+            dueCandidates.push({ flag, source: `trace ${traceId}` });
           }
+
+          // Also scan visible assistant text (and thinking blocks strictly on no-tool hesitation turns)
+          // ONLY when the challenge uses a concrete literal flag prefix (e.g. HTB{, flag{, SEKAI{),
+          // outside any taint window, after >=3 empirical turns, capped at 2 nudges.
+          const thinkingNudgesUsed = ctx.shared.thinkingFlagNudgesUsed ?? 0;
+          if (
+            dueCandidates.length === 0 &&
+            !ctx.shared.taintWindow &&
+            cumulativeTurn >= 3 &&
+            thinkingNudgesUsed < 2 &&
+            hasConcreteLiteralFlagPrefix(ctx.challenge.flagPattern)
+          ) {
+            const visibleText = extractMessageTextOnly(event.message);
+            const thinkingText =
+              event.toolResults.length === 0 ? extractMessageThinkingOnly(event.message) : "";
+            const scanBuckets: Array<{ text: string; fromThinking: boolean }> = [];
+            if (visibleText) scanBuckets.push({ text: visibleText, fromThinking: false });
+            if (thinkingText) scanBuckets.push({ text: thinkingText, fromThinking: true });
+            const seenThisTurn = new Set<string>();
+            for (const bucket of scanBuckets) {
+              for (const cand of sniffCandidateFlags(bucket.text, ctx.challenge.flagPattern)) {
+                if (seenThisTurn.has(cand)) continue;
+                seenThisTurn.add(cand);
+                if (
+                  ctx.shared.rejectedFlags.has(cand) ||
+                  ctx.shared.honeypotFlags.has(cand) ||
+                  ctx.shared.nudgedCandidateFlags.has(cand) ||
+                  ctx.shared.observedCleanFlags.has(cand)
+                ) {
+                  continue;
+                }
+                if (isSpeculativeThinkingFlagCandidate(cand, ctx.challenge.description)) continue;
+                if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
+                dueCandidates.push({
+                  flag: cand,
+                  source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
+                  fromThinking: bucket.fromThinking,
+                });
+              }
+            }
+          }
+
           if (dueCandidates.length > 0) {
             const toNudge = dueCandidates.slice(-3);
-            for (const c of toNudge) ctx.shared.nudgedCandidateFlags.add(c.flag);
+            let usedThinkingNudge = false;
+            const allFromThinking = toNudge.every((c) => Boolean(c.fromThinking));
+            for (const c of toNudge) {
+              ctx.shared.nudgedCandidateFlags.add(c.flag);
+              if (c.fromThinking) usedThinkingNudge = true;
+            }
+            if (usedThinkingNudge) {
+              ctx.shared.thinkingFlagNudgesUsed = thinkingNudgesUsed + 1;
+            }
             const listing = toNudge
-              .map((c) => `\`${c.flag}\` (trace ${c.traceId})`)
+              .map((c) => `\`${c.flag}\` (${c.source})`)
               .join(", ");
-            steerParts.push(
-              `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared: ${listing}. ` +
-                `Call \`submit_flag\` IMMEDIATELY on your VERY NEXT turn (you may invoke \`submit_flag\` IN PARALLEL with any verification command in the same turn — submission is zero-cost and non-destructive; never delay submission to write a cleanup/emulation script first or doubt unusual text).`,
-            );
+            if (allFromThinking) {
+              steerParts.push(
+                `[POSSIBLE CANDIDATE FLAG IN NOTES] Candidate(s) matching the challenge flag format appeared in your reasoning: ${listing}. ` +
+                  `If this is your derived answer (not a discarded guess), verify it via \`submit_flag\` on your next turn (zero-cost and non-destructive).`,
+              );
+            } else {
+              steerParts.push(
+                `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared: ${listing}. ` +
+                  `Call \`submit_flag\` on your next turn (you may call it in parallel with any verification command — submission is zero-cost and non-destructive).`,
+              );
+            }
           }
         }
 
@@ -660,13 +808,45 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       }
     });
 
-    pi.on("session_before_compact", async (event) => {
+    pi.on("session_before_compact", async (event, extCtx) => {
+      // KV-cache & end-of-budget hysteresis guard strictly for proactive "threshold" compaction
+      // (NEVER cancels "overflow" or "manual" compaction, and NEVER skips when >=82% of contextWindow!).
+      if (event.reason === "threshold") {
+        const remSec = ctx.budget.maxDurationSec - (Date.now() - ctx.startedAtMs) / 1000;
+        const ctxWin = extCtx.model?.contextWindow ?? 0;
+        const nearHardOverflow = ctxWin > 0 && event.preparation.tokensBefore >= ctxWin * 0.82;
+        const tooSoonAfterCompact =
+          ctx.shared.lastCompactedTurn !== undefined &&
+          ctx.shared.turnIndex - ctx.shared.lastCompactedTurn < 8;
+        if (!nearHardOverflow && (remSec < 60 || tooSoonAfterCompact)) {
+          return { cancel: true };
+        }
+      }
+
       const prepFileOps = (
         event.preparation as {
           fileOps?: { read?: Set<string> | string[]; written?: Set<string> | string[]; edited?: Set<string> | string[] };
         }
       )?.fileOps;
-      const summary = await ctx.memory.flushAndRenderCompaction(ctx.workerId, prepFileOps);
+      const toArr = (s?: Set<string> | string[]) => (s ? [...s] : []);
+      const readFiles = toArr(prepFileOps?.read).slice(0, 25);
+      const modifiedFiles = [...new Set([...toArr(prepFileOps?.written), ...toArr(prepFileOps?.edited)])].slice(0, 25);
+      const summary = await ctx.memory.flushAndRenderCompaction(ctx.workerId, {
+        fileOps: prepFileOps,
+        liveTarget: ctx.liveTarget,
+        imageProfile: ctx.sandbox.imageProfile,
+        activeOraclePlan: ctx.shared.activeOraclePlan,
+        rejectedFlags: [...ctx.shared.rejectedFlags],
+        observedCleanFlags: [...ctx.shared.observedCleanFlags.entries()].map(([flag, traceId]) => ({
+          flag,
+          traceId,
+        })),
+        signal: event.signal,
+      });
+      if (event.signal?.aborted) {
+        return { cancel: true };
+      }
+      ctx.shared.lastCompactedTurn = ctx.shared.turnIndex;
       ctx.repos.sessionTree.insertNode({
         nodeId: `compact_${ctx.workerId}_${Date.now()}`,
         workerId: ctx.workerId,
@@ -681,6 +861,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           summary,
           firstKeptEntryId: event.preparation.firstKeptEntryId,
           tokensBefore: event.preparation.tokensBefore,
+          details: { readFiles, modifiedFiles },
         },
       };
     });
@@ -1058,13 +1239,17 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
       if (!effectiveIsError) {
         if (event.toolName === "write" || event.toolName === "edit") {
           loopTracker.resetOnMutation();
-          // Also sniff clean non-placeholder candidate flags written into solver scripts after >=3 empirical turns
-          // (e.g. `assert flag == "HTB{...}"`) when outside any prompt-injection taint window, skipping comments & test fixtures!
+          // Also sniff clean non-placeholder candidate flags written into final solver scripts after >=3 empirical turns
+          // when concrete flag prefix is known & outside any taint window, skipping toy/test harnesses & synthetic fixtures!
+          const writtenPath = String((event.input as { path?: string } | undefined)?.path ?? "");
+          const isSyntheticHarnessPath = /(?:^|\/)(?:toy_lab|probe|test_|mock_|fixture|harness)/i.test(writtenPath);
           if (
             (ctx.depth ?? 0) === 0 &&
             !ctx.shared.taintWindow &&
             ctx.shared.turnIndex >= 3 &&
-            ctx.shared.observedCleanFlags.size < 50
+            ctx.shared.observedCleanFlags.size < 50 &&
+            !isSyntheticHarnessPath &&
+            hasConcreteLiteralFlagPrefix(ctx.challenge.flagPattern)
           ) {
             const inp = event.input as
               | { content?: string; newText?: string; edits?: Array<{ newText?: string }> }
@@ -1084,12 +1269,17 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
                 if (!trimLine || trimLine.startsWith("#") || trimLine.startsWith("//") || trimLine.startsWith("/*")) {
                   continue;
                 }
-                if (/\b(?:test|mock|dummy|fake|sample|example|placeholder)[a-z0-9_]*\s*[:=]/i.test(trimLine)) {
+                if (
+                  /\b(?:test|mock|dummy|fake|sample|example|placeholder|pt|msg|plain(?:text)?|toy|synth(?:etic)?|expected|secret_?key|canary|flag_?fmt)[a-z0-9_]*\s*[:=]/i.test(
+                    trimLine,
+                  )
+                ) {
                   continue;
                 }
                 for (const cand of sniffCandidateFlags(trimLine, ctx.challenge.flagPattern)) {
                   if (
                     !looksLikeStaticCommentFlag(joinedWritten, cand) &&
+                    !isSpeculativeThinkingFlagCandidate(cand, ctx.challenge.description) &&
                     !ctx.shared.rejectedFlags.has(cand) &&
                     !ctx.shared.honeypotFlags.has(cand) &&
                     !ctx.shared.observedCleanFlags.has(cand)

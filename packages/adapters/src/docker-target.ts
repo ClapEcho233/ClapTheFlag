@@ -785,6 +785,27 @@ async function withRemoteBuildSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+// Deduplicate concurrent local cold Docker builds for the same content-addressed challenge image
+const localBuildInflight = new Map<string, Promise<void>>();
+async function withLocalBuildDedup(key: string, fn: () => Promise<void>): Promise<void> {
+  while (localBuildInflight.has(key)) {
+    try {
+      await localBuildInflight.get(key);
+    } catch {
+      // Waiter will re-check image cache and retry if previous builder failed
+    }
+  }
+  const p = fn();
+  localBuildInflight.set(key, p);
+  try {
+    await p;
+  } finally {
+    if (localBuildInflight.get(key) === p) {
+      localBuildInflight.delete(key);
+    }
+  }
+}
+
 export function rewriteDockerfilesRecursively(
   rootDir: string,
   mirrorPrefix: string,
@@ -905,7 +926,7 @@ async function runWithTransientRetry<T>(fn: () => Promise<T>, maxAttempts = 3): 
   throw lastErr;
 }
 
-function buildTcpReadinessCmd(
+export function buildTcpReadinessCmd(
   networkName: string,
   projectName: string,
   host: string | undefined,
@@ -917,15 +938,16 @@ function buildTcpReadinessCmd(
     return "sleep 2";
   }
   const safeHost = host.replace(/'/g, "");
+  // Keep pyProbe free of single quotes and wrap it in single quotes so POSIX sh/dash never splits nested quotes
   const pyProbe =
-    `import socket,sys,time; end=time.time()+${waitSec}; ` +
-    `exec("while time.time()<end:\\n try:\\n  s=socket.create_connection(('${safeHost}',${port}),1.0); s.close(); sys.exit(0)\\n except Exception:\\n  time.sleep(0.5)\\nsys.exit(0)")`;
+    `import socket,sys,time; end=time.time()+${waitSec}; h=sys.argv[1]; p=int(sys.argv[2]); ` +
+    `exec("while time.time()<end:\\n try:\\n  s=socket.create_connection((h,p),1.0); s.close(); sys.exit(0)\\n except Exception:\\n  time.sleep(0.5)\\nsys.exit(0)")`;
   // Poll TCP readiness on the isolated network using the already-present ctf-base image;
   // pause briefly (1.5s) first so multi-container backends (e.g. nginx behind rcache) bind before the probe connects.
   return (
     `sleep 1.5; ` +
     `if docker image inspect '${probeImage}' >/dev/null 2>&1; then ` +
-    `docker run --rm --network '${networkName}' '${probeImage}' python3 -c "${pyProbe}" >/dev/null 2>&1 || true; ` +
+    `docker run --rm --network '${networkName}' '${probeImage}' python3 -c '${pyProbe}' '${safeHost}' '${port}' >/dev/null 2>&1 || true; ` +
     `else sleep 3; fi; ` +
     `exited=$(docker compose -p '${projectName}' ps --status exited -q 2>/dev/null || true); ` +
     `if [ -n "$exited" ] && [ -z "$(docker compose -p '${projectName}' ps --status running -q 2>/dev/null || true)" ]; then ` +
@@ -1300,38 +1322,72 @@ export async function startIsolatedComposeTarget(
       };
     }
 
-    // Local Docker execution path (with image cache + TCP readiness wait)
-    let localCacheHit = false;
-    if (builtImages.length > 0) {
+    // Local Docker execution path (with deduplicated image build cache, TCP readiness wait, and fail-safe cleanup)
+    const cleanupLocal = async () => {
+      try {
+        await execFileAsync("docker", [
+          "compose",
+          "-p",
+          projectName,
+          "-f",
+          stagedComposePath,
+          "down",
+          "-v",
+          "--remove-orphans",
+        ]);
+      } catch {
+        // ignore
+      }
+      try {
+        await execFileAsync("docker", ["network", "rm", networkName]);
+      } catch {
+        // ignore
+      }
+      rmSync(targetStageDir, { recursive: true, force: true });
+    };
+
+    const isLocalCacheHit = async (): Promise<boolean> => {
+      if (builtImages.length === 0) return false;
       try {
         await execFileAsync("docker", ["image", "inspect", ...builtImages]);
-        localCacheHit = true;
+        return true;
       } catch {
-        localCacheHit = false;
+        return false;
       }
-    }
+    };
 
-    await execFileAsync("docker", ["network", "create", "--internal", networkName]);
-    if (!localCacheHit) {
-      await runWithTransientRetry(
-        () =>
-          execFileAsync("docker", ["compose", "-p", projectName, "-f", stagedComposePath, "build"], {
-            timeout: 480_000,
-          }),
-        3,
-      );
+    try {
+      if (!(await isLocalCacheHit())) {
+        await withLocalBuildDedup(`${slug}-${contentHash}`, async () => {
+          if (await isLocalCacheHit()) return;
+          await runWithTransientRetry(
+            () =>
+              execFileAsync("docker", ["compose", "-p", projectName, "-f", stagedComposePath, "build"], {
+                timeout: 480_000,
+                env: { ...process.env, DOCKER_BUILDKIT: "1" },
+              }),
+            3,
+          );
+        });
+      }
+
+      await execFileAsync("docker", ["network", "create", "--internal", networkName]);
+      await execFileAsync("docker", [
+        "compose",
+        "-p",
+        projectName,
+        "-f",
+        stagedComposePath,
+        "up",
+        "-d",
+        "--no-build",
+        "--force-recreate",
+      ]);
+      await execFileAsync("sh", ["-c", tcpWaitCmd], { timeout: 60_000 });
+    } catch (err) {
+      await cleanupLocal();
+      throw err;
     }
-    await execFileAsync("docker", [
-      "compose",
-      "-p",
-      projectName,
-      "-f",
-      stagedComposePath,
-      "up",
-      "-d",
-      "--no-build",
-      "--force-recreate",
-    ]);
 
     return {
       networkName,
@@ -1339,28 +1395,7 @@ export async function startIsolatedComposeTarget(
       port: opts.port,
       url: opts.url,
       env,
-      cleanup: async () => {
-        try {
-          await execFileAsync("docker", [
-            "compose",
-            "-p",
-            projectName,
-            "-f",
-            stagedComposePath,
-            "down",
-            "-v",
-            "--remove-orphans",
-          ]);
-        } catch {
-          // ignore
-        }
-        try {
-          await execFileAsync("docker", ["network", "rm", networkName]);
-        } catch {
-          // ignore
-        }
-        rmSync(targetStageDir, { recursive: true, force: true });
-      },
+      cleanup: cleanupLocal,
     };
   } catch (err) {
     rmSync(targetStageDir, { recursive: true, force: true });

@@ -34,7 +34,7 @@ import { attachLlmTurnWatchdog, raceWithHardAbort, resolveSafeLowThinking } from
 const SUBAGENT_SYSTEM_PROMPT = `You are a focused, context-isolated CTF Sub-Agent (maxDepth=1) assisting a primary solver inside the same air-gapped Linux container.
 RULES:
 - Container has NO external internet access (apt/pip/npm installs fail); use pre-installed tools and stdlib.
-- Place any helper scripts or temporary outputs you write inside your assigned working directory under /work/.sub/<id>.
+- Place any helper scripts or temporary outputs you write inside your assigned working directory under /work/.sub/<id> (unless the goal explicitly requests a shared /work/ path).
 - Use specialized tools when mounted (\`gdb_probe\` for 1s GDB crash/cyclic/breakpoint triage, \`ghidra_decompile\` for cached decompilation/disasm, \`http_probe\` for raw non-normalizing batched HTTP diffing, \`browser_eval\` for JS/DOM targets).
 - NEVER modify /work/.orig or overwrite original challenge artifacts.
 - Reason empirically from tool outputs. Never fabricate offsets, addresses, or conclusions.
@@ -302,7 +302,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         ? `\n## Focus Files\n${req.files.map((f) => `- \`${f}\``).join("\n")}\n`
         : "";
     const contextSection = req.context?.trim()
-      ? `\n## Parent Handoff Context (re-verify critical values empirically)\n${req.context.trim().slice(0, 2000)}\n`
+      ? `\n## Parent Handoff Context (re-verify critical values empirically)\n${req.context.trim().slice(0, 4500)}\n`
       : "";
     const targetUrl = opts.targetHandle?.url ?? opts.challenge.target?.url;
     const targetHost = opts.targetHandle?.host ?? opts.challenge.target?.host;

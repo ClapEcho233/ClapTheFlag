@@ -370,6 +370,11 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       sourceWorkerId: workerId,
       actor: "recon",
     });
+    if (probe.files.some((f) => /\.pcap(?:ng)?$/i.test(f.path))) {
+      keyObservations.push(
+        "Actionable PCAP Note: When decoding Base64 payloads across PCAP streams, decode per packet/frame or split on '=+' boundaries because Python base64.b64decode() silently truncates at the first '=' padding.",
+      );
+    }
   }
 
   for (const bin of probe.binaries) {

@@ -348,6 +348,20 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
       return true;
     }
   }
+  // Safe xxd/hexdump group-spacing tolerance ONLY for substantial pure-hex quotes (>= 24 hex chars / 96 bits):
+  // tolerates omitted spaces between contiguous 4-hex-char `xxd` words or 2-hex-char `hexdump -C` byte runs.
+  if (/^[0-9a-fA-F ]+$/.test(cleanedQuote)) {
+    const compactHex = cleanedQuote.replace(/\s+/g, "");
+    if (compactHex.length >= 24) {
+      const collapsedHexRuns = normOutput.replace(
+        /(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4}(?: [0-9a-fA-F]{4})+|(?:[0-9a-fA-F]{2}(?: [0-9a-fA-F]{2}){5,}))(?![0-9a-fA-F])/g,
+        (run) => run.replace(/ /g, ""),
+      );
+      if (collapsedHexRuns.toLowerCase().includes(compactHex.toLowerCase())) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 

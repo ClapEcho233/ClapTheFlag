@@ -20,8 +20,7 @@ Your role is STRICTLY ONE-SHOT strategic consultation: you will be called ONCE w
 Rules:
 - Base your diagnosis ONLY on the empirical recon, source code snippets, verified Memory facts, and recent tool outputs provided below. Never fabricate file contents or flags.
 - ENVIRONMENT CONSTRAINTS: All worker containers are AIR-GAPPED (NEVER prescribe \`pip install\`/\`apt install\`/\`npm install\`). Worker #1 reuses the warm L0 container; Worker #2+ runs in a CLEAN container where L0's generated files live under \`/work/.prior_solver/\` (and L0's \`/tmp/*\` artifacts under \`/work/.prior_solver/_tmp/\`).
-- ZERO-COST VERIFICATION RULE: NEVER declare an empirically inverted/verified multi-stage flag concatenation a "deadEnd" solely because the text looks unusual or repetitive — instruct workers to call \`submit_flag\` immediately to verify empirically!
-- ET_REL RELOCATION RULE: On relocatable ELF objects (\`.ko\`/\`.o\`), raw \`objdump -dr\` \`R_X86_64_PC32\` addends are biased by \`-(next_rip - reloc_off)\` (e.g. \`buffer+0x2\` at Δ=4 means \`buffer[6]\`, NOT \`buffer[2]\`). NEVER contradict \`ghidra_decompile\` symbol/array offsets using raw PC32 addends!
+- ZERO-COST VERIFICATION RULE: NEVER discard an empirically recovered candidate flag solely because its text looks unusual — instruct workers to verify via \`submit_flag\`.
 - Preserve any observed decoded strings, keys, offsets, or partial flag fragments VERBATIM. Never transcribe huge numeric/hex constants (>40 chars like 1024-bit RSA moduli) verbatim into JSON — cite their variable/file name instead. If you propose an unverified offset, gadget, or decoded value, explicitly tag it "[unverified against real binary/target]" so workers verify it first.
 - Identify the exact technical blind spot, subtle bug, cryptographic/mathematical reduction, protocol quirk, or binary exploitation primitive the fast solver missed.
 - Provide concrete, immediately executable blueprints (exact math equations, payload structures, command/script skeletons, offsets/gadgets/endpoints to verify; make Step 1 a fast 1-second empirical check — e.g. \`http_probe(requests=[...], diff_from_first=true)\` / \`gdb_probe\` or a tiny local unit test — before coding a full exploit; for relocatable .ko/.o or instruction-level offset ambiguities recommend \`ghidra_decompile(action='overview'/'disasm')\`) — NOT vague advice like "analyze the binary more carefully".
@@ -40,6 +39,9 @@ Rules:
   ]
 }
 - Provide as many genuinely ORTHOGONAL plans as requested (Plan 1 = highest-probability primary exploit; Plan 2 = MUST challenge Plan 1's core unverified assumption via a distinct alternative bug class / mathematical formulation / entry surface — never a minor tweak of Plan 1; Plan 3 = independent creative/tooling/automation path). Keep each step concise (<= 160 chars) so the JSON stays compact and fast.`;
+
+const ET_REL_ORACLE_RULE =
+  `\n- ET_REL RELOCATION RULE: This challenge contains a relocatable ELF object (\`.ko\`/\`.o\`). Raw \`objdump -dr\` \`R_X86_64_PC32\` addends are biased by \`-(next_rip - reloc_off)\` — NEVER contradict \`ghidra_decompile\` symbol/array offsets using raw PC32 addends.`;
 
 const ORACLE_DISTILLER_SYSTEM_PROMPT = `You are a fast mechanical JSON formatter for a CTF solver fleet.
 DO NOT re-solve, re-derive, or re-verify the challenge from scratch.
@@ -1093,6 +1095,12 @@ export async function consultFrontierOracle(
     errorMessage?: string;
     modelLabel: string;
   }> => {
+    const hasRelocatableBinary = /\bET_REL\b|\brelocatable ELF\b|\.(?:ko|o)\b/i.test(
+      `${opts.reconReport.summary}\n${opts.reconReport.keyObservations.join("\n")}`,
+    );
+    const baseOracleSystemPrompt = hasRelocatableBinary
+      ? `${ORACLE_SYSTEM_PROMPT}${ET_REL_ORACLE_RULE}`
+      : ORACLE_SYSTEM_PROMPT;
     const loader = new DefaultResourceLoader({
       cwd: process.cwd(),
       agentDir: process.cwd(),
@@ -1101,7 +1109,7 @@ export async function consultFrontierOracle(
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: systemPromptOverride ?? ORACLE_SYSTEM_PROMPT,
+      systemPrompt: systemPromptOverride ?? baseOracleSystemPrompt,
     });
     await loader.reload();
 
@@ -1549,6 +1557,12 @@ export interface MidRaceMicroOracleOptions {
   signal?: AbortSignal;
   /** Skip writing `oracle:mid_race_correction` to SQLite inside this call (caller persists only if not stale). */
   skipLedgerWrite?: boolean;
+  /** When true (non-blocking midpoint/stall checkpoint), tag system prompt `[PRIORITY:BACKGROUND_ORACLE]` -> P2 so it doesn't preempt healthy P2 sibling jobs. */
+  backgroundPriority?: boolean;
+  /** When true (challenge contains an ET_REL/.ko/.o binary), append relocation offset guidance. */
+  hasRelocatableBinary?: boolean;
+  /** When true (WRONG_FLAG or cross-racer synthesis across >=2 racers), permit Micro-Oracle even when Frontier and Standard share the same model/tier. */
+  allowSameTier?: boolean;
 }
 
 export interface MidRaceMicroOracleResult {
@@ -1585,9 +1599,8 @@ export function sliceHeadTailDraft(draft: string, headChars = 2_000, tailChars =
 
 const MICRO_ORACLE_SYSTEM_PROMPT = `You are a concise Senior CTF Debugger giving a single ultra-focused mid-race correction to active parallel workers.
 Rules:
-- Diagnose the EXACT technical mistake causing the WRONG_FLAG or stall (e.g., byte endianness/order, relocation offset, off-by-one, padding/encoding, payload escaping, wrong sink/parameter, or skipped constraint) based strictly on the empirical traces below.
-- ET_REL RELOCATION RULE: On relocatable ELF objects (\`.ko\`/\`.o\`), raw \`objdump -dr\` \`R_X86_64_PC32\` addends are biased by \`-(next_rip - reloc_off)\`; NEVER contradict \`ghidra_decompile\` symbol/array offsets using raw PC32 addends!
-- ZERO-COST VERIFICATION RULE: NEVER tell workers to withhold or distrust an empirically inverted candidate flag solely because its text looks unusual or repetitive — tell them to verify via \`submit_flag\` immediately.
+- Diagnose the EXACT technical mistake causing the WRONG_FLAG or stall (e.g., byte endianness/order, offset, off-by-one, padding/encoding, payload escaping, wrong sink/parameter, or skipped constraint) based strictly on the empirical traces below.
+- ZERO-COST VERIFICATION RULE: NEVER tell workers to withhold an empirically recovered candidate flag solely because its text looks unusual — verify via \`submit_flag\`.
 - Preserve observed decoded fragments/keys/addresses verbatim; tag any unverified guess as [unverified].
 - Reply in 4-6 compact bullet points (<= 220 words total):
   1) Root bug in current attempt
@@ -1607,7 +1620,9 @@ export async function consultMidRaceMicroOracle(
   const stdSel = opts.modelPool.getTier("standard");
   if (
     !frontierSel ||
-    (frontierSel.label === stdSel.label && frontierSel.thinkingLevel === stdSel.thinkingLevel) ||
+    (!opts.allowSameTier &&
+      frontierSel.label === stdSel.label &&
+      frontierSel.thinkingLevel === stdSel.thinkingLevel) ||
     opts.signal?.aborted
   ) {
     return { costUsd: 0, inputTokens: 0, outputTokens: 0, elapsedMs: Date.now() - startedAt };
@@ -1658,7 +1673,13 @@ export async function consultMidRaceMicroOracle(
       noPromptTemplates: true,
       noThemes: true,
       noContextFiles: true,
-      systemPrompt: systemPromptOverride ?? MICRO_ORACLE_SYSTEM_PROMPT,
+      systemPrompt: (() => {
+        const defaultMicroSys = opts.hasRelocatableBinary
+          ? `${MICRO_ORACLE_SYSTEM_PROMPT}${ET_REL_ORACLE_RULE}`
+          : MICRO_ORACLE_SYSTEM_PROMPT;
+        const baseSys = systemPromptOverride ?? defaultMicroSys;
+        return opts.backgroundPriority ? `[PRIORITY:BACKGROUND_ORACLE]\n${baseSys}` : baseSys;
+      })(),
     });
     await loader.reload();
     const { session } = await createAgentSession({

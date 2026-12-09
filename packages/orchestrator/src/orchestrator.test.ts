@@ -30,6 +30,12 @@ import {
   sliceHeadTailDraft,
 } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
+import {
+  buildCompactionSettingsForModels,
+  buildInitialUserPrompt,
+  isContentFilterProviderError,
+  isTransientProviderError,
+} from "./solver-common.js";
 import { runPhase0Recon } from "./recon.js";
 import { createSubagentSpawner } from "./subagent-runner.js";
 import {
@@ -4079,6 +4085,291 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       expect(sumMd).toContain("STABLE PASS");
       const diffMd = formatEvalDiffMarkdown(diff);
       expect(diffMd).toContain("[1/3 -> 3/3]");
+      db.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces P0 foreground headroom & ceiling-bounded aging, builds safe modelOverrides compaction, and recovers L0 thrown network & 400:1301 errors (r37)", async () => {
+    // 1. ProviderConcurrencyLimiter: 8-slot provider caps active P0 <= 2, preserves 2 headroom slots for P2/P3,
+    //    and prevents aged P0 from beating fresh P2 or aged P1 from beating fresh P3.
+    const lim = new ProviderConcurrencyLimiter({ qoder: { maxConcurrent: 8, minIntervalMs: 0 } });
+    const p2Releases: Array<() => void> = [];
+    for (let i = 0; i < 6; i++) {
+      p2Releases.push(await lim.acquire("qoder", { priority: 2 }));
+    }
+    // 6 of 8 slots busy -> P0 MUST queue (leaving 2 slots of foreground headroom), while P2 acquires slot #7 immediately!
+    let p0Acquired = false;
+    const p0Promise = lim.acquire("qoder", { priority: 0 }).then((rel) => {
+      p0Acquired = true;
+      return rel;
+    });
+    const rel7 = await lim.acquire("qoder", { priority: 2 });
+    expect(p0Acquired).toBe(false);
+    const rel8 = await lim.acquire("qoder", { priority: 3 });
+    expect(p0Acquired).toBe(false);
+
+    // Enqueue fresh P2 behind an aged P0 and fresh P3 behind an aged P1 -> verify strict ceiling ordering
+    const order: string[] = [];
+    const p1Wait = lim.acquire("qoder", { priority: 1 }).then((r) => {
+      order.push("P1");
+      return r;
+    });
+    const p2Wait = lim.acquire("qoder", { priority: 2 }).then((r) => {
+      order.push("P2");
+      return r;
+    });
+    const p3Wait = lim.acquire("qoder", { priority: 3 }).then((r) => {
+      order.push("P3");
+      return r;
+    });
+    // Artificially age P0 and P1 by 45s inside the bucket queue
+    const rawBucket = (lim as unknown as { buckets: Map<string, { queue: Array<{ priority: number; enqueuedAt: number }> }> }).buckets.get("qoder")!;
+    for (const w of rawBucket.queue) {
+      if (w.priority === 0 || w.priority === 1) {
+        w.enqueuedAt -= 45_000;
+      }
+    }
+    rel8();
+    rel7();
+    p2Releases.pop()!();
+    p2Releases.pop()!();
+    const rP3 = await p3Wait;
+    const rP2 = await p2Wait;
+    const rP1 = await p1Wait;
+    // Aged P1 MUST NOT beat fresh P3!
+    expect(order[0]).toBe("P3");
+    // Release remaining foreground slots so P0 drains cleanly
+    for (const r of p2Releases) r();
+    rP3();
+    rP2();
+    rP1();
+    const rP0 = await p0Promise;
+    expect(p0Acquired).toBe(true);
+    rP0();
+
+    // 2. inferRequestPriority classifications (r37)
+    expect(
+      inferRequestPriority({
+        systemPrompt: "solver",
+        messages: [{ role: "user", content: "[ACTION-UNLOCK TURN] Run one fast bash probe." }],
+      }),
+    ).toBe(1);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "solver",
+        messages: [
+          { role: "user", content: "solve" },
+          { role: "assistant", content: "done" },
+          { role: "user", content: "[MEMORY AGENT UPDATE]\n[UNSUBMITTED CANDIDATE FLAG] `SEKAI{test_ok}`" },
+        ],
+      }),
+    ).toBe(3);
+    expect(
+      inferRequestPriority({
+        systemPrompt: "[PRIORITY:BACKGROUND_ORACLE]\nYou are a concise Senior CTF Debugger",
+        messages: [{ role: "user", content: "midpoint check" }],
+      }),
+    ).toBe(2);
+
+    // 3. ModelPool deduplicates identical provider/model concurrency bucket
+    const appCfg = loadAppConfig(process.cwd(), {});
+    const dedupCfg = {
+      ...appCfg.models,
+      customProviders: [
+        {
+          name: "qoder_test",
+          baseUrl: "http://127.0.0.1:1/v1",
+          apiKeyEnv: "DUMMY",
+          api: "openai-completions",
+          maxConcurrentRequests: 8,
+          minRequestIntervalMs: 120,
+          models: [
+            {
+              id: "DeepSeek-Flash",
+              reasoning: true,
+              contextWindow: 200_000,
+              maxTokens: 32_768,
+              maxConcurrentRequests: 8,
+              minRequestIntervalMs: 120,
+            },
+          ],
+        },
+      ],
+    };
+    const dedupPool = await ModelPool.create(dedupCfg as never);
+    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("qoder_test")).toBe(true);
+    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("qoder_test/DeepSeek-Flash")).toBe(false);
+
+    // 4. Unified provider error classifiers + buildCompactionSettingsForModels + crypto Phase-1 prompt
+    expect(isTransientProviderError("TypeError: fetch failed (ECONNRESET)")).toBe(true);
+    expect(isTransientProviderError("HTTP 503 Service Unavailable")).toBe(true);
+    expect(isTransientProviderError("other side closed")).toBe(true);
+    expect(isTransientProviderError("401 Invalid API key")).toBe(false);
+    expect(isContentFilterProviderError('{"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容"}}')).toBe(true);
+
+    const compactCfg = buildCompactionSettingsForModels([
+      { provider: "qoder", id: "DeepSeek-Flash", contextWindow: 200_000 },
+      { provider: "small", id: "tiny-64k", contextWindow: 64_000 },
+    ]);
+    expect(compactCfg.reserveTokens).toBe(16_384);
+    expect(compactCfg.keepRecentTokens).toBe(24_000);
+    expect(compactCfg.modelOverrides["qoder/DeepSeek-Flash"]?.reserveTokens).toBe(110_000);
+    expect(compactCfg.modelOverrides["small/tiny-64k"]).toBeUndefined();
+
+    const cryptoPrompt = buildInitialUserPrompt(
+      {
+        id: "c:1",
+        source: "local",
+        name: "ezmaze",
+        category: "crypto",
+        description: "Solve maze",
+        flagPattern: "SEKAI\\{.+\\}",
+        metadata: {},
+      },
+      "recon",
+      "brief",
+      undefined,
+      "=== /work/chall.py ===\nprint(1)",
+      { cryptoMathPhase1: true },
+    );
+    expect(cryptoPrompt).toContain("EMPIRICAL-FIRST CRYPTO WORKFLOW");
+    expect(cryptoPrompt).toContain("/work/solve.py");
+    expect(cryptoPrompt).toContain("/work/toy_lab.py");
+
+    // 5. End-to-end L0 resilience: thrown `fetch failed` (Turn-0) + resolved `400:1301` content filter both recover & solve!
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r37-l0-resilience-"));
+    try {
+      const db = openDatabase(join(tmp, "test.db"));
+      const repos = createRepositories(db);
+      const eventBus = new ClapEventBus();
+      const adapter = new LocalManifestAdapter(resolve(process.cwd(), "tests/fixtures/local-ctf"));
+
+      const solverFaux = fauxProvider({
+        provider: "faux-r37-l0",
+        models: [{ id: "flash", contextWindow: 200_000, maxTokens: 4096 }],
+      });
+      const memFaux = fauxProvider({
+        provider: "faux-r37-mem",
+        models: [{ id: "mem", contextWindow: 128_000, maxTokens: 1024 }],
+      });
+      const rt = await ModelRuntime.create({
+        refreshOnCreate: false,
+        allowModelNetwork: false,
+        modelsPath: null,
+      });
+      rt.registerNativeProvider(solverFaux.provider);
+      rt.registerNativeProvider(memFaux.provider);
+
+      let solverCalls = 0;
+      const seenUserTurn0Counts: number[] = [];
+      const origStream = rt.streamSimple.bind(rt);
+      rt.streamSimple = (model, context, options) => {
+        if (model.provider !== "faux-r37-l0") {
+          return origStream(model, context, options);
+        }
+        solverCalls += 1;
+        const userMsgs = (context.messages ?? []).filter((m) => m.role === "user");
+        seenUserTurn0Counts.push(userMsgs.length);
+
+        // Call 1: thrown transient network error (`fetch failed` / `ECONNRESET`) on Turn 0!
+        if (solverCalls === 1) {
+          throw new Error("TypeError: fetch failed (ECONNRESET)");
+        }
+        // Call 2: normal tool call (bash)
+        if (solverCalls === 2) {
+          const s = createAssistantMessageEventStream();
+          const msg = {
+            ...fauxAssistantMessage([fauxToolCall("bash", { command: "ls -la /work" })]),
+            provider: model.provider,
+            model: model.id,
+          };
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: msg });
+            s.push({ type: "done", reason: "toolUse", message: msg });
+            s.end(msg);
+          });
+          return s;
+        }
+        // Call 3: resolved HTTP 400:1301 content filter error!
+        if (solverCalls === 3) {
+          const s = createAssistantMessageEventStream();
+          const errMsg = {
+            ...fauxAssistantMessage(""),
+            provider: model.provider,
+            model: model.id,
+            stopReason: "error" as const,
+            errorMessage: '400 {"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容"}}',
+          };
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: errMsg });
+            s.push({ type: "error", reason: "error" as const, error: errMsg });
+            s.end(errMsg);
+          });
+          return s;
+        }
+        // Call 4: recovered after 1301 reset -> submit authentic flag!
+        if (solverCalls === 4) {
+          const s = createAssistantMessageEventStream();
+          const winMsg = {
+            ...fauxAssistantMessage([
+              fauxToolCall("submit_flag", {
+                flag: "flag{clap_misc_base64_ok}",
+                explanation: "Recovered after thrown fetch failed + 400:1301 branch reset",
+              }),
+            ]),
+            provider: model.provider,
+            model: model.id,
+          };
+          queueMicrotask(() => {
+            s.push({ type: "start", partial: winMsg });
+            s.push({ type: "done", reason: "toolUse", message: winMsg });
+            s.end(winMsg);
+          });
+          return s;
+        }
+        const sDone = createAssistantMessageEventStream();
+        const doneMsg = { ...fauxAssistantMessage("Solved."), provider: model.provider, model: model.id };
+        queueMicrotask(() => {
+          sDone.push({ type: "start", partial: doneMsg });
+          sDone.push({ type: "done", reason: "stop", message: doneMsg });
+          sDone.end(doneMsg);
+        });
+        return sDone;
+      };
+
+      const pool = await ModelPool.create(appCfg.models, {
+        modelRuntime: rt,
+        fast: { model: solverFaux.getModel(), thinkingLevel: "low", label: "faux-r37-l0/flash" },
+        standard: { model: solverFaux.getModel(), thinkingLevel: "high", label: "faux-r37-l0/flash" },
+        memory: { model: memFaux.getModel(), thinkingLevel: "low", label: "faux-r37-mem/mem" },
+        frontier: [{ model: solverFaux.getModel(), thinkingLevel: "xhigh", label: "faux-r37-l0/flash" }],
+      });
+
+      const runner = new ProgressiveSolverRunner();
+      const out = await runner.solve({
+        challengeId: "local:01-misc-encoding",
+        adapter,
+        sandboxProvider: new MockSandboxProvider(),
+        modelPool: pool,
+        repos,
+        eventBus,
+        appConfig: appCfg,
+        sessionsRootDir: join(tmp, "sessions"),
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 60,
+          maxTurnsPerWorker: 10,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 1,
+          subagentMaxCostUsd: 0.1,
+        },
+      });
+      expect(out.solved).toBe(true);
+      expect(out.flag).toBe("flag{clap_misc_base64_ok}");
+      expect(solverCalls).toBeGreaterThanOrEqual(4);
+      expect(solverCalls).toBeLessThanOrEqual(5);
       db.close();
     } finally {
       rmSync(tmp, { recursive: true, force: true });

@@ -126,6 +126,8 @@ export interface CtfExtensionContext {
   }) => void;
   readonly getCurrentCostUsd?: () => number;
   readonly startedAtMs: number;
+  /** Optional live target endpoint resolved at runtime (container URL/host/port) for lossless compaction & recovery */
+  readonly liveTarget?: { url?: string; host?: string; port?: number };
   /** Optional embedded CVE knowledge base powering `search_cve` tool */
   readonly cveKb?: CveKnowledgeBase;
   /** Optional Stage 2 fast LLM injection classifier invoked only when Stage 1 flags `suspected` */
@@ -165,8 +167,14 @@ export interface CtfExtensionContext {
     lastTurnFailedToolChoiceRequired?: boolean;
     /** Candidate flags already nudged for zero-cost submit_flag verification (at most once per candidate) */
     nudgedCandidateFlags?: Set<string>;
+    /** Count of assistant-text/thinking candidate flag nudges delivered to this worker (capped at 2) */
+    thinkingFlagNudgesUsed?: number;
     /** Turn index when each clean candidate flag was first observed in tool output */
     observedFlagFirstSeenTurn?: Map<string, number>;
+    /** Active assigned Oracle #1 / Micro-Oracle plan text preserved across compaction & 1301 resets */
+    activeOraclePlan?: string;
+    /** Turn index at which compaction last ran (used for threshold-compaction cooldown hysteresis) */
+    lastCompactedTurn?: number;
     taintWindow?: TaintWindowState;
     pendingRollback?: PendingRollbackRequest;
     nextBranchSummary?: string;

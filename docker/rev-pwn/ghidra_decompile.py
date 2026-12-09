@@ -231,20 +231,24 @@ def run_ghidra_batch(
                         pass
 
             prev_sigterm = signal.signal(signal.SIGTERM, lambda s, f: (_terminate_child(), sys.exit(143)))
+            timed_out = False
+            stdout = ""
+            stderr = ""
             try:
                 stdout, stderr = proc.communicate(timeout=max(15, run_timeout_sec))
             except subprocess.TimeoutExpired:
+                timed_out = True
                 _terminate_child()
                 try:
-                    proc.communicate(timeout=3)
+                    stdout, stderr = proc.communicate(timeout=3)
                 except Exception:
                     pass
-                return resolved, f"ERROR: Ghidra headless timed out after {run_timeout_sec}s"
             finally:
                 signal.signal(signal.SIGTERM, prev_sigterm)
                 pgid_file.unlink(missing_ok=True)
 
             any_output = False
+            salvaged = 0
             for q in still_missing:
                 of = Path(out_dir) / f"{q['id']}.out"
                 if of.is_file():
@@ -254,6 +258,7 @@ def run_ghidra_batch(
                     ok = status.strip() == "OK" and bool(body.strip())
                     resolved[q["id"]] = {"ok": ok, "cached": False, "text": body.strip() or "(empty output)"}
                     if ok:
+                        salvaged += 1
                         cp = query_cache_path(results_dir, q["action"], q["target"], q["limit"])
                         atomic_write_text(cp, json.dumps({
                             "ok": True,
@@ -264,14 +269,22 @@ def run_ghidra_batch(
                         }))
 
             if not is_cached_project:
-                if proc.returncode == 0 and gpr_file.is_file() and rep_dir.is_dir() and any_output:
+                if not timed_out and proc.returncode == 0 and gpr_file.is_file() and rep_dir.is_dir() and any_output:
                     atomic_write_text(ready_marker, json.dumps({
                         "prog": CANONICAL_PROG_NAME,
                         "digest": digest,
                         "ts": int(time.time()),
                     }))
-            elif not any_output and proc.returncode != 0:
+            elif not timed_out and not any_output and proc.returncode != 0:
                 ready_marker.unlink(missing_ok=True)
+
+            if timed_out:
+                if salvaged > 0:
+                    return resolved, (
+                        f"ERROR: Ghidra headless timed out after {run_timeout_sec}s "
+                        f"(salvaged {salvaged}/{len(still_missing)} queries)"
+                    )
+                return resolved, f"ERROR: Ghidra headless timed out after {run_timeout_sec}s"
 
             if not any_output:
                 diag = "\n".join(p for p in [stderr[-1500:].strip(), stdout[-1500:].strip()] if p)
@@ -318,7 +331,14 @@ def main() -> None:
             analysis_timeout_sec=int(payload.get("analysis_timeout", args.analysis_timeout)),
             run_timeout_sec=int(payload.get("timeout", args.timeout)),
         )
-        out = {"ok": err is None, "binary_sha256": digest, "results": results, **({"error": err} if err else {})}
+        project_ready = (CACHE_ROOT / digest / "project" / ".ready").is_file()
+        out = {
+            "ok": err is None,
+            "binary_sha256": digest,
+            "project_ready": project_ready,
+            "results": results,
+            **({"error": err} if err else {}),
+        }
         print(json.dumps(out))
         sys.exit(0 if err is None else 1)
 
@@ -342,6 +362,9 @@ def main() -> None:
         print(err, file=sys.stderr)
         sys.exit(1)
     parts = [results[q["id"]]["text"] for q in queries if q["id"] in results]
+    if err:
+        label = "PARTIAL TIMEOUT WARNING" if "timed out" in err.lower() else "PARTIAL ERROR WARNING"
+        parts.append(f"[{label}] {err}")
     print(("\n\n" + "=" * 60 + "\n\n").join(parts))
 
 
