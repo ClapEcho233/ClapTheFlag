@@ -23,6 +23,8 @@ import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import {
   buildDeterministicL0DeadEndSummary,
+  buildInspectedArtifactsSummary,
+  buildTestedHttpProbeMatrix,
   capOracleThinkingLevel,
   consultAntiConvergenceBrief,
   consultFrontierOracle,
@@ -34,13 +36,16 @@ import {
 } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
 import {
+  analyzeThinkingTailHealth,
   buildCompactionSettingsForModels,
   buildInitialUserPrompt,
+  buildWatchdogRecoveryPrompt,
   computeWatchdogTurnLimits,
   detectDegenerateThinkingLoop,
   isContentFilterProviderError,
   isTransientProviderError,
   isTruncatedToolArgsError,
+  sliceCleanThinkingTail,
 } from "./solver-common.js";
 import { runPhase0Recon } from "./recon.js";
 import { createSubagentSpawner } from "./subagent-runner.js";
@@ -2063,7 +2068,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     g1.stopTimer();
 
     // Case B: active thinking_delta received -> survives past 70ms firstDeltaTimeoutMs
-    // and head+tail salvage preserves opening setup + concluding tail for large (>= 1,600c) windows
+    // and pure concluding-tail salvage preserves TAIL_CONCLUSION without prepending stale HEAD_SETUP boilerplate!
     abortCount = 0;
     const g2 = wd.beginPrompt();
     listener?.({ type: "message_start", message: { role: "assistant" } });
@@ -2071,12 +2076,12 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       type: "message_update",
       assistantMessageEvent: {
         type: "thinking_delta",
-        delta: `HEAD_SETUP_EQ: x^3 = c mod n. ${"a".repeat(3000)} TAIL_CONCLUSION: root=42`,
+        delta: `HEAD_SETUP_EQ: x^3 = c mod n. ${"a".repeat(3000)}\n\nTAIL_CONCLUSION: root=42`,
       },
     });
     const salvaged = wd.getLastThinkingTail(1_800);
-    expect(salvaged).toContain("HEAD_SETUP_EQ:");
-    expect(salvaged).toContain("... [middle omitted] ...");
+    expect(salvaged).not.toContain("HEAD_SETUP_EQ:");
+    expect(salvaged).not.toContain("... [middle omitted] ...");
     expect(salvaged).toContain("TAIL_CONCLUSION: root=42");
     await new Promise((r) => setTimeout(r, 130));
     expect(wd.didFire()).toBe(false);
@@ -4662,23 +4667,38 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       consecutiveAborts: 2,
       remainingWallMs: 50_000,
     });
+    const clampedWallAmple = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 2,
+      remainingWallMs: 100_000,
+    });
     const loopStrong = computeWatchdogTurnLimits({
       isStrongThinking: true,
       consecutiveAborts: 1,
       lastAbortWasLoop: true,
     });
-    expect(baseStrong.maxThinkingCharsNoTool).toBe(28_000);
-    expect(rec1Strong.maxThinkingCharsNoTool).toBe(34_000);
-    expect(rec1Strong.maxSingleTurnNoToolMs).toBe(85_000);
+    expect(baseStrong.maxThinkingCharsNoTool).toBe(32_000);
+    expect(baseStrong.maxSingleTurnNoToolMs).toBe(95_000);
+    expect(baseStrong.nonLoopCharExtension).toBe(10_000);
+    expect(baseStrong.nonLoopMsExtension).toBe(25_000);
+    expect(rec1Strong.maxThinkingCharsNoTool).toBe(36_000);
+    expect(rec1Strong.maxSingleTurnNoToolMs).toBe(105_000);
     expect(rec1Strong.stripThinkingNextTurn).toBe(false);
     expect(rec1Strong.salvageMaxChars).toBe(1_600);
-    expect(rec1Frontier.maxThinkingCharsNoTool).toBe(36_000);
-    expect(rec1Frontier.maxSingleTurnNoToolMs).toBe(95_000);
+    expect(rec1Frontier.maxThinkingCharsNoTool).toBe(40_000);
+    expect(rec1Frontier.maxSingleTurnNoToolMs).toBe(115_000);
     expect(rec2Strong.maxThinkingCharsNoTool).toBe(40_000);
+    expect(rec2Strong.maxSingleTurnNoToolMs).toBe(115_000);
     expect(rec2Strong.stripThinkingNextTurn).toBe(true);
     expect(rec3Strong.maxThinkingCharsNoTool).toBe(46_000);
-    expect(clampedWall.maxSingleTurnNoToolMs).toBe(45_000);
+    expect(rec3Strong.nonLoopCharExtension).toBe(0);
+    // Remaining wall < 90s (65s viable + 25s reserve) stays unclamped so outer wallTimer bounds final turn
+    expect(clampedWall.maxSingleTurnNoToolMs).toBe(115_000);
+    // Remaining wall = 100s (>= 90s) clamps cleanly to 75s (leaving 25s recovery reserve) with 0 ms extension
+    expect(clampedWallAmple.maxSingleTurnNoToolMs).toBe(75_000);
+    expect(clampedWallAmple.nonLoopMsExtension).toBe(0);
     expect(loopStrong.maxThinkingCharsNoTool).toBe(16_000);
+    expect(loopStrong.nonLoopCharExtension).toBe(0);
     expect(loopStrong.stripThinkingNextTurn).toBe(true);
     expect(loopStrong.salvageMaxChars).toBe(0);
 
@@ -5039,6 +5059,284 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(String(microRes.correction ?? "")).not.toContain("[Raw Senior Debugger Draft]");
 
     memory.dispose();
+    db.close();
+  });
+
+  it("enforces dynamic non-looping watchdog extensions, pure-tail salvage, target-typed recovery prompts, breakthrough trace harvesting, and deduplicated HTTP probe matrix (r41)", async () => {
+    // 1. sliceCleanThinkingTail: pure concluding tail, snaps cleanly to paragraph/sentence/word boundaries
+    const messy = `${"Intro boilerplate line.\n".repeat(40)}midwordtoken\n\nFinal formula: key = (a ^ b) + 1337.\nNext check: test candidate!`;
+    const sliced = sliceCleanThinkingTail(messy, 76);
+    expect(sliced).not.toContain("Intro boilerplate");
+    expect(sliced).toMatch(/^Final formula:/);
+    const wordBound = sliceCleanThinkingTail(`${"x".repeat(50)} supercalifragilistic next_token value=42`, 30);
+    expect(wordBound).toBe("next_token value=42");
+
+    // 2. analyzeThinkingTailHealth + attachLlmTurnWatchdog dynamic non-looping char extension
+    const stems = [
+      "Checking modular inverse over prime field",
+      "Comparing proxy request-line normalization against backend WSGI parser",
+      "Decompiling stack frame offsets and verifying callee register clobbers",
+      "Analyzing elliptic curve point addition order and subgroup cofactor",
+      "Inspecting HTTP transfer framing header precedence across reverse proxies",
+      "Deriving lattice basis reduction bounds for truncated hidden-number unknowns",
+      "Cross-checking ELF relocation entries in .rodata and .text2 segments",
+      "Testing polynomial root extraction with Coppersmith small-root scaling",
+      "Evaluating state transition invariants inside the custom VM instruction loop",
+      "Auditing archive manifest metadata and embedded configuration variables",
+      "Verifying CBC padding boundary behavior when IV bytes shift deterministically",
+      "Tracing dynamic breakpoint hits on memory comparison dispatch helpers",
+    ];
+    const nouns = [
+      "exponent", "modulus", "descriptor", "prologue", "accumulator", "ciphertext",
+      "redirect", "header", "socket", "buffer", "register", "vector", "matrix",
+      "quotient", "remainder", "checksum", "payload", "constraint", "offset",
+    ];
+    const variedChunk = Array.from({ length: 120 }, (_, i) => {
+      const s = stems[i % stems.length]!;
+      const n1 = nouns[(i * 5 + 3) % nouns.length]!;
+      const n2 = nouns[(i * 7 + 11) % nouns.length]!;
+      return `Phase ${i + 1}: ${s} with ${n1}_${(i * 1993 + 7) % 1009} and ${n2}=0x${((i + 13) * 0x9e3779b1 >>> 0).toString(16)} (${((i * 37) ^ 0x5a).toString(36)}). `;
+    }).join("");
+    expect(variedChunk.length).toBeGreaterThan(8_000);
+    const healthyStats = analyzeThinkingTailHealth(variedChunk);
+    expect(healthyStats.isLoop).toBe(false);
+    expect(healthyStats.isHealthyProgress).toBe(true);
+    // Semi-repetitive templated enumeration (`zratio < 0.28`) is NOT a hard loop yet, but must NOT earn dynamic extension!
+    const templatedFiller = Array.from(
+      { length: 140 },
+      (_, i) => `Equation ${i}: compute residue r_${i}=${i % 97}, delta=${i}. `,
+    ).join("");
+    const fillerStats = analyzeThinkingTailHealth(templatedFiller);
+    expect(fillerStats.isHealthyProgress).toBe(false);
+
+    let wdListener: ((ev: unknown) => void) | undefined;
+    let aborts = 0;
+    const mockSession = {
+      state: { messages: [] as unknown[] },
+      subscribe: (fn: (ev: unknown) => void) => {
+        wdListener = fn;
+        return () => {
+          wdListener = undefined;
+        };
+      },
+      abort: async () => {
+        aborts += 1;
+      },
+    };
+    const wd = attachLlmTurnWatchdog({
+      session: mockSession as never,
+      maxSingleTurnNoToolMs: 5_000,
+      maxThinkingCharsNoTool: 6_500,
+      nonLoopCharExtension: 3_000,
+      nonLoopMsExtension: 0,
+      shouldSuppress: () => false,
+    });
+    // High-entropy prose crosses soft 6,500c -> granted +3,000c extension (9,500c ceiling), survives at 7,500c!
+    const g1 = wd.beginPrompt();
+    wdListener?.({ type: "message_start", message: { role: "assistant" } });
+    wdListener?.({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: variedChunk.slice(0, 7_500) },
+    });
+    expect(wd.didFire()).toBe(false);
+    expect(aborts).toBe(0);
+    expect(wd.getActiveLimits().maxThinkingCharsNoTool).toBe(9_500);
+    // Crossing hard cap (6,500 + 3,000 = 9,500) fires thinking_spiral
+    wdListener?.({
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: variedChunk.slice(0, 2_500) },
+    });
+    expect(wd.didFire()).toBe(true);
+    expect(wd.getReason()).toBe("thinking_spiral");
+    g1.stopTimer();
+
+    // Repetitive filler loop fails immediately at soft cap with thinking_loop
+    aborts = 0;
+    const g2 = wd.beginPrompt();
+    wdListener?.({ type: "message_start", message: { role: "assistant" } });
+    wdListener?.({
+      type: "message_update",
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        delta: "Wait let me double check the exact padding boundary again and verify. ".repeat(110),
+      },
+    });
+    expect(wd.didFire()).toBe(true);
+    expect(wd.getReason()).toBe("thinking_loop");
+    g2.stopTimer();
+    wd.dispose();
+
+    // 3. buildWatchdogRecoveryPrompt: Attempt 1 vs Attempt 2+ target-typed probes
+    const rec1 = buildWatchdogRecoveryPrompt({
+      detail: "exceeded 42000 thinking chars",
+      salvageText: "Candidate hypothesis: check transfer framing behavior on the proxy tier right now.",
+      consecutiveAborts: 1,
+      target: { url: "http://target:8080" },
+    });
+    expect(rec1).toContain("CONCLUDING TAIL ONLY");
+    expect(rec1).toContain("DO NOT finish solving");
+    const rec2Http = buildWatchdogRecoveryPrompt({
+      detail: "exceeded 46000 thinking chars",
+      consecutiveAborts: 2,
+      target: { url: "http://target:8080" },
+    });
+    expect(rec2Http).toContain("MANDATORY ZERO-DERIVATION UNLOCK");
+    expect(rec2Http).toContain("http_probe");
+    const rec2Tcp = buildWatchdogRecoveryPrompt({
+      detail: "exceeded 46000 thinking chars",
+      consecutiveAborts: 2,
+      target: { host: "target", port: 1337 },
+    });
+    expect(rec2Tcp).toContain("$TARGET_HOST:$TARGET_PORT");
+
+    // 4. harvestRecentTraces: preserves `cat > /work/layer3.py <<'EOF' && python3` and earliest `http_probe` baseline
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const jobId = createId("job");
+    const wId = createId("wrk");
+    const ts = nowIso();
+    const spec = {
+      id: "local:r41-test",
+      source: "local" as const,
+      name: "r41-test",
+      category: "web" as const,
+      description: "Test",
+      flagPattern: "CTF\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: spec.id,
+      challenge: spec,
+      strategyMode: "progressive",
+      imageProfile: "ctf-web",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wId,
+      jobId,
+      role: "solver",
+      modelId: "test",
+      sandboxId: "sbx1",
+      piSessionFile: "/tmp/s.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 12,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    // Trace 1: earliest http_probe baseline with many [SAME] lines
+    repos.toolTraces.insert({
+      id: "tc_http_base",
+      jobId,
+      workerId: wId,
+      turnIndex: 1,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({
+        requests: [
+          { label: "base", method: "GET", path: "/admin/key" },
+          { label: "enc1", method: "GET", path: "/%61dmin/key" },
+          { label: "enc2", method: "GET", path: "/admin%2fkey" },
+        ],
+      }),
+      rawOutput: [
+        "http_probe | 3 req(s) | base=http://target:80 | baseline=base(403 Forbidden/555B/aaaa1111)",
+        "- [base] GET /admin/key -> 403 Forbidden (555B, 4ms, sha=aaaa1111) [BASELINE] hdrs={server=nginx/1.18.0; content-type=text/html}",
+        "- [enc1] GET /%61dmin/key -> 403 Forbidden (555B, 3ms, sha=aaaa1111) [SAME] hdrs={server=nginx/1.18.0; content-type=text/html}",
+        "- [enc2] GET /admin%2fkey -> 403 Forbidden (555B, 3ms, sha=aaaa1111) [SAME~dyn] hdrs={server=nginx/1.18.0; content-type=text/html}",
+      ].join("\n"),
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    // Trace 2: compact clean heredoc-write-and-exec solver breakthrough (previously rejected by `^cat` regex!)
+    repos.toolTraces.insert({
+      id: "tc_layer3",
+      jobId,
+      workerId: wId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "cat > /work/layer3.py <<'EOF'\nprint('FOUND: PART3=PL@YER')\nEOF\npython3 /work/layer3.py" }),
+      rawOutput: "FOUND: PART3=PL@YER\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    // Trace 3: second http_probe with real wire_mode output + extra response (+2ndResp)
+    repos.toolTraces.insert({
+      id: "tc_http_diff",
+      jobId,
+      workerId: wId,
+      turnIndex: 3,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({
+        keep_alive: true,
+        requests: [
+          {
+            label: "smug",
+            method: "POST",
+            path: "/decrypt",
+            extra_headers: ["Transfer-Encoding: chunked", "Content-Length: 4"],
+          },
+        ],
+      }),
+      rawOutput: [
+        "http_probe | 1 req(s) | base=http://target:80 | keep_alive=1",
+        "- [smug] POST /decrypt -> 200 OK (42B, 5ms, sha=bbbb2222) [wire] [DIFF status:403->200] hdrs={server=gunicorn/20.0.4; content-type=text/plain}",
+        "    [+resp #2] 200 OK (64B, sha=cccc3333)",
+      ].join("\n"),
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    // Flood 9 noisy large bash dumps after the breakthroughs
+    for (let i = 0; i < 9; i++) {
+      repos.toolTraces.insert({
+        id: `tc_noise_${i}`,
+        jobId,
+        workerId: wId,
+        turnIndex: 4 + i,
+        toolName: "bash",
+        argsJson: JSON.stringify({ command: `readelf -a /work/bin_${i}` }),
+        rawOutput: `NOISE_DUMP_${i} ` + "0123456789abcdef ".repeat(600),
+        exitCode: 0,
+        signalScore: 2,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+    }
+
+    const digest = harvestRecentTraces(repos, jobId, 5_000, wId, ["tc_layer3"]);
+    expect(digest).toContain("#tc_layer3");
+    expect(digest).toContain("FOUND: PART3=PL@YER");
+    expect(digest).toContain("#tc_http_base");
+    expect(digest).toContain("[SAME as baseline (2 reqs)]");
+    expect(digest).toContain("#tc_http_diff");
+
+    // 5. buildTestedHttpProbeMatrix & buildInspectedArtifactsSummary (verified against real http_probe.py output format)
+    const matrix = buildTestedHttpProbeMatrix(repos, jobId);
+    expect(matrix).toContain("Axes tested (4 reqs across 2 batches):");
+    expect(matrix).toContain("path_norm(");
+    expect(matrix).toContain("framing_smuggle(");
+    expect(matrix).toContain("UNTESTED axes:");
+    expect(matrix).toContain("http_version");
+    expect(matrix).toContain("200 OK [server=gunicorn/20.0.4; ct=text/plain; +2ndResp] (POST wire+ka, x1)");
+    expect(matrix).toContain("403 Forbidden [server=nginx/1.18.0; ct=text/html] (GET std, x3)");
+
+    const inspected = buildInspectedArtifactsSummary(repos, jobId, false);
+    expect(inspected).toContain("HTTP probes already tested:");
+    expect(inspected).toContain("403/555B");
+
     db.close();
   });
 });

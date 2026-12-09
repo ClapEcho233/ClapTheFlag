@@ -176,8 +176,16 @@ export interface CtfExtensionContext {
     thinkingFlagNudgesUsed?: number;
     /** Count of empirically grounded piecewise candidate flag nudges delivered to this worker (capped at 4) */
     groundedFlagNudgesUsed?: number;
-    /** Turn index when each clean candidate flag was first observed in tool output */
+    /** Turn index when each clean or grounded candidate flag was first observed */
     observedFlagFirstSeenTurn?: Map<string, number>;
+    /** Turn index when each candidate flag was last nudged/escalated for verification */
+    flagLastNudgedTurn?: Map<string, number>;
+    /** Escalation level per candidate flag (0 = initial nudge, 1 = urgent re-nudge #1, 2 = critical re-nudge #2) */
+    flagEscalationLevel?: Map<string, number>;
+    /** Last cumulative turn index on which submit_flag was called by this worker */
+    lastSubmitFlagTurn?: number;
+    /** Provenance strength metadata per empirically grounded candidate flag */
+    groundedCandidateMeta?: Map<string, { traceCount: number; coverageRatio: number }>;
     /** Active assigned Oracle #1 / Micro-Oracle plan text preserved across compaction & 1301 resets */
     activeOraclePlan?: string;
     /** Turn index at which compaction last ran (used for threshold-compaction cooldown hysteresis) */

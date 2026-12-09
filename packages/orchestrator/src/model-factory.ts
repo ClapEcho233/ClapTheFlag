@@ -628,7 +628,7 @@ export function attachProviderConcurrencyLimiter(
   const origStreamSimple = runtime.streamSimple.bind(runtime);
   const firstEventTimeoutMs = Math.max(50, timeouts?.firstEventTimeoutMs ?? 120_000);
   const idleChunkTimeoutMs = Math.max(50, timeouts?.idleChunkTimeoutMs ?? 75_000);
-  const requestTimeoutMs = Math.max(50, timeouts?.requestTimeoutMs ?? 120_000);
+  const requestTimeoutMs = Math.max(50, timeouts?.requestTimeoutMs ?? 180_000);
   const abortForceGraceMs = Math.min(1_500, Math.max(50, Math.floor(idleChunkTimeoutMs / 2)));
 
   const checkRateLimitResult = (provider: string, modelKey: string, result: unknown) => {

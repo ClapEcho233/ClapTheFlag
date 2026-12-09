@@ -278,6 +278,60 @@ function isWordTokenBoundary(text: string, start: number, len: number): boolean 
   return (!prev || !isWord(prev)) && (!next || !isWord(next));
 }
 
+export interface UnrejectedCandidateInfo {
+  flag: string;
+  coverageRatio: number;
+  directClean?: boolean;
+}
+
+export function extractFlagInner(flag: string): string {
+  const openBrace = flag.indexOf("{");
+  const closeBrace = flag.lastIndexOf("}");
+  return openBrace >= 0 && closeBrace > openBrace ? flag.slice(openBrace + 1, closeBrace) : flag;
+}
+
+export function normFlagInner(flag: string): string {
+  return extractFlagInner(flag).replace(/[_-]/g, "");
+}
+
+/**
+ * Returns true when `cand` is strictly subsumed by another unrejected, non-honeypot candidate:
+ * - Either `cand` is a strictly shorter partial fragment of a longer candidate (preserving directly observed clean flags
+ *   over merely assembled ones), OR
+ * - Both have the same separator-stripped inner text and `other` has strictly stronger raw coverage (e.g. verbatim
+ *   concatenation vs synthetic `_`/`-` connector insertion) or direct clean-trace observation.
+ * Once the stronger candidate is rejected (`WRONG_FLAG`), shorter/separator variants automatically become eligible.
+ */
+export function isSubsumedByStrongerUnrejected(
+  cand: string,
+  candCoverage: number,
+  allUnrejected: Iterable<UnrejectedCandidateInfo>,
+  candDirectClean = false,
+): boolean {
+  const normCand = normFlagInner(cand);
+  if (!normCand) return false;
+  for (const other of allUnrejected) {
+    if (other.flag === cand) continue;
+    const normOther = normFlagInner(other.flag);
+    if (!normOther) continue;
+    if (
+      normOther.length > normCand.length &&
+      normOther.includes(normCand) &&
+      (!candDirectClean || Boolean(other.directClean))
+    ) {
+      return true;
+    }
+    if (
+      normOther === normCand &&
+      (!candDirectClean || Boolean(other.directClean)) &&
+      ((Boolean(other.directClean) && !candDirectClean) || other.coverageRatio > candCoverage + 1e-6)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Verifies whether a candidate flag assembled in assistant reasoning/response is empirically grounded
  * in this worker's own recent clean execution tool outputs (`>=90%` of inner chars covered by 1-4 verbatim
@@ -287,14 +341,14 @@ function isWordTokenBoundary(text: string, start: number, len: number): boolean 
 function findEmpiricalTraceProvenance(
   ctx: CtfExtensionContext,
   cand: string,
-): { grounded: boolean; traceIds: string[] } {
+): { grounded: boolean; traceIds: string[]; coverageRatio: number } {
   const openBrace = cand.indexOf("{");
   const closeBrace = cand.lastIndexOf("}");
-  if (openBrace < 0 || closeBrace <= openBrace) return { grounded: false, traceIds: [] };
+  if (openBrace < 0 || closeBrace <= openBrace) return { grounded: false, traceIds: [], coverageRatio: 0 };
   const inner = cand.slice(openBrace + 1, closeBrace);
-  if (inner.length < 6 || inner.length > 160) return { grounded: false, traceIds: [] };
+  if (inner.length < 6 || inner.length > 160) return { grounded: false, traceIds: [], coverageRatio: 0 };
   // Flag-safe printable charset (rejects random binary/XOR punctuation noise like ~`^|\;<>)
-  if (!/^[A-Za-z0-9_@!$%?&+:=.,/()#'-]+$/.test(inner)) return { grounded: false, traceIds: [] };
+  if (!/^[A-Za-z0-9_@!$%?&+:=.,/()#'-]+$/.test(inner)) return { grounded: false, traceIds: [], coverageRatio: 0 };
 
   const EXEC_TOOLS = new Set([
     "bash",
@@ -340,7 +394,7 @@ function findEmpiricalTraceProvenance(
     cleanSources.push({ id: t.id, text });
     totalChars += text.length;
   }
-  if (cleanSources.length === 0) return { grounded: false, traceIds: [] };
+  if (cleanSources.length === 0) return { grounded: false, traceIds: [], coverageRatio: 0 };
 
   // Find longest matching clean-trace substring covering `inner` greedily in <=4 pieces via 4-char anchor extension
   const coveredTraceIds = new Set<string>();
@@ -402,9 +456,9 @@ function findEmpiricalTraceProvenance(
   const coverageRatio = coveredChars / inner.length;
   const meetsStrength = maxChunkLen >= 6 || (pieces === 1 && coveredChars === inner.length && inner.length >= 5);
   if (coverageRatio >= 0.9 && meetsStrength && coveredTraceIds.size > 0) {
-    return { grounded: true, traceIds: [...coveredTraceIds].slice(0, 3) };
+    return { grounded: true, traceIds: [...coveredTraceIds].slice(0, 3), coverageRatio };
   }
-  return { grounded: false, traceIds: [] };
+  return { grounded: false, traceIds: [], coverageRatio };
 }
 
 function isSpeculativeThinkingFlagCandidate(cand: string, challengeDescription: string): boolean {
@@ -560,10 +614,10 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       const stripThinking = Boolean(ctx.shared.stripThinkingNextTurn);
       const hasEmptyAbort = messages.some((m) => isEmptyNoToolStop(m));
       const hasAdjacentWatchdog = messages.some((_, idx) => isSupersededWatchdogAt(messages, idx));
-      // Proactively prune only pathological thinking blocks (>32,000 chars) from assistant messages
-      // strictly older than the latest 2 assistant turns: preserves server-side KV cache on healthy
-      // 10k-27k strong-thinking turns (r35 telemetry proved 9,000c caused 10 cache busts totaling -89k tokens!).
-      const BLOATED_THINKING_CHARS = 32_000;
+      // Proactively prune only pathological thinking blocks (>48,000 chars) from assistant messages
+      // strictly older than the latest 2 assistant turns: aligns with strong-thinking dynamic caps
+      // (32k-46k) so valid deep-reasoning turns stay intact without busting server-side KV caches.
+      const BLOATED_THINKING_CHARS = 48_000;
       const assistantIndices: number[] = [];
       for (let i = 0; i < messages.length; i++) {
         if (messages[i]?.role === "assistant") assistantIndices.push(i);
@@ -637,6 +691,25 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       }
       return { messages: filtered as typeof event.messages };
     });
+
+    const collectAllUnrejectedKnown = (): UnrejectedCandidateInfo[] => {
+      const list: UnrejectedCandidateInfo[] = [];
+      const seen = new Set<string>();
+      for (const flag of ctx.shared.observedCleanFlags.keys()) {
+        if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
+        seen.add(flag);
+        list.push({ flag, coverageRatio: 1, directClean: true });
+      }
+      if (ctx.shared.groundedAssembledFlags) {
+        for (const flag of ctx.shared.groundedAssembledFlags.keys()) {
+          if (seen.has(flag) || ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
+          seen.add(flag);
+          const meta = ctx.shared.groundedCandidateMeta?.get(flag);
+          list.push({ flag, coverageRatio: meta?.coverageRatio ?? 0.95, directClean: false });
+        }
+      }
+      return list;
+    };
 
     pi.on("before_agent_start", async () => {
       const alertText = ctx.memory.consumePendingAlerts(ctx.workerId, {
@@ -722,13 +795,6 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         }
       }
 
-      const signalScore = computeSignalScore(
-        event.toolName,
-        rawText,
-        ctx.challenge.flagPattern,
-        finalRisk,
-      );
-
       const isTrivialWriteEditAck =
         (event.toolName === "write" || event.toolName === "edit") &&
         !event.isError &&
@@ -755,6 +821,13 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         !event.isError &&
         event.toolName === "bash" &&
         isMaskedBashRuntimeError(rawText, bashCmdForErr);
+      const signalScore = computeSignalScore(
+        event.toolName,
+        rawText,
+        ctx.challenge.flagPattern,
+        finalRisk,
+        { exitCode: maskedError ? 1 : numericExitCode, command: bashCmdForErr },
+      );
       const trace: ToolTraceRecord = {
         id: traceId,
         jobId: ctx.jobId,
@@ -901,6 +974,9 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       const didSubmitThisTurn = event.toolResults.some(
         (r) => (r as { toolName?: string } | undefined)?.toolName === "submit_flag",
       );
+      if (didSubmitThisTurn) {
+        ctx.shared.lastSubmitFlagTurn = cumulativeTurn;
+      }
       const thinkingNudgesUsed = ctx.shared.thinkingFlagNudgesUsed ?? 0;
       const groundedNudgesUsed = ctx.shared.groundedFlagNudgesUsed ?? 0;
       const dueCandidates: Array<{
@@ -908,6 +984,9 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         source: string;
         fromThinking?: boolean;
         empiricallyGrounded?: boolean;
+        directClean?: boolean;
+        traceCount?: number;
+        coverageRatio?: number;
       }> = [];
       if (
         !isSubagent &&
@@ -917,13 +996,45 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
       ) {
         ctx.shared.observedFlagFirstSeenTurn ??= new Map();
         ctx.shared.nudgedCandidateFlags ??= new Set();
+        ctx.shared.groundedCandidateMeta ??= new Map();
+        const existingUnrejected = collectAllUnrejectedKnown();
         for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
           if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
-          if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
           if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
             ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
           }
-          dueCandidates.push({ flag, source: `trace ${traceId}` });
+          if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
+          if (isSubsumedByStrongerUnrejected(flag, 1, existingUnrejected, true)) continue;
+          dueCandidates.push({
+            flag,
+            source: `trace ${traceId}`,
+            directClean: true,
+            traceCount: 1,
+            coverageRatio: 1,
+          });
+        }
+        // Also surface previously stored grounded assembled candidates that unlocked after a stronger
+        // candidate was rejected (`WRONG_FLAG`) or overflowed the 2-item nudge cap on an earlier turn.
+        if (!ctx.shared.taintWindow && groundedNudgesUsed < 4 && ctx.shared.groundedAssembledFlags) {
+          for (const [flag, traceIds] of ctx.shared.groundedAssembledFlags.entries()) {
+            if (ctx.shared.observedCleanFlags.has(flag)) continue;
+            if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
+            if (!ctx.shared.observedFlagFirstSeenTurn.has(flag)) {
+              ctx.shared.observedFlagFirstSeenTurn.set(flag, cumulativeTurn);
+            }
+            if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
+            const meta = ctx.shared.groundedCandidateMeta?.get(flag);
+            const cov = meta?.coverageRatio ?? 0.95;
+            if (isSubsumedByStrongerUnrejected(flag, cov, existingUnrejected, false)) continue;
+            const traceLabel = traceIds.map((id) => `#${id}`).join(", ") || "clean traces";
+            dueCandidates.push({
+              flag,
+              source: `empirically grounded in ${traceLabel}`,
+              empiricallyGrounded: true,
+              traceCount: meta?.traceCount ?? traceIds.length,
+              coverageRatio: cov,
+            });
+          }
         }
 
         // Scan assistant text/thinking ONLY when the challenge uses a concrete literal flag prefix
@@ -973,12 +1084,26 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                   ctx.shared.groundedAssembledFlags = new Map();
                 }
                 ctx.shared.groundedAssembledFlags.set(cand, provenance.traceIds);
+                if (!ctx.shared.observedFlagFirstSeenTurn.has(cand)) {
+                  ctx.shared.observedFlagFirstSeenTurn.set(cand, cumulativeTurn);
+                }
+                ctx.shared.groundedCandidateMeta.set(cand, {
+                  traceCount: provenance.traceIds.length,
+                  coverageRatio: provenance.coverageRatio,
+                });
+                const updatedPool = collectAllUnrejectedKnown();
+                if (isSubsumedByStrongerUnrejected(cand, provenance.coverageRatio, updatedPool, false)) {
+                  continue;
+                }
                 const cites = provenance.traceIds.map((id) => `#${id}`).join(", ");
                 dueCandidates.push({
                   flag: cand,
                   source: `pieces verified in clean trace(s) ${cites}`,
                   fromThinking: bucket.fromThinking,
                   empiricallyGrounded: true,
+                  directClean: false,
+                  traceCount: provenance.traceIds.length,
+                  coverageRatio: provenance.coverageRatio,
                 });
               } else {
                 if (cumulativeTurn < 3) continue;
@@ -986,11 +1111,16 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                 // Ungrounded candidate: keep strict r37 hesitation-only + speculative-context shields!
                 if (bucket.fromThinking && !isHesitationTurn) continue;
                 if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
+                const currentPool = collectAllUnrejectedKnown();
+                if (isSubsumedByStrongerUnrejected(cand, 0, currentPool, false)) continue;
                 dueCandidates.push({
                   flag: cand,
                   source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
                   fromThinking: bucket.fromThinking,
                   empiricallyGrounded: false,
+                  directClean: false,
+                  traceCount: 0,
+                  coverageRatio: 0,
                 });
               }
             }
@@ -1035,42 +1165,163 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
 
         if (!isSubagent && !didSubmitThisTurn && dueCandidates.length > 0) {
           ctx.shared.nudgedCandidateFlags ??= new Set();
+          ctx.shared.flagLastNudgedTurn ??= new Map();
+          ctx.shared.flagEscalationLevel ??= new Map();
           {
             // Never mix grounded and ungrounded candidates into the same `[EMPIRICALLY ASSEMBLED]` banner!
             const groundedOnly = dueCandidates.filter((c) => Boolean(c.empiricallyGrounded));
-            const selectedPool = groundedOnly.length > 0 ? groundedOnly : dueCandidates;
-            const toNudge = selectedPool.slice(-3);
-            const allEmpiricallyGrounded = toNudge.every((c) => Boolean(c.empiricallyGrounded));
-            const allFromThinkingUngrounded = toNudge.every((c) => Boolean(c.fromThinking) && !c.empiricallyGrounded);
-            const anyUngroundedFromAssistant = toNudge.some(
-              (c) => !c.empiricallyGrounded && (c.fromThinking || c.source === "stated in your response"),
-            );
-            for (const c of toNudge) {
-              ctx.shared.nudgedCandidateFlags.add(c.flag);
+            const selectedRaw = groundedOnly.length > 0 ? groundedOnly : dueCandidates;
+            // Filter intra-turn subsumption & rank strongest-first (directClean, traceCount, inner length, coverage)
+            const fullUnrejectedPool: UnrejectedCandidateInfo[] = [
+              ...collectAllUnrejectedKnown(),
+              ...selectedRaw.map((c) => ({
+                flag: c.flag,
+                coverageRatio: c.coverageRatio ?? (c.directClean ? 1 : 0.95),
+                directClean: Boolean(c.directClean),
+              })),
+            ];
+            const selectedPool = selectedRaw
+              .filter(
+                (c) =>
+                  !isSubsumedByStrongerUnrejected(
+                    c.flag,
+                    c.coverageRatio ?? (c.directClean ? 1 : 0.95),
+                    fullUnrejectedPool,
+                    Boolean(c.directClean),
+                  ),
+              )
+              .sort((a, b) => {
+                const dc = Number(Boolean(b.directClean)) - Number(Boolean(a.directClean));
+                if (dc !== 0) return dc;
+                const tc = (b.traceCount ?? 0) - (a.traceCount ?? 0);
+                if (tc !== 0) return tc;
+                const il = normFlagInner(b.flag).length - normFlagInner(a.flag).length;
+                if (il !== 0) return il;
+                return (b.coverageRatio ?? 0) - (a.coverageRatio ?? 0);
+              });
+            const toNudge = selectedPool.slice(0, 2);
+            if (toNudge.length > 0) {
+              const allEmpiricallyGrounded = toNudge.every((c) => Boolean(c.empiricallyGrounded));
+              const allFromThinkingUngrounded = toNudge.every((c) => Boolean(c.fromThinking) && !c.empiricallyGrounded);
+              const anyUngroundedFromAssistant = toNudge.some(
+                (c) => !c.empiricallyGrounded && (c.fromThinking || c.source === "stated in your response"),
+              );
+              for (const c of toNudge) {
+                ctx.shared.nudgedCandidateFlags.add(c.flag);
+                ctx.shared.flagLastNudgedTurn.set(c.flag, cumulativeTurn);
+                if (!ctx.shared.flagEscalationLevel.has(c.flag)) {
+                  ctx.shared.flagEscalationLevel.set(c.flag, 0);
+                }
+              }
+              if (allEmpiricallyGrounded) {
+                ctx.shared.groundedFlagNudgesUsed = groundedNudgesUsed + 1;
+              } else if (anyUngroundedFromAssistant) {
+                ctx.shared.thinkingFlagNudgesUsed = thinkingNudgesUsed + 1;
+              }
+              const listing = toNudge
+                .map((c) => `\`${c.flag}\` (${c.source})`)
+                .join(", ");
+              if (allEmpiricallyGrounded) {
+                steerParts.push(
+                  `[EMPIRICALLY ASSEMBLED CANDIDATE FLAG] Candidate(s) matching the challenge flag format are grounded in your own clean tool outputs: ${listing}. ` +
+                    `Even if the text looks unusual, \`submit_flag\` is zero-cost and non-destructive — call \`submit_flag\` on your next turn (optionally in parallel with any further investigation).`,
+                );
+              } else if (allFromThinkingUngrounded) {
+                steerParts.push(
+                  `[POSSIBLE CANDIDATE FLAG IN NOTES] Candidate(s) matching the challenge flag format appeared in your reasoning: ${listing}. ` +
+                    `If this is your derived answer (not a discarded guess), verify it via \`submit_flag\` on your next turn (zero-cost and non-destructive).`,
+                );
+              } else {
+                steerParts.push(
+                  `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared: ${listing}. ` +
+                    `Call \`submit_flag\` on your next turn (you may call it in parallel with any verification command — submission is zero-cost and non-destructive).`,
+                );
+              }
             }
-            if (allEmpiricallyGrounded) {
-              ctx.shared.groundedFlagNudgesUsed = groundedNudgesUsed + 1;
-            } else if (anyUngroundedFromAssistant) {
-              ctx.shared.thinkingFlagNudgesUsed = thinkingNudgesUsed + 1;
+          }
+        } else if (
+          !isSubagent &&
+          !didSubmitThisTurn &&
+          dueCandidates.length === 0 &&
+          !ctx.shared.taintWindow
+        ) {
+          // Escalating anti-paralysis re-nudge: if the worker ignored an empirically grounded or
+          // directly observed clean candidate flag for >=3 turns with ZERO submit_flag calls,
+          // re-escalate up to 2 times (Level 1 URGENT at >=3 turns, Level 2 CRITICAL at >=6 turns).
+          const allUnrejected = collectAllUnrejectedKnown();
+          if (allUnrejected.length > 0 && ctx.shared.nudgedCandidateFlags && ctx.shared.nudgedCandidateFlags.size > 0) {
+            ctx.shared.flagLastNudgedTurn ??= new Map();
+            ctx.shared.flagEscalationLevel ??= new Map();
+            ctx.shared.observedFlagFirstSeenTurn ??= new Map();
+            const lastSubmit = ctx.shared.lastSubmitFlagTurn ?? -1;
+            const eligible: Array<{
+              flag: string;
+              directClean: boolean;
+              traceCount: number;
+              coverageRatio: number;
+              cites: string;
+              escLevel: number;
+              ignoredTotal: number;
+            }> = [];
+            for (const item of allUnrejected) {
+              if (!ctx.shared.nudgedCandidateFlags.has(item.flag)) continue;
+              if (isSubsumedByStrongerUnrejected(item.flag, item.coverageRatio, allUnrejected, Boolean(item.directClean))) {
+                continue;
+              }
+              const escLevel = ctx.shared.flagEscalationLevel.get(item.flag) ?? 0;
+              if (escLevel >= 2) continue;
+              const firstSeen = ctx.shared.observedFlagFirstSeenTurn.get(item.flag) ?? cumulativeTurn;
+              const lastNudged = ctx.shared.flagLastNudgedTurn.get(item.flag) ?? firstSeen;
+              if (cumulativeTurn - Math.max(lastNudged, lastSubmit) < 3) continue;
+              const directTrace = ctx.shared.observedCleanFlags.get(item.flag);
+              const groundedTraces = ctx.shared.groundedAssembledFlags?.get(item.flag);
+              const cites = directTrace
+                ? `trace #${directTrace}`
+                : groundedTraces && groundedTraces.length > 0
+                  ? `trace(s) ${groundedTraces.map((id) => `#${id}`).join(", ")}`
+                  : "clean traces";
+              const meta = ctx.shared.groundedCandidateMeta?.get(item.flag);
+              eligible.push({
+                flag: item.flag,
+                directClean: Boolean(item.directClean),
+                traceCount: directTrace ? 1 : (meta?.traceCount ?? groundedTraces?.length ?? 1),
+                coverageRatio: item.coverageRatio,
+                cites,
+                escLevel,
+                ignoredTotal: Math.max(cumulativeTurn - firstSeen, cumulativeTurn - lastNudged),
+              });
             }
-            const listing = toNudge
-              .map((c) => `\`${c.flag}\` (${c.source})`)
-              .join(", ");
-            if (allEmpiricallyGrounded) {
-              steerParts.push(
-                `[EMPIRICALLY ASSEMBLED CANDIDATE FLAG] Candidate(s) matching the challenge flag format are grounded in your own clean tool outputs: ${listing}. ` +
-                  `Even if the text looks unusual, \`submit_flag\` is zero-cost and non-destructive — call \`submit_flag\` on your next turn (optionally in parallel with any further investigation).`,
-              );
-            } else if (allFromThinkingUngrounded) {
-              steerParts.push(
-                `[POSSIBLE CANDIDATE FLAG IN NOTES] Candidate(s) matching the challenge flag format appeared in your reasoning: ${listing}. ` +
-                  `If this is your derived answer (not a discarded guess), verify it via \`submit_flag\` on your next turn (zero-cost and non-destructive).`,
-              );
-            } else {
-              steerParts.push(
-                `[UNSUBMITTED CANDIDATE FLAG] Clean candidate(s) matching the challenge flag format appeared: ${listing}. ` +
-                  `Call \`submit_flag\` on your next turn (you may call it in parallel with any verification command — submission is zero-cost and non-destructive).`,
-              );
+            eligible.sort((a, b) => {
+              const dc = Number(b.directClean) - Number(a.directClean);
+              if (dc !== 0) return dc;
+              const tc = b.traceCount - a.traceCount;
+              if (tc !== 0) return tc;
+              const il = normFlagInner(b.flag).length - normFlagInner(a.flag).length;
+              if (il !== 0) return il;
+              return b.coverageRatio - a.coverageRatio;
+            });
+            const toEscalate = eligible.slice(0, 2);
+            if (toEscalate.length > 0) {
+              const maxNextLevel = Math.max(...toEscalate.map((e) => e.escLevel + 1));
+              for (const e of toEscalate) {
+                ctx.shared.flagEscalationLevel.set(e.flag, e.escLevel + 1);
+                ctx.shared.flagLastNudgedTurn.set(e.flag, cumulativeTurn);
+              }
+              const top = toEscalate[0]!;
+              const listing = toEscalate.map((e) => `\`${e.flag}\` (${e.cites})`).join(", ");
+              if (maxNextLevel === 1) {
+                steerParts.push(
+                  `[URGENT — UNTESTED GROUNDED FLAG PARALYSIS] You have ignored empirically grounded candidate(s) for ${top.ignoredTotal} turn(s) with 0 \`submit_flag\` calls: ${listing}. ` +
+                    `STOP searching auxiliary artifacts or speculating about hidden layers before testing what you already derived. ` +
+                    `MANDATORY NEXT ACTION: Call \`submit_flag\` on \`${top.flag}\` on your VERY NEXT turn (optionally in parallel with another tool) — \`submit_flag\` is zero-cost and non-destructive.`,
+                );
+              } else {
+                steerParts.push(
+                  `[CRITICAL — 0 SUBMISSIONS AFTER ${top.ignoredTotal} TURNS WITH EMPIRICALLY GROUNDED FLAG] ` +
+                    `You still have not tested ${listing}. ` +
+                    `Call \`submit_flag(flag="${top.flag}", ...)\` FIRST in your next tool batch before doing anything else — if accepted you win immediately, and if rejected you receive concrete feedback.`,
+                );
+              }
             }
           }
         }
@@ -1117,10 +1368,32 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         imageProfile: ctx.sandbox.imageProfile,
         activeOraclePlan: ctx.shared.activeOraclePlan,
         rejectedFlags: [...ctx.shared.rejectedFlags],
-        observedCleanFlags: [...ctx.shared.observedCleanFlags.entries()].map(([flag, traceId]) => ({
-          flag,
-          traceId,
-        })),
+        observedCleanFlags: (() => {
+          const allUnrejected = collectAllUnrejectedKnown();
+          const directList = [...ctx.shared.observedCleanFlags.entries()]
+            .filter(
+              ([flag]) =>
+                !ctx.shared.rejectedFlags.has(flag) &&
+                !ctx.shared.honeypotFlags.has(flag) &&
+                !isSubsumedByStrongerUnrejected(flag, 1, allUnrejected, true),
+            )
+            .map(([flag, traceId]) => ({ flag, traceId }));
+          const assembledList = [...(ctx.shared.groundedAssembledFlags?.entries() ?? [])]
+            .filter(([flag]) => {
+              if (
+                ctx.shared.observedCleanFlags.has(flag) ||
+                ctx.shared.rejectedFlags.has(flag) ||
+                ctx.shared.honeypotFlags.has(flag)
+              ) {
+                return false;
+              }
+              const cov = ctx.shared.groundedCandidateMeta?.get(flag)?.coverageRatio ?? 0.95;
+              return !isSubsumedByStrongerUnrejected(flag, cov, allUnrejected, false);
+            })
+            .map(([flag, traceIds]) => ({ flag, traceId: traceIds[0] ?? "grounded" }));
+          // Place direct clean-trace flags LAST so downstream `.slice(-5)` always preserves them over assembled flags
+          return [...assembledList, ...directList];
+        })(),
         signal: event.signal,
       });
       if (event.signal?.aborted) {
@@ -1431,6 +1704,12 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
         const preflight = checkBashPreflight(event.input.command, {
           offlineInternet: ctx.networkMode !== undefined && ctx.networkMode !== "online_ctf",
           currentProfile: ctx.sandbox.imageProfile,
+          hasRemoteTarget: Boolean(
+            ctx.liveTarget?.url ||
+              ctx.liveTarget?.host ||
+              ctx.challenge.target?.url ||
+              ctx.challenge.target?.host,
+          ),
         });
         if (preflight.blocked) {
           recordGuardrail(ctx, {

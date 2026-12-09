@@ -46,6 +46,7 @@ import {
   detectHijackBashInTaintWindow,
   extractInlineCommandTimeoutSec,
   isMaskedBashRuntimeError,
+  isSubsumedByStrongerUnrejected,
   isTrivialVerifyCmdCheat,
   normalizeCommandSignature,
   sanitizeAndWrapOutput,
@@ -535,7 +536,7 @@ describe("@claptheflag/pi-extensions", () => {
     };
     await mockSb.writeFile("/work/fallback.png", pngMagic);
 
-    let remainingSec = 100; // explicit timeout: 55% = 55s (capped at baseMaxTimeoutSec=90 when requested=60 -> 55s)
+    let remainingSec = 100; // explicit timeout: rem - 15 = 85s -> requested 60s stays unclamped at 60s!
     const ops = createSandboxOperations(mockSb, {
       defaultTimeoutSec: 30,
       maxTimeoutSec: 90,
@@ -547,11 +548,15 @@ describe("@claptheflag/pi-extensions", () => {
     expect(await ops.read.detectImageMimeType?.("/work/notes.txt")).toBeNull();
 
     await ops.bash.exec("echo hi", "/work", { timeout: 60, onData: () => {} });
-    expect(recordedTimeouts[0]).toBe(55_000);
+    expect(recordedTimeouts[0]).toBe(60_000);
 
     remainingSec = 30; // unspecified timeout: 40% = 12s -> clamped to 20s floor
     await ops.bash.exec("echo hi", "/work", { onData: () => {} });
     expect(recordedTimeouts[1]).toBe(20_000);
+
+    remainingSec = 12; // tight remaining budget (<25s): safeFloor = max(5, 12-3) = 9s -> NEVER overshoots deadline!
+    await ops.bash.exec("echo hi", "/work", { timeout: 60, onData: () => {} });
+    expect(recordedTimeouts[2]).toBe(9_000);
 
     // Test ghidra_decompile turn-level micro-batch coalescing (2 parallel calls -> ONE JVM invocation!)
     // + serialization across sequential waves + SHA-256 disk-cache hit flag propagation
@@ -1037,8 +1042,8 @@ describe("@claptheflag/pi-extensions", () => {
     ];
     expect(await mbContextHandler!({ messages: mediumMsgs })).toBeUndefined();
 
-    // Pathologically bloated (>32,000c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
-    const bloatedStr = "x".repeat(34_000);
+    // Pathologically bloated (>48,000c) thinking on older turn (idx 1) gets pruned, while recent 2 assistant turns (idx 2, 3) stay intact!
+    const bloatedStr = "x".repeat(50_000);
     const bloatedMsgs = [
       { role: "user", content: "solve" },
       { role: "assistant", content: [{ type: "thinking", thinking: bloatedStr }, { type: "toolCall", name: "bash" }] },
@@ -2181,6 +2186,306 @@ describe("@claptheflag/pi-extensions", () => {
     expect(racerSteers[0]).toContain("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]");
     expect(racerSteers[0]).toContain("CTF{alpha77_kappa55sigma}");
     expect(racerShared.groundedAssembledFlags?.has("CTF{alpha77_kappa55sigma}")).toBe(true);
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("enforces subsumption filtering, anti-paralysis escalation, signal scoring boosts, preflight Rule 10, heredoc-safe timeout extraction, and Ghidra partial cache + AbortSignal (r41)", async () => {
+    // 1. Subsumption filter: shorter partial and lower-coverage separator variant suppressed while longer verbatim is unrejected
+    const unrejectedPool = [
+      { flag: "CTF{6001337ALPHAPL@YER}", coverageRatio: 1.0, directClean: false },
+      { flag: "CTF{PL@YER}", coverageRatio: 1.0, directClean: false },
+      { flag: "CTF{6001337_ALPHA_PL@YER}", coverageRatio: 0.91, directClean: false },
+    ];
+    expect(isSubsumedByStrongerUnrejected("CTF{PL@YER}", 1.0, unrejectedPool, false)).toBe(true);
+    expect(isSubsumedByStrongerUnrejected("CTF{6001337_ALPHA_PL@YER}", 0.91, unrejectedPool, false)).toBe(true);
+    expect(isSubsumedByStrongerUnrejected("CTF{6001337ALPHAPL@YER}", 1.0, unrejectedPool, false)).toBe(false);
+    // Once longer candidate is rejected (removed from unrejectedPool), shorter/separator variants unlock!
+    const afterReject = unrejectedPool.slice(1);
+    expect(isSubsumedByStrongerUnrejected("CTF{6001337_ALPHA_PL@YER}", 0.91, afterReject, false)).toBe(false);
+
+    // 2. Anti-paralysis escalating re-nudges (Level 1 at >=3 ignored turns, Level 2 at >=6, capped at 2)
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const wId = createId("wrk");
+    const ts = nowIso();
+    const challenge: ChallengeSpec = {
+      id: "local:r41-paralysis",
+      source: "local",
+      name: "r41-paralysis",
+      category: "rev",
+      description: "Multi-layer check",
+      flagPattern: "CTF\\{[^}]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: challenge.id,
+      challenge,
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wId,
+      jobId,
+      role: "solver",
+      modelId: "test",
+      sandboxId: "sbx",
+      piSessionFile: "/tmp/s.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    for (let i = 0; i < 3; i++) {
+      repos.toolTraces.insert({
+        id: `tc_clean_${i}`,
+        jobId,
+        workerId: wId,
+        turnIndex: i + 1,
+        toolName: "bash",
+        argsJson: JSON.stringify({ command: `python3 /work/stage${i}.py` }),
+        rawOutput: i === 0 ? "STAGE1=6001337" : i === 1 ? "STAGE2=ALPHA" : "STAGE3=PL@YER",
+        exitCode: 0,
+        signalScore: 3,
+        injectionRisk: "none",
+        createdAt: ts,
+      });
+    }
+    const faux = fauxProvider({ provider: "faux-r41-mem", models: [{ id: "m", contextWindow: 64_000, maxTokens: 2048 }] });
+    const rt = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    rt.registerNativeProvider(faux.provider);
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime: rt,
+      maxAsyncCostUsd: 0,
+    });
+    const shared = createSharedExtensionState();
+    shared.turnIndex = 3;
+    const steers: string[] = [];
+    let turnEndFn!: (ev: any, ctxApi: any) => Promise<any>;
+    const fakePi: any = {
+      on(ev: string, fn: any) {
+        if (ev === "turn_end") turnEndFn = fn;
+      },
+      registerTool() {},
+      sendMessage(msg: any) {
+        steers.push(String(msg.content ?? ""));
+      },
+    };
+    const extCtx: CtfExtensionContext = {
+      jobId,
+      workerId: wId,
+      challenge,
+      budget: DEFAULT_SOLVE_BUDGET,
+      sandbox: new MockSandboxHandle("ctf-rev-pwn"),
+      memory,
+      repos,
+      eventBus,
+      depth: 0,
+      startedAtMs: Date.now(),
+      shared,
+      verifyFlag: async () => ({ accepted: false, reason: "wrong" }),
+    };
+    createMemoryBridgeExtension(extCtx)(fakePi);
+
+    // Turn 4: worker assembles full candidate + partial noise -> only full candidate nudged (subsumption suppresses partial!)
+    await turnEndFn(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [{ type: "thinking", thinking: "Pieces give CTF{PL@YER} and full CTF{6001337ALPHAPL@YER}" }],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "m4",
+      },
+      { abort: () => {} },
+    );
+    expect(steers).toHaveLength(1);
+    expect(steers[0]).toContain("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]");
+    expect(steers[0]).toContain("CTF{6001337ALPHAPL@YER}");
+    expect(steers[0]).not.toContain("CTF{PL@YER}");
+
+    // Turns 5, 6 (1-2 turns ignored): silent
+    for (const mid of ["m5", "m6"]) {
+      await turnEndFn(
+        { message: { stopReason: "toolUse", content: [{ type: "text", text: "checking more" }] }, toolResults: [{ toolName: "bash" }], messageEntryId: mid },
+        { abort: () => {} },
+      );
+    }
+    expect(steers).toHaveLength(1);
+
+    // Turn 7 (3 turns ignored with 0 submit_flag): Level 1 URGENT re-nudge fires!
+    await turnEndFn(
+      { message: { stopReason: "toolUse", content: [{ type: "text", text: "still checking" }] }, toolResults: [{ toolName: "bash" }], messageEntryId: "m7" },
+      { abort: () => {} },
+    );
+    expect(steers).toHaveLength(2);
+    expect(steers[1]).toContain("[URGENT — UNTESTED GROUNDED FLAG PARALYSIS]");
+    expect(steers[1]).toContain("CTF{6001337ALPHAPL@YER}");
+
+    // Turns 8, 9 -> Turn 10 (+3 more turns ignored): Level 2 CRITICAL re-nudge fires!
+    for (const mid of ["m8", "m9", "m10"]) {
+      await turnEndFn(
+        { message: { stopReason: "toolUse", content: [{ type: "text", text: "still checking" }] }, toolResults: [{ toolName: "bash" }], messageEntryId: mid },
+        { abort: () => {} },
+      );
+    }
+    expect(steers).toHaveLength(3);
+    expect(steers[2]).toContain("[CRITICAL — 0 SUBMISSIONS AFTER");
+
+    // Turns 11..14: capped at 2 re-nudges, no spam!
+    for (const mid of ["m11", "m12", "m13", "m14"]) {
+      await turnEndFn(
+        { message: { stopReason: "toolUse", content: [{ type: "text", text: "still checking" }] }, toolResults: [{ toolName: "bash" }], messageEntryId: mid },
+        { abort: () => {} },
+      );
+    }
+    expect(steers).toHaveLength(3);
+
+    // Rejecting the stronger candidate unlocks the previously stored subsumed grounded candidate on next turn_end!
+    shared.rejectedFlags.add("CTF{6001337ALPHAPL@YER}");
+    await turnEndFn(
+      { message: { stopReason: "toolUse", content: [{ type: "text", text: "checking alt" }] }, toolResults: [{ toolName: "bash" }], messageEntryId: "m15" },
+      { abort: () => {} },
+    );
+    expect(steers).toHaveLength(4);
+    expect(steers[3]).toContain("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]");
+    expect(steers[3]).toContain("CTF{PL@YER}");
+
+    // 3. computeSignalScore boosts for differential http_probe & compact clean solver scripts
+    const diffHttpSig = computeSignalScore(
+      "http_probe",
+      "- [DIFF status] GET /x -> 200 OK (12B, 2ms, sha=12345678)",
+      "CTF\\{[^}]+\\}",
+      "none",
+    );
+    expect(diffHttpSig).toBeGreaterThanOrEqual(4);
+    const cleanScriptSig = computeSignalScore(
+      "bash",
+      "FOUND: layer3=PL@YER\n",
+      "CTF\\{[^}]+\\}",
+      "none",
+      { exitCode: 0, command: "cat > /work/l3.py <<'EOF'\nprint('FOUND: layer3=PL@YER')\nEOF\npython3 /work/l3.py" },
+    );
+    const errTbSig = computeSignalScore(
+      "bash",
+      "Traceback (most recent call last):\n  ValueError: bad\n",
+      "CTF\\{[^}]+\\}",
+      "none",
+      { exitCode: 1, command: "python3 /work/bad.py" },
+    );
+    expect(cleanScriptSig).toBeGreaterThan(errTbSig);
+    expect(cleanScriptSig).toBeGreaterThanOrEqual(4);
+
+    // 4. checkBashPreflight Rule 10: blocks unbounded root/system scans, allows /work, narrow subdirs, piped filters & remote payloads
+    expect(checkBashPreflight("find / -name gunicorn", { hasRemoteTarget: true }).blocked).toBe(true);
+    expect(checkBashPreflight("find / -name gunicorn", { hasRemoteTarget: true }).reason).toContain("ISOLATED");
+    expect(checkBashPreflight("find /usr -name '*.py'", { hasRemoteTarget: true }).blocked).toBe(true);
+    expect(checkBashPreflight("grep -rn gunicorn /usr", { hasRemoteTarget: true }).blocked).toBe(true);
+    expect(checkBashPreflight("rg foo /usr", { hasRemoteTarget: true }).blocked).toBe(true);
+    expect(
+      checkBashPreflight(`python3 -c "import glob; print(glob.glob('/usr/**', recursive=True))"`, {
+        hasRemoteTarget: true,
+      }).blocked,
+    ).toBe(true);
+    expect(checkBashPreflight("find /work -name '*.py'", { hasRemoteTarget: true }).blocked).toBe(false);
+    expect(checkBashPreflight("find /etc/nginx -name '*.conf'", { hasRemoteTarget: true }).blocked).toBe(false);
+    expect(checkBashPreflight("strings /work/bin | rg /lib", { hasRemoteTarget: true }).blocked).toBe(false);
+    expect(checkBashPreflight("rg / /work", { hasRemoteTarget: true }).blocked).toBe(false);
+    expect(checkBashPreflight("find / -maxdepth 2 -name flag", { hasRemoteTarget: false }).blocked).toBe(false);
+    expect(checkBashPreflight(`curl "$TARGET_URL/?cmd=find /"`, { hasRemoteTarget: true }).blocked).toBe(false);
+
+    // 5. extractInlineCommandTimeoutSec: heredoc-safe + attached `-s9`/`-k5s` + quoted `-s 'KILL'`
+    expect(extractInlineCommandTimeoutSec("timeout -s9 -k5s 75 python3 /work/s.py")).toBe(75);
+    expect(extractInlineCommandTimeoutSec("timeout -s 'KILL' 75 python3 /work/s.py")).toBe(75);
+    expect(
+      extractInlineCommandTimeoutSec("cat > /work/s.py <<'EOF'\n# timeout 999 not real\nEOF\npython3 /work/s.py"),
+    ).toBeUndefined();
+
+    // 6. ghidra_decompile partial host-cache fallback + AbortSignal forwarding
+    const ghidraJobId = createId("job");
+    const fakeSha = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    let seenSignalAborted: boolean | undefined;
+    let ghidraRunNum = 0;
+    const partialSb = new MockSandboxHandle("ctf-rev-pwn", async (cmd) => {
+      if (cmd.includes("--batch-b64")) {
+        ghidraRunNum += 1;
+        if (ghidraRunNum === 1) {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              binary_sha256: fakeSha,
+              project_ready: true,
+              results: { q0: { ok: true, cached: false, text: "int FUN_cached(void) { return 42; }" } },
+            }),
+            exitCode: 0,
+          };
+        }
+        // Second call simulates OOM (rc=137, non-JSON output) for the uncached target!
+        return { stdout: "Killed", exitCode: 137 };
+      }
+      if (cmd.includes("sha256sum")) {
+        return { stdout: `${fakeSha} 1\n`, exitCode: 0 };
+      }
+      if (cmd.includes("[ -f ")) {
+        return { stdout: "", exitCode: 0 };
+      }
+      return { stdout: "", exitCode: 0 };
+    });
+    const origPartialExec = partialSb.exec.bind(partialSb);
+    partialSb.exec = async (cmd, opts) => {
+      if (cmd.includes("--batch-b64")) {
+        seenSignalAborted = opts?.signal?.aborted;
+      }
+      return origPartialExec(cmd, opts);
+    };
+    const aciTools: Array<{ name: string; execute: (...a: any[]) => Promise<any> }> = [];
+    createCtfAciExtension({
+      ...extCtx,
+      jobId: ghidraJobId,
+      sandbox: partialSb,
+    })({
+      on() {},
+      registerTool(t: any) {
+        aciTools.push(t);
+      },
+    } as any);
+    const ghidraTool = aciTools.find((t) => t.name === "ghidra_decompile")!;
+    const ac = new AbortController();
+    const warmRes = await ghidraTool.execute("c1", { binary_path: "/work/bin", action: "decompile", target: "FUN_cached" }, ac.signal);
+    expect(warmRes.isError).toBeUndefined();
+    expect(seenSignalAborted).toBe(false);
+    // Now request BOTH FUN_cached (in host cache) AND FUN_oom (crashes with rc=137)
+    const partialRes = await ghidraTool.execute(
+      "c2",
+      { binary_path: "/work/bin", action: "decompile", targets: ["FUN_cached", "FUN_oom"] },
+      ac.signal,
+    );
+    expect(partialRes.isError).toBeUndefined();
+    expect(partialRes.content[0].text).toContain("int FUN_cached(void)");
+    expect(partialRes.content[0].text).toContain("Killed");
+    expect(partialRes.details.partialHostCacheFallback).toBe(true);
 
     memory.dispose();
     db.close();

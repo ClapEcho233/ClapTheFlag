@@ -94,10 +94,12 @@ function assertNotOrigBackup(containerPath: string): void {
 
 export function extractInlineCommandTimeoutSec(command: string): number | undefined {
   let maxSec = 0;
-  // Match Unix `timeout [flags] <duration>[s|m]` without letting no-value short flags (e.g. `-v`) swallow the duration.
+  // Strip heredoc bodies, quotes, and comments so embedded Python/prose mentioning `timeout 90` never false-matches.
+  const cleaned = stripShellHeredocsQuotesAndComments(command);
+  // Match Unix `timeout [flags] <duration>[s|m]` (supporting attached short-flag args like `-s9` / `-k5s`).
   const re =
-    /(?:^|[;&|\n]\s*|\s)(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--(?:kill-after|signal)(?:=\S+|\s+\S+)|--[a-z-]+|-[a-zA-Z]+)\s+)*(\d+(?:\.\d+)?)(s|m)?\b/g;
-  for (const m of command.matchAll(re)) {
+    /(?:^|[;&|\n]\s*|\s)(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks](?:\s+\S+|\S+)|--(?:kill-after|signal)(?:=\S+|\s+\S+)|--[a-z-]+|-[a-zA-Z]+)\s+)*(\d+(?:\.\d+)?)(s|m)?\b/g;
+  for (const m of cleaned.matchAll(re)) {
     const num = Number(m[1]);
     if (!Number.isFinite(num) || num <= 0) continue;
     const sec = m[2] === "m" ? num * 60 : num;
@@ -145,17 +147,34 @@ export function createSandboxOperations(
       const effectiveDefaultSec = isSageCmd ? Math.min(baseMaxTimeoutSec, Math.max(defaultTimeoutSec, 45)) : defaultTimeoutSec;
       const inferredExplicitSec =
         inlineTimeoutSec !== undefined && inlineTimeoutSec > effectiveDefaultSec
-          ? Math.min(inlineTimeoutSec + 5, baseMaxTimeoutSec)
+          ? Math.min(inlineTimeoutSec + 5, baseMaxTimeoutSec + 5)
           : undefined;
       const hasExplicitTimeout = execOpts.timeout !== undefined || inferredExplicitSec !== undefined;
-      const capUpper = hasExplicitTimeout ? baseMaxTimeoutSec : Math.min(baseMaxTimeoutSec, effectiveDefaultSec);
+      const capUpper = hasExplicitTimeout
+        ? inferredExplicitSec !== undefined
+          ? Math.max(baseMaxTimeoutSec, inferredExplicitSec)
+          : baseMaxTimeoutSec
+        : Math.min(baseMaxTimeoutSec, effectiveDefaultSec);
       let dynamicCapSec = capUpper;
+      let budgetCapSec = capUpper;
+      let remAtStartSec: number | undefined;
       if (options.getRemainingBudgetSec) {
         const rem = options.getRemainingBudgetSec();
-        if (Number.isFinite(rem) && rem > 0) {
-          const budgetRatio = hasExplicitTimeout ? 0.55 : 0.4;
-          const floorSec = hasExplicitTimeout ? 25 : 20;
-          dynamicCapSec = Math.min(capUpper, Math.max(floorSec, Math.floor(rem * budgetRatio)));
+        if (Number.isFinite(rem)) {
+          remAtStartSec = rem;
+          if (rem <= 0) {
+            budgetCapSec = 1;
+            dynamicCapSec = 1;
+          } else if (rem <= 5) {
+            budgetCapSec = Math.max(1, Math.floor(rem));
+            dynamicCapSec = budgetCapSec;
+          } else {
+            const rawBudgetCap = hasExplicitTimeout ? Math.floor(rem - 15) : Math.floor(rem * 0.4);
+            const floorSec = hasExplicitTimeout ? 25 : 20;
+            const safeFloor = Math.min(floorSec, Math.max(2, Math.floor(rem - 3)));
+            budgetCapSec = Math.min(capUpper, Math.max(safeFloor, rawBudgetCap));
+            dynamicCapSec = budgetCapSec;
+          }
         }
       }
       const preDynCapSec = dynamicCapSec;
@@ -169,6 +188,8 @@ export function createSandboxOperations(
       const requested = execOpts.timeout ?? inferredExplicitSec ?? effectiveDefaultSec;
       const clampedSec = Math.min(Math.max(requested, 1), dynamicCapSec);
       clampedByDynMax = dynamicCapSec < preDynCapSec && clampedSec < requested;
+      const clampedByBudget =
+        !clampedByDynMax && remAtStartSec !== undefined && budgetCapSec < capUpper && clampedSec < requested;
       const res = await sandbox.exec(command, {
         cwd: cwd || "/work",
         timeoutMs: clampedSec * 1000,
@@ -180,9 +201,11 @@ export function createSandboxOperations(
       if (res.timedOut) {
         const capHint = clampedByDynMax
           ? ` (temporarily capped at ${clampedSec}s while Oracle blueprint streams; keep probes fast until it arrives)`
-          : !hasExplicitTimeout
-            ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
-            : "";
+          : clampedByBudget
+            ? ` (clamped from ${requested}s because ~${Math.ceil(remAtStartSec!)}s of job budget remained)`
+            : !hasExplicitTimeout
+              ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
+              : "";
         execOpts.onData(
           Buffer.from(
             `\n[TIMEOUT after ${clampedSec}s${capHint}. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or if CPU-bound, test on small bounds first and switch hot Python loops to gmpy2/fpylll/FLINT/g++ -O3.]\n`,
@@ -373,16 +396,32 @@ function hasResolvedToolPath(output: string, toolName: string): boolean {
 }
 
 function stripShellHeredocsQuotesAndComments(command: string): string {
-  // Drop heredoc bodies first so Python/prose inside `<<'EOF'...EOF` never matches `which ...`
+  // Drop heredoc bodies first so Python/prose inside `<<'EOF'...EOF` never matches `which ...` or `timeout ...`.
+  // Strip quotes on the current line BEFORE matching `<<` (so `echo "<<EOF"` never skips lines),
+  // replacing quoted strings with `" _ "` so flag values like `timeout -s 'KILL' 75` keep their argument slot!
   const lines = command.replace(/\r\n/g, "\n").split("\n");
   const kept: string[] = [];
   for (let i = 0; i < lines.length; i += 1) {
     const ln = lines[i]!;
-    kept.push(ln);
-    const hd = ln.match(/(?<!<)<<(-?)\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/);
-    if (hd) {
-      const stripTabs = hd[1] === "-";
-      const delim = hd[3]!;
+    const lnSanitized = ln.replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, " _ ");
+    kept.push(lnSanitized);
+    // Match delimiter either unquoted/escaped (`<<EOF`, `<<\EOF`) or quoted in raw line (not inside `echo "<<EOF"`)
+    const hdSan = lnSanitized.match(/(?<!<)<<(-?)\s*\\?([A-Za-z0-9_.-]+)/);
+    let delim: string | undefined;
+    let stripTabs = false;
+    if (hdSan) {
+      stripTabs = hdSan[1] === "-";
+      if (hdSan[2] && hdSan[2] !== "_") {
+        delim = hdSan[2];
+      } else {
+        const hdRaw = ln.match(/(?<!<)<<(-?)\s*(['"])([A-Za-z0-9_.-]+)\2/);
+        if (hdRaw?.[3]) {
+          stripTabs = hdRaw[1] === "-";
+          delim = hdRaw[3];
+        }
+      }
+    }
+    if (delim) {
       for (let j = i + 1; j < lines.length; j += 1) {
         const cand = stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
         if (cand.trimEnd() === delim && !/^\s/.test(cand)) {
@@ -393,10 +432,7 @@ function stripShellHeredocsQuotesAndComments(command: string): string {
       }
     }
   }
-  return kept
-    .join("\n")
-    .replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, " ")
-    .replace(/(^|[\s;|&(])#[^\n]*/g, "$1");
+  return kept.join("\n").replace(/(^|[\s;|&(])#[^\n]*/g, "$1");
 }
 
 function detectSilentMissingProbeProfiles(

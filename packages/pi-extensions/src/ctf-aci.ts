@@ -34,7 +34,7 @@ const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_STAGED_FAST_JAVA = `${GHIDRA_STAGE_DIR}/FastAnalysisPreset.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v8";
+const GHIDRA_HOST_CACHE_VERSION = "v9";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -46,7 +46,7 @@ const stagedGhidraContainers = new Map<string, Promise<boolean>>();
 let hostGdbProbeAsset: Buffer | null | undefined;
 const stagedGdbContainers = new Map<string, Promise<boolean>>();
 /**
- * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v8::${itemKey}`.
+ * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v9::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
  * even across fresh containers or copied paths (`/tmp/`, `/work/.prior_solver/`), while tracking warm
  * container projects strictly per `(containerId, binaryPath)` so cold containers always get full cold timeouts!
@@ -369,6 +369,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
   interface PendingGhidraCaller {
     items: GhidraQueryItem[];
     resolve: (res: GhidraToolResult) => void;
+    signal?: AbortSignal;
   }
   interface PendingGhidraBatch {
     binaryPath: string;
@@ -383,17 +384,59 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
     pendingGhidraBatches.delete(batchKey);
     clearTimeout(batch.timer);
 
-    const resolveAllError = (text: string, exitCode: number | null, timedOut: boolean) => {
+    // Coalesce caller AbortSignals so job wall-timer/cancel aborts kill in-flight Ghidra cleanly
+    // instead of hanging up to 15s into abortGraceMs!
+    const batchAbort = new AbortController();
+    const signalCleanups: Array<() => void> = [];
+    const checkAllAborted = () => {
+      if (batch.callers.length > 0 && batch.callers.every((c) => c.signal?.aborted)) {
+        batchAbort.abort();
+      }
+    };
+    for (const c of batch.callers) {
+      if (c.signal) {
+        const onSig = () => checkAllAborted();
+        c.signal.addEventListener("abort", onSig, { once: true });
+        signalCleanups.push(() => c.signal?.removeEventListener("abort", onSig));
+      }
+    }
+    checkAllAborted();
+
+    const hostCachedByKey = new Map<string, { ok: boolean; cached: boolean; text: string }>();
+
+    const resolveWithHostCacheFallback = (errText: string, exitCode: number | null, timedOut: boolean) => {
       for (const caller of batch.callers) {
+        const perItem = caller.items.map((item) => {
+          const hit = hostCachedByKey.get(item.key);
+          if (hit) return hit;
+          const itemLabel = item.target && item.target !== "-" ? `${item.action}(${item.target})` : item.action;
+          return { ok: false, cached: false, text: `[${itemLabel}] ${errText}` };
+        });
+        const allFailed = perItem.every((r) => !r.ok);
+        const allCached = perItem.length > 0 && perItem.every((r) => r.cached);
+        const joinedText =
+          perItem.length === 1
+            ? perItem[0]!.text
+            : perItem.map((r) => r.text).join(`\n\n${"=".repeat(60)}\n\n`);
         caller.resolve({
-          content: [{ type: "text", text }],
-          details: { exitCode, timedOut, cached: false, coalescedBatchSize: batch.callers.length },
-          isError: true,
+          content: [{ type: "text", text: joinedText || "(empty ghidra_decompile output)" }],
+          details: {
+            exitCode: allFailed ? exitCode : 0,
+            timedOut: allFailed ? timedOut : false,
+            cached: allCached,
+            partialHostCacheFallback: !allFailed && perItem.some((r) => !r.ok),
+            coalescedBatchSize: batch.callers.length,
+          },
+          ...(allFailed ? { isError: true } : {}),
         });
       }
     };
 
     const runLockedBatch = async (): Promise<void> => {
+      if (batchAbort.signal.aborted) {
+        resolveWithHostCacheFallback("ERROR: ghidra_decompile aborted before execution.", 130, false);
+        return;
+      }
       const uniqueItems: Array<GhidraQueryItem & { id: string }> = [];
       const idByKey = new Map<string, string>();
       for (const caller of batch.callers) {
@@ -408,14 +451,13 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
 
       // Host-side job-scoped SHA-256 cache lookup across ANY path in this job (including `/tmp/` or `.prior_solver/`),
       // plus check whether a restored `/tmp/ghidra_cache/<sha>/project/.ready` exists inside this container!
-      const hostCachedByKey = new Map<string, { ok: boolean; cached: boolean; text: string }>();
       let verifiedSha: string | undefined;
       const containerPathKey = `${ctx.sandbox.containerId}::${batch.binaryPath}`;
       if (ctx.jobId && hostGhidraKnownJobs.has(ctx.jobId)) {
         try {
           const shaRes = await ctx.sandbox.exec(
             `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | { read -r s _ && s=$(printf %.32s "$s") && r=0 && [ -n "$s" ] && [ -f "/tmp/ghidra_cache/$s/project/.ready" ] && r=1; printf '%s %s\\n' "$s" "$r"; }`,
-            { timeoutMs: 8_000, maxOutputBytes: 256 },
+            { timeoutMs: 8_000, maxOutputBytes: 256, signal: batchAbort.signal },
           );
           const parts = shaRes.stdout.trim().split(/\s+/);
           const candidate = parts[0] ?? "";
@@ -471,14 +513,30 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           }
         }
       }
-      for (const [expPath, cleanBody] of filesToMaterialize) {
+      if (filesToMaterialize.size > 0) {
         try {
-          const existsRes = await ctx.sandbox.exec(`[ -f ${shellQuote(expPath)} ] && echo 1 || echo 0`, {
-            timeoutMs: 3_000,
-            maxOutputBytes: 32,
+          const paths = [...filesToMaterialize.keys()];
+          const batchCheckCmd = paths
+            .map((p) => `[ -f ${shellQuote(p)} ] || printf '%s\\n' ${shellQuote(p)}`)
+            .join("; ");
+          const missingRes = await ctx.sandbox.exec(batchCheckCmd, {
+            timeoutMs: 4_000,
+            maxOutputBytes: 4_096,
+            signal: batchAbort.signal,
           });
-          if (existsRes.stdout.trim() !== "1") {
-            await ctx.sandbox.writeFile(expPath, cleanBody + (cleanBody.endsWith("\n") ? "" : "\n"));
+          const missingPaths = new Set(
+            missingRes.stdout
+              .split("\n")
+              .map((l) => l.trim())
+              .filter(Boolean),
+          );
+          for (const [expPath, cleanBody] of filesToMaterialize) {
+            if (!missingPaths.has(expPath)) continue;
+            try {
+              await ctx.sandbox.writeFile(expPath, cleanBody + (cleanBody.endsWith("\n") ? "" : "\n"));
+            } catch {
+              // Non-fatal: continue materializing remaining files
+            }
           }
         } catch {
           // Non-fatal
@@ -517,9 +575,19 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       // static Rust/Go binaries like network-tools from burning >100s returning empty output).
       const isWarmKnown = hostGhidraKnownContainers.has(containerPathKey);
       const baseExecMs = isWarmKnown ? 50_000 : 62_000;
-      const execTimeoutMs = Math.min(95_000, baseExecMs + Math.max(0, missingItems.length - 1) * 8_000);
-      const pyTimeoutSec = Math.max(25, Math.floor(execTimeoutMs / 1000) - 5);
-      const analysisTimeoutSec = isWarmKnown ? 24 : Math.min(26, Math.max(18, pyTimeoutSec - 30));
+      let execTimeoutMs = Math.min(95_000, baseExecMs + Math.max(0, missingItems.length - 1) * 8_000);
+      if (ctx.budget?.maxDurationSec && ctx.startedAtMs) {
+        const remSec = ctx.budget.maxDurationSec - (Date.now() - ctx.startedAtMs) / 1000;
+        if (Number.isFinite(remSec)) {
+          const budgetBoundMs =
+            remSec <= 0
+              ? 2_000
+              : Math.max(2_000, Math.floor(Math.max(2, remSec - 2) * 1000));
+          execTimeoutMs = Math.min(execTimeoutMs, budgetBoundMs);
+        }
+      }
+      const pyTimeoutSec = Math.max(5, Math.min(90, Math.floor(execTimeoutMs / 1000) - (execTimeoutMs >= 20_000 ? 5 : 2)));
+      const analysisTimeoutSec = isWarmKnown ? 24 : Math.min(26, Math.max(12, pyTimeoutSec - 30));
       // Generous stdout cap so large decompiled functions/batches are never bisected mid-JSON by HeadTailBuffer
       const maxOutputBytes = Math.min(1_024_000, Math.max(256_000, missingItems.length * 96_000));
 
@@ -528,7 +596,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       const negCacheKey =
         ctx.jobId && verifiedSha ? `${ctx.jobId}::${verifiedSha}::GHIDRA_TIMEOUT` : undefined;
       if (negCacheKey && hostGhidraResultCache.has(negCacheKey)) {
-        resolveAllError(
+        resolveWithHostCacheFallback(
           hostGhidraResultCache.get(negCacheKey)!.text,
           124,
           true,
@@ -553,7 +621,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         : `if [ ! -f /opt/claptheflag/ghidra_decompile.py ]; then echo "ERROR: /opt/claptheflag/ghidra_decompile.py missing in container"; exit 1; fi; ` +
           `python3 /opt/claptheflag/ghidra_decompile.py --batch-b64 ${shellQuote(payloadB64)}`;
 
-      const res = await ctx.sandbox.exec(runnerCmd, { timeoutMs: execTimeoutMs, maxOutputBytes });
+      const res = await ctx.sandbox.exec(runnerCmd, {
+        timeoutMs: execTimeoutMs,
+        maxOutputBytes,
+        signal: batchAbort.signal,
+      });
       const rawOut = res.stdout.trim() || res.combined.trim();
       const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
 
@@ -563,11 +635,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
           `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
         let timeoutSha = verifiedSha;
-        if (ctx.jobId && !timeoutSha) {
+        if (ctx.jobId && !timeoutSha && !batchAbort.signal.aborted) {
           try {
             const shaRes = await ctx.sandbox.exec(
               `sha256sum ${shellQuote(batch.binaryPath)} 2>/dev/null | cut -c1-32`,
-              { timeoutMs: 4_000, maxOutputBytes: 256 },
+              { timeoutMs: 4_000, maxOutputBytes: 256, signal: batchAbort.signal },
             );
             const cand = shaRes.stdout.trim().split(/\s+/)[0] ?? "";
             if (/^[0-9a-f]{32}$/i.test(cand)) timeoutSha = cand.toLowerCase();
@@ -575,11 +647,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             // Non-fatal
           }
         }
-        if (ctx.jobId && timeoutSha) {
+        if (ctx.jobId && timeoutSha && execTimeoutMs >= 45_000) {
           hostGhidraKnownJobs.add(ctx.jobId);
           setHostGhidraCacheEntry(`${ctx.jobId}::${timeoutSha}::GHIDRA_TIMEOUT`, { ok: false, text: timeoutMsg });
         }
-        resolveAllError(timeoutMsg, res.exitCode, true);
+        resolveWithHostCacheFallback(timeoutMsg, res.exitCode, true);
         return;
       }
 
@@ -612,7 +684,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         }
         if (ctx.jobId && sha && /^[0-9a-f]{16,}$/i.test(sha)) {
           hostGhidraKnownJobs.add(ctx.jobId);
-          if (isPyTimeout) {
+          if (isPyTimeout && execTimeoutMs >= 45_000) {
             const pyTimeoutMsg =
               `${parsed.error ?? "ERROR: Ghidra headless timed out"}\n[GHIDRA TIMEOUT] ` +
               `Binary '${batch.binaryPath}' timed out in Ghidra headless. ` +
@@ -686,7 +758,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         return;
       }
 
-      resolveAllError(rawOut || "(empty ghidra_decompile output)", res.exitCode, false);
+      resolveWithHostCacheFallback(rawOut || "(empty ghidra_decompile output)", res.exitCode, false);
     };
 
     try {
@@ -698,17 +770,48 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         ctx.jobId && !hostGhidraKnownContainers.has(containerWarmKey)
           ? `${ctx.jobId}::${batch.binaryPath}`
           : undefined;
-      if (crossContainerLockKey) {
-        await withHostJobBinaryLock(crossContainerLockKey, () => withBinaryLock(batchKey, runLockedBatch));
-      } else {
-        await withBinaryLock(batchKey, runLockedBatch);
-      }
+      const runLocked = () =>
+        crossContainerLockKey
+          ? withHostJobBinaryLock(crossContainerLockKey, () => withBinaryLock(batchKey, runLockedBatch))
+          : withBinaryLock(batchKey, runLockedBatch);
+      // Race lock acquisition against batchAbort so an aborted job never stalls behind another container's Ghidra run
+      await new Promise<void>((resolveWait, rejectWait) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          resolveWithHostCacheFallback("ERROR: ghidra_decompile aborted while waiting for lock.", 130, false);
+          resolveWait();
+        };
+        if (batchAbort.signal.aborted) {
+          onAbort();
+          return;
+        }
+        batchAbort.signal.addEventListener("abort", onAbort, { once: true });
+        runLocked()
+          .then(() => {
+            batchAbort.signal.removeEventListener("abort", onAbort);
+            if (!settled) {
+              settled = true;
+              resolveWait();
+            }
+          })
+          .catch((e) => {
+            batchAbort.signal.removeEventListener("abort", onAbort);
+            if (!settled) {
+              settled = true;
+              rejectWait(e);
+            }
+          });
+      });
     } catch (err) {
-      resolveAllError(
+      resolveWithHostCacheFallback(
         `ERROR: ghidra_decompile execution failed: ${err instanceof Error ? err.message : String(err)}`,
         1,
         false,
       );
+    } finally {
+      for (const fn of signalCleanups) fn();
     }
   };
 
@@ -941,7 +1044,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             ),
             timeout_sec: Type.Optional(Type.Number({ minimum: 5, maximum: 45 })),
           }),
-          execute: async (_id, params) => {
+          execute: async (_id, params, signal) => {
             if (ctx.sandbox.imageProfile !== "ctf-web") {
               return {
                 content: [
@@ -963,7 +1066,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 `python3 "$RUNNER" --payload-b64 ${shellQuote(payloadB64)}`
               : `if [ ! -f /opt/claptheflag/browser_eval.py ]; then echo "ERROR: /opt/claptheflag/browser_eval.py missing in container"; exit 1; fi; ` +
                 `python3 /opt/claptheflag/browser_eval.py --payload-b64 ${shellQuote(payloadB64)}`;
-            const res = await ctx.sandbox.exec(browserCmd, { timeoutMs, maxOutputBytes: 32_768 });
+            const res = await ctx.sandbox.exec(browserCmd, { timeoutMs, maxOutputBytes: 32_768, signal });
             const text = res.stdout.trim() || res.combined.trim() || "(empty browser_eval output)";
             const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
             return {
@@ -998,7 +1101,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             "Batched raw non-normalizing HTTP prober with wire-faithful raw_path/raw_http, keep_alive socket reuse, cookie jars, and status/reason/header/body diffing",
           promptGuidelines: [
             "Call `http_probe` directly as a tool — NEVER `import http_probe` in Python scripts.",
-            "For standard origin-form probes (`/..;/x`, `%2f`), pass `path`. For absolute-URI targets (`http://host/x`, `http:///x`), non-slash targets, control bytes, whitespace, or custom HTTP versions/headers, ALWAYS use `raw_path` (or `wire_mode=true` / `raw_http` / `raw_http_b64`) with `base_url`.",
+            "For standard origin-form probes (`/..;/x`, `%2f`), pass `path`. For absolute-URI targets (`http://host/x`, `http:///x`), non-slash targets, control bytes, whitespace, or custom HTTP versions/headers, ALWAYS use `raw_path` (or `wire_mode=true` / `raw_http` / `raw_http_b64`) with `base_url`. In `raw_http`, `{HOST}` auto-expands to the target Host header.",
             "Set `keep_alive=true` when testing connection-reused follow-up requests, pipelining, or request-smuggling desync across requests in one batch.",
           ],
           parameters: Type.Object({
@@ -1056,6 +1159,9 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 omit_host: Type.Optional(
                   Type.Boolean({ description: "If true in wire_mode, do not auto-insert Host header" }),
                 ),
+                omit_content_length: Type.Optional(
+                  Type.Boolean({ description: "If true in wire_mode, do not auto-insert Content-Length header when sending a body" }),
+                ),
                 headers: Type.Optional(Type.Record(Type.String(), Type.String())),
                 extra_headers: Type.Optional(
                   Type.Array(Type.String(), {
@@ -1067,7 +1173,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 body: Type.Optional(Type.String()),
                 body_b64: Type.Optional(Type.String()),
                 raw_http: Type.Optional(
-                  Type.String({ description: "Raw wire HTTP request sent directly over TCP/TLS socket" }),
+                  Type.String({ description: "Raw wire HTTP request sent directly over TCP/TLS socket (`{HOST}` auto-expands to target Host header)" }),
                 ),
                 raw_http_b64: Type.Optional(
                   Type.String({ description: "Base64-encoded raw bytes sent verbatim over TCP/TLS socket (exact byte fidelity)" }),
@@ -1087,7 +1193,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               { minItems: 1, maxItems: 30 },
             ),
           }),
-          execute: async (_id, params) => {
+          execute: async (_id, params, signal) => {
             const staged = await ensureHttpProbeStaged(ctx.sandbox);
             if (!staged) {
               return {
@@ -1105,7 +1211,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             ).toString("base64");
             const res = await ctx.sandbox.exec(
               `python3 ${shellQuote(HTTP_PROBE_STAGE_PY)} --payload-b64 ${shellQuote(payloadB64)}`,
-              { timeoutMs: totalTimeoutMs, maxOutputBytes: 32_768 },
+              { timeoutMs: totalTimeoutMs, maxOutputBytes: 32_768, signal },
             );
             const text = res.stdout.trim() || res.combined.trim() || "(empty http_probe output)";
             const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
@@ -1158,7 +1264,14 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             ),
             limit: Type.Optional(Type.Number({ minimum: 1, maximum: 300 })),
           }),
-          execute: async (_id, params) => {
+          execute: async (_id, params, signal) => {
+            if (signal?.aborted) {
+              return {
+                content: [{ type: "text", text: "ERROR: ghidra_decompile aborted before execution." }],
+                details: { exitCode: 130, timedOut: false, cached: false },
+                isError: true,
+              };
+            }
             if (ctx.sandbox.imageProfile !== "ctf-rev-pwn") {
               return {
                 content: [
@@ -1192,7 +1305,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 batch = { binaryPath, callers: [], timer };
                 pendingGhidraBatches.set(batchKey, batch);
               }
-              batch.callers.push({ items: normalized.items!, resolve: resolveCaller });
+              batch.callers.push({ items: normalized.items!, resolve: resolveCaller, signal });
 
               const queuedUnique = new Set<string>();
               for (const c of batch.callers) {
@@ -1211,17 +1324,18 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           name: "gdb_probe",
           label: "Deterministic GDB crash triage & breakpoint probe",
           description:
-            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, and custom inspect commands. " +
+            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, custom inspect commands, OR multi-hit dynamic function/breakpoint tracing (`action='trace'` with `max_hits`, `trace_cmds`, `log_return`, `dedup`, and automatic soft-deadline flushing). " +
             "Automatically runs `/tmp/pwn_env/<bin>` when Phase 0 staged bundled libc/ld (set use_pwn_env=false to override). " +
             "Breakpoints accept symbol names, absolute `*0x...`, or PIE-relative `*+0x1234` offsets.",
           promptSnippet:
-            "Deterministic 1s GDB crash triage (auto cyclic offset, PIE/libc/heap bases, rsp%16 alignment, PIE-relative `*+0x...` breakpoints, stack annotations)",
+            "Deterministic GDB crash triage, breakpoint inspection, and multi-hit dynamic function/loop tracing (`action='trace'`, `max_hits`, `trace_cmds`, `log_return`, `dedup`)",
           parameters: Type.Object({
             binary_path: Type.String({ minLength: 1, description: "Path to ELF binary inside container, e.g. /work/vuln" }),
             action: Type.Optional(
               Type.Union([
                 Type.Literal("crash_triage"),
                 Type.Literal("breakpoints"),
+                Type.Literal("trace"),
                 Type.Literal("script"),
               ]),
             ),
@@ -1245,12 +1359,35 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 description: "Extra GDB commands to run at stop (e.g. ['x/16gx $rsp', 'x/s $rdi'])",
               }),
             ),
+            max_hits: Type.Optional(
+              Type.Number({
+                minimum: 1,
+                maximum: 500,
+                description: "For action='trace' (or multi-hit breakpoints): max breakpoint hits to record before stopping cleanly (default 1; e.g. 100)",
+              }),
+            ),
+            trace_cmds: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 6,
+                description: "Concise GDB commands/expressions evaluated on every trace hit (e.g. ['x/s $rdi', 'x/s $rsi', 'p/x $rax'])",
+              }),
+            ),
+            log_return: Type.Optional(
+              Type.Boolean({
+                description: "For action='trace': also capture each traced function's return value ($rax/$eax/$x0) via lightweight return-address breakpoint",
+              }),
+            ),
+            dedup: Type.Optional(
+              Type.Boolean({
+                description: "For action='trace': collapse identical hit records with counts ([xN]) so tight loops stay compact (default true for trace)",
+              }),
+            ),
             use_pwn_env: Type.Optional(
               Type.Boolean({ description: "Default true: auto-use patched /tmp/pwn_env/<bin> for target glibc/ld parity when present" }),
             ),
-            timeout_sec: Type.Optional(Type.Number({ minimum: 3, maximum: 30 })),
+            timeout_sec: Type.Optional(Type.Number({ minimum: 3, maximum: 45 })),
           }),
-          execute: async (_id, params) => {
+          execute: async (_id, params, signal) => {
             const staged = await ensureGdbProbeStaged(ctx.sandbox);
             if (!staged) {
               return {
@@ -1260,10 +1397,10 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               };
             }
             const payloadB64 = Buffer.from(JSON.stringify(params), "utf8").toString("base64");
-            const timeoutMs = ((params.timeout_sec ?? 12) + 5) * 1000;
+            const timeoutMs = ((params.timeout_sec ?? (params.action === "trace" ? 20 : 12)) + 5) * 1000;
             const res = await ctx.sandbox.exec(
               `python3 ${shellQuote(GDB_STAGE_PY)} --payload-b64 ${shellQuote(payloadB64)}`,
-              { timeoutMs, maxOutputBytes: 24_576 },
+              { timeoutMs, maxOutputBytes: 24_576, signal },
             );
             const text = res.stdout.trim() || res.combined.trim() || "(empty gdb_probe output)";
             const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);

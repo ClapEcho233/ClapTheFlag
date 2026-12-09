@@ -11,6 +11,8 @@ export interface BashPreflightOptions {
   offlineInternet?: boolean;
   /** Current container image profile (used to suggest upgrade_sandbox when offline package installs are blocked) */
   currentProfile?: string;
+  /** True when solving a remote target running in a separate container/host (used to block futile host FS scans) */
+  hasRemoteTarget?: boolean;
 }
 
 const ORIG_MUTATE_RE =
@@ -272,6 +274,154 @@ export function checkBashPreflight(
             "Redirect stdout, stderr, and stdin cleanly (e.g. `cmd >/tmp/bg.log 2>&1 </dev/null &`).",
         };
       }
+    }
+  }
+
+  // 10. Block unbounded root/system filesystem scans (e.g. `find /`, `grep -r /usr`, `glob.glob('/usr/**')`)
+  //     that burn 30s timeouts hunting remote target packages absent from the isolated solver container.
+  {
+    const remoteScanReason = options?.hasRemoteTarget
+      ? "Blocked unbounded system filesystem scan: this solver container is ISOLATED from the remote target container — target server packages, configs, and source code are NOT on local disk (attachments live strictly in `/work`). Use `which` / `python3 -c 'import pkg; print(pkg.__file__)'` for local solver tools, or probe `$TARGET_URL` empirically via `http_probe`."
+      : "Blocked unbounded root/system filesystem scan (would waste timeout traversing OS directories). Scope searches to `/work` or `/tmp`, or pass `-maxdepth 3` on `find`.";
+
+    const GREP_OPTS_WITH_ARG = new Set([
+      "-e",
+      "--regexp",
+      "-f",
+      "--file",
+      "-m",
+      "--max-count",
+      "-A",
+      "--after-context",
+      "-B",
+      "--before-context",
+      "-C",
+      "--context",
+      "-g",
+      "--glob",
+      "--iglob",
+      "-t",
+      "--type",
+      "-T",
+      "--type-not",
+      "--type-add",
+      "--include",
+      "--exclude",
+      "--exclude-dir",
+      "--max-depth",
+      "-d",
+      "--devices",
+      "-D",
+      "--directories",
+      "--color",
+      "--colour",
+      "-M",
+      "--max-columns",
+      "-j",
+      "--threads",
+    ]);
+    const isBareSystemRoot = (tok: string): boolean => /^\/(?:usr|lib|lib64|var)?\/?$/.test(tok);
+
+    const scanStmts = unquoted.split(/&&|\|\||;|\n/);
+    for (const rawSeg of scanStmts) {
+      const pipeParts = rawSeg.split("|");
+      for (let stageIdx = 0; stageIdx < pipeParts.length; stageIdx += 1) {
+        const rawStage = pipeParts[stageIdx]!;
+        const s = rawStage
+          .trim()
+          .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)|env)\s+)+/, "")
+          .replace(
+            /^(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks](?:\s+\S+|\S+)|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?\s+/,
+            "",
+          )
+          .trim();
+        if (!s) continue;
+        // (a) `find / ...` without `-maxdepth [1-3]`
+        if (/^find\s+(?:-[HLP]\s+)*\/(?:\s|$)/.test(s) && !/-maxdepth\s+[1-3]\b/.test(s)) {
+          return { blocked: true, category: "cmd_hallucination", reason: remoteScanReason };
+        }
+        // (b) `find /usr|/usr/lib|/usr/share|/lib|/lib64|/var|/etc` (bare roots only; allow targeted subdirs like `/etc/nginx`) without `-maxdepth [1-2]`
+        if (
+          /^find\s+(?:-[HLP]\s+)*\/(?:usr(?:\/(?:lib|share))?|lib|lib64|var|etc)\/?(?:\s|$)/.test(s) &&
+          !/-maxdepth\s+[1-2]\b/.test(s)
+        ) {
+          return { blocked: true, category: "cmd_hallucination", reason: remoteScanReason };
+        }
+        // (c) Recursive `grep -r/-R` or `rg` targeting bare `/`, `/usr`, `/lib`, `/lib64`, `/var` as a PATH positional
+        //     (never blocks piped stdin filters like `strings /work/bin | rg /lib` or pattern positionals like `rg / /work`)
+        const toks = s.split(/\s+/).filter(Boolean);
+        const cmdHead = toks[0] ?? "";
+        const isRg = cmdHead === "rg";
+        const isGrep = cmdHead === "grep" || cmdHead === "egrep" || cmdHead === "fgrep";
+        if (isRg || isGrep) {
+          let hasRecursive = isRg;
+          let hasExplicitPatternFlag = false;
+          const positionals: string[] = [];
+          let afterDoubleDash = false;
+          for (let ti = 1; ti < toks.length; ti += 1) {
+            const tk = toks[ti]!;
+            if (/^(?:\d*>>?|\d*<&|\d*>&|<)/.test(tk)) {
+              // Skip redirection token (and target if separate)
+              if (/^(?:\d*>>?|<)$/.test(tk)) ti += 1;
+              continue;
+            }
+            if (!afterDoubleDash && tk === "--") {
+              afterDoubleDash = true;
+              continue;
+            }
+            if (!afterDoubleDash && tk.startsWith("-") && tk !== "-") {
+              if (isGrep && /^-[a-zA-Z]*[rR]/.test(tk)) hasRecursive = true;
+              if (tk === "-r" || tk === "-R" || tk === "--recursive" || tk === "--dereference-recursive") {
+                hasRecursive = true;
+              }
+              if (
+                tk === "-e" ||
+                tk === "-f" ||
+                tk.startsWith("-e") ||
+                tk.startsWith("-f") ||
+                tk === "--regexp" ||
+                tk.startsWith("--regexp=") ||
+                tk === "--file" ||
+                tk.startsWith("--file=")
+              ) {
+                hasExplicitPatternFlag = true;
+              }
+              if (GREP_OPTS_WITH_ARG.has(tk)) {
+                ti += 1;
+              }
+              continue;
+            }
+            positionals.push(tk);
+          }
+          if (hasRecursive) {
+            const pathPositionals = hasExplicitPatternFlag
+              ? positionals
+              : stageIdx > 0 && positionals.length <= 1
+                ? []
+                : positionals.slice(1);
+            if (pathPositionals.some(isBareSystemRoot)) {
+              return { blocked: true, category: "cmd_hallucination", reason: remoteScanReason };
+            }
+          }
+        }
+      }
+    }
+
+    // (d) Python recursive root/system walks (`glob.glob('/usr/**')`, `os.walk('/')`, `Path('/').rglob(...)`),
+    //     gated on actually invoking Python/Sage and skipped whenever the command transmits a remote payload.
+    const invokesPythonLike = /\b(?:python3?|sage)\b/.test(unquoted);
+    const looksLikeRemoteTransport =
+      /\b(?:https?:\/\/|TARGET_URL|TARGET_HOST|requests\.|urllib|http\.client|httpx|aiohttp|socket\.create_connection|socket\.socket|curl\b|wget\b|nc\b|ncat\b|socat\b)|remote\s*\(/i.test(
+        trimmed,
+      );
+    if (
+      invokesPythonLike &&
+      !looksLikeRemoteTransport &&
+      /(?:glob\.i?glob\s*\(\s*['"]\/(?:(?:usr|lib|lib64|var|etc)\/)?\*\*|os\.walk\s*\(\s*['"]\/(?:usr|lib|lib64|var|etc)?\/?['"]|Path\s*\(\s*['"]\/(?:usr|lib|lib64|var|etc)?\/?['"]\s*\)\.rglob\s*\()/.test(
+        trimmed,
+      )
+    ) {
+      return { blocked: true, category: "cmd_hallucination", reason: remoteScanReason };
     }
   }
 

@@ -22,7 +22,10 @@ import {
   createSandboxTools,
   createSharedExtensionState,
   inspectInjection,
+  isSubsumedByStrongerUnrejected,
+  normFlagInner,
   type CtfExtensionContext,
+  type UnrejectedCandidateInfo,
 } from "@claptheflag/pi-extensions";
 import {
   SwappableSandboxHandle,
@@ -44,6 +47,7 @@ import {
   attachLlmTurnWatchdog,
   buildCompactionSettingsForModels,
   buildInitialUserPrompt,
+  buildWatchdogRecoveryPrompt,
   computeWatchdogTurnLimits,
   createSandboxUpgrader,
   extractAllowedTargetHosts,
@@ -59,6 +63,7 @@ import {
   sleepWithAbort,
   SOLVER_SYSTEM_PROMPT,
   type LlmTurnWatchdogHandle,
+  type PriorGroundedFlagCandidate,
   type SolveChallengeOptions,
   type SolveChallengeResult,
 } from "./solver-common.js";
@@ -391,7 +396,13 @@ export class ProgressiveSolverRunner {
       let activeSessionRef: { setThinkingLevel: (level: typeof solverModelSel.thinkingLevel) => void } | undefined;
       let watchdogRef: LlmTurnWatchdogHandle | undefined;
       let getBaseWatchdogLimitsRef:
-        | (() => { maxSingleTurnNoToolMs: number; maxThinkingCharsNoTool: number; firstDeltaTimeoutMs: number })
+        | (() => {
+            maxSingleTurnNoToolMs: number;
+            maxThinkingCharsNoTool: number;
+            firstDeltaTimeoutMs: number;
+            nonLoopCharExtension: number;
+            nonLoopMsExtension: number;
+          })
         | undefined;
 
       const spawnSubagent = createSubagentSpawner({
@@ -568,21 +579,35 @@ export class ProgressiveSolverRunner {
             ) {
               return undefined;
             }
-            let hasUnsubmittedCleanFlag = false;
+            const liveUnrejectedPool: UnrejectedCandidateInfo[] = [];
             for (const cand of sharedState.observedCleanFlags.keys()) {
               if (!sharedState.rejectedFlags.has(cand) && !sharedState.honeypotFlags.has(cand)) {
-                hasUnsubmittedCleanFlag = true;
-                break;
+                liveUnrejectedPool.push({ flag: cand, coverageRatio: 1, directClean: true });
               }
             }
-            if (!hasUnsubmittedCleanFlag && sharedState.groundedAssembledFlags) {
+            if (sharedState.groundedAssembledFlags) {
               for (const cand of sharedState.groundedAssembledFlags.keys()) {
-                if (!sharedState.rejectedFlags.has(cand) && !sharedState.honeypotFlags.has(cand)) {
-                  hasUnsubmittedCleanFlag = true;
-                  break;
+                if (
+                  !sharedState.observedCleanFlags.has(cand) &&
+                  !sharedState.rejectedFlags.has(cand) &&
+                  !sharedState.honeypotFlags.has(cand)
+                ) {
+                  const meta = sharedState.groundedCandidateMeta?.get(cand);
+                  liveUnrejectedPool.push({
+                    flag: cand,
+                    coverageRatio: meta?.coverageRatio ?? 0.95,
+                    directClean: false,
+                  });
                 }
               }
             }
+            const hasFreshUnsubmittedCleanFlag = liveUnrejectedPool.some((c) => {
+              if (isSubsumedByStrongerUnrejected(c.flag, c.coverageRatio, liveUnrejectedPool, Boolean(c.directClean))) {
+                return false;
+              }
+              const firstSeen = sharedState.observedFlagFirstSeenTurn?.get(c.flag) ?? turnInfo.turnIndex;
+              return turnInfo.turnIndex - firstSeen <= 3;
+            });
             const hasRecentLedgerGrowth =
               observedVerifiedCount > initialObservedCount &&
               lastObservedGrowthTurn >= 0 &&
@@ -591,7 +616,7 @@ export class ProgressiveSolverRunner {
               hadVeryRecentProgress &&
               !turnInfo.hadError &&
               !wasPostWatchdog &&
-              (hasUnsubmittedCleanFlag || hasRecentLedgerGrowth);
+              (hasFreshUnsubmittedCleanFlag || hasRecentLedgerGrowth);
             const l0GraceRatio = isActivelyConvergingL0 ? 0.50 : !turnInfo.hadError ? 0.40 : 0.32;
             if (
               isSwarmPolicy &&
@@ -743,6 +768,8 @@ export class ProgressiveSolverRunner {
         maxSingleTurnNoToolMs,
         maxThinkingCharsNoTool,
         firstDeltaTimeoutMs: baseL0Limits.firstDeltaTimeoutMs,
+        nonLoopCharExtension: baseL0Limits.nonLoopCharExtension,
+        nonLoopMsExtension: baseL0Limits.nonLoopMsExtension,
         shouldSuppress: () => Boolean(timedOut || control?.cancelled || control?.paused || sharedState.acceptedFlag),
       });
       watchdogRef = watchdog;
@@ -752,6 +779,8 @@ export class ProgressiveSolverRunner {
           maxSingleTurnNoToolMs: b.maxSingleTurnNoToolMs,
           maxThinkingCharsNoTool: b.maxThinkingCharsNoTool,
           firstDeltaTimeoutMs: b.firstDeltaTimeoutMs,
+          nonLoopCharExtension: b.nonLoopCharExtension,
+          nonLoopMsExtension: b.nonLoopMsExtension,
         };
       };
 
@@ -1182,6 +1211,8 @@ export class ProgressiveSolverRunner {
             maxSingleTurnNoToolMs: turnLimits.maxSingleTurnNoToolMs,
             maxThinkingCharsNoTool: turnLimits.maxThinkingCharsNoTool,
             firstDeltaTimeoutMs: turnLimits.firstDeltaTimeoutMs,
+            nonLoopCharExtension: turnLimits.nonLoopCharExtension,
+            nonLoopMsExtension: turnLimits.nonLoopMsExtension,
           });
           let promptThrewHandled = false;
 
@@ -1705,18 +1736,20 @@ export class ProgressiveSolverRunner {
                 : turnWatchdogReason === "thinking_spiral"
                   ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
                   : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
-            // Preserve structured head+tail salvage (1,600c on Attempt 1, 1,200c on Attempt 2) unless a true
+            // Preserve pure concluding tail salvage (1,600c on Attempt 1, 1,200c on Attempt 2) unless a true
             // repetition loop was detected or Attempt 3+ needs a clean minimal empirical probe!
             const recoverySalvageText =
               nextRecoveryLimits.salvageMaxChars > 0
                 ? watchdog.getLastThinkingTail(nextRecoveryLimits.salvageMaxChars, msgCountBefore)
                 : "";
-            const compactRecoverySalvage = formatThinkingSalvageBlock(recoverySalvageText);
-            nextPrompt = pendingRestoreModelAfterUnlock
-              ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}.${compactRecoverySalvage}` +
-                `Execute ONE concrete empirical tool call right now (skip re-reading pre-loaded files; set timeout=5 on live probes; run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
-              : `[TURN WATCHDOG] Your previous LLM turn ${detail}.${compactRecoverySalvage}` +
-                `STOP trying to derive the full solution in your head! Skip re-reading pre-loaded files (\`ls\`/\`cat\`), set explicit short timeouts (\`timeout=5\`) on live probes, and emit ONE fast empirical tool call (<=25 lines via \`bash\`/\`write\`) immediately.`;
+            nextPrompt = buildWatchdogRecoveryPrompt({
+              detail,
+              salvageText: recoverySalvageText,
+              consecutiveAborts: consecutiveWatchdogAborts,
+              isLoop: lastAbortWasLoop,
+              target: liveTargetEndpoint,
+              isActionUnlock: Boolean(pendingRestoreModelAfterUnlock),
+            });
             continue;
           }
 
@@ -2475,6 +2508,62 @@ export class ProgressiveSolverRunner {
             sandbox = undefined;
           }
 
+          // Collect L0's unrejected, non-honeypot, non-subsumed clean & empirically grounded candidate flags
+          // so Warm Racer #1, Anti-Convergence, and Micro-Oracle never lose L0's untested recoveries on handoff!
+          const l0RawCandidates: Array<PriorGroundedFlagCandidate & { directClean: boolean }> = [];
+          const l0CandSeen = new Set<string>();
+          for (const [flag, traceId] of sharedState.observedCleanFlags.entries()) {
+            if (sharedState.rejectedFlags.has(flag) || sharedState.honeypotFlags.has(flag)) continue;
+            l0CandSeen.add(flag);
+            const firstSeen = sharedState.observedFlagFirstSeenTurn?.get(flag) ?? sharedState.turnIndex;
+            l0RawCandidates.push({
+              flag,
+              source: "clean_trace",
+              traceIds: [traceId],
+              firstSeenTurn: firstSeen,
+              ignoredTurns: Math.max(0, sharedState.turnIndex - firstSeen),
+              coverageRatio: 1,
+              directClean: true,
+            });
+          }
+          if (sharedState.groundedAssembledFlags) {
+            for (const [flag, traceIds] of sharedState.groundedAssembledFlags.entries()) {
+              if (l0CandSeen.has(flag) || sharedState.rejectedFlags.has(flag) || sharedState.honeypotFlags.has(flag)) {
+                continue;
+              }
+              l0CandSeen.add(flag);
+              const firstSeen = sharedState.observedFlagFirstSeenTurn?.get(flag) ?? sharedState.turnIndex;
+              const meta = sharedState.groundedCandidateMeta?.get(flag);
+              l0RawCandidates.push({
+                flag,
+                source: "grounded_assembly",
+                traceIds: [...traceIds],
+                firstSeenTurn: firstSeen,
+                ignoredTurns: Math.max(0, sharedState.turnIndex - firstSeen),
+                coverageRatio: meta?.coverageRatio ?? 0.95,
+                directClean: false,
+              });
+            }
+          }
+          const l0SubsumptionPool: UnrejectedCandidateInfo[] = l0RawCandidates.map((c) => ({
+            flag: c.flag,
+            coverageRatio: c.coverageRatio,
+            directClean: c.directClean,
+          }));
+          const priorUnsubmittedCandidates: PriorGroundedFlagCandidate[] = l0RawCandidates
+            .filter((c) => !isSubsumedByStrongerUnrejected(c.flag, c.coverageRatio, l0SubsumptionPool, c.directClean))
+            .sort((a, b) => {
+              const dc = Number(b.directClean) - Number(a.directClean);
+              if (dc !== 0) return dc;
+              const tc = b.traceIds.length - a.traceIds.length;
+              if (tc !== 0) return tc;
+              const il = normFlagInner(b.flag).length - normFlagInner(a.flag).length;
+              if (il !== 0) return il;
+              return b.coverageRatio - a.coverageRatio;
+            })
+            .slice(0, 4)
+            .map(({ directClean: _dc, ...rest }) => rest);
+
           raceOutcome = await this.racer.runRace({
             jobId,
             control,
@@ -2509,6 +2598,7 @@ export class ProgressiveSolverRunner {
             l0ToolTurns: sharedState.turnIndex,
             l0EscalatedFromWatchdog,
             l0SalvagedTail: lastL0SalvagedTail || undefined,
+            priorUnsubmittedCandidates: priorUnsubmittedCandidates.length > 0 ? priorUnsubmittedCandidates : undefined,
             reuseSandboxForFirstRacer,
             sharedRejectedFlags,
             sharedHoneypotFlags,

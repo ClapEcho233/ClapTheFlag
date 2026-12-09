@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ChallengeSource, SandboxConfig } from "@claptheflag/core";
 import {
@@ -8,7 +9,7 @@ import {
   NyuCtfBenchAdapter,
   type ChallengeSourceAdapter,
 } from "@claptheflag/adapters";
-import { CveKnowledgeBase, resolveEmbeddingProviderFromEnv } from "@claptheflag/cve-kb";
+import { CveKnowledgeBase, resolveEmbeddingProviderFromEnv, SEED_CVE_ENTRIES } from "@claptheflag/cve-kb";
 import { DockerSandboxProvider, type SandboxProvider } from "@claptheflag/sandbox";
 
 export interface CreateChallengeAdapterOptions {
@@ -87,10 +88,23 @@ export function openOptionalCveKb(
 ): CveKnowledgeBase | undefined {
   if (!existsSync(cveDbPath)) return undefined;
   try {
-    return new CveKnowledgeBase({
+    const kb = new CveKnowledgeBase({
       dbPath: cveDbPath,
       embeddingProvider: resolveEmbeddingProviderFromEnv(env),
     });
+    const seedHash = createHash("sha1")
+      .update(JSON.stringify(SEED_CVE_ENTRIES))
+      .digest("hex")
+      .slice(0, 16);
+    if (kb.getMeta("seed_pack_hash") !== seedHash) {
+      try {
+        kb.upsertEntries(SEED_CVE_ENTRIES);
+        kb.setMeta("seed_pack_hash", seedHash);
+      } catch {
+        // Non-fatal if DB is read-only
+      }
+    }
+    return kb;
   } catch {
     return undefined;
   }

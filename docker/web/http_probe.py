@@ -228,7 +228,7 @@ def merge_cookie_header(
     return "; ".join(parts) if parts else None
 
 
-def resolve_target(base_url: str, req_path: str) -> tuple[str, str, int, str, bool]:
+def resolve_target(base_url: str, req_path: str, preserve_fragment: bool = False) -> tuple[str, str, int, str, bool]:
     """Return (scheme, host, port, raw_request_target, auto_wire) WITHOUT normalizing dot-segments.
     When `base_url` is provided and `req_path` is a malformed/non-RFC absolute-URI (e.g. `http:///protected/path`,
     `http://x:bad/y`), connect to `base_url` and auto-enable raw wire mode with `req_path` as the verbatim
@@ -245,7 +245,7 @@ def resolve_target(base_url: str, req_path: str) -> tuple[str, str, int, str, bo
                 host = sp.hostname or ""
                 port = sp.port or (443 if scheme == "https" else 80)
                 if host:
-                    if "#" in rest:
+                    if not preserve_fragment and "#" in rest:
                         rest = rest.split("#", 1)[0] or "/"
                     if not rest.startswith("/"):
                         rest = "/" + rest
@@ -273,7 +273,7 @@ def resolve_target(base_url: str, req_path: str) -> tuple[str, str, int, str, bo
         raw = sp.path or "/"
         if sp.query:
             raw = f"{raw}?{sp.query}"
-    if "#" in raw:
+    if not preserve_fragment and "#" in raw:
         raw = raw.split("#", 1)[0]
     if not raw.startswith("/"):
         base_dir = sp.path or "/"
@@ -396,7 +396,7 @@ def _parse_all_responses(raw_resp: bytes, is_head: bool) -> tuple[str, int, str,
 
     extra_responses: list[dict] = []
     cur = leftover
-    while cur and len(extra_responses) < 3 and cur.lstrip(b"\r\n").startswith(b"HTTP/"):
+    while cur and len(extra_responses) < 8 and cur.lstrip(b"\r\n").startswith(b"HTTP/"):
         cur = cur.lstrip(b"\r\n")
         e_ver, e_status, e_reason, _eh, e_rest, e_hdrs, e_has = _split_non_interim_response(cur)
         if not e_has or e_status == 0:
@@ -405,10 +405,13 @@ def _parse_all_responses(raw_resp: bytes, is_head: bool) -> tuple[str, int, str,
         e_mode, e_cl = _detect_raw_framing(e_status, e_hdrs, False)
         if _response_wants_close(e_ver, e_hdrs):
             can_reuse = False
+        e_complete = False
         if e_mode == "complete":
             e_body, cur = b"", e_rest
+            e_complete = True
         elif e_mode == "cl" and e_cl is not None and len(e_rest) >= e_cl:
             e_body, cur = e_rest[:e_cl], e_rest[e_cl:]
+            e_complete = True
         elif e_mode == "chunked":
             e_end = _find_chunked_body_end(e_rest)
             if e_end is not None:
@@ -416,6 +419,7 @@ def _parse_all_responses(raw_resp: bytes, is_head: bool) -> tuple[str, int, str,
                 e_dec = _decode_chunked_body(e_raw)
                 e_body = e_dec if e_dec is not None else e_raw
                 cur = e_rest[e_end:]
+                e_complete = True
             else:
                 e_body, cur = e_rest, b""
                 can_reuse = False
@@ -430,9 +434,11 @@ def _parse_all_responses(raw_resp: bytes, is_head: bool) -> tuple[str, int, str,
             "sha": hashlib.sha1(e_body).hexdigest()[:8],
             "headers": e_hdrs,
             "body": e_body,
+            "complete": e_complete,
         })
 
-    if cur and not cur.lstrip(b"\r\n").startswith(b"HTTP/"):
+    # Never leave unparsed trailing bytes in `persist_conn["buf"]` across keep_alive requests
+    if cur:
         can_reuse = False
 
     return http_ver, status, reason, body_b, headers_list, extra_responses, cur, can_reuse
@@ -464,17 +470,17 @@ def _detect_raw_framing(
 
 _CHUNKED_END_RE = re.compile(rb"(?:^|\r\n)0(?:;[^\r\n]*)?\r\n(?:[^\r\n]+\r\n)*\r\n")
 _HTTP_REQ_LINE_RE = re.compile(
-    r"(?im)^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+\S+\s+HTTP/\d\.\d\r?$"
+    r"(?im)^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT)\s+[^\r\n]+\s+HTTP/\d(?:\.\d)?\r?$"
 )
 
 
 def _looks_like_smuggling_or_pipelined(wire: str) -> bool:
     if len(_HTTP_REQ_LINE_RE.findall(wire)) >= 2:
         return True
-    head_part = wire.split("\r\n\r\n", 1)[0].lower()
-    has_cl = re.search(r"(?m)^content-length\s*:", head_part) is not None
-    has_te = re.search(r"(?m)^transfer-encoding\s*:", head_part) is not None
-    return has_cl and has_te
+    head_part = re.split(r"\r?\n\r?\n", wire, maxsplit=1)[0].lower()
+    cl_cnt = len(re.findall(r"(?m)^\s*content[-_ ]length\s*:", head_part))
+    te_cnt = len(re.findall(r"(?m)^\s*transfer[-_ ]encoding\s*:", head_part))
+    return (cl_cnt >= 1 and te_cnt >= 1) or cl_cnt >= 2 or te_cnt >= 2
 
 
 def _close_persist_conn(persist_conn: dict | None) -> None:
@@ -523,7 +529,9 @@ def send_raw_http(
         payload = _encode_wire_str(wire)
         wire_text = wire
     is_head = bool(re.match(r"^\s*HEAD\s+", wire_text, re.IGNORECASE))
+    req_line_count = len(_HTTP_REQ_LINE_RE.findall(wire_text))
     expect_second_resp = _looks_like_smuggling_or_pipelined(wire_text)
+    expected_resps = max(2, req_line_count) if expect_second_resp else 1
 
     t0 = time.monotonic()
     req_deadline = t0 + timeout_sec
@@ -589,6 +597,15 @@ def send_raw_http(
                     )
                     if is_complete:
                         if expect_second_resp:
+                            # Fast-exit immediately whenever all expected pipelined/smuggled responses are ALREADY
+                            # complete in `cur_buf` (even if both arrived inside packet #1!) with no trailing bytes.
+                            _pv, _ps, _pr, _pb, _ph, p_extra, p_trail, _preuse = _parse_all_responses(cur_buf, is_head)
+                            if (
+                                1 + len(p_extra) >= expected_resps
+                                and not p_trail
+                                and all(er.get("complete") for er in p_extra)
+                            ):
+                                break
                             if smuggle_deadline is None:
                                 smuggle_deadline = min(req_deadline, now_t + 1.2)
                                 first_complete_bytes = total
@@ -596,8 +613,12 @@ def send_raw_http(
                             if smuggle_rem <= 0.02:
                                 break
                             # Wait up to full `smuggle_rem` (1.2s) for the 1st byte of a pipelined/smuggled 2nd response,
-                            # and only use a short 0.35s idle tail timeout after extra bytes have started arriving!
-                            has_extra_bytes = first_complete_bytes is not None and total > first_complete_bytes
+                            # and use a short 0.35s idle tail timeout once extra bytes have started arriving!
+                            has_extra_bytes = (
+                                (first_complete_bytes is not None and total > first_complete_bytes)
+                                or bool(p_extra)
+                                or bool(p_trail)
+                            )
                             wait_cap = min(rem, smuggle_rem, 0.35) if has_extra_bytes else min(rem, smuggle_rem)
                             sock.settimeout(max(0.05, wait_cap))
                         else:
@@ -700,7 +721,11 @@ def send_single_request(
     resolve_input = req_path
     if has_raw_path and not base_url and re.match(r"^https?://", str(req_spec["raw_path"]).strip(), re.IGNORECASE):
         resolve_input = str(req_spec["raw_path"]).strip()
-    scheme, host, port, target_path, auto_wire = resolve_target(base_url, resolve_input)
+    scheme, host, port, target_path, auto_wire = resolve_target(
+        base_url,
+        resolve_input,
+        preserve_fragment=bool(req_spec.get("wire_mode", False)),
+    )
     if not preserve_path and not has_raw_path and not auto_wire:
         joined = urljoin(f"{scheme}://{_bracket_host(host)}:{port}/", target_path)
         sp = urlsplit(joined)
@@ -724,11 +749,15 @@ def send_single_request(
         return res
 
     if req_spec.get("raw_http"):
+        default_port = 443 if scheme == "https" else 80
+        host_for_hdr = _bracket_host(host)
+        host_hdr = host_for_hdr if port == default_port else f"{host_for_hdr}:{port}"
+        raw_http_str = str(req_spec["raw_http"]).replace("{HOST}", host_hdr)
         res = send_raw_http(
             scheme,
             host,
             port,
-            str(req_spec["raw_http"]),
+            raw_http_str,
             timeout_sec,
             deadline=deadline,
             preserve_line_endings=preserve_line_endings,
@@ -751,11 +780,17 @@ def send_single_request(
     extra_has_cookie = False
     extra_needs_wire = False
     extra_lower_names: set[str] = set()
+    seen_all_hdr_names: set[str] = set()
 
+    _FRAMING_HDR_RE = re.compile(r"^(?:transfer[-_ ]encoding|content[-_ ]length)$")
     if isinstance(req_spec.get("headers"), dict):
         for k, v in req_spec["headers"].items():
             ks, vs = str(k), str(v)
-            if ks.lower() == "cookie":
+            kl = ks.strip().lower()
+            if _FRAMING_HDR_RE.match(kl):
+                extra_needs_wire = True
+            seen_all_hdr_names.add(kl)
+            if kl == "cookie":
                 custom_cookie_str = vs if custom_cookie_str is None else f"{custom_cookie_str}; {vs}"
             else:
                 base_headers.append((ks, vs))
@@ -768,10 +803,18 @@ def send_single_request(
                 k, v = s.split(":", 1)
                 if not k or any(ch.isspace() or ord(ch) < 0x21 or ord(ch) > 0x7E for ch in k):
                     extra_needs_wire = True
+                if any((ord(ch) < 0x20 and ch != "\t") or ord(ch) > 0x7E for ch in v):
+                    extra_needs_wire = True
                 ks, vs = k.strip(), v.strip()
+                kl = ks.lower()
+                # Auto-enable wire_mode on custom/obfuscated framing headers or duplicate header names so http.client
+                # never normalizes/rejects them and extra smuggled responses are captured accurately!
+                if _FRAMING_HDR_RE.match(kl) or kl in seen_all_hdr_names:
+                    extra_needs_wire = True
+                seen_all_hdr_names.add(kl)
                 extra_hdr_list.append((ks, vs))
-                extra_lower_names.add(ks.lower())
-                if ks.lower() == "cookie":
+                extra_lower_names.add(kl)
+                if kl == "cookie":
                     extra_has_cookie = True
             else:
                 extra_needs_wire = True
@@ -781,6 +824,7 @@ def send_single_request(
         or has_raw_path
         or auto_wire
         or extra_needs_wire
+        or bool(req_spec.get("omit_content_length", False))
         or _needs_wire_mode_path(target_path)
         or req_spec.get("http_version") is not None
         or omit_host
@@ -821,10 +865,24 @@ def send_single_request(
             merged_cookie = merge_cookie_header(jar, None, {}, replace_cookies=replace_cookies)
             if merged_cookie:
                 hdr_lines.append(f"Cookie: {merged_cookie}")
-        if body_bytes is not None and "content-length" not in seen_wire and "transfer-encoding" not in seen_wire:
+        omit_content_length = bool(req_spec.get("omit_content_length", False))
+        raw_has_framing_hdr = any(
+            re.search(r"(?:^|\r?\n)\s*(?:transfer[-_ ]encoding|content[-_ ]length)\b", ln, re.IGNORECASE)
+            for ln in raw_extra_lines
+        )
+        if (
+            body_bytes is not None
+            and not omit_content_length
+            and not raw_has_framing_hdr
+            and "content-length" not in seen_wire
+            and "transfer-encoding" not in seen_wire
+        ):
             hdr_lines.append(f"Content-Length: {len(body_bytes)}")
         if "connection" not in seen_wire:
-            hdr_lines.append("Connection: keep-alive" if keep_alive else "Connection: close")
+            if keep_alive:
+                hdr_lines.append("Connection: keep-alive")
+            elif not omit_default_headers and http_version.upper() != "HTTP/1.0":
+                hdr_lines.append("Connection: close")
         wire_head = _encode_wire_str("\r\n".join(hdr_lines) + "\r\n\r\n")
         wire_payload = wire_head + (body_bytes or b"")
         res = send_raw_http(

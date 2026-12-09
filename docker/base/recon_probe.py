@@ -820,18 +820,26 @@ def extract_web_topology(files: list[dict]) -> dict | None:
             for px in ("nginx", "haproxy", "caddy", "envoy", "varnish", "traefik", "apache2", "httpd"):
                 if re.search(rf"\b{px}\b", low_u):
                     _add_uniq(detected_proxies, px)
-            for app_srv in ("gunicorn", "uwsgi", "uvicorn", "waitress-serve", "hypercorn", "daphne", "php-fpm"):
+            for app_srv in ("gunicorn", "uwsgi", "uvicorn", "waitress-serve", "waitress", "hypercorn", "daphne", "php-fpm", "tomcat", "jetty"):
                 if re.search(rf"\b{re.escape(app_srv)}\b", low_u):
-                    _add_uniq(detected_app_servers, app_srv)
+                    norm_srv = "waitress" if app_srv == "waitress-serve" else app_srv
+                    _add_uniq(detected_app_servers, norm_srv)
             for fw in ("flask", "django", "fastapi", "express", "spring", "tornado", "aiohttp"):
                 if re.search(rf"\b{fw}\b", low_u):
                     _add_uniq(detected_frameworks, fw)
-            # Objective nginx proxy_pass URI forwarding semantics when observed in config
+            # Objective nginx proxy_pass URI forwarding semantics when observed in config.
+            # nginx unix-socket syntax is `http(s)://unix:/path/to.sock[:[uri]]` — slashes in the
+            # socket filesystem path are NOT a proxy_pass URI; a URI exists ONLY after a trailing `:` (non-empty).
             for ppm in re.finditer(r"proxy_pass[ \t]+(https?://[^\s;]+)", uncommented, re.IGNORECASE):
                 pp_url = ppm.group(1)
-                if re.match(r"^https?://[^/]+$", pp_url):
+                um = re.match(r"^https?://unix:([^:]+)(?::(.*))?$", pp_url, re.IGNORECASE)
+                if um:
+                    has_uri = bool(um.group(2))
+                else:
+                    has_uri = bool(re.match(r"^https?://[^/]+/.*", pp_url, re.IGNORECASE))
+                if not has_uri:
                     _add_uniq(stack_notes, "proxy_pass has NO URI path (forwards raw client URI without nginx path re-encoding)")
-                elif re.match(r"^https?://[^/]+/.*", pp_url):
+                else:
                     _add_uniq(stack_notes, "proxy_pass includes URI path (nginx normalizes/replaces matched prefix)")
             if re.search(r"\b(?:deny\s+all|return\s+40[13]|http-request\s+deny|Require\s+all\s+denied)\b", uncommented, re.IGNORECASE):
                 _add_uniq(stack_notes, "proxy-layer access deny/403 rule present")
@@ -1371,14 +1379,19 @@ def extract_components(files: list[dict]) -> list[dict]:
         seen.add((p, v))
         comps.append({"product": p, "version": v, "sourceFile": source_file})
 
+    SHELL_MANIFEST_NAMES = ("setup.sh", "entrypoint.sh", "start.sh", "run.sh", "install.sh", "build.sh")
+
     def is_manifest_name(name: str) -> bool:
         return bool(
-            name in ("package.json", "go.mod", "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "cargo.toml", "setup.sh", "entrypoint.sh")
+            name in ("package.json", "go.mod", "composer.json", "pom.xml", "build.gradle", "build.gradle.kts", "pyproject.toml", "cargo.toml", *SHELL_MANIFEST_NAMES)
             or re.match(r"^requirements.*\.txt$", name)
             or name == "dockerfile"
             or name.startswith("dockerfile.")
             or re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name)
         )
+
+    def is_app_manifest_name(name: str) -> bool:
+        return is_manifest_name(name) and not bool(re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name))
 
     def parse_manifest(src_path: str, name: str, text: str) -> None:
         if name == "package.json":
@@ -1400,13 +1413,38 @@ def extract_components(files: list[dict]) -> list[dict]:
                 m = re.match(r"^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", line)
                 if m:
                     add(m.group(1), m.group(2), src_path)
-        elif name == "dockerfile" or name.startswith("dockerfile.") or name in ("setup.sh", "entrypoint.sh"):
+        elif name == "dockerfile" or name.startswith("dockerfile.") or name in SHELL_MANIFEST_NAMES:
             joined_text = re.sub(r"\\[ \t]*\r?\n", " ", text)
+            # Resolve simple ARG/ENV/shell version variable assignments (e.g. `ARG VER=20.0.4`, `ENV A=1 B=2`, `ENV VER 20.0.4`)
+            env_vars: dict[str, str] = {}
+            for ln_v in joined_text.splitlines():
+                stripped_v = ln_v.strip()
+                if not stripped_v or stripped_v.startswith("#"):
+                    continue
+                if re.match(r"^(?:ARG|ENV|export)\s+", stripped_v):
+                    rest_v = re.sub(r"^(?:ARG|ENV|export)\s+", "", stripped_v)
+                    kv_matches = list(re.finditer(r"([A-Za-z_][A-Za-z0-9_]{1,40})\s*=\s*['\"]?([0-9][A-Za-z0-9._:~+-]*)['\"]?", rest_v))
+                    if kv_matches:
+                        for vm in kv_matches:
+                            env_vars[vm.group(1)] = vm.group(2)
+                    elif stripped_v.startswith("ENV"):
+                        sp_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]{1,40})\s+['\"]?([0-9][A-Za-z0-9._:~+-]*)['\"]?(?:\s|$|#)", rest_v)
+                        if sp_m:
+                            env_vars[sp_m.group(1)] = sp_m.group(2)
+                else:
+                    sh_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]{1,40})\s*=\s*['\"]?([0-9][A-Za-z0-9._:~+-]*)['\"]?(?:\s|$|#)", stripped_v)
+                    if sh_m:
+                        env_vars[sh_m.group(1)] = sh_m.group(2)
+            if env_vars:
+                def _sub_var(m_var: re.Match) -> str:
+                    key = m_var.group(1) or m_var.group(2)
+                    return env_vars.get(key, m_var.group(0))
+                joined_text = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", _sub_var, joined_text)
             if name == "dockerfile" or name.startswith("dockerfile."):
                 for m in re.finditer(r"^FROM\s+(?:--[a-z0-9_-]+=\S+\s+)*([^\s:@]+):([^\s@]+)", joined_text, re.MULTILINE | re.IGNORECASE):
                     add(m.group(1), m.group(2), src_path)
-            for m in re.finditer(r"pip3?\s+install\b[^\n;&|]*", joined_text):
-                for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?(?:===|==|>=|<=|~=)([0-9][A-Za-z0-9._-]*)", m.group(0)):
+            for m in re.finditer(r"pip(?:3(?:\.\d+)?)?\s+install\b[^\n;&|]*", joined_text):
+                for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", m.group(0)):
                     add(pm.group(1), pm.group(2), src_path)
             for m in re.finditer(r"npm\s+(?:install|i)\b[^\n;&|]*", joined_text):
                 for pm in re.finditer(r"(@?[A-Za-z0-9_./-]+)@([0-9][0-9A-Za-z._-]*)", m.group(0)):
@@ -1459,6 +1497,7 @@ def extract_components(files: list[dict]) -> list[dict]:
             for m in re.finditer(r"^([A-Za-z0-9_-]+)\s*=\s*(?:\{\s*version\s*=\s*)?\"([0-9][^\"]*)\"", text, re.MULTILINE):
                 add(m.group(1), m.group(2), src_path)
 
+    found_app_manifest = False
     for f in files:
         path = Path(f["path"])
         name = path.name.lower()
@@ -1468,8 +1507,12 @@ def extract_components(files: list[dict]) -> list[dict]:
             text = path.read_text(encoding="utf-8", errors="ignore")
         except OSError:
             continue
+        before_cnt = len(comps)
         parse_manifest(f["path"], name, text)
-    if not comps:
+        if is_app_manifest_name(name):
+            if name not in SHELL_MANIFEST_NAMES or len(comps) > before_cnt:
+                found_app_manifest = True
+    if not found_app_manifest or not comps:
         for src_path, name, text in iter_archive_text_members(files, is_manifest_name):
             parse_manifest(src_path, name, text)
     return comps

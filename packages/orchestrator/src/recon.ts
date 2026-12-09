@@ -97,7 +97,7 @@ function extractComponentsFromHttpHeaders(headers?: Record<string, string>): Anc
       }
       continue;
     }
-    for (const m of val.matchAll(/([A-Za-z][A-Za-z0-9._-]{1,30})\/([0-9][0-9A-Za-z._-]*)/g)) {
+    for (const m of val.matchAll(/([A-Za-z][A-Za-z0-9._-]{1,30})(?:\/|\()([0-9][0-9A-Za-z._-]*)\)?/g)) {
       const product = m[1]!.toLowerCase();
       const version = m[2]!;
       const k = `${product}@${version}`;
@@ -602,7 +602,8 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       probe.webTopology.proxyRoutes?.[0] ??
       probe.webTopology.stackHints?.[0];
     if (parts.length > 0 && quoteAnchor) {
-      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 900)}`;
+      const isoTag = " [isolated-target: stack runs in remote container, not solver FS]";
+      const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 900 - isoTag.length)}${isoTag}`;
       keyObservations.push(claim.slice(0, 320));
       memory.ledger.upsertEntry({
         jobId,
@@ -938,7 +939,9 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     probe.webTopology &&
     ((probe.webTopology.proxyRoutes?.length ?? 0) > 0 || (probe.webTopology.stackHints?.length ?? 0) > 0)
       ? ` [web-proxy parity: /opt/ctf-venv packages are solver tools, NOT the remote target's backend runtime — do not search / for target server packages; probe proxy-vs-backend behavior empirically on TARGET_URL via http_probe(raw_path/wire_mode/http_version/extra_headers/raw_http, diff_from_first=true)]`
-      : "";
+      : inferredCategory === "web" && probe.targetProbe?.httpStatus !== undefined
+        ? ` [isolated-target: target web app runs in a separate remote container, NOT in this solver's filesystem — attachments live strictly in /work; probe TARGET_URL via http_probe]`
+        : "";
   const reElfHint =
     recommendedImage === "ctf-rev-pwn" &&
     keyObservations.some((o) => /is a stripped ELF binary|relocatable ELF/i.test(o))

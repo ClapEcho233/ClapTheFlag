@@ -405,7 +405,7 @@ export class DockerSandboxHandle implements SandboxHandle {
     const stdout = stdoutBuf.toString();
     const stderr = stderrBuf.toString();
     let combinedStr = combinedBuf.toString();
-    if (!timedOut && !hostInterrupted && exitCode === 137) {
+    if (!timedOut && !hostInterrupted && !this.destroyed && exitCode === 137) {
       combinedStr +=
         "\n[PROCESS KILLED (SIGKILL / exit 137) — likely hit container memory limit (OOM). Reduce memory footprint, batch size, or search space.]\n";
     }
@@ -672,6 +672,7 @@ export class DockerSandboxProvider implements SandboxProvider {
     // GDB never hangs on offline debuginfod, Sage stays out of /work, and OpenBLAS/OMP
     // respect the container's vCPU quota without tripping pidsLimit=256.
     const cpuQuota = String(Math.max(1, Math.round(this.config.limits.nanoCpus / 1_000_000_000)));
+    const ghidraMaxMemMb = Math.min(1536, Math.max(512, Math.floor(memoryMb * 0.4)));
     const env: string[] = [
       "TERM=xterm-256color",
       "LANG=C.UTF-8",
@@ -680,6 +681,7 @@ export class DockerSandboxProvider implements SandboxProvider {
       "PWNLIB_NOTERM=1",
       "DEBUGINFOD_URLS=",
       "DOT_SAGE=/tmp/.sage",
+      `MAXMEM=${ghidraMaxMemMb}M`,
       `OMP_NUM_THREADS=${cpuQuota}`,
       `OPENBLAS_NUM_THREADS=${cpuQuota}`,
       `MKL_NUM_THREADS=${cpuQuota}`,

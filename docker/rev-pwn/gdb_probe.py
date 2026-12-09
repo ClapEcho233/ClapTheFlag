@@ -113,10 +113,13 @@ import json
 import os
 import re
 import struct
+import time
 
+SCRIPT_START = time.monotonic()
 CFG = json.loads(open(__CFG_PATH__, "r", encoding="utf-8").read())
 CYCLIC_BYTES = open(__CYCLIC_PATH__, "rb").read() if __CYCLIC_PATH__ and os.path.isfile(__CYCLIC_PATH__) else b""
 OUT_LINES = []
+RESULT_FILE = None
 
 def log(s=""):
     OUT_LINES.append(str(s))
@@ -205,6 +208,15 @@ def read_reg(name):
     try:
         v = gdb.parse_and_eval(f"${name}")
         return int(v) & ((1 << 64) - 1)
+    except Exception:
+        return None
+
+def read_mem_safe(addr, size):
+    try:
+        inf = gdb.selected_inferior()
+        if not inf:
+            return None
+        return bytes(inf.read_memory(addr, size))
     except Exception:
         return None
 
@@ -325,8 +337,194 @@ if CFG.get("env"):
 run_args = CFG.get("run_args_str", "")
 bps = CFG.get("breakpoints") or []
 has_rel_bp = any(re.match(r"^\*?\+0x[0-9a-fA-F]+$", str(b).strip()) for b in bps)
-
+max_hits = max(1, min(int(CFG.get("max_hits", 1)), 500))
+is_trace_mode = (CFG.get("action") == "trace" or max_hits > 1) and bool(bps)
 is_script_mode = CFG.get("action") == "script" and bool(CFG.get("inspect_cmds") or []) and not bps
+
+
+def _flush_line(s):
+    global RESULT_FILE
+    try:
+        if RESULT_FILE is None:
+            RESULT_FILE = open(__RESULT_PATH__, "w", encoding="utf-8", buffering=1)
+        RESULT_FILE.write(s + "\n")
+        RESULT_FILE.flush()
+    except Exception:
+        pass
+
+
+def _read_pc():
+    for r in ("rip", "eip", "pc"):
+        v = read_reg(r)
+        if v is not None:
+            return r, v
+    return "pc", 0
+
+
+def _read_ret_reg():
+    for r in ("rax", "eax", "x0", "r0"):
+        v = read_reg(r)
+        if v is not None:
+            return f"{r}=0x{v:x}"
+    return ""
+
+
+def _read_caller_ret_addr():
+    # Prefer GDB's own frame unwinder first: works accurately BOTH before prologue (`break *addr`)
+    # AND after prologue (`break func_name` with DWARF debug info) across all architectures!
+    try:
+        cur_frame = gdb.selected_frame()
+        older = cur_frame.older() if cur_frame else None
+        if older is not None:
+            older_pc = int(older.pc()) & ((1 << 64) - 1)
+            if older_pc > 0x1000:
+                return older_pc
+    except Exception:
+        pass
+    arch, _ = detect_arch()
+    if arch == "amd64":
+        rsp = read_reg("rsp")
+        if rsp is not None:
+            raw = read_mem_safe(rsp, 8)
+            if raw and len(raw) == 8:
+                return struct.unpack("<Q", raw)[0]
+        return None
+    if arch == "i386":
+        esp = read_reg("esp")
+        if esp is not None:
+            raw = read_mem_safe(esp, 4)
+            if raw and len(raw) == 4:
+                return struct.unpack("<I", raw)[0]
+        return None
+    if arch == "arm64":
+        x30 = read_reg("x30")
+        if x30 is not None and (x30 % 4 == 0):
+            return x30
+        return None
+    return None
+
+
+def _eval_trace_cmds(cmds):
+    parts = []
+    for tc in cmds:
+        out = safe_exec(tc).strip()
+        if out:
+            compact = " ".join(ln.strip() for ln in out.splitlines()[:2])[:140]
+            parts.append(f"{tc} => {compact}")
+    return parts
+
+
+def _run_trace_loop(first_stop_out):
+    trace_cmds = [str(c).strip() for c in (CFG.get("trace_cmds") or CFG.get("inspect_cmds") or []) if str(c).strip()][:6]
+    log_return = bool(CFG.get("log_return", False))
+    dedup = bool(CFG.get("dedup", CFG.get("action") == "trace"))
+    soft_deadline = SCRIPT_START + max(2.0, float(CFG.get("timeout_sec", 20)) - 2.0)
+
+    header = f"=== GDB TRACE (bps={bps[:8]}, max_hits={max_hits}, dedup={dedup}, log_return={log_return}) ==="
+    log(header)
+    _flush_line(header)
+
+    hits = 0
+    unique_records = []
+    dedup_counts = {}
+    dedup_order = []
+    stop_reason = "completed"
+    cur_stop = first_stop_out
+
+    while hits < max_hits:
+        if time.monotonic() >= soft_deadline:
+            stop_reason = "soft_deadline"
+            break
+        if not get_pid():
+            stop_reason = "exited"
+            break
+        if "Program received signal SIG" in cur_stop and "SIGTRAP" not in cur_stop:
+            stop_reason = "signal"
+            sig_line = next((ln.strip() for ln in cur_stop.splitlines() if "Program received" in ln), "signal")
+            msg = f"[STOP SIGNAL] {sig_line[:180]}"
+            log(msg)
+            _flush_line(msg)
+            break
+
+        hits += 1
+        pc_name, pc_val = _read_pc()
+        sym_out = safe_exec(f"info symbol 0x{pc_val:x}").strip().splitlines()
+        sym_str = sym_out[0][:60] if sym_out and "No symbol matches" not in sym_out[0] else ""
+        cmd_parts = _eval_trace_cmds(trace_cmds)
+
+        ret_part = ""
+        already_advanced_stop = None
+        if log_return and time.monotonic() < soft_deadline:
+            ret_addr = _read_caller_ret_addr()
+            if ret_addr and ret_addr > 0x1000:
+                tb_out = safe_exec(f"tbreak *0x{ret_addr:x}")
+                tb_m = re.search(r"Temporary breakpoint\s+(\d+)", tb_out)
+                if not tb_m or "<gdb error:" in tb_out:
+                    ret_part = "tbreak_err"
+                else:
+                    tb_num = tb_m.group(1)
+                    ret_stop = safe_exec("continue")
+                    if not get_pid():
+                        ret_part = "exited_in_callee"
+                        cur_stop = ret_stop
+                    elif "Program received signal SIG" in ret_stop and "SIGTRAP" not in ret_stop:
+                        ret_part = "signal_in_callee"
+                        already_advanced_stop = ret_stop
+                    else:
+                        _, post_pc = _read_pc()
+                        if post_pc == ret_addr:
+                            ret_part = _read_ret_reg()
+                        else:
+                            # Stopped at a nested/recursive user breakpoint before reaching caller return address:
+                            # remove stale temporary return breakpoint and process this stop on the next loop iteration!
+                            safe_exec(f"delete {tb_num}")
+                            ret_part = "nested_bp"
+                            already_advanced_stop = ret_stop
+
+        loc = f"0x{pc_val:x}" + (f" ({sym_str})" if sym_str else "")
+        body = " | ".join(p for p in [*cmd_parts, (f"ret:{ret_part}" if ret_part else "")] if p)
+        rec = f"{loc}" + (f" :: {body}" if body else "")
+
+        if dedup:
+            if rec not in dedup_counts:
+                dedup_counts[rec] = 1
+                dedup_order.append(rec)
+                _flush_line(f"#{hits} {rec}")
+            else:
+                dedup_counts[rec] += 1
+        else:
+            unique_records.append(f"#{hits} {rec}")
+            _flush_line(f"#{hits} {rec}")
+
+        if not get_pid():
+            stop_reason = "exited"
+            break
+        if hits >= max_hits or time.monotonic() >= soft_deadline:
+            if time.monotonic() >= soft_deadline and hits < max_hits:
+                stop_reason = "soft_deadline"
+            break
+        if already_advanced_stop is not None:
+            cur_stop = already_advanced_stop
+        else:
+            cur_stop = safe_exec("continue")
+
+    if dedup:
+        for idx, rec in enumerate(dedup_order[:200], 1):
+            cnt = dedup_counts[rec]
+            prefix = f"[x{cnt}] " if cnt > 1 else ""
+            log(f"{idx}. {prefix}{rec}")
+    else:
+        for line in unique_records[:250]:
+            log(line)
+
+    if stop_reason == "soft_deadline":
+        footer = f"=== TRACE STOPPED AT SOFT DEADLINE (captured {hits} hits, {len(dedup_order) if dedup else len(unique_records)} unique) ==="
+    else:
+        footer = f"=== TRACE END ({stop_reason}; captured {hits} hits, {len(dedup_order) if dedup else len(unique_records)} unique) ==="
+    log(footer)
+    _flush_line(footer)
+
+
 if is_script_mode:
     for icmd in (CFG.get("inspect_cmds") or [])[:12]:
         icmd = str(icmd).strip()
@@ -358,7 +556,9 @@ else:
             safe_exec(f"b {b}")
     stop_out = safe_exec(f"run {run_args}".strip())
 
-if not is_script_mode:
+if is_trace_mode:
+    _run_trace_loop(stop_out)
+elif not is_script_mode:
     stop_summary = " | ".join(
         ln.strip() for ln in stop_out.splitlines()
         if ln.strip()
@@ -379,6 +579,11 @@ if not is_script_mode:
                 log(f"\n## Inspect: {icmd}")
                 log(safe_exec(icmd).strip()[:1500])
 
+try:
+    if RESULT_FILE is not None:
+        RESULT_FILE.close()
+except Exception:
+    pass
 with open(__RESULT_PATH__, "w", encoding="utf-8") as rf:
     rf.write("\n".join(OUT_LINES))
 '''
@@ -422,7 +627,8 @@ def main() -> None:
             shutil.copy2(exec_bin, copied)
             os.chmod(copied, 0o755)
             exec_bin = copied
-    timeout_sec = max(3, min(int(params.get("timeout_sec", 12)), 30))
+    default_to = 20 if str(params.get("action", "")) == "trace" else 12
+    timeout_sec = max(3, min(int(params.get("timeout_sec", default_to)), 45))
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="ctf_gdb_probe_"))
     try:
@@ -469,16 +675,29 @@ def main() -> None:
         run_args_str = " ".join(arg_tokens)
 
         inspect_cmds = [str(c) for c in (params.get("inspect_cmds") or [])][:10]
+        trace_cmds = [str(c) for c in (params.get("trace_cmds") or [])][:6]
         breakpoints = [str(b) for b in (params.get("breakpoints") or [])][:8]
         env_map = params.get("env") if isinstance(params.get("env"), dict) else {}
+        action_val = str(params.get("action", "crash_triage"))
+        if action_val == "trace" and not breakpoints:
+            print("ERROR: gdb_probe action='trace' requires at least one breakpoint in `breakpoints` (e.g. ['main'] or ['*+0x1234']).")
+            sys.exit(1)
+        default_max_hits = 100 if action_val == "trace" else 1
+        max_hits_val = max(1, min(int(params.get("max_hits", default_max_hits)), 500))
+        dedup_val = bool(params.get("dedup", action_val == "trace"))
 
         cfg = {
             "exec_binary": str(exec_bin),
             "orig_binary": str(bin_path),
-            "action": str(params.get("action", "crash_triage")),
+            "action": action_val,
             "run_args_str": run_args_str,
             "breakpoints": breakpoints,
             "inspect_cmds": inspect_cmds,
+            "trace_cmds": trace_cmds,
+            "max_hits": max_hits_val,
+            "log_return": bool(params.get("log_return", False)),
+            "dedup": dedup_val,
+            "timeout_sec": timeout_sec,
             "env": {str(k): str(v) for k, v in env_map.items()},
         }
         cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -522,6 +741,10 @@ def main() -> None:
             except Exception:
                 pass
             print(f"ERROR: gdb_probe timed out after {timeout_sec}s (program likely blocked waiting for more stdin or infinite loop — send trailing newline/EOF, set a breakpoint, or shorten input).")
+            if result_path.is_file():
+                partial_res = result_path.read_text(encoding="utf-8", errors="replace").strip()
+                if partial_res:
+                    print(f"\n## Partial Flushed GDB Trace\n{partial_res[-4000:]}")
             if stdout_path.is_file():
                 po = stdout_path.read_bytes()[-1000:].decode("utf-8", errors="replace").strip()
                 if po:
@@ -531,8 +754,13 @@ def main() -> None:
         out_parts: list[str] = []
         if env_note:
             out_parts.append(f"[{env_note}]")
-        if result_path.is_file():
-            out_parts.append(result_path.read_text(encoding="utf-8", errors="replace").strip())
+        result_text = (
+            result_path.read_text(encoding="utf-8", errors="replace").strip()
+            if result_path.is_file()
+            else ""
+        )
+        if result_text:
+            out_parts.append(result_text)
         else:
             diag = ((proc_stdout or "") + "\n" + (proc_stderr or "")).strip()[-2000:]
             out_parts.append(f"ERROR: gdb_probe produced no structured result (rc={proc.returncode})\n{diag}")
@@ -545,7 +773,7 @@ def main() -> None:
                 out_parts.append(f"\n## Program Stdout/Stderr{suffix}\n{tail}")
 
         print("\n".join(p for p in out_parts if p))
-        if not result_path.is_file():
+        if not result_text:
             sys.exit(1)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

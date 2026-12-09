@@ -75,6 +75,15 @@ export interface SolveChallengeOptions {
   sessionsRootDir?: string;
 }
 
+export interface PriorGroundedFlagCandidate {
+  flag: string;
+  source: "clean_trace" | "grounded_assembly";
+  traceIds: string[];
+  firstSeenTurn: number;
+  ignoredTurns: number;
+  coverageRatio: number;
+}
+
 export interface SolveChallengeResult {
   job: ChallengeJobRecord;
   solved: boolean;
@@ -99,9 +108,10 @@ export function buildInitialUserPrompt(
   const revBinaryPhase1 = Boolean(options?.revBinaryPhase1);
   const preloadedHeading = `Pre-Loaded Challenge Source Snippets (Original Files — Read First Before Running Redundant cat/ls)`;
   const closingDirective = cryptoMathPhase1
-    ? `EMPIRICAL-FIRST CRYPTO WORKFLOW (TURN 1): If the attack is standard/direct and fits in <=35 lines, you may write and run \`/work/solve.py\` directly on Turn 1. ` +
-      `Otherwise — whenever the cipher/protocol requires non-trivial mathematical derivation, multi-round oracle probing, or parameter discovery — do NOT spend Turn 1 deriving the full proof in your head: ` +
-      `emit ONE fast tool call (\`write\` + \`bash\`, <=45 lines) creating \`/work/toy_lab.py\` that (1) if a live target exists, captures a real parameter/banner sample to \`/tmp/live_sample.json\` and prints exact bit-lengths/dimensions, and (2) runs a tiny scaled-down local toy instance printing an input->output empirical table, then derive and verify the attack with a local \`assert\` on Turn 2+ before scaling.`
+    ? `EMPIRICAL-FIRST CRYPTO WORKFLOW (TURN 1): Keep Turn-1 internal reasoning under 300 words — NEVER spend Turn 1 searching for a full mathematical proof in your head. ` +
+      `IMMEDIATELY emit ONE fast tool call (\`write\`/\`bash\`, <=35 lines): either run an already-obvious direct \`/work/solve.py\`, OR immediately run a tiny local toy-parameter \`/work/toy_lab.py\` ` +
+      `(plus a 1-shot \`timeout=5\` live capture to \`/tmp/live_sample.json\` if a live target exists) printing concrete input->output rows. ` +
+      `Save deep algebraic/lattice/oracle derivation for Turn 2+ with real empirical I/O in context.`
     : revBinaryPhase1
       ? `BINARY-FIRST RE WORKFLOW (TURN 1): On Turn 1, call \`ghidra_decompile(binary_path=..., action='overview')\` on the primary challenge binary (optionally in parallel with ONE quick runtime/input probe via \`bash\` if executable) BEFORE guessing encodings, running frequency stats, or sweeping raw \`objdump\`. Read the overview's call graph, \`main\` body, and auto-exported top helper/table functions under \`/tmp/ghidra_cache/.../exports/\` first.`
       : `Inspect /work (including all bundled deployment/proxy/setup configs alongside application code before launching probes), verify your hypotheses empirically, and call \`submit_flag\` as soon as you recover the authentic flag.`;
@@ -385,11 +395,15 @@ export interface LlmTurnWatchdogHandle {
     maxSingleTurnNoToolMs?: number;
     maxThinkingCharsNoTool?: number;
     firstDeltaTimeoutMs?: number;
+    nonLoopCharExtension?: number;
+    nonLoopMsExtension?: number;
   }) => { stopTimer: () => void };
   updateLimits: (limits: {
     maxSingleTurnNoToolMs?: number;
     maxThinkingCharsNoTool?: number;
     firstDeltaTimeoutMs?: number;
+    nonLoopCharExtension?: number;
+    nonLoopMsExtension?: number;
   }) => void;
   didFire: () => boolean;
   getReason: () => "no_tool_timeout" | "thinking_spiral" | "thinking_loop" | undefined;
@@ -416,19 +430,34 @@ export interface LlmTurnWatchdogHandle {
   dispose: () => void;
 }
 
+export interface ThinkingTailHealth {
+  isLoop: boolean;
+  isHealthyProgress: boolean;
+  uniq10: number;
+  zratio: number;
+  repeatedBlockRatio: number;
+}
+
 /**
- * Phase-invariant streaming detector for degenerate verbatim repetition loops inside reasoning CoT.
- * Returns false for varied mathematical/analytical prose (even 28k+ chars or containing 160-char
- * hex/PKCS#1/padding constants), while catching verbatim phrase/paragraph/token repetition cycles
- * of ANY character period around 6k-10k chars in <0.3ms.
+ * Phase-invariant streaming analyzer for reasoning CoT tail health & verbatim repetition loops.
+ * Distinguishes genuinely progressing non-looping reasoning (`isHealthyProgress=true`, eligible for
+ * dynamic non-looping budget extension) from semi-repetitive filler spirals and verbatim repetition loops.
  */
-export function detectDegenerateThinkingLoop(text: string): boolean {
-  if (text.length < 6_000) return false;
+export function analyzeThinkingTailHealth(text: string): ThinkingTailHealth {
   // Case-preserving whitespace normalization: never destroy case-encoded data (Base64, case-ciphers, symbols)
   const tail = text.slice(-6_000).replace(/\s+/g, " ").trim();
+  const canDetectLoop = text.length >= 6_000;
   // Pure whitespace / newline flood loop (6,000+ raw chars collapsing to <600 visible chars)
-  if (tail.length < 600) return true;
-  if (tail.length < 4_000) return false;
+  if (canDetectLoop && tail.length < 600) {
+    return { isLoop: true, isHealthyProgress: false, uniq10: 0, zratio: 0, repeatedBlockRatio: 1 };
+  }
+  if (tail.length < 2_400) {
+    return { isLoop: false, isHealthyProgress: false, uniq10: 1, zratio: 1, repeatedBlockRatio: 0 };
+  }
+
+  let isLoop = false;
+  let uniq10 = 1;
+  let totalW = 0;
 
   // 1. Sustained trailing word-window collapse over the final 300 words:
   //    catches period 1..~135 word loops dominating the tail with 0% FP on short quoted arrays/hex/tables.
@@ -436,14 +465,15 @@ export function detectDegenerateThinkingLoop(text: string): boolean {
   if (words.length >= 120) {
     const tailWords = words.slice(-300);
     const k = 10;
-    const totalW = tailWords.length - k + 1;
+    totalW = tailWords.length - k + 1;
     if (totalW >= 80) {
       const seen = new Set<string>();
       for (let i = 0; i < totalW; i++) {
         seen.add(tailWords.slice(i, i + k).join(" "));
       }
-      if (seen.size / totalW < 0.45) {
-        return true;
+      uniq10 = seen.size / totalW;
+      if (canDetectLoop && tail.length >= 4_000 && uniq10 < 0.45) {
+        isLoop = true;
       }
     }
   }
@@ -473,34 +503,95 @@ export function detectDegenerateThinkingLoop(text: string): boolean {
       pos = idx + PROBE_LEN;
     }
   }
-  if (totalProbes >= 20 && repeatedProbes / totalProbes >= 0.45) {
-    return true;
+  const repeatedBlockRatio = totalProbes >= 20 ? repeatedProbes / totalProbes : 0;
+  if (canDetectLoop && tail.length >= 4_000 && totalProbes >= 20 && repeatedBlockRatio >= 0.45) {
+    isLoop = true;
   }
 
-  // 3. Dense non-whitespace symbol/token loop OR extreme pure-spam collapse across the final 4,000 chars
-  //    (gated on `tail4kWords < 60` so templated C/disasm prose compressing to ~0.07 never false-fires).
+  // 3. Compressibility health check (whenever tail >= 2,400 chars) + dense symbol/token loop check (>= 4,000 chars,
+  //    gated on `tail4kWords < 60` so templated C/disasm prose compressing to ~0.07 never false-fires as a loop).
+  let zratio = 1;
   const tail4k = tail.slice(-4_000);
-  if (tail4k.length >= 3_600) {
+  if (tail4k.length >= 2_400) {
     try {
       const tail4kWords = tail4k.split(" ").filter((w) => w.length > 0).length;
       const buf = Buffer.from(tail4k, "utf8");
       const compressed = deflateRawSync(buf, { level: 1 });
-      const ratio = compressed.length / Math.max(1, buf.length);
-      if ((tail4kWords < 60 && ratio < 0.14) || ratio < 0.04) {
-        return true;
+      zratio = compressed.length / Math.max(1, buf.length);
+      if (canDetectLoop && tail.length >= 4_000 && ((tail4kWords < 60 && zratio < 0.14) || zratio < 0.04)) {
+        isLoop = true;
       }
     } catch {
       // ignore zlib failure
     }
   }
 
-  return false;
+  const isHealthyProgress =
+    !isLoop &&
+    tail.length >= 2_400 &&
+    (totalW < 80 || uniq10 >= 0.72) &&
+    repeatedBlockRatio < 0.2 &&
+    zratio >= 0.28;
+
+  return { isLoop, isHealthyProgress, uniq10, zratio, repeatedBlockRatio };
+}
+
+/**
+ * Phase-invariant streaming detector for degenerate verbatim repetition loops inside reasoning CoT.
+ * Returns false for varied mathematical/analytical prose (even 28k+ chars or containing 160-char
+ * hex/PKCS#1/padding constants), while catching verbatim phrase/paragraph/token repetition cycles
+ * of ANY character period around 6k-10k chars in <0.3ms.
+ */
+export function detectDegenerateThinkingLoop(text: string): boolean {
+  return analyzeThinkingTailHealth(text).isLoop;
+}
+
+/**
+ * Returns a clean, 100% concluding-tail slice of interrupted thinking text (NEVER prepends early
+ * boilerplate head text, NEVER starts mid-word, and snaps within the leading 15% to paragraph,
+ * newline, or sentence boundaries so recovery turns resume seamlessly from their latest conclusion).
+ */
+export function sliceCleanThinkingTail(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (!trimmed || maxChars <= 0) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  const cutIdx = trimmed.length - maxChars;
+  const raw = trimmed.slice(cutIdx);
+  const snapLimit = Math.floor(maxChars * 0.15);
+
+  const paraIdx = raw.indexOf("\n\n");
+  if (paraIdx > 0 && paraIdx <= snapLimit) {
+    const res = raw.slice(paraIdx + 2).trim();
+    if (res) return res;
+  }
+  const nlIdx = raw.indexOf("\n");
+  if (nlIdx > 0 && nlIdx <= snapLimit) {
+    const res = raw.slice(nlIdx + 1).trim();
+    if (res) return res;
+  }
+  const sentRe = /[.!?]\s+/g;
+  const sm = sentRe.exec(raw);
+  if (sm && sm.index + sm[0].length <= snapLimit) {
+    const res = raw.slice(sm.index + sm[0].length).trim();
+    if (res) return res;
+  }
+  // If cutIdx landed mid-word, advance past the partial leading word so output never starts mid-token
+  if (cutIdx > 0 && !/\s/.test(trimmed[cutIdx - 1]!)) {
+    const spIdx = raw.search(/\s/);
+    if (spIdx > 0 && spIdx <= Math.min(60, Math.max(24, snapLimit))) {
+      const res = raw.slice(spIdx + 1).trim();
+      if (res) return res;
+    }
+  }
+  return raw.trim();
 }
 
 export interface WatchdogTurnLimits {
   maxThinkingCharsNoTool: number;
   maxSingleTurnNoToolMs: number;
   firstDeltaTimeoutMs: number;
+  nonLoopCharExtension: number;
+  nonLoopMsExtension: number;
   stripThinkingNextTurn: boolean;
   salvageMaxChars: number;
 }
@@ -508,9 +599,10 @@ export interface WatchdogTurnLimits {
 /**
  * Single-source-of-truth progressive watchdog ladder shared by L0 solver and parallel racers.
  * Unifies categories for strong-thinking models (avoiding artificial web 20k and crypto Turn-0 16k cliffs),
- * escalates char/time budgets progressively across non-loop recoveries instead of shrinking into a guillotine loop,
- * clamps strictly when `detectDegenerateThinkingLoop` confirmed an actual repetition loop, preserves explicit
- * caller/test overrides (including 0 = disabled), and optionally bounds turns inside remaining job wall budget.
+ * escalates char/time budgets progressively across non-loop recoveries with dynamic non-looping extension
+ * headroom, clamps strictly when `detectDegenerateThinkingLoop` confirmed an actual repetition loop,
+ * preserves explicit caller/test overrides (including 0 = disabled), and bounds turns cleanly inside
+ * remaining job wall budget without chopping late turns into unusable 15s stubs.
  */
 export function computeWatchdogTurnLimits(params: {
   isStrongThinking: boolean;
@@ -539,25 +631,39 @@ export function computeWatchdogTurnLimits(params: {
       : 0
     : defaultFirstDelta;
 
-  const minViableTurnMs = params.isStrongThinking ? 45_000 : 30_000;
+  const minViableTurnMs = params.isStrongThinking ? 65_000 : 35_000;
+  const minRecoveryReserveMs = params.isStrongThinking ? 25_000 : 20_000;
   const clampWall = (ms: number): number => {
     if (ms <= 0 || params.remainingWallMs === undefined || !Number.isFinite(params.remainingWallMs)) {
       return ms;
     }
-    // Leave 15s reserve when ample time remains, but NEVER chop a turn below `minViableTurnMs`
-    // (eliminates Zeno's paradox 46s -> 21s -> 15s death spirals; outer wallTimer bounds final turn).
-    const wallCap = Math.max(minViableTurnMs, Math.floor(params.remainingWallMs - 15_000));
+    // Never chop an actively streaming turn when remaining job time cannot fit BOTH a viable turn
+    // AND a viable post-abort recovery + tool + submit cycle (< 90s strong / < 55s legacy).
+    // Char cap, loop detector, firstDelta/midStreamStall timers, and outer job wallTimer still bound it.
+    if (params.remainingWallMs < minViableTurnMs + minRecoveryReserveMs) {
+      return ms;
+    }
+    const wallCap = Math.max(minViableTurnMs, Math.floor(params.remainingWallMs - minRecoveryReserveMs));
     return Math.min(ms, wallCap);
+  };
+  const clampMsWithExt = (rawMs: number, rawExtMs: number): { ms: number; msExt: number } => {
+    const ms = clampWall(rawMs);
+    if (rawExtMs <= 0 || rawMs <= 0) return { ms, msExt: 0 };
+    const maxWithExt = clampWall(rawMs + rawExtMs);
+    return { ms, msExt: Math.max(0, maxWithExt - ms) };
   };
 
   if (params.isStrongThinking) {
-    const baseChars = hasOverrideChars ? params.overrideBaseChars! : isFrontier ? 32_000 : 28_000;
-    const baseMs = hasOverrideMs ? params.overrideBaseMs! : isFrontier ? 85_000 : 75_000;
+    const baseChars = hasOverrideChars ? params.overrideBaseChars! : isFrontier ? 36_000 : 32_000;
+    const baseMs = hasOverrideMs ? params.overrideBaseMs! : isFrontier ? 105_000 : 95_000;
     if (consecutive === 0) {
+      const { ms, msExt } = clampMsWithExt(baseMs, hasOverrideMs ? 0 : 25_000);
       return {
         maxThinkingCharsNoTool: baseChars,
-        maxSingleTurnNoToolMs: clampWall(baseMs),
+        maxSingleTurnNoToolMs: ms,
         firstDeltaTimeoutMs,
+        nonLoopCharExtension: hasOverrideChars || baseChars <= 0 ? 0 : 10_000,
+        nonLoopMsExtension: msExt,
         stripThinkingNextTurn: false,
         salvageMaxChars: 0,
       };
@@ -567,6 +673,8 @@ export function computeWatchdogTurnLimits(params: {
         maxThinkingCharsNoTool: hasOverrideChars ? (baseChars > 0 ? Math.min(baseChars, 16_000) : 0) : 16_000,
         maxSingleTurnNoToolMs: clampWall(hasOverrideMs ? (baseMs > 0 ? Math.min(baseMs, 55_000) : 0) : 55_000),
         firstDeltaTimeoutMs,
+        nonLoopCharExtension: 0,
+        nonLoopMsExtension: 0,
         stripThinkingNextTurn: true,
         salvageMaxChars: 0,
       };
@@ -578,19 +686,22 @@ export function computeWatchdogTurnLimits(params: {
           ? Math.round(baseChars * 1.2)
           : 0
         : isFrontier
-          ? 36_000
-          : 34_000;
+          ? 40_000
+          : 36_000;
       const m1 = hasOverrideMs
         ? baseMs > 0
           ? Math.round(baseMs * 1.2)
           : 0
         : isFrontier
-          ? 95_000
-          : 85_000;
+          ? 115_000
+          : 105_000;
+      const { ms, msExt } = clampMsWithExt(m1, hasOverrideMs ? 0 : 25_000);
       return {
         maxThinkingCharsNoTool: c1,
-        maxSingleTurnNoToolMs: clampWall(m1),
+        maxSingleTurnNoToolMs: ms,
         firstDeltaTimeoutMs,
+        nonLoopCharExtension: hasOverrideChars || c1 <= 0 ? 0 : 10_000,
+        nonLoopMsExtension: msExt,
         stripThinkingNextTurn: false,
         salvageMaxChars: 1_600,
       };
@@ -601,19 +712,22 @@ export function computeWatchdogTurnLimits(params: {
           ? Math.round(baseChars * 1.4)
           : 0
         : isFrontier
-          ? 42_000
+          ? 44_000
           : 40_000;
       const m2 = hasOverrideMs
         ? baseMs > 0
           ? Math.round(baseMs * 1.35)
           : 0
         : isFrontier
-          ? 105_000
-          : 100_000;
+          ? 125_000
+          : 115_000;
+      const { ms, msExt } = clampMsWithExt(m2, hasOverrideMs ? 0 : 25_000);
       return {
         maxThinkingCharsNoTool: c2,
-        maxSingleTurnNoToolMs: clampWall(m2),
+        maxSingleTurnNoToolMs: ms,
         firstDeltaTimeoutMs,
+        nonLoopCharExtension: hasOverrideChars || c2 <= 0 ? 0 : 8_000,
+        nonLoopMsExtension: msExt,
         stripThinkingNextTurn: true,
         salvageMaxChars: 1_200,
       };
@@ -623,19 +737,21 @@ export function computeWatchdogTurnLimits(params: {
         ? Math.round(baseChars * 1.55)
         : 0
       : isFrontier
-        ? 48_000
+        ? 50_000
         : 46_000;
     const m3 = hasOverrideMs
       ? baseMs > 0
         ? Math.round(baseMs * 1.5)
         : 0
       : isFrontier
-        ? 120_000
-        : 115_000;
+        ? 135_000
+        : 125_000;
     return {
       maxThinkingCharsNoTool: c3,
       maxSingleTurnNoToolMs: clampWall(m3),
       firstDeltaTimeoutMs,
+      nonLoopCharExtension: 0,
+      nonLoopMsExtension: 0,
       stripThinkingNextTurn: true,
       salvageMaxChars: 0,
     };
@@ -661,6 +777,8 @@ export function computeWatchdogTurnLimits(params: {
       maxThinkingCharsNoTool: baseChars,
       maxSingleTurnNoToolMs: clampWall(baseMs),
       firstDeltaTimeoutMs,
+      nonLoopCharExtension: 0,
+      nonLoopMsExtension: 0,
       stripThinkingNextTurn: false,
       salvageMaxChars: 0,
     };
@@ -670,6 +788,8 @@ export function computeWatchdogTurnLimits(params: {
       maxThinkingCharsNoTool: hasOverrideChars ? (baseChars > 0 ? Math.min(baseChars, 10_500) : 0) : 10_500,
       maxSingleTurnNoToolMs: clampWall(hasOverrideMs ? (baseMs > 0 ? Math.min(baseMs, 52_000) : 0) : 52_000),
       firstDeltaTimeoutMs,
+      nonLoopCharExtension: 0,
+      nonLoopMsExtension: 0,
       stripThinkingNextTurn: true,
       salvageMaxChars: 0,
     };
@@ -687,6 +807,8 @@ export function computeWatchdogTurnLimits(params: {
         hasOverrideMs ? (baseMs > 0 ? Math.round(baseMs * 1.2) : 0) : isFrontier ? 80_000 : 65_000,
       ),
       firstDeltaTimeoutMs,
+      nonLoopCharExtension: 0,
+      nonLoopMsExtension: 0,
       stripThinkingNextTurn: false,
       salvageMaxChars: 1_600,
     };
@@ -704,6 +826,8 @@ export function computeWatchdogTurnLimits(params: {
         hasOverrideMs ? (baseMs > 0 ? Math.round(baseMs * 1.35) : 0) : isFrontier ? 90_000 : 78_000,
       ),
       firstDeltaTimeoutMs,
+      nonLoopCharExtension: 0,
+      nonLoopMsExtension: 0,
       stripThinkingNextTurn: true,
       salvageMaxChars: 1_200,
     };
@@ -714,6 +838,8 @@ export function computeWatchdogTurnLimits(params: {
       hasOverrideMs ? (baseMs > 0 ? Math.round(baseMs * 1.5) : 0) : isFrontier ? 95_000 : 85_000,
     ),
     firstDeltaTimeoutMs,
+    nonLoopCharExtension: 0,
+    nonLoopMsExtension: 0,
     stripThinkingNextTurn: true,
     salvageMaxChars: 0,
   };
@@ -748,8 +874,43 @@ export function formatThinkingSalvageBlock(tail: string): string {
   const cleaned = tail.trim();
   if (cleaned.length < 60) return "";
   return (
-    `\n[SALVAGED NOTES FROM YOUR INTERRUPTED THINKING — DO NOT RE-DERIVE FROM SCRATCH]\n` +
+    `\n[SALVAGED NOTES FROM YOUR INTERRUPTED THINKING — CONCLUDING TAIL ONLY, DO NOT RE-DERIVE FROM SCRATCH]\n` +
     `"""\n${cleaned}\n"""\n`
+  );
+}
+
+/**
+ * Shared watchdog recovery prompt builder for both L0 Solver and Racing Workers.
+ * Breaks 0-tool reasoning paralysis while strictly preserving `thinkingLevel="low"` (NEVER `"off"`):
+ * - Attempt 1 (non-loop): carries pure concluding tail + two-step cognitive-load relief.
+ * - Attempt 2+ or loop: appends a target-typed zero-derivation mandatory minimal probe.
+ */
+export function buildWatchdogRecoveryPrompt(params: {
+  detail: string;
+  salvageText?: string;
+  consecutiveAborts: number;
+  isLoop?: boolean;
+  target?: { url?: string; host?: string; port?: number };
+  isActionUnlock?: boolean;
+}): string {
+  const salvageBlock = params.salvageText ? formatThinkingSalvageBlock(params.salvageText) : "";
+  if (params.isActionUnlock) {
+    return (
+      `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${params.detail}.${salvageBlock}` +
+      `Execute ONE concrete empirical tool call right now in <150 words of reasoning (skip re-reading pre-loaded files; set \`timeout=5\` on live probes; run a minimal diagnostic script or probe) — flagship reasoning will resume automatically once the tool output returns.`
+    );
+  }
+  if (params.consecutiveAborts >= 2 || params.isLoop) {
+    const probeDirective = params.target?.url
+      ? `MANDATORY ZERO-DERIVATION UNLOCK (2+ aborts): STOP simulating server/proxy/library internals in your head. In <100 words of thinking, immediately call \`http_probe\` (\`diff_from_first=true\`) with 4-8 diagnostic requests testing ONE untested protocol axis (request-target grammar, headers, framing/Transfer-Encoding, methods, or error-response diffs). Analyze the real responses on the next turn.`
+      : params.target?.host && params.target?.port
+        ? `MANDATORY ZERO-DERIVATION UNLOCK (2+ aborts): STOP mental math/protocol derivation. In <100 words of thinking, immediately call \`bash\` to run a <=15-line Python script that either (a) connects once to \`$TARGET_HOST:$TARGET_PORT\` (\`timeout=5\`) and dumps one live exchange, or (b) runs a tiny scaled-down local toy instance printing 5 concrete input->output rows. Derive the attack on the next turn from real stdout.`
+        : `MANDATORY ZERO-DERIVATION UNLOCK (2+ aborts): STOP mental derivation. In <100 words of thinking, immediately call \`bash\` (or \`ghidra_decompile\` on an unanalyzed binary) to run a <=15-line inspection/test script printing concrete runtime data from \`/work\`. Analyze the real output on the next turn.`;
+    return `[TURN WATCHDOG] Your previous turn ${params.detail}.${salvageBlock}${probeDirective}`;
+  }
+  return (
+    `[TURN WATCHDOG] Your previous turn ${params.detail}.${salvageBlock}` +
+    `DO NOT finish solving or deriving the full proof on this turn. Pick ONE concrete hypothesis or measurement from your salvaged conclusion above and emit ONE fast empirical tool call right now in <200 words of reasoning (skip re-reading pre-loaded files; set \`timeout=5\` on live probes). Full deep reasoning restores automatically once tool output returns.`
   );
 }
 
@@ -1085,12 +1246,25 @@ export function attachLlmTurnWatchdog(params: {
   maxThinkingCharsNoTool: number;
   /** Optional shorter stall limit when an assistant message started but streamed 0 deltas */
   firstDeltaTimeoutMs?: number;
+  /** Optional dynamic char extension granted at soft cap when thinking tail is non-looping & high-entropy */
+  nonLoopCharExtension?: number;
+  /** Optional dynamic wall-time extension granted at soft cap when stream is active, non-looping & high-entropy */
+  nonLoopMsExtension?: number;
   shouldSuppress: () => boolean;
 }): LlmTurnWatchdogHandle {
   const { session, shouldSuppress } = params;
   let activeMaxNoToolMs = params.maxSingleTurnNoToolMs;
   let activeMaxThinkingChars = params.maxThinkingCharsNoTool;
   let activeFirstDeltaMs = params.firstDeltaTimeoutMs ?? 0;
+  let activeCharExtension = Math.max(0, params.nonLoopCharExtension ?? 0);
+  let activeMsExtension = Math.max(0, params.nonLoopMsExtension ?? 0);
+  let charExtensionGranted = false;
+  let msExtensionGranted = false;
+
+  const effectiveTurnMaxChars = () =>
+    activeMaxThinkingChars > 0 ? activeMaxThinkingChars + (charExtensionGranted ? activeCharExtension : 0) : 0;
+  const effectiveTurnMaxMs = () =>
+    activeMaxNoToolMs > 0 ? activeMaxNoToolMs + (msExtensionGranted ? activeMsExtension : 0) : 0;
 
   let llmTurnActive = false;
   let llmTurnStartedAtMs = 0;
@@ -1108,15 +1282,21 @@ export function attachLlmTurnWatchdog(params: {
   let turnSawAnyDelta = false;
   let turnThinkingChars = 0;
   let lastLoopCheckChars = 0;
-  let turnThinkingHead = "";
   let turnThinkingTail = "";
-  const MAX_THINKING_HEAD_BUF = 600;
   const MAX_THINKING_TAIL_BUF = 6_400;
   const POST_THINKING_GRACE_MS = 12_000;
   let turnWatchdogFired = false;
   let turnWatchdogFiredAtMs = 0;
   let turnWatchdogReason: "no_tool_timeout" | "thinking_spiral" | "thinking_loop" | undefined;
   let lastAgentEndError: string | undefined;
+
+  const resetPerTurnThinking = () => {
+    turnThinkingChars = 0;
+    lastLoopCheckChars = 0;
+    turnThinkingTail = "";
+    charExtensionGranted = false;
+    msExtensionGranted = false;
+  };
 
   const unsub = session.subscribe((rawEvent) => {
     const ev = rawEvent as {
@@ -1133,10 +1313,7 @@ export function attachLlmTurnWatchdog(params: {
       turnSawToolCall = false;
       turnThinkingEndedAtMs = 0;
       turnSawAnyDelta = false;
-      turnThinkingChars = 0;
-      lastLoopCheckChars = 0;
-      turnThinkingHead = "";
-      turnThinkingTail = "";
+      resetPerTurnThinking();
     } else if (ev.type === "tool_execution_start") {
       inFlightToolCalls += 1;
       inToolPhase = true;
@@ -1144,10 +1321,7 @@ export function attachLlmTurnWatchdog(params: {
       turnSawToolCall = true;
       promptSawToolExec = true;
       llmTurnActive = false;
-      turnThinkingChars = 0;
-      lastLoopCheckChars = 0;
-      turnThinkingHead = "";
-      turnThinkingTail = "";
+      resetPerTurnThinking();
     } else if (ev.type === "tool_execution_end") {
       inFlightToolCalls = Math.max(0, inFlightToolCalls - 1);
       promptStartedAtMs = Date.now();
@@ -1156,10 +1330,7 @@ export function attachLlmTurnWatchdog(params: {
         turnSawToolCall = false;
         turnThinkingEndedAtMs = 0;
         turnSawAnyDelta = false;
-        turnThinkingChars = 0;
-        lastLoopCheckChars = 0;
-        turnThinkingHead = "";
-        turnThinkingTail = "";
+        resetPerTurnThinking();
       }
     } else if (ev.type === "auto_retry_start") {
       isRetrying = true;
@@ -1192,10 +1363,7 @@ export function attachLlmTurnWatchdog(params: {
       turnSawToolCall = false;
       turnThinkingEndedAtMs = 0;
       turnSawAnyDelta = false;
-      turnThinkingChars = 0;
-      lastLoopCheckChars = 0;
-      turnThinkingHead = "";
-      turnThinkingTail = "";
+      resetPerTurnThinking();
     } else if (ev.type === "message_update") {
       lastStreamActivityAtMs = Date.now();
       const ae = ev.assistantMessageEvent;
@@ -1216,9 +1384,6 @@ export function attachLlmTurnWatchdog(params: {
       } else if (ae?.type === "thinking_delta" && ae.delta) {
         turnSawAnyDelta = true;
         turnThinkingChars += ae.delta.length;
-        if (turnThinkingHead.length < MAX_THINKING_HEAD_BUF) {
-          turnThinkingHead += ae.delta.slice(0, MAX_THINKING_HEAD_BUF - turnThinkingHead.length);
-        }
         turnThinkingTail += ae.delta;
         if (turnThinkingTail.length > MAX_THINKING_TAIL_BUF) {
           turnThinkingTail = turnThinkingTail.slice(-MAX_THINKING_TAIL_BUF);
@@ -1232,12 +1397,34 @@ export function attachLlmTurnWatchdog(params: {
           !turnWatchdogFired &&
           !shouldSuppress()
         ) {
-          if (activeMaxThinkingChars > 0 && turnThinkingChars >= activeMaxThinkingChars) {
-            turnWatchdogFired = true;
-            turnWatchdogFiredAtMs = Date.now();
-            turnWatchdogReason = "thinking_spiral";
-            llmTurnActive = false;
-            void session.abort();
+          const curMaxChars = effectiveTurnMaxChars();
+          if (curMaxChars > 0 && turnThinkingChars >= curMaxChars) {
+            if (!charExtensionGranted && activeCharExtension > 0) {
+              const health = analyzeThinkingTailHealth(turnThinkingTail);
+              if (health.isLoop) {
+                turnWatchdogFired = true;
+                turnWatchdogFiredAtMs = Date.now();
+                turnWatchdogReason = "thinking_loop";
+                llmTurnActive = false;
+                void session.abort();
+              } else if (health.isHealthyProgress) {
+                charExtensionGranted = true;
+                if (activeMsExtension > 0) msExtensionGranted = true;
+                lastLoopCheckChars = turnThinkingChars;
+              } else {
+                turnWatchdogFired = true;
+                turnWatchdogFiredAtMs = Date.now();
+                turnWatchdogReason = "thinking_spiral";
+                llmTurnActive = false;
+                void session.abort();
+              }
+            } else {
+              turnWatchdogFired = true;
+              turnWatchdogFiredAtMs = Date.now();
+              turnWatchdogReason = "thinking_spiral";
+              llmTurnActive = false;
+              void session.abort();
+            }
           } else if (
             activeMaxThinkingChars > 0 &&
             turnThinkingChars >= 6_000 &&
@@ -1265,10 +1452,7 @@ export function attachLlmTurnWatchdog(params: {
       }
       if (hasToolCall || msgObj.stopReason === "toolUse" || msgObj.stopReason === "stop") {
         // Completed turns must never leak thinking into a subsequent pre-slot queued preemption!
-        turnThinkingChars = 0;
-        lastLoopCheckChars = 0;
-        turnThinkingHead = "";
-        turnThinkingTail = "";
+        resetPerTurnThinking();
       }
       llmTurnActive = false;
       turnThinkingEndedAtMs = 0;
@@ -1307,6 +1491,8 @@ export function attachLlmTurnWatchdog(params: {
       activeMaxNoToolMs = overrides?.maxSingleTurnNoToolMs ?? params.maxSingleTurnNoToolMs;
       activeMaxThinkingChars = overrides?.maxThinkingCharsNoTool ?? params.maxThinkingCharsNoTool;
       activeFirstDeltaMs = overrides?.firstDeltaTimeoutMs ?? params.firstDeltaTimeoutMs ?? 0;
+      activeCharExtension = Math.max(0, overrides?.nonLoopCharExtension ?? params.nonLoopCharExtension ?? 0);
+      activeMsExtension = Math.max(0, overrides?.nonLoopMsExtension ?? params.nonLoopMsExtension ?? 0);
       turnWatchdogFired = false;
       turnWatchdogFiredAtMs = 0;
       turnWatchdogReason = undefined;
@@ -1323,10 +1509,7 @@ export function attachLlmTurnWatchdog(params: {
       turnThinkingEndedAtMs = 0;
       promptSawToolExec = false;
       turnSawAnyDelta = false;
-      turnThinkingChars = 0;
-      lastLoopCheckChars = 0;
-      turnThinkingHead = "";
-      turnThinkingTail = "";
+      resetPerTurnThinking();
       promptStartedAtMs = Date.now();
       lastStreamActivityAtMs = promptStartedAtMs;
 
@@ -1339,9 +1522,12 @@ export function attachLlmTurnWatchdog(params: {
               if (shouldSuppress()) {
                 return;
               }
-              // Recompute dynamically so `updateLimits()` restores full socket/mid-stream stall ceilings
-              const silentSocketTimeoutMs = Math.max(activeMaxNoToolMs + 35_000, 75_000);
-              const midStreamStallTimeoutMs = Math.max(activeMaxNoToolMs, 50_000);
+              // Recompute dynamically so `updateLimits()` restores full socket/mid-stream stall ceilings;
+              // cap `midStreamStallTimeoutMs` at 55s so genuinely frozen mid-stream sockets still abort rapidly
+              // even when healthy active-streaming turns have 120-150s ceilings.
+              const curMaxMs = effectiveTurnMaxMs();
+              const silentSocketTimeoutMs = Math.max(curMaxMs + 35_000, 75_000);
+              const midStreamStallTimeoutMs = Math.min(Math.max(activeMaxNoToolMs, 50_000), 55_000);
               // If watchdog already fired but session.prompt() hasn't exited yet (e.g. raced with
               // `_preparePrompt()` before `_startRun()`), re-pulse abort periodically.
               if (turnWatchdogFired) {
@@ -1373,11 +1559,35 @@ export function attachLlmTurnWatchdog(params: {
                 !turnSawToolCall &&
                 !inPostThinkingGrace &&
                 llmTurnActive &&
-                now - llmTurnStartedAtMs >= activeMaxNoToolMs;
+                now - llmTurnStartedAtMs >= curMaxMs;
               const hitMidStreamStall =
                 llmTurnActive && now - lastStreamActivityAtMs >= midStreamStallTimeoutMs;
               const hitSilentSocketTimeout =
                 !llmTurnActive && now - promptStartedAtMs >= silentSocketTimeoutMs;
+              if (
+                hitActiveLlmTimeout &&
+                !hitFirstDeltaStall &&
+                !hitMidStreamStall &&
+                !hitSilentSocketTimeout &&
+                !msExtensionGranted &&
+                activeMsExtension > 0 &&
+                turnThinkingChars >= 6_000 &&
+                now - lastStreamActivityAtMs < 12_000
+              ) {
+                const health = analyzeThinkingTailHealth(turnThinkingTail);
+                if (health.isLoop) {
+                  turnWatchdogFired = true;
+                  turnWatchdogFiredAtMs = now;
+                  turnWatchdogReason = "thinking_loop";
+                  llmTurnActive = false;
+                  void session.abort();
+                  return;
+                }
+                if (health.isHealthyProgress) {
+                  msExtensionGranted = true;
+                  return;
+                }
+              }
               if (hitFirstDeltaStall || hitActiveLlmTimeout || hitMidStreamStall || hitSilentSocketTimeout) {
                 turnWatchdogFired = true;
                 turnWatchdogFiredAtMs = now;
@@ -1405,12 +1615,20 @@ export function attachLlmTurnWatchdog(params: {
       if (limits.firstDeltaTimeoutMs !== undefined) {
         activeFirstDeltaMs = limits.firstDeltaTimeoutMs;
       }
+      if (limits.nonLoopCharExtension !== undefined) {
+        activeCharExtension = Math.max(0, limits.nonLoopCharExtension);
+      }
+      if (limits.nonLoopMsExtension !== undefined) {
+        activeMsExtension = Math.max(0, limits.nonLoopMsExtension);
+      }
+      charExtensionGranted = false;
+      msExtensionGranted = false;
     },
     didFire: () => turnWatchdogFired,
     getReason: () => turnWatchdogReason,
     getActiveLimits: () => ({
-      maxSingleTurnNoToolMs: activeMaxNoToolMs,
-      maxThinkingCharsNoTool: activeMaxThinkingChars,
+      maxSingleTurnNoToolMs: effectiveTurnMaxMs(),
+      maxThinkingCharsNoTool: effectiveTurnMaxChars(),
     }),
     getCurrentTurnStats: () => ({
       active: llmTurnActive,
@@ -1466,8 +1684,6 @@ export function attachLlmTurnWatchdog(params: {
     },
     getLastThinkingTail(maxChars = 1_200, msgCountBefore?: number) {
       let srcTail = turnThinkingTail.trim();
-      let srcHead = turnThinkingHead.trim();
-      let totalSeen = turnThinkingChars;
       if (!srcTail && typeof msgCountBefore === "number") {
         // Inspect ONLY the trailing non-custom message inside this prompt run so pre-slot queued
         // preemptions (trailing aborted assistant message with 0 thinking, or trailing toolResult)
@@ -1497,37 +1713,11 @@ export function attachLlmTurnWatchdog(params: {
             .trim();
           if (full) {
             srcTail = full;
-            srcHead = full.slice(0, MAX_THINKING_HEAD_BUF).trim();
-            totalSeen = full.length;
           }
         }
       }
       if (!srcTail) return "";
-      if (totalSeen <= MAX_THINKING_TAIL_BUF && srcTail.length <= maxChars) return srcTail;
-      // For larger salvage windows (>= 1,600c), preserve concise opening setup + concluding tail
-      // so derived variables/equations aren't stripped from aborted 10k-12k derivations (without overlap).
-      const effectiveLen = totalSeen > MAX_THINKING_TAIL_BUF ? totalSeen : srcTail.length;
-      if (maxChars >= 1_600 && srcHead.length >= 120) {
-        const headBudget = Math.min(480, Math.floor(maxChars * 0.22));
-        const headSlice = srcHead.slice(0, headBudget).trimEnd();
-        const tailBudget = Math.max(600, maxChars - headSlice.length - 28);
-        if (effectiveLen > headSlice.length + tailBudget) {
-          const rawTail = srcTail.slice(-tailBudget);
-          const nl = rawTail.indexOf("\n");
-          const cleanTail =
-            nl > 0 && nl < Math.floor(tailBudget * 0.25)
-              ? rawTail.slice(nl + 1).trim()
-              : rawTail.trim();
-          return `${headSlice}\n... [middle omitted] ...\n${cleanTail}`;
-        }
-      }
-      const sliced = srcTail.slice(-maxChars);
-      const nl = sliced.indexOf("\n");
-      if (nl > 0 && nl < Math.floor(maxChars * 0.25)) {
-        return sliced.slice(nl + 1).trim();
-      }
-      const sp = sliced.indexOf(" ");
-      return (sp > 0 && sp < 60 ? sliced.slice(sp + 1) : sliced).trim();
+      return sliceCleanThinkingTail(srcTail, maxChars);
     },
     dispose() {
       unsub();

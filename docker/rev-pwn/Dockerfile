@@ -10,6 +10,7 @@ ARG GHIDRA_URL=""
 
 ENV GHIDRA_HOME=/opt/ghidra \
     GHIDRA_CACHE_DIR=/tmp/ghidra_cache \
+    MAXMEM=1536M \
     JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 \
     PATH="/opt/ghidra/support:${PATH}"
 
@@ -56,6 +57,7 @@ RUN set -eux; \
     fi; \
     rm -rf /tmp/ghidra_staged; \
     mv /opt/ghidra_* /opt/ghidra; \
+    sed -i 's/^MAXMEM=2G$/MAXMEM=${MAXMEM:-1536M}/' /opt/ghidra/support/analyzeHeadless; \
     mkdir -p /opt/glibc-all-in-one /tmp/ghidra_cache; \
     chmod 555 /opt/claptheflag/ghidra_decompile.py; \
     chmod 444 /opt/claptheflag/ghidra_scripts/DecompileQuery.java

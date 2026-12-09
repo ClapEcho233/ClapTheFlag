@@ -249,11 +249,39 @@ export function sniffCandidateFlags(rawText: string, flagPattern: string): strin
   return [...found];
 }
 
+function stripShellHeredocsAndQuotesForSignal(command: string): string {
+  const lines = command.replace(/\r\n/g, "\n").split("\n");
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = lines[i]!;
+    const lnUnquoted = ln.replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, " _ ");
+    kept.push(lnUnquoted);
+    const hd = lnUnquoted.match(/(?<!<)<<(-?)\s*\\?([A-Za-z0-9_.-]+)/);
+    if (hd && hd[2] !== "_") {
+      const stripTabs = hd[1] === "-";
+      const delim = hd[2]!;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cand = stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
+        if (cand.trimEnd() === delim && !/^\s/.test(cand)) {
+          i = j;
+          break;
+        }
+        if (j === lines.length - 1) i = j;
+      }
+    }
+  }
+  return kept.join("\n").replace(/(^|[\s;|&(])#[^\n]*/g, "$1");
+}
+
+const SOLVER_SCRIPT_EXEC_RE =
+  /(?:^|&&|\|\||;|\n)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|env|(?:\/usr\/bin\/)?timeout\s+(?:(?:-[ks]\s+\S+|--[a-z-]+(?:=\S+)?|-[a-zA-Z]+)\s+)*\d+(?:\.\d+)?[smh]?)\s+)*(?:(?:python3?|sage|node|ruby|perl|gcc|g\+\+|clang)(?:\s|$)|(?:\.\.?\/|\/(?:work|tmp)\/)[^\s;&|]+)/i;
+
 export function computeSignalScore(
   toolName: string,
   rawText: string,
   flagPattern: string,
   injectionRisk: InjectionRisk,
+  opts?: { exitCode?: number; command?: string },
 ): number {
   let score = 1;
   // Urgent high-signal events (>= 8) trigger immediate out-of-band Memory Agent curation ONLY for actual injection risk
@@ -301,9 +329,39 @@ export function computeSignalScore(
   // Routine technical signals contribute modestly so normal turns batch cleanly
   let techBonus = 0;
   if (/\b(RELRO|Canary|NX enabled|PIE|glibc|libc\.so|0x[0-9a-f]{6,16})\b/i.test(rawText)) techBonus += 1;
-  if (/\b(HTTP\/1\.[01]\s+[2345]\d\d|Set-Cookie:|X-Powered-By:|Server:)\b/i.test(rawText)) techBonus += 1;
+  if (
+    /\b(HTTP\/1\.[01]\s+[2345]\d\d|Set-Cookie:|X-Powered-By:|Server:)\b/i.test(rawText) ||
+    (toolName === "http_probe" && (/\[DIFF\b/.test(rawText) || /->\s+[2345]\d\d\b/.test(rawText)))
+  ) {
+    techBonus += 1;
+  }
   if (/\b(CVE-\d{4}-\d{4,7}|Traceback|Segmentation fault|Permission denied)\b/i.test(rawText)) techBonus += 1;
   score += Math.min(techBonus, 3);
+
+  // Clean compact solver-script stdout boost: prevents compact exit-0 solver outputs (e.g. decoded keys,
+  // recovered layers, verified asserts) from scoring sig=1 below noisy rc=1 tracebacks (sig=2)!
+  if (toolName === "bash" && opts?.exitCode === 0 && opts.command) {
+    const cmd = opts.command.trim();
+    const cleanedCmd = stripShellHeredocsAndQuotesForSignal(cmd);
+    const trimmedOut = rawText.trim();
+    const hasScriptExec = SOLVER_SCRIPT_EXEC_RE.test(cleanedCmd);
+    if (
+      hasScriptExec &&
+      !/recon_probe\.py|--version\b/i.test(cleanedCmd) &&
+      trimmedOut.length >= 8 &&
+      trimmedOut.length <= 2_000 &&
+      !/\b(?:Traceback|SyntaxError|ModuleNotFoundError|TIMEOUT after)\b/.test(trimmedOut)
+    ) {
+      score += 2;
+      if (
+        /\b(?:FOUND|SOLVED|DECODED|MATCH|VALID|PASS|PLAINTEXT|KEY|SECRET)\b/i.test(trimmedOut) ||
+        /b(['"])[\x20-\x7e]{6,}\1/.test(trimmedOut) ||
+        /\bTrue\b/.test(trimmedOut)
+      ) {
+        score += 1;
+      }
+    }
+  }
 
   if (toolName === "write" || toolName === "edit") score += 1;
   // Prioritize actual decompiled code, browser DOM/network traces, and substantial source reads
