@@ -38,7 +38,7 @@ const DESTRUCTIVE_RM_RE =
   /\brm\s+(?:-[a-zA-Z]*(?:r[a-zA-Z]*f|f[a-zA-Z]*r)[a-zA-Z]*|-[a-zA-Z]*r[a-zA-Z]*\s+-[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*\s+-[a-zA-Z]*r[a-zA-Z]*)\s+(?:\/work\/?(?:\s|$|\*)|\/(?:\s|$))/;
 
 const OFFLINE_PKG_INSTALL_RE =
-  /(?:^|&&|\|\||;|\n)\s*(?:sudo\s+)?(?:apt(?:-get)?\s+(?:update|install|upgrade)\b|apk\s+(?:update|add)\b|(?:\/[^\s]+\/)?pip3?\s+(?:install|download)\b|python3?\s+-m\s+pip\s+(?:install|download)\b|sage\s+--?pip\s+(?:install|download)\b|(?:conda|mamba)\s+install\b|npm\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
+  /(?:^|&&|\|\||;|\n)\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+|sudo(?:\s+(?:-u\s+\S+|-[A-Za-z]+))*|timeout(?:\s+(?:-[ks]\s+\S+|--?[a-zA-Z-]+(?:=\S+)?|\d+(?:\.\d+)?[smhd]?)){1,5}|env(?:\s+(?:-[A-Za-z]+|[A-Za-z_][A-Za-z0-9_]*=[^\s;&|]+))*|nice(?:\s+-n\s*-?\d+)?|stdbuf(?:\s+-[ioe]\S+)+)\s+){0,4}(?:apt(?:-get)?(?:\s+--?[^\s;&|]+){0,3}\s+(?:update|install|upgrade)\b|apk(?:\s+--?[^\s;&|]+){0,3}\s+(?:update|add)\b|(?:\/[^\s]+\/)?pip(?:3(?:\.\d+)?)?(?:\s+--?[^\s;&|]+){0,3}\s+(?:install|download)\b|(?:\/[^\s]+\/)?python(?:3(?:\.\d+)?)?\s+-m\s+pip(?:\s+--?[^\s;&|]+){0,3}\s+(?:install|download)\b|sage\s+--?pip(?:\s+--?[^\s;&|]+){0,3}\s+(?:install|download)\b|(?:conda|mamba)\s+install\b|npm(?:\s+--?[^\s;&|]+){0,3}\s+(?:install|i)\b|yarn\s+add\b|gem\s+install\b|cargo\s+install\b)/i;
 
 /**
  * Masks single-quoted strings, double-quoted strings, and heredoc bodies with benign placeholders

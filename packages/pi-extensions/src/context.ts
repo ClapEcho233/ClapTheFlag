@@ -184,6 +184,8 @@ export interface CtfExtensionContext {
     flagEscalationLevel?: Map<string, number>;
     /** Last cumulative turn index on which submit_flag was called by this worker */
     lastSubmitFlagTurn?: number;
+    /** Set when a CRITICAL grounded-flag nudge fires so runner sprints the very next turn in safe `low` thinking */
+    criticalFlagSprintNextTurn?: boolean;
     /** Provenance strength metadata per empirically grounded candidate flag */
     groundedCandidateMeta?: Map<string, { traceCount: number; coverageRatio: number }>;
     /** Active assigned Oracle #1 / Micro-Oracle plan text preserved across compaction & 1301 resets */
@@ -203,6 +205,8 @@ export interface CtfExtensionContext {
     stallInterruptTrigger?: string;
     /** Non-terminating tool block during sub-agent final text summary wrap-up */
     blockAllToolsForWrapUp?: boolean;
+    /** One-shot HTTP protocol axis saturation steer already delivered to this worker */
+    httpAxisSaturationSteered?: boolean;
   };
 }
 

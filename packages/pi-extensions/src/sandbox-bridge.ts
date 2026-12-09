@@ -200,15 +200,18 @@ export function createSandboxOperations(
       });
       if (res.timedOut) {
         const capHint = clampedByDynMax
-          ? ` (temporarily capped at ${clampedSec}s while Oracle blueprint streams; keep probes fast until it arrives)`
+          ? ` (temporarily capped at ${clampedSec}s for fast initial/oracle-streaming probe; full ${baseMaxTimeoutSec}s timeout unlocks automatically afterward)`
           : clampedByBudget
             ? ` (clamped from ${requested}s because ~${Math.ceil(remAtStartSec!)}s of job budget remained)`
             : !hasExplicitTimeout
               ? ` (hit ${clampedSec}s default; pass explicit bash timeout up to ${baseMaxTimeoutSec}s if legitimately compute-heavy)`
               : "";
+        const pipeHint = /(?<!\|)\|(?!\|)\s*(?:tail|head|grep|awk|sort|uniq)\b/.test(command)
+          ? " Avoid piping live/exploit scripts into `| tail`/`| head` under `timeout` (pipe buffering hides all output if killed before EOF); print directly with short per-recv timeouts and close cleanly."
+          : "";
         execOpts.onData(
           Buffer.from(
-            `\n[TIMEOUT after ${clampedSec}s${capHint}. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or if CPU-bound, test on small bounds first and switch hot Python loops to gmpy2/fpylll/FLINT/g++ -O3.]\n`,
+            `\n[TIMEOUT after ${clampedSec}s${capHint}. Check for blocking recv()/wait()/stdin loops (set explicit socket timeouts like timeout=5), or if CPU-bound, test on small bounds first and switch hot Python loops to gmpy2/fpylll/FLINT/g++ -O3.${pipeHint}]\n`,
             "utf8",
           ),
         );

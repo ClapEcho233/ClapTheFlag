@@ -43,9 +43,11 @@ import {
 import { createFastInjectionClassifier } from "./injection-classifier.js";
 import {
   buildDeterministicL0DeadEndSummary,
+  buildTestedHttpProbeMatrix,
   capOracleThinkingLevel,
   consultAntiConvergenceBrief,
   consultMidRaceMicroOracle,
+  distillAbortedThinkingCheckpoint,
   formatOraclePlanForRacer,
   harvestRecentTraces,
   harvestWorkerLatestScripts,
@@ -132,6 +134,8 @@ export interface EscalatedRaceOptions {
   l0EscalatedFromWatchdog?: boolean;
   /** Salvaged thinking notes from L0's interrupted turn when L0 made 0 tool calls */
   l0SalvagedTail?: string;
+  /** Distilled <=160-word Anti-Amnesia checkpoint from L0's interrupted non-looping reasoning */
+  l0AbortedCheckpoint?: string;
   /** Unsubmitted empirically grounded/clean candidate flags carried over from L0 */
   priorUnsubmittedCandidates?: PriorGroundedFlagCandidate[];
   /** Optional warm L0 container transferred directly to Racer #1 (0s boot, preserves /work, /tmp, Ghidra cache) */
@@ -538,18 +542,43 @@ export class RacingSolverRunner {
         coverageRatio: c.coverageRatio,
         directClean: c.directClean,
       }));
-      return all
-        .filter((c) => !isSubsumedByStrongerUnrejected(c.flag, c.coverageRatio, pool, c.directClean))
-        .sort((a, b) => {
-          const dc = Number(b.directClean) - Number(a.directClean);
-          if (dc !== 0) return dc;
-          const tc = b.traceIds.length - a.traceIds.length;
-          if (tc !== 0) return tc;
-          const il = normFlagInner(b.flag).length - normFlagInner(a.flag).length;
-          if (il !== 0) return il;
-          return b.coverageRatio - a.coverageRatio;
-        })
-        .slice(0, 4)
+      const filtered = all.filter(
+        (c) => !isSubsumedByStrongerUnrejected(c.flag, c.coverageRatio, pool, c.directClean),
+      );
+      const rankCmp = (
+        a: PriorGroundedFlagCandidate & { directClean: boolean },
+        b: PriorGroundedFlagCandidate & { directClean: boolean },
+      ) => {
+        const tc = b.traceIds.length - a.traceIds.length;
+        if (tc !== 0) return tc;
+        const il = normFlagInner(b.flag).length - normFlagInner(a.flag).length;
+        if (il !== 0) return il;
+        return b.coverageRatio - a.coverageRatio;
+      };
+      // Cap single-trace `directClean` candidates to <=2 per traceId so a single probe batch cannot
+      // flood all slots and evict longer multi-stage `grounded_assembly` flags!
+      const perTraceCleanCount = new Map<string, number>();
+      const cleanCands: Array<PriorGroundedFlagCandidate & { directClean: boolean }> = [];
+      for (const c of filtered.filter((x) => x.directClean).sort(rankCmp)) {
+        const primaryTid = c.traceIds[0] ?? "";
+        if (c.traceIds.length <= 1 && primaryTid) {
+          const seen = perTraceCleanCount.get(primaryTid) ?? 0;
+          if (seen >= 2) continue;
+          perTraceCleanCount.set(primaryTid, seen + 1);
+        }
+        cleanCands.push(c);
+      }
+      const groundedCands = filtered.filter((x) => !x.directClean).sort(rankCmp);
+      // Always reserve up to 2 slots for the strongest `grounded_assembly` candidates alongside `directClean`!
+      const reservedGrounded = groundedCands.slice(0, 2);
+      const maxCleanSlots = Math.max(4, 6 - reservedGrounded.length);
+      const pickedClean = cleanCands.slice(0, maxCleanSlots);
+      const pickedSet = new Set([...pickedClean, ...reservedGrounded].map((x) => x.flag));
+      const remainder = [...cleanCands, ...groundedCands]
+        .filter((x) => !pickedSet.has(x.flag))
+        .slice(0, Math.max(0, 6 - pickedClean.length - reservedGrounded.length));
+      return [...pickedClean, ...reservedGrounded, ...remainder]
+        .slice(0, 6)
         .map(({ directClean: _dc, ...rest }) => rest);
     };
     const preemptedForOracleWorkers = new Set<string>();
@@ -579,10 +608,29 @@ export class RacingSolverRunner {
     let midRaceOracleInTokens = 0;
     let midRaceOracleOutTokens = 0;
     let midRaceOracleSucceeded = false;
+    let midRaceOracleDeliveries = 0;
     let wrongFlagOracleSucceeded = false;
     let midRaceOracleInFlight = false;
     let midRaceOracleAttempts = 0;
     let midRaceOraclePromise: Promise<void> = Promise.resolve();
+    const SHARED_NEG_MEASUREMENT_RE =
+      /\b(?:0\s+(?:hits|matches|results|bytes|non-ascii|embedded|hidden|trailing)|no\s+(?:hits|matches|non-ascii|trailing|embedded|hidden|stego|secret|flag|payload|extra)|negative\s+measurement|ruled\s+out|exhausted|empty\s+(?:output|result|match))\b/i;
+    const isPositiveSharedFact = (e: { kind?: string; claim?: string }): boolean =>
+      e.kind !== "attempt_failed" &&
+      e.kind !== "ruled_out" &&
+      e.kind !== "hint" &&
+      !SHARED_NEG_MEASUREMENT_RE.test(e.claim ?? "");
+    const countPositiveSharedFacts = (): number =>
+      repos.memory
+        .listLedgerByJob(jobId, {
+          scopes: ["shared_ground_truth"],
+          statuses: ["observed", "verified"],
+        })
+        .filter((e) => isPositiveSharedFact(e)).length;
+    let lastSharedFactCount = countPositiveSharedFacts();
+    let lastSharedFactGrowthAtMs = Date.now();
+    let lastSubmitFlagAtMs = 0;
+    let totalRacerTurnsAtLastGrowth = 0;
     let antiConvergenceCostUsd = 0;
     let antiConvergenceInTokens = 0;
     let antiConvergenceOutTokens = 0;
@@ -712,9 +760,14 @@ export class RacingSolverRunner {
       const wdStreak = racerWatchdogStreaks.get(racerId) ?? 0;
       const inWatchdogPrompt = racerInWatchdogPrompt.get(racerId) === true;
       const caps = activeRacerWatchdogCaps.get(racerId);
-      const isStrongRacerCap = Boolean(caps && caps.baseChars >= 24_000);
+      const isStrongRacerCap = Boolean(caps && caps.baseChars >= 20_000);
       const postWdPreemptChars = caps ? Math.max(2_500, Math.round(caps.recoveryChars * 0.4)) : 2_500;
-      const regularPreemptChars = caps ? Math.max(5_000, Math.round(caps.baseChars * 0.45)) : 5_000;
+      const isTurn0Racer = (racerTurnCounts.get(racerId) ?? 0) === 0;
+      const regularPreemptChars = caps
+        ? isTurn0Racer && isStrongRacerCap
+          ? Math.max(12_000, Math.round(caps.baseChars * 0.55))
+          : Math.max(5_000, Math.round(caps.baseChars * 0.45))
+        : 5_000;
       // Protect nearly-complete strong-thinking mid-solve turns (>=60% of base char cap on turns >= 1):
       // let the imminent tool call emit cleanly and deliver the Oracle via `session.steer()` right after.
       if (
@@ -1112,53 +1165,52 @@ export class RacingSolverRunner {
                 });
               }
               // Late-arrival async delivery to ALL active racers that launched before the brief finished:
-              // - Warm Racer #1 (`rIdx === 0`): deliver concrete bug-fix / untested recoveries via non-disruptive steer
+              // - Warm Racer #1 (`rIdx === 0`): deliver via `deliverOrPreemptOracleText` so spiraling Warm #1 preempts cleanly
               // - Clean Racer #2+ (`rIdx > 0`): deliver orthogonal pivot via `deliverOrPreemptOracleText`
+              // - NEVER wrap LLM-paraphrased `untestedRecoveries` in `submit_flag` directives — use strictly deterministic prior candidates!
               if (res.brief && !raceExited && !raceAbort.signal.aborted && !acceptedFlag) {
                 const deterministicPriorFlags = getActiveUnrejectedPriorCandidates().map((c) => c.flag);
-                const mergedUntestedRecoveries = [
-                  ...deterministicPriorFlags,
-                  ...res.brief.untestedRecoveries.filter((u) => !deterministicPriorFlags.some((df) => u.includes(df))),
-                ];
                 for (const [racerId, racerSession] of activeRacerSessions.entries()) {
                   if (antiConvDeliveredWorkers.has(racerId)) continue;
                   const rIdx = activeRacerIndex.get(racerId) ?? 0;
                   if (rIdx === 0) {
-                    if (!res.brief.racer1Fix && mergedUntestedRecoveries.length === 0) continue;
+                    if (!res.brief.racer1Fix && deterministicPriorFlags.length === 0) continue;
                     antiConvDeliveredWorkers.add(racerId);
                     const noFlagTestedYet = sharedRejectedFlags.size === 0;
                     const parts: string[] = ["[ANTI-CONVERGENCE DIAGNOSTIC FOR WARM RACER #1]"];
-                    if (mergedUntestedRecoveries.length > 0) {
+                    if (deterministicPriorFlags.length > 0) {
                       parts.push(
-                        `UNTESTED EMPIRICAL RECOVERIES IN L0 TRACES (TEST VIA zero-cost submit_flag FIRST before discarding or hunting extra layers): ${mergedUntestedRecoveries.join(" | ")}`,
+                        `UNTESTED EMPIRICAL RECOVERIES IN L0 TRACES (TEST VIA zero-cost submit_flag FIRST before discarding or hunting extra layers): ${deterministicPriorFlags.join(" | ")}`,
                       );
                     }
                     if (res.brief.racer1Fix) {
                       parts.push(`Immediate Action: ${res.brief.racer1Fix}`);
                     }
                     parts.push(
-                      noFlagTestedYet
-                        ? `Hypothesized Prior Stall Cause (unverified — 0 flags tested yet; verify untested recoveries above via submit_flag FIRST): ${res.brief.l0Trap}`
+                      noFlagTestedYet && deterministicPriorFlags.length > 0
+                        ? `Hypothesized Prior Stall Cause (verify untested recoveries above via submit_flag FIRST): ${res.brief.l0Trap}`
                         : `Prior Solver Blind Spot: ${res.brief.l0Trap}`,
                     );
-                    if ((racerTurnCounts.get(racerId) ?? 0) === 0) {
-                      deliverOrPreemptOracleText(racerId, racerSession, parts.join("\n"), false);
-                    } else {
+                    if ((racerTurnCounts.get(racerId) ?? 0) >= 1 && !racerInWatchdogPrompt.get(racerId)) {
                       enqueueOracleSteer(racerId, racerSession, parts.join("\n"), false, false);
+                    } else {
+                      deliverOrPreemptOracleText(racerId, racerSession, parts.join("\n"), false);
                     }
                   } else {
                     antiConvDeliveredWorkers.add(racerId);
                     const parts: string[] = [
                       `[ANTI-CONVERGENCE ORTHOGONAL PIVOT ARRIVED]`,
                       `- Prior Solver Blind Spot: ${res.brief.l0Trap}`,
-                      mergedUntestedRecoveries.length > 0
-                        ? `- Untested Partial Recoveries in L0 Traces: ${mergedUntestedRecoveries.join(" | ")} (test via submit_flag if empirically valid!)`
+                      deterministicPriorFlags.length > 0
+                        ? `- Untested Grounded Candidate(s) from L0: ${deterministicPriorFlags.join(" | ")} (test via submit_flag if empirically valid!)`
                         : "",
                       res.brief.forbiddenMethods.length > 0
                         ? `- Already Tried by L0 (prefer orthogonal path first): ${res.brief.forbiddenMethods.join("; ")}`
                         : "",
                       `- Assigned Orthogonal Plan (${res.brief.racer2Plan.title}): ${res.brief.racer2Plan.angle}`,
-                      `- Immediate Probe: ${res.brief.racer2Plan.step1Probe}`,
+                      res.brief.racer2Plan.step1Probe && res.brief.racer2Plan.step1Probe !== res.brief.racer2Plan.angle
+                        ? `- Immediate Probe: ${res.brief.racer2Plan.step1Probe}`
+                        : "",
                       `- Verification Signal: ${res.brief.racer2Plan.verifyCheck}`,
                     ].filter(Boolean);
                     const pivotText = parts.join("\n");
@@ -1285,14 +1337,16 @@ export class RacingSolverRunner {
       ) {
         return;
       }
-      // Allow 1 dedicated high-signal WRONG_FLAG debugging consultation even if a generic midpoint/stall
-      // checkpoint already fired earlier (WRONG_FLAG Micro-Oracle fixes near-miss solves).
+      // Allow 1 dedicated high-signal WRONG_FLAG debugging consultation AND up to 2 general
+      // (midpoint / rc=0 stagnation / stall) deliveries separated by >= 55s cooldown (45s after stale deferral).
       if (isWrongFlag) {
         if (wrongFlagOracleSucceeded) return;
       } else {
-        if (midRaceOracleSucceeded || midRaceOracleAttempts >= 2) return;
-        // Enforce 30s cooldown after a fresh-flag deferral on attempt #1 across ALL trigger sites (midpoint + error/loop)
-        if (midRaceOracleAttempts >= 1 && midRaceOracleAtMs > 0 && Date.now() - midRaceOracleAtMs < 30_000) return;
+        if (midRaceOracleDeliveries >= 2 || midRaceOracleAttempts >= 4) return;
+        const cooldownMs = midRaceOracleDeliveries > 0 ? 55_000 : 35_000;
+        if (midRaceOracleAttempts >= 1 && midRaceOracleAtMs > 0 && Date.now() - midRaceOracleAtMs < cooldownMs) {
+          return;
+        }
       }
       const frontierSel = modelPool.getFrontierPool()[0];
       const stdSel = modelPool.getTier("standard");
@@ -1301,24 +1355,36 @@ export class RacingSolverRunner {
       const isSameTierMicro =
         frontierSel.label === stdSel.label && effectiveMicroTier === stdSel.thinkingLevel;
       const activeRacersWithProgress = [...racerTurnCounts.values()].filter((cnt) => cnt >= 1).length;
+      const allActiveRacersInWatchdog =
+        activeRacerSessions.size > 0 &&
+        [...activeRacerSessions.keys()].every((id) => (racerWatchdogStreaks.get(id) ?? 0) >= 1);
+      const isSwarmWatchdogEmergency =
+        /watchdog abort/i.test(triggerReason) && swarmWatchdogAborts >= 4 && allActiveRacersInWatchdog;
       // When Frontier resolves to the same model & thinking tier as Racers, still allow Micro-Oracle for:
-      // (a) WRONG_FLAG near-miss debugging, and (b) non-blocking cross-racer synthesis once >=2 racers have trace activity!
-      if (isSameTierMicro && !isWrongFlag && activeRacersWithProgress < 2) {
+      // (a) WRONG_FLAG near-miss debugging, (b) non-blocking cross-racer synthesis once >=2 racers have trace activity,
+      // and (c) severe swarm watchdog-abort deadlock rescue (>=4 combined aborts even if stalled racers have 0-1 turns!).
+      if (isSameTierMicro && !isWrongFlag && activeRacersWithProgress < 2 && !isSwarmWatchdogEmergency) {
         return;
       }
       const remainingSec = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
       const remainingCostRatio =
         budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 0;
-      const minRemSec = isWrongFlag ? Math.min(35, minMicroOracleRemainingSec) : minMicroOracleRemainingSec;
-      const minCostRatio = isWrongFlag ? 0.12 : 0.22;
+      const minRemSec = isWrongFlag
+        ? Math.min(35, minMicroOracleRemainingSec)
+        : midRaceOracleDeliveries >= 1
+          ? Math.min(45, minMicroOracleRemainingSec)
+          : minMicroOracleRemainingSec;
+      const minCostRatio = isWrongFlag ? 0.12 : midRaceOracleDeliveries >= 1 ? 0.18 : 0.20;
       if (remainingSec < minRemSec || remainingCostRatio < minCostRatio) return;
 
       const dynamicMicroTimeoutMs = Math.min(
-        50_000,
-        Math.max(15_000, Math.floor((remainingSec - 20) * 1000)),
+        !isWrongFlag && frontierSel.label === stdSel.label ? 30_000 : 50_000,
+        Math.max(15_000, Math.floor((remainingSec - 18) * 1000)),
       );
 
-      // Snapshot active racer turn counts, shared fact count, AND already-known clean flags BEFORE calling Micro-Oracle
+      // Snapshot active racer turn counts, trace watermark, timestamp, AND already-known clean flags BEFORE calling Micro-Oracle
+      const microSnapshotAtIso = nowIso();
+      const microSnapshotTraceIds = new Set(repos.toolTraces.listRecentByJob(jobId, 200).map((t) => t.id));
       const microSnapshotTurns = new Map<string, number>();
       for (const [id, cnt] of racerTurnCounts.entries()) {
         microSnapshotTurns.set(id, cnt);
@@ -1359,10 +1425,6 @@ export class RacingSolverRunner {
         }
       }
       const unsubmittedForMicro = collectAllUnrejectedGroundedAcrossSwarm();
-      const microSnapshotSharedFacts = repos.memory.countLedger(jobId, {
-        scopes: ["shared_ground_truth"],
-        statuses: ["observed", "verified"],
-      });
 
       midRaceOracleInFlight = true;
       if (!isWrongFlag) {
@@ -1396,7 +1458,7 @@ export class RacingSolverRunner {
           skipLedgerWrite: true,
           backgroundPriority: !isWrongFlag,
           hasRelocatableBinary,
-          allowSameTier: isWrongFlag || activeRacersWithProgress >= 2,
+          allowSameTier: isWrongFlag || activeRacersWithProgress >= 2 || isSwarmWatchdogEmergency,
           unsubmittedGroundedFlags: unsubmittedForMicro.length > 0 ? unsubmittedForMicro : undefined,
         });
         midRaceOracleCostUsd += res.costUsd;
@@ -1414,18 +1476,20 @@ export class RacingSolverRunner {
           //    (overrides stale-drop so Micro-Oracle NEVER silently drops when workers are paralyzed!).
           const currentSwarmGrounded = collectAllUnrejectedGroundedAcrossSwarm();
           const ignoredGroundedFlags = currentSwarmGrounded.filter((cand) => {
+            if (sharedRejectedFlags.has(cand.flag) || sharedHoneypotFlags.has(cand.flag)) return false;
             for (const st of activeRacerSharedStates.values()) {
               const hasCand = st.observedCleanFlags.has(cand.flag) || Boolean(st.groundedAssembledFlags?.has(cand.flag));
               if (!hasCand) continue;
               const firstSeen = st.observedFlagFirstSeenTurn?.get(cand.flag) ?? st.turnIndex;
-              if (st.turnIndex - firstSeen >= 3 && (st.lastSubmitFlagTurn ?? -1) < firstSeen) {
+              // Do NOT wipe `ignoredGroundedFlags` just because a worker submitted some OTHER wrong stub!
+              if (st.turnIndex - firstSeen >= 3) {
                 return true;
               }
             }
-            // Also count L0-carried candidates when 0 flags have been submitted and any racer reached >=3 turns
+            // Also count L0-carried candidates when any racer reached >=3 turns without submitting this flag
             const carriedFromL0 = getActiveUnrejectedPriorCandidates().some((p) => p.flag === cand.flag);
             const anyRacerReached3 = [...racerTurnCounts.values()].some((cnt) => cnt >= 3);
-            if (carriedFromL0 && sharedRejectedFlags.size === 0 && anyRacerReached3) {
+            if (carriedFromL0 && anyRacerReached3) {
               return true;
             }
             return false;
@@ -1434,6 +1498,8 @@ export class RacingSolverRunner {
           const liveSnapshotUnrejected = microSnapshotPool.filter(
             (p) => !sharedRejectedFlags.has(p.flag) && !sharedHoneypotFlags.has(p.flag),
           );
+          // Restrict stale-deferral strictly to genuinely NEW clean tool-output flags (`observedCleanFlags`),
+          // NEVER thinking-only permutations in `groundedAssembledFlags`!
           const hasFreshlyDiscoveredUnsubmittedFlag = [...activeRacerSharedStates.values()].some((st) => {
             for (const cand of st.observedCleanFlags.keys()) {
               if (microSnapshotFlags.has(cand) || st.rejectedFlags.has(cand) || st.honeypotFlags.has(cand)) continue;
@@ -1441,66 +1507,132 @@ export class RacingSolverRunner {
               const firstSeen = st.observedFlagFirstSeenTurn?.get(cand) ?? st.turnIndex;
               if (st.turnIndex - firstSeen <= 2) return true;
             }
-            if (st.groundedAssembledFlags) {
-              for (const cand of st.groundedAssembledFlags.keys()) {
-                if (microSnapshotFlags.has(cand) || st.rejectedFlags.has(cand) || st.honeypotFlags.has(cand)) continue;
-                const meta = st.groundedCandidateMeta?.get(cand);
-                if (isSubsumedByStrongerUnrejected(cand, meta?.coverageRatio ?? 0.95, liveSnapshotUnrejected, false)) {
-                  continue;
-                }
-                const firstSeen = st.observedFlagFirstSeenTurn?.get(cand) ?? st.turnIndex;
-                if (st.turnIndex - firstSeen <= 2) return true;
-              }
-            }
             return false;
           });
 
-          const maxTurnAdvance = [...activeRacerSessions.keys()].reduce((best, id) => {
-            const delta = (racerTurnCounts.get(id) ?? 0) - (microSnapshotTurns.get(id) ?? 0);
-            return Math.max(best, delta);
-          }, 0);
-          const curSharedFacts = repos.memory.countLedger(jobId, {
+          // Per-worker substantive-progress staleness gate (distinguishing real breakthroughs from fast-spinning
+          // read-only `sed`/`grep`/failing-script churn, AND NEVER locking out Attempt #2 on stale drop!):
+          const postSnapshotTraces = repos.toolTraces
+            .listRecentByJob(jobId, 100)
+            .filter((t) => !microSnapshotTraceIds.has(t.id));
+          const READONLY_TOOL_NAMES = new Set(["read", "read_trace", "ask_memory", "propose_note", "recon_probe"]);
+          const READONLY_BASH_ONLY_RE =
+            /^\s*(?:ls|ll|find|rg|grep|egrep|fgrep|objdump|readelf|strings|binwalk|xxd|hexdump|wc|file|stat|head|tail|sed\s+-n|nl|cat\s+[^<>]|checksec|nm)\b/i;
+          const EXEC_BASH_SEG_RE =
+            /(?:&&|\|\||;|\n)\s*(?:python3?|sage|node|ruby|perl|gcc|g\+\+|clang|\.\.?\/|\/(?:work|tmp)\/)/i;
+          const isSubstantivePostTrace = (t: (typeof postSnapshotTraces)[number]): boolean => {
+            if (t.exitCode !== 0 || (t.signalScore ?? 0) < 3) return false;
+            if (READONLY_TOOL_NAMES.has(t.toolName)) return false;
+            if (t.toolName === "bash") {
+              try {
+                const cmd = String((JSON.parse(t.argsJson ?? "{}") as { command?: unknown }).command ?? "").trim();
+                if (READONLY_BASH_ONLY_RE.test(cmd) && !EXEC_BASH_SEG_RE.test(cmd)) return false;
+              } catch {
+                // ignore
+              }
+            }
+            return true;
+          };
+          const substantiveTurnsByWorker = new Map<string, Set<number>>();
+          for (const t of postSnapshotTraces) {
+            if (!isSubstantivePostTrace(t)) continue;
+            let s = substantiveTurnsByWorker.get(t.workerId);
+            if (!s) {
+              s = new Set<number>();
+              substantiveTurnsByWorker.set(t.workerId, s);
+            }
+            s.add(t.turnIndex);
+          }
+          // Count ONLY genuine positive post-snapshot shared facts (excluding attempt_failed, ruled_out,
+          // and negative-measurement summaries so Memory Rule 4's negative sharing never trips stale-drop!),
+          // using exact post-snapshot trace ID membership (`postSnapshotTraceIds`) to avoid >200-trace false positives.
+          const postSnapshotTraceIds = new Set(postSnapshotTraces.map((t) => t.id));
+          const sharedEntriesNow = repos.memory.listLedgerByJob(jobId, {
             scopes: ["shared_ground_truth"],
             statuses: ["observed", "verified"],
           });
-          const newSharedFactsSinceMicro = Math.max(0, curSharedFacts - microSnapshotSharedFacts);
-          const isTurnStale =
-            !isWrongFlag && (maxTurnAdvance >= 6 || (maxTurnAdvance >= 4 && newSharedFactsSinceMicro > 0));
-
-          // Rule B — Drop ONLY when no ignored-flag paralysis exists:
-          // - When dropped SOLELY due to a genuinely fresh flag (<=2 turns), do NOT exhaust midRaceOracleAttempts
-          //   so attempt #2 remains available 30s later if the worker fails to submit it!
-          if (ignoredGroundedFlags.length === 0 && (hasFreshlyDiscoveredUnsubmittedFlag || isTurnStale)) {
-            midRaceOracleAtMs = Date.now();
-            if (!isWrongFlag && isTurnStale) {
-              midRaceOracleAttempts = Math.max(midRaceOracleAttempts, 2);
+          let postSnapshotBreakthroughFacts = 0;
+          let hasPostSnapshotVerifiedFact = false;
+          for (const e of sharedEntriesNow) {
+            if (e.updatedAt < microSnapshotAtIso) continue;
+            if (!isPositiveSharedFact(e)) continue;
+            const cits = e.citations ?? [];
+            const citesPostSnapshot = cits.some((c) => postSnapshotTraceIds.has(c.traceId));
+            const uncitedPostSnapshot = cits.length === 0 && e.createdAt >= microSnapshotAtIso;
+            if (e.epistemicStatus === "verified" && (citesPostSnapshot || uncitedPostSnapshot)) {
+              hasPostSnapshotVerifiedFact = true;
+              postSnapshotBreakthroughFacts += 1;
+            } else if (citesPostSnapshot) {
+              postSnapshotBreakthroughFacts += 1;
             }
+          }
+
+          const eligibleRacerIds: string[] = [];
+          const staleSkippedRacers: string[] = [];
+          for (const racerId of activeRacerSessions.keys()) {
+            const subDelta = substantiveTurnsByWorker.get(racerId)?.size ?? 0;
+            const isWorkerBreakthroughStale =
+              !isWrongFlag &&
+              (subDelta >= 5 ||
+                (subDelta >= 3 && postSnapshotBreakthroughFacts >= 2) ||
+                (subDelta >= 2 && hasPostSnapshotVerifiedFact));
+            // NEVER defer a `WRONG_FLAG` Micro-Oracle as stale!
+            if (!isWrongFlag && ignoredGroundedFlags.length === 0 && (hasFreshlyDiscoveredUnsubmittedFlag || isWorkerBreakthroughStale)) {
+              staleSkippedRacers.push(racerId);
+            } else {
+              eligibleRacerIds.push(racerId);
+            }
+          }
+
+          // Rule B — Defer ONLY when NO active racer is eligible (every racer had a genuine breakthrough or fresh flag).
+          // NEVER exhaust `midRaceOracleAttempts` on deferral so retry / Slot #2 remains available after cooldown!
+          if (eligibleRacerIds.length === 0) {
+            midRaceOracleAtMs = Date.now();
             eventBus.emit("worker.escalated", {
               jobId,
               workerId: "race_coordinator",
               level: 3,
               action: "frontier_oracle",
-              detail: `Mid-race micro-Oracle deferred/dropped as stale (${hasFreshlyDiscoveredUnsubmittedFlag && !isTurnStale ? "fresh unsubmitted candidate flag observed; retry preserved" : `racers advanced +${maxTurnAdvance} turns with +${newSharedFactsSinceMicro} shared facts`})`,
+              detail: `Mid-race micro-Oracle deferred as stale (${hasFreshlyDiscoveredUnsubmittedFlag ? "fresh unsubmitted candidate flag observed; retry preserved" : `all racers made substantive progress (+${postSnapshotBreakthroughFacts} post-snapshot shared facts); retry preserved`})`,
             });
             return;
           }
 
-          // Rule A — Paralysis override: if workers ignored grounded flag(s) >=3 turns, ALWAYS deliver an
-          // urgent submit directive (dropping stale LLM prose if `!isWrongFlag && maxTurnAdvance >= 6`).
-          const dropStaleLlmProseOnly = ignoredGroundedFlags.length > 0 && !isWrongFlag && maxTurnAdvance >= 6;
+          const maxSubAdvance = eligibleRacerIds.reduce(
+            (best, id) => Math.max(best, substantiveTurnsByWorker.get(id)?.size ?? 0),
+            0,
+          );
+          const dropStaleLlmProseOnly = ignoredGroundedFlags.length > 0 && !isWrongFlag && maxSubAdvance >= 5;
+          // Fair urgent-submit directive: if both `clean_trace` and `grounded_assembly` candidates exist,
+          // surface top 1 of each (up to 2) so shorter single-trace guesses never hide longer assemblies!
+          const urgentPicks = (() => {
+            const firstClean = ignoredGroundedFlags.find((c) => c.source === "clean_trace");
+            const firstGrounded = ignoredGroundedFlags.find((c) => c.source === "grounded_assembly");
+            if (firstClean && firstGrounded) return [firstClean, firstGrounded];
+            return ignoredGroundedFlags.slice(0, 2);
+          })();
           const urgentSubmitPrefix =
-            ignoredGroundedFlags.length > 0
+            urgentPicks.length > 0
               ? `[URGENT SUBMIT DIRECTIVE — IGNORED EMPIRICALLY GROUNDED FLAG(S)]\n` +
-                `Active workers have ignored empirically grounded candidate flag(s) for >=3 turns: ${ignoredGroundedFlags
-                  .slice(0, 2)
+                `Active workers have ignored empirically grounded candidate flag(s) for >=3 turns: ${urgentPicks
                   .map((c) => `\`${c.flag}\` (${c.traceIds.map((id) => `#${id}`).join(", ") || c.source})`)
                   .join(", ")}. ` +
-                `MANDATORY FIRST ACTION: Call \`submit_flag\` on \`${ignoredGroundedFlags[0]!.flag}\` verbatim on your VERY NEXT turn (zero-cost, non-destructive) BEFORE any further investigation!\n\n`
+                `MANDATORY FIRST ACTION: Call \`submit_flag\` on \`${urgentPicks[0]!.flag}\` verbatim on your VERY NEXT turn (zero-cost, non-destructive) BEFORE any further investigation!\n\n`
               : "";
-          const isAgingNonWrongFlag = !isWrongFlag && !dropStaleLlmProseOnly && maxTurnAdvance >= 4;
-          const freshnessCaveat = isAgingNonWrongFlag
-            ? `[VERIFY AGAINST YOUR LATEST WORKSPACE STATE — generated ${maxTurnAdvance} turns ago]\n`
-            : "";
+          // Same-tier distiller fallback guard: if a same-tier Micro-Oracle fell back to distiller (`->`) with
+          // ZERO novel concrete targets for any eligible racer and ZERO urgent flags to submit, skip injecting
+          // vague prose that only adds context clutter without an actionable pivot!
+          const correctionText = res.correction;
+          const isLowSignalSameTierFallback =
+            isSameTierMicro &&
+            !isWrongFlag &&
+            urgentPicks.length === 0 &&
+            (res.modelLabel ?? "").includes("->") &&
+            eligibleRacerIds.every((rid) => extractNovelMicroOracleTargets(correctionText, rid).length === 0);
+          if (isLowSignalSameTierFallback) {
+            midRaceOracleAtMs = Date.now();
+            return;
+          }
           let persistedLedgerEntry: { id: string; revision: number; epistemicStatus: "inferred" } | undefined;
           if (!dropStaleLlmProseOnly) {
             try {
@@ -1529,15 +1661,26 @@ export class RacingSolverRunner {
             wrongFlagOracleSucceeded = true;
           } else {
             midRaceOracleSucceeded = true;
+            midRaceOracleDeliveries += 1;
           }
           midRaceOracleAtMs = Date.now();
+          lastSharedFactCount = sharedEntriesNow.filter((e) => isPositiveSharedFact(e)).length;
+          lastSharedFactGrowthAtMs = Date.now();
+          totalRacerTurnsAtLastGrowth = [...racerTurnCounts.values()].reduce((s, v) => s + v, 0);
           semanticLoopsAtMicroOracle = swarmSemanticLoopBlocks;
           for (const [id, cnt] of racerTurnCounts.entries()) {
             racerTurnsAtMicroOracle.set(id, cnt);
           }
-          for (const [racerId, racerSession] of activeRacerSessions.entries()) {
+          for (const racerId of eligibleRacerIds) {
+            const racerSession = activeRacerSessions.get(racerId);
+            if (!racerSession) continue;
             try {
               const rIdx = activeRacerIndex.get(racerId) ?? 0;
+              const rawAdvance = Math.max(0, (racerTurnCounts.get(racerId) ?? 0) - (microSnapshotTurns.get(racerId) ?? 0));
+              const isAgingForRacer = !isWrongFlag && !dropStaleLlmProseOnly && rawAdvance >= 4;
+              const freshnessCaveat = isAgingForRacer
+                ? `[VERIFY AGAINST YOUR LATEST WORKSPACE STATE — generated while you ran ${rawAdvance} inspection/probe turns]\n`
+                : "";
               const roleLine =
                 rIdx === 0
                   ? `Warm Racer #1 Focus: execute immediate check #1/#2 directly in your warm workspace before returning to prior threads.`
@@ -1577,7 +1720,14 @@ export class RacingSolverRunner {
                   });
                 }
               }
-              if (isAgingNonWrongFlag && ignoredGroundedFlags.length === 0) {
+              // Non-preemptive delivery for same-tier general Micro-Oracles (never abort an actively streaming
+              // non-looping peer mid-thought unless it's a WRONG_FLAG, ignored grounded flag, or full-swarm watchdog emergency!).
+              const avoidPreempt =
+                (isAgingForRacer || isSameTierMicro) &&
+                !isWrongFlag &&
+                ignoredGroundedFlags.length === 0 &&
+                !isSwarmWatchdogEmergency;
+              if (avoidPreempt) {
                 enqueueOracleSteer(racerId, racerSession, steerText, false, false);
               } else {
                 deliverOrPreemptOracleText(racerId, racerSession, steerText, false);
@@ -1591,11 +1741,17 @@ export class RacingSolverRunner {
             workerId: "race_coordinator",
             level: 3,
             action: "frontier_oracle",
-            detail: `Mid-race micro-Oracle (${res.modelLabel}, $${res.costUsd.toFixed(4)}, ${Math.round(res.elapsedMs / 1000)}s) steered ${activeRacerSessions.size} racer(s) on: ${triggerReason.slice(0, 80)}`,
+            detail: `Mid-race micro-Oracle #${isWrongFlag ? "WF" : midRaceOracleDeliveries} (${res.modelLabel}, $${res.costUsd.toFixed(4)}, ${Math.round(res.elapsedMs / 1000)}s) steered ${eligibleRacerIds.length}/${activeRacerSessions.size} racer(s)${staleSkippedRacers.length > 0 ? ` (skipped ${staleSkippedRacers.length} breakthrough racer)` : ""} on: ${triggerReason.slice(0, 80)}`,
           });
+        } else if (!isWrongFlag) {
+          // Stamp cooldown on empty/timed-out attempts so 8s poll doesn't fire back-to-back retry bursts
+          midRaceOracleAtMs = Date.now();
         }
       } catch {
-        // Non-fatal; allow 1 retry if attempts < 2
+        // Non-fatal; stamp cooldown before retrying on non-WRONG_FLAG triggers
+        if (!isWrongFlag) {
+          midRaceOracleAtMs = Date.now();
+        }
       } finally {
         midRaceOracleInFlight = false;
         const queuedWrongFlag = pendingWrongFlagTrigger;
@@ -1625,17 +1781,24 @@ export class RacingSolverRunner {
     const midpointRatio = 0.55;
     const checkMidpointMicroOracle = () => {
       if (raceAbort.signal.aborted || acceptedFlag || hasInteractiveFrontierRacer || oracle1InFlight) return;
-      if (midRaceOracleSucceeded || midRaceOracleInFlight || midRaceOracleAttempts >= 2) return;
+      if (midRaceOracleDeliveries >= 2 || midRaceOracleInFlight || midRaceOracleAttempts >= 4) return;
       const now = Date.now();
-      // 30s cooldown after a fresh-flag deferral on attempt #1 so attempt #2 fires cleanly if flag goes unsubmitted
-      if (midRaceOracleAttempts >= 1 && midRaceOracleAtMs > 0 && now - midRaceOracleAtMs < 30_000) return;
+      const curSharedCount = countPositiveSharedFacts();
+      if (curSharedCount > lastSharedFactCount) {
+        lastSharedFactCount = curSharedCount;
+        lastSharedFactGrowthAtMs = now;
+        totalRacerTurnsAtLastGrowth = [...racerTurnCounts.values()].reduce((s, v) => s + v, 0);
+      }
+      const cooldownMs = midRaceOracleDeliveries > 0 ? 55_000 : 35_000;
+      if (midRaceOracleAttempts >= 1 && midRaceOracleAtMs > 0 && now - midRaceOracleAtMs < cooldownMs) return;
       const elapsedSec = (now - startedAtMs) / 1000;
       const raceElapsedSec = (now - raceStartedAtMs) / 1000;
       const sinceOracle1Sec = oracle1ResolvedAtMs > 0 ? (now - oracle1ResolvedAtMs) / 1000 : raceElapsedSec;
       const remainingSec = budget.maxDurationSec - elapsedSec;
-      // Require BOTH >= midpointRatio overall elapsed, >= 40s inside Racing, AND >= 25s since Oracle #1 resolved
-      // so racers execute Oracle #1's blueprints before spending the generic midpoint check.
+
+      // Trigger A: First midpoint checkpoint (unchanged >= 55% elapsed, >= 40s in Racing, >= 25s post-Oracle #1)
       if (
+        midRaceOracleDeliveries === 0 &&
         elapsedSec >= budget.maxDurationSec * midpointRatio &&
         raceElapsedSec >= 40 &&
         sinceOracle1Sec >= 25 &&
@@ -1646,7 +1809,25 @@ export class RacingSolverRunner {
           void maybeTriggerMidRaceOracle(
             `Mid-race checkpoint (${Math.round(elapsedSec)}s / ${budget.maxDurationSec}s, ${curTraceCount - raceStartTraceCount} racer traces) without accepted flag`,
           );
+          return;
         }
+      }
+
+      // Trigger B: Error-free (`rc=0`) Swarm Progress-Stagnation trigger (catches exploratory rabbit holes
+      // where both racers run rc=0 scripts with 0 errors, 0 semantic loops, 0 new shared facts, and 0 submit_flag calls!)
+      const totalRacerTurnsNow = [...racerTurnCounts.values()].reduce((s, v) => s + v, 0);
+      const turnsSinceGrowth = totalRacerTurnsNow - totalRacerTurnsAtLastGrowth;
+      const staleDurationSec = (now - Math.max(lastSharedFactGrowthAtMs, midRaceOracleAtMs, lastSubmitFlagAtMs, raceStartedAtMs)) / 1000;
+      if (
+        raceElapsedSec >= 55 &&
+        sinceOracle1Sec >= 35 &&
+        remainingSec >= 45 &&
+        turnsSinceGrowth >= 6 &&
+        staleDurationSec >= 45
+      ) {
+        void maybeTriggerMidRaceOracle(
+          `Swarm rc=0 stagnation: +${turnsSinceGrowth} racer turns / ${Math.round(staleDurationSec)}s with 0 new positive shared facts and ${lastSubmitFlagAtMs > 0 ? "0 recent" : "0"} submit_flag attempts`,
+        );
       }
     };
 
@@ -1660,7 +1841,7 @@ export class RacingSolverRunner {
         : setTimeout(() => checkMidpointMicroOracle(), 10_000);
     midpointTimer.unref?.();
 
-    // Decoupled timers: 0ms midpoint check every 8s; 45s async memory checkpoint paired with 6-trace write-only curation.
+    // Decoupled timers: 0ms midpoint & rc=0 stagnation check every 8s; 25s async memory checkpoint (zero-cost skip when <3 uncurated).
     const midpointPollInterval = setInterval(() => {
       checkMidpointMicroOracle();
     }, 8_000);
@@ -1668,7 +1849,7 @@ export class RacingSolverRunner {
     const syncInterval = setInterval(() => {
       if (raceAbort.signal.aborted || acceptedFlag) return;
       void memory.flushSharedGroundTruth("racing_checkpoint");
-    }, 45_000);
+    }, 25_000);
     syncInterval.unref?.();
     const racerSandboxes = new Set<SandboxHandle>();
     const trackSandbox = (sb: SandboxHandle | undefined) => {
@@ -1903,10 +2084,15 @@ export class RacingSolverRunner {
                 nonLoopCharExtension?: number;
                 nonLoopMsExtension?: number;
               }) => void;
+              getObservedCharsPerSec?: () => number;
+              getLastAbortedThinkingChars?: () => number;
             }
           | undefined;
         let consecutiveRacerWatchdogs = 0;
         let lastRacerAbortWasLoop = false;
+        let racerAbortedCheckpoint = racerIdx === 0 ? (opts.l0AbortedCheckpoint ?? "") : "";
+        let racerLastAbortedThinkingChars = 0;
+        let racer1DeepContinuationPending = false;
         let frontierWatchdogAborts = 0;
         let frontierConsecutiveErrors = 0;
         let frontierPromotedBaseCostUsd = 0;
@@ -1916,8 +2102,23 @@ export class RacingSolverRunner {
           isDistinctModelTier(modelSel, stdTierSel) ||
           (racerMode === "hybrid_frontier" && racerIdx === 0) ||
           racerMode === "heterogeneous";
+        let activeRacerThinkingLevel: ThinkingLevel = modelSel.thinkingLevel;
+        const setRacerThinkingSafe = (
+          sess: { setThinkingLevel: (level: ThinkingLevel) => void } | undefined,
+          level: ThinkingLevel,
+        ) => {
+          if (!sess) return;
+          try {
+            sess.setThinkingLevel(level);
+            activeRacerThinkingLevel = level;
+          } catch {
+            // ignore
+          }
+        };
         const isStrongWorkerThinking = () =>
-          activeModelSel.thinkingLevel === "high" || activeModelSel.thinkingLevel === "xhigh";
+          activeRacerThinkingLevel === "high" || activeRacerThinkingLevel === "xhigh";
+        const isStrongBaselineThinking = () =>
+          effectiveBaselineThinking === "high" || effectiveBaselineThinking === "xhigh";
         const isCryptoMathTask =
           spec.category === "crypto" || reconReport.inferredCategory === "crypto";
         const isHeavyReasoningTask =
@@ -1928,15 +2129,35 @@ export class RacingSolverRunner {
           spec.category === "rev" ||
           (spec.category as string) === "reverse" ||
           imageProfile === "ctf-rev-pwn";
-        const computeRacerTurnLimits = (frontier: boolean, consecutive: number, wasLoop: boolean) =>
-          computeWatchdogTurnLimits({
-            isStrongThinking: isStrongWorkerThinking(),
+        const computeRacerTurnLimits = (frontier: boolean, consecutive: number, wasLoop: boolean) => {
+          const isUnlock = Boolean(
+            restoreRacerThinking === "high" || restoreRacerThinking === "xhigh",
+          );
+          const remainingWallMs = Math.max(0, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
+          // Preserve Racer #1's deep `44k/105s` Turn-0 checkpoint continuation instead of letting `beginPrompt`
+          // overwrite it with standard Turn-0 `24k/65s`!
+          const useDeepCont =
+            racer1DeepContinuationPending && sharedState.turnIndex === 0 && consecutive === 0 && !wasLoop;
+          const endgameSprint =
+            Boolean(sharedState.criticalFlagSprintNextTurn) ||
+            (sharedState.turnIndex >= 1 &&
+              remainingWallMs > 15_000 &&
+              remainingWallMs <= 35_000 &&
+              (isStrongWorkerThinking() || isUnlock || isStrongBaselineThinking()));
+          return computeWatchdogTurnLimits({
+            isStrongThinking: useDeepCont ? true : isStrongWorkerThinking(),
             isFrontier: frontier,
             isHeavyLegacy: isHeavyReasoningTask,
-            consecutiveAborts: consecutive,
+            consecutiveAborts: useDeepCont ? 1 : consecutive,
             lastAbortWasLoop: wasLoop,
-            remainingWallMs: Math.max(0, startedAtMs + budget.maxDurationSec * 1000 - Date.now()),
+            remainingWallMs,
+            completedToolTurns: useDeepCont ? 1 : sharedState.turnIndex,
+            isUnlockTurn: useDeepCont ? false : isUnlock,
+            lastAbortedThinkingChars: racerLastAbortedThinkingChars,
+            observedCharsPerSec: racerWatchdogRef?.getObservedCharsPerSec?.() ?? 0,
+            endgameSprint,
           });
+        };
         const getRacerWatchdogLimits = (frontier: boolean) => {
           const base = computeRacerTurnLimits(frontier, 0, false);
           const rec1 = computeRacerTurnLimits(frontier, 1, false);
@@ -2014,6 +2235,7 @@ export class RacingSolverRunner {
             }
           },
           onWrongFlag: ({ flag, explanation, reason, hasCloseSelfObservedFlag }) => {
+            lastSubmitFlagAtMs = Date.now();
             // Skip burning the single WRONG_FLAG Micro-Oracle slot on 1-4 char transcription typos
             // when guardrails already pointed the worker straight at the closer self-observed flag!
             if (hasCloseSelfObservedFlag) return;
@@ -2047,6 +2269,9 @@ export class RacingSolverRunner {
               // always restore `thinkingLevel` once unlock completes (independently of `keepThinkingStripped`).
               consecutiveRacerWatchdogs = 0;
               lastRacerAbortWasLoop = false;
+              racerAbortedCheckpoint = "";
+              racerLastAbortedThinkingChars = 0;
+              racer1DeepContinuationPending = false;
               racerWatchdogStreaks.set(workerId, 0);
               lastWatchdogSalvage = "";
               frontierConsecutiveErrors = 0;
@@ -2056,28 +2281,35 @@ export class RacingSolverRunner {
               }
               if (unlockToolTurnsRemaining === 0) {
                 if (restoreRacerThinking && racerSessionRef) {
-                  try {
-                    const safeRestore =
-                      restoreRacerThinking === "off"
-                        ? resolveSafeLowThinking(activeModelSel)
-                        : restoreRacerThinking;
-                    racerSessionRef.setThinkingLevel(safeRestore);
-                  } catch {
-                    // ignore
-                  }
+                  const safeRestore =
+                    restoreRacerThinking === "off"
+                      ? resolveSafeLowThinking(activeModelSel)
+                      : restoreRacerThinking;
+                  setRacerThinkingSafe(racerSessionRef, safeRestore);
                   restoreRacerThinking = undefined;
                 }
                 if (!keepThinkingStripped) {
                   sharedState.stripThinkingNextTurn = false;
                 }
-                const freshBase = computeRacerTurnLimits(isFrontierRacer, 0, false);
-                racerWatchdogRef?.updateLimits({
-                  maxSingleTurnNoToolMs: freshBase.maxSingleTurnNoToolMs,
-                  maxThinkingCharsNoTool: freshBase.maxThinkingCharsNoTool,
-                  firstDeltaTimeoutMs: freshBase.firstDeltaTimeoutMs,
-                  nonLoopCharExtension: freshBase.nonLoopCharExtension,
-                  nonLoopMsExtension: freshBase.nonLoopMsExtension,
-                });
+              }
+              // Endgame `"low"`-thinking sprint:
+              // - Final `<=35s` (and `>15s`): step down to safe `"low"` for the endgame.
+              // - Mid-solve `criticalFlagSprintNextTurn` (with >35s left): step down to safe `"low"` for 1 turn
+              //   AND arm `restoreRacerThinking` so `"high"`/`"xhigh"` restores automatically if WRONG_FLAG!
+              const remWallSprintMs = Math.max(0, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
+              const inFinalWallSprint = sharedState.turnIndex >= 1 && remWallSprintMs > 15_000 && remWallSprintMs <= 35_000;
+              const wantsCriticalSprint = Boolean(sharedState.criticalFlagSprintNextTurn);
+              if ((wantsCriticalSprint || inFinalWallSprint) && racerSessionRef && isStrongWorkerThinking()) {
+                if (wantsCriticalSprint && !inFinalWallSprint) {
+                  if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
+                  unlockToolTurnsRemaining = Math.max(unlockToolTurnsRemaining, 1);
+                }
+                setRacerThinkingSafe(racerSessionRef, resolveSafeLowThinking(activeModelSel));
+              }
+              // Always re-sync watchdog caps & `activeRacerWatchdogCaps` after every tool turn!
+              syncWatchdogLimitsForRole(isFrontierRacer);
+              if (sharedState.criticalFlagSprintNextTurn) {
+                sharedState.criticalFlagSprintNextTurn = false;
               }
             }
 
@@ -2105,8 +2337,18 @@ export class RacingSolverRunner {
                 const argsLow = (t.argsJson ?? "").toLowerCase();
                 return ft.novelTargets.some((tgt) => argsLow.includes(tgt.toLowerCase()));
               });
+              // Suppress nagging follow-through if the worker already executed a clean dynamic verification tool
+              // (`gdb_probe`/`http_probe`/`browser_eval`) or inspected a large Ghidra export in this window,
+              // preventing an imperfect same-tier Micro-Oracle from dragging a racer off productive dynamic tracing.
+              const ranProductiveDynamicCheck = postMicroCleanTraces.some(
+                (t) =>
+                  t.toolName === "gdb_probe" ||
+                  t.toolName === "http_probe" ||
+                  t.toolName === "browser_eval" ||
+                  (t.toolName === "bash" && /decompile_[A-Za-z0-9_.-]+\.c/.test(t.argsJson ?? "")),
+              );
               ft.reminded = true;
-              if (!checkedAnyTarget) {
+              if (!checkedAnyTarget && !ranProductiveDynamicCheck) {
                 const liveSess = activeRacerSessions.get(workerId);
                 if (liveSess) {
                   enqueueOracleSteer(
@@ -2209,9 +2451,9 @@ export class RacingSolverRunner {
 
             if (
               !hasInteractiveFrontierRacer &&
-              !midRaceOracleSucceeded &&
+              midRaceOracleDeliveries < 2 &&
               !midRaceOracleInFlight &&
-              midRaceOracleAttempts < 2 &&
+              midRaceOracleAttempts < 4 &&
               (swarmSemanticLoopBlocks >= 2 || thisStreak >= 5 || allActiveStuck)
             ) {
               void maybeTriggerMidRaceOracle(
@@ -2251,8 +2493,14 @@ export class RacingSolverRunner {
             maxTimeoutSec: Math.max(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
             maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
             getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - startedAtMs) / 1000),
-            // Keep any active racer responsive while async Oracle #1 streams so an 85s script never blocks blueprint delivery
-            getDynamicMaxTimeoutSec: () => (oracle1InFlight ? 25 : undefined),
+            // Keep any active racer responsive while async Oracle #1 streams or on cold blind Turn-0 probes
+            // (do NOT cap Warm Racer #1 when continuing L0's already-written scripts after Oracle finished!)
+            getDynamicMaxTimeoutSec: () =>
+              oracle1InFlight
+                ? 25
+                : sharedState.turnIndex === 0 && (racerIdx > 0 || (opts.l0ToolTurns ?? 0) === 0)
+                  ? 30
+                  : undefined,
           }),
           resourceLoader: loader,
           sessionManager,
@@ -2373,7 +2621,7 @@ export class RacingSolverRunner {
           const safeLevel = capInteractiveFrontierThinking(frontierCandidate, stdTierSel);
           try {
             await session.setModel(frontierCandidate.model);
-            session.setThinkingLevel(safeLevel);
+            setRacerThinkingSafe(session, safeLevel);
           } catch {
             hasInteractiveFrontierRacer = false;
             modelPool.releaseFrontierRacerLease(jobId);
@@ -2438,7 +2686,7 @@ export class RacingSolverRunner {
               : resolveSafeLowThinking(stdTierSel);
           try {
             await session.setModel(stdTierSel.model);
-            session.setThinkingLevel(safeFlashLevel);
+            setRacerThinkingSafe(session, safeFlashLevel);
           } catch {
             // Best effort
           }
@@ -2514,10 +2762,10 @@ export class RacingSolverRunner {
             const remMsForAntiConv = Math.max(0, startedAtMs + budget.maxDurationSec * 1000 - Date.now());
             const remRatioForAntiConv =
               budget.maxDurationSec > 0 ? remMsForAntiConv / (budget.maxDurationSec * 1000) : 0;
-            // Never stall Clean Racer #2 for 18s when <45% wall-clock remains; bound wait proportionally
+            // Never stall Clean Racer #2 when <45% wall-clock remains; slim router finishes in ~4-12s!
             const maxAntiConvWaitMs =
               remRatioForAntiConv >= 0.45
-                ? Math.min(18_000, Math.max(5_000, Math.floor(remMsForAntiConv * 0.1)))
+                ? Math.min(13_000, Math.max(5_000, Math.floor(remMsForAntiConv * 0.08)))
                 : 0;
             if (maxAntiConvWaitMs > 0) {
               await awaitAntiConvergenceOrAbort(maxAntiConvWaitMs);
@@ -2567,54 +2815,59 @@ export class RacingSolverRunner {
           const antiConvSection = (() => {
             if (briefAtTurn0) return "";
             const detPriorFlags = activePriorCandidatesAtTurn0.map((c) => c.flag);
-            const mergedUntested = antiConvAtTurn0
-              ? [
-                  ...detPriorFlags,
-                  ...antiConvAtTurn0.untestedRecoveries.filter((u) => !detPriorFlags.some((df) => u.includes(df))),
-                ]
-              : detPriorFlags;
+            const httpMatrixCompact = buildTestedHttpProbeMatrix(repos, jobId, {
+              maxOutcomeRows: 6,
+              maxChars: 700,
+            });
+            const httpMatrixBlock = httpMatrixCompact
+              ? `\n### Tested vs. Untested HTTP Probe Axes (Do NOT Re-Sweep Saturated Axes)\n${httpMatrixCompact}\n`
+              : "";
             if (
               racerIdx === 0 &&
               antiConvAtTurn0 &&
               !antiConvDeliveredWorkers.has(workerId) &&
-              (antiConvAtTurn0.racer1Fix || mergedUntested.length > 0)
+              (antiConvAtTurn0.racer1Fix || detPriorFlags.length > 0)
             ) {
               antiConvDeliveredWorkers.add(workerId);
               const noFlagTestedYet = sharedRejectedFlags.size === 0;
               const lines = [
                 `## [ANTI-CONVERGENCE DIAGNOSTIC FOR WARM RACER #1]`,
-                mergedUntested.length > 0
-                  ? `- **Untested Empirical Recoveries in L0 Traces (TEST VIA zero-cost \`submit_flag\` FIRST)**: ${mergedUntested.join(" | ")}`
+                detPriorFlags.length > 0
+                  ? `- **Untested Empirical Recoveries in L0 Traces (TEST VIA zero-cost \`submit_flag\` FIRST)**: ${detPriorFlags.join(" | ")}`
                   : "",
                 antiConvAtTurn0.racer1Fix ? `- **Immediate Action**: ${antiConvAtTurn0.racer1Fix}` : "",
-                noFlagTestedYet
-                  ? `- **Hypothesized Prior Stall Cause (unverified — 0 flags tested yet; verify any untested recoveries above via \`submit_flag\` FIRST)**: ${antiConvAtTurn0.l0Trap}`
+                noFlagTestedYet && detPriorFlags.length > 0
+                  ? `- **Hypothesized Prior Stall Cause (verify untested recoveries above via \`submit_flag\` FIRST)**: ${antiConvAtTurn0.l0Trap}`
                   : `- **Prior Solver Blind Spot**: ${antiConvAtTurn0.l0Trap}`,
               ].filter(Boolean);
-              return `${lines.join("\n")}\n\n`;
+              return `${lines.join("\n")}${httpMatrixBlock}\n`;
             }
-            if (!isCleanOrthogonalRacer) return "";
+            if (!isCleanOrthogonalRacer) {
+              return httpMatrixBlock ? `${httpMatrixBlock}\n` : "";
+            }
             if (antiConvAtTurn0) {
               antiConvDeliveredWorkers.add(workerId);
               const lines = [
                 `## Anti-Convergence Orthogonal Pivot Brief (Clean Racer #${racerIdx + 1})`,
                 `- **Prior Solver Blind Spot**: ${antiConvAtTurn0.l0Trap}`,
-                mergedUntested.length > 0
-                  ? `- **Untested Partial Recoveries in L0 Traces**: ${mergedUntested.join(" | ")} (if empirically valid, test via \`submit_flag\` immediately!)`
+                detPriorFlags.length > 0
+                  ? `- **Untested Grounded Candidate(s) in L0 Traces**: ${detPriorFlags.join(" | ")} (test via \`submit_flag\` if empirically valid!)`
                   : "",
                 antiConvAtTurn0.forbiddenMethods.length > 0
                   ? `- **Already Tried by L0 (Warm Racer #1 owns these — prefer a different hypothesis first)**: ${antiConvAtTurn0.forbiddenMethods.join("; ")}`
                   : "",
                 `- **Your Assigned Orthogonal Plan — ${antiConvAtTurn0.racer2Plan.title}**: ${antiConvAtTurn0.racer2Plan.angle}`,
-                `- **Immediate Turn-1 Empirical Probe**: ${antiConvAtTurn0.racer2Plan.step1Probe}`,
+                antiConvAtTurn0.racer2Plan.step1Probe && antiConvAtTurn0.racer2Plan.step1Probe !== antiConvAtTurn0.racer2Plan.angle
+                  ? `- **Immediate Turn-1 Empirical Probe**: ${antiConvAtTurn0.racer2Plan.step1Probe}`
+                  : "",
                 `- **Verification Signal**: ${antiConvAtTurn0.racer2Plan.verifyCheck}`,
               ].filter(Boolean);
-              return `${lines.join("\n")}\n\n`;
+              return `${lines.join("\n")}${httpMatrixBlock}\n`;
             }
             if (resolvedDeterministicDeadEnd && resolvedDeterministicDeadEnd.l0Turns > 0 && !oracle1InFlight) {
-              return `${resolvedDeterministicDeadEnd.markdown}\n\n`;
+              return `${resolvedDeterministicDeadEnd.markdown}${httpMatrixBlock}\n`;
             }
-            return "";
+            return httpMatrixBlock ? `${httpMatrixBlock}\n` : "";
           })();
           const oracleSection = briefAtTurn0
             ? `${formatOraclePlanForRacer(briefAtTurn0, racerIdx)}\n\n`
@@ -2692,8 +2945,25 @@ export class RacingSolverRunner {
           const isZeroToolL0Bootstrap = Boolean(
             priorWorkerScopes.length > 0 && opts.l0ToolTurns === 0 && !briefAtTurn0,
           );
-          const isWatchdogWarmBootstrap = Boolean(opts.l0EscalatedFromWatchdog && !briefAtTurn0);
-          const useTurn0BootstrapUnlock = isZeroToolL0Bootstrap || isWatchdogWarmBootstrap;
+          // Asymmetric Post-0-Tool Racing Bootstrap:
+          // - Racer #1 (`racerIdx === 0`) when L0 produced a distilled checkpoint: stay at baseline `high`
+          //   thinking with L0's Anti-Amnesia checkpoint & deep `44k/105s` cap so it finishes deriving/coding
+          //   without re-proving L0's ruled-out paths!
+          // - Racer #2 (`racerIdx > 0`), or Racer #1 without a checkpoint: launch in fast empirical-probe unlock
+          //   (`low`, `forceToolChoiceNextTurn=true`) with a compact closing probe directive so real I/O hits
+          //   `shared_ground_truth` within 5-15s!
+          const useRacer1DeepCheckpointContinuation = Boolean(
+            isZeroToolL0Bootstrap && racerIdx === 0 && opts.l0AbortedCheckpoint && isStrongBaselineThinking(),
+          );
+          const isWatchdogWarmBootstrap = Boolean(
+            racerIdx === 0 &&
+              opts.l0EscalatedFromWatchdog &&
+              (opts.l0ToolTurns ?? 0) <= 2 &&
+              !briefAtTurn0 &&
+              !useRacer1DeepCheckpointContinuation,
+          );
+          const useTurn0BootstrapUnlock =
+            (isZeroToolL0Bootstrap && !useRacer1DeepCheckpointContinuation) || isWatchdogWarmBootstrap;
           const fallbackRoleAngles = [
             racerMode === "hybrid_frontier"
               ? `You are Frontier Lead Racer #1 (${modelSel.label}, thinking=${modelSel.thinkingLevel}): the faster solver stalled or failed. Keep initial reasoning brief and emit a concrete tool call IMMEDIATELY on Turn 1 (never spend >30s reasoning in your head without calling tools). Critically verify the actual source/binary/target empirically, fix the root bug, and submit the verified flag.`
@@ -2730,7 +3000,7 @@ export class RacingSolverRunner {
               : shouldMountPriorWork && (!isCleanOrthogonalRacer || oracleSection.includes(".prior_solver"))
                 ? `\n\n_Note: Scripts/files created by the prior solver are preserved read-only at \`/work/.prior_solver/\` for reference.${restoredGhidraNote}_`
                 : isCleanOrthogonalRacer
-                  ? `\n\n_Note: You are running in a CLEAN isolated container starting strictly from the original \`/work\` artifacts.${restoredGhidraNote}_`
+                  ? `\n\n_Note: You are running in a CLEAN isolated container starting strictly from the original unextracted \`/work\` attachments (any unpacked subdirs mentioned in shared ledger notes were created in another container and must be extracted locally first if needed).${restoredGhidraNote}_`
                   : restoredGhidraNote
                     ? `\n\n_Note:${restoredGhidraNote}_`
                     : "";
@@ -2753,37 +3023,41 @@ export class RacingSolverRunner {
                   .join(", ")}. ` +
                 `MANDATORY FIRST ACTION ON TURN 1: Call \`submit_flag\` on \`${activePriorCandidatesAtTurn0[0]!.flag}\` verbatim immediately (zero-cost and non-destructive; optionally in parallel with another tool) BEFORE hunting auxiliary files or rewriting scripts!\n\n`
               : "";
-          const bootstrapSuffix = useTurn0BootstrapUnlock
-            ? (() => {
-                const salvage =
-                  racerIdx === 0 && isZeroToolL0Bootstrap && opts.l0SalvagedTail
-                    ? formatThinkingSalvageBlock(sliceCleanThinkingTail(opts.l0SalvagedTail, 1_400))
-                    : "";
-                const toolHint = priorFlagTopBanner
-                  ? `\`submit_flag\` on \`${activePriorCandidatesAtTurn0[0]!.flag}\` FIRST (optionally paired with a quick empirical probe)`
-                  : targetHandle?.url
-                    ? "`http_probe` (with `diff_from_first=true`) or a <=20-line `bash`/`write` script"
-                    : "a <=20-line `bash`/`write` empirical probe script (e.g. connect once with `timeout=5` or run a tiny local toy instance)";
-                const stallDesc =
-                  (opts.l0ToolTurns ?? 0) > 0
-                    ? `Prior solver hit a reasoning watchdog abort after ${opts.l0ToolTurns} tool turn(s).`
-                    : `Prior solver stalled in pure reasoning without completing a tool call.`;
-                return (
-                  `\n\n${salvage}[EMPIRICAL BOOTSTRAP — TURN 1] ${stallDesc} ` +
-                  `DO NOT derive the full solution in your head on Turn 1. In <200 words of reasoning, immediately emit ONE concrete empirical tool call (${toolHint}) and analyze the real output on Turn 2+.`
-                );
-              })()
-            : "";
-          if (useTurn0BootstrapUnlock) {
-            // Arm a 1-turn safe `low` + required-tool bootstrap (restoring `high` automatically on `turn_end`!).
+          const bootstrapSuffix = useRacer1DeepCheckpointContinuation
+            ? `\n\n[CUMULATIVE ANTI-AMNESIA CHECKPOINT FROM PRIOR SOLVER — DO NOT RE-DERIVE RULED-OUT PATHS]\n` +
+              `${opts.l0AbortedCheckpoint!.trim()}\n\n` +
+              `Continue directly from the highest-leverage untested idea above in \`high\` thinking: write & run ONE concrete verification/exploit script via \`write\`/\`bash\` or \`http_probe\` before the ~105s / ~44k char cutoff.`
+            : useTurn0BootstrapUnlock
+              ? (() => {
+                  const toolHint = priorFlagTopBanner
+                    ? `\`submit_flag\` on \`${activePriorCandidatesAtTurn0[0]!.flag}\` FIRST (optionally paired with a quick empirical probe)`
+                    : targetHandle?.url
+                      ? "`http_probe` (with `diff_from_first=true`) or a <=20-line `bash`/`write` script"
+                      : "a <=20-line `bash`/`write` empirical probe script (e.g. connect once with `timeout=5` or run a tiny local toy instance)";
+                  const stallDesc =
+                    (opts.l0ToolTurns ?? 0) > 0
+                      ? `Prior solver hit a reasoning watchdog abort after ${opts.l0ToolTurns} tool turn(s).`
+                      : `Prior solver stalled in pure reasoning without completing a tool call.`;
+                  const capStr = isStrongBaselineThinking() ? "~50s / ~20k" : "~50s / ~11k";
+                  return (
+                    `\n\n[EMPIRICAL BOOTSTRAP — TURN 1] ${stallDesc} ` +
+                    `DO NOT derive the full solution in your head on Turn 1. Hard cutoff armed (${capStr} thinking chars): in <150 words of reasoning, immediately emit ONE concrete empirical tool call (${toolHint}) and analyze the real output on Turn 2+.`
+                  );
+                })()
+              : "";
+          if (useRacer1DeepCheckpointContinuation) {
+            // Give Racer #1 immediate deep `high`-thinking headroom (44k/105s) on Turn 0 from L0's checkpoint!
+            racer1DeepContinuationPending = true;
+            sharedState.forceToolChoiceNextTurn = true;
+            syncWatchdogLimitsForRole(isFrontierRacer);
+          } else if (useTurn0BootstrapUnlock) {
+            // Arm a 1-turn post-spiral safe `low` empirical unlock (`tool_choice="required"`) that restores
+            // full `high` thinking automatically right after Turn 0's tool call finishes!
             if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
             unlockToolTurnsRemaining = 1;
             sharedState.forceToolChoiceNextTurn = true;
-            try {
-              session.setThinkingLevel(resolveSafeLowThinking(activeModelSel));
-            } catch {
-              // ignore
-            }
+            setRacerThinkingSafe(session, resolveSafeLowThinking(activeModelSel));
+            syncWatchdogLimitsForRole(isFrontierRacer);
           }
           // Place Oracle blueprint BEFORE Living Memory Brief, and for Warm Racer #1 place L0's empirical
           // scripts/traces BEFORE raw original source so breakthroughs aren't buried under cold source dumps;
@@ -2792,7 +3066,7 @@ export class RacingSolverRunner {
             racerIdx === 0
               ? `${priorTracesSection}${inlineSourceSection}`
               : `${inlineSourceSection}${priorTracesSection}`;
-          nextPrompt = `${priorFlagTopBanner}${buildInitialUserPrompt(spec, reconReport.summary, `${oracleSection}${initialBrief}`, targetHandle, undefined, { cryptoMathPhase1: useCryptoPhase1, imageProfile: sandbox.imageProfile })}${priorFilesNote}${provisionalOracleNote}${orderedContextSections}${racerDiversityNote}${bootstrapSuffix}`;
+          nextPrompt = `${priorFlagTopBanner}${buildInitialUserPrompt(spec, reconReport.summary, `${oracleSection}${initialBrief}`, targetHandle, undefined, { cryptoMathPhase1: useCryptoPhase1, webInteractivePhase1: Boolean(targetHandle?.url && !isHeavyReasoningTask), imageProfile: sandbox.imageProfile })}${priorFilesNote}${provisionalOracleNote}${orderedContextSections}${racerDiversityNote}${bootstrapSuffix}`;
 
           // Register in `activeRacerSessions` RIGHT AFTER Turn-0 `nextPrompt` assembly so async Oracle #1 steering
           // never fires prematurely before Turn-0 or double-delivers a blueprint already embedded above.
@@ -2999,15 +3273,13 @@ export class RacingSolverRunner {
                   ? ""
                   : formatThinkingSalvageBlock(freshTail) || formatThinkingSalvageBlock(carryPriorWatchdogSalvage);
               const armPreemptUnlockTurn = () => {
-                if (sharedState.turnIndex === 0 || prevWasWatchdogPrompt || consecutiveRacerWatchdogs >= 1) {
+                // Only step down into unlock mode when preempting an ALREADY-spiraling or post-watchdog turn
+                // (never downgrade a healthy 0-abort Turn-0 racer when Anti-Convergence arrives early!).
+                if (prevWasWatchdogPrompt || consecutiveRacerWatchdogs >= 1) {
                   sharedState.forceToolChoiceNextTurn = true;
                   if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
-                  unlockToolTurnsRemaining = 1;
-                  try {
-                    session.setThinkingLevel(resolveSafeLowThinking(activeModelSel));
-                  } catch {
-                    // ignore
-                  }
+                  unlockToolTurnsRemaining = Math.max(unlockToolTurnsRemaining, 1);
+                  setRacerThinkingSafe(session, resolveSafeLowThinking(activeModelSel));
                 }
               };
               if (arrivedOracle) {
@@ -3166,9 +3438,18 @@ export class RacingSolverRunner {
               if (compactSalvage) {
                 lastWatchdogSalvage = compactSalvage;
               }
+              racer1DeepContinuationPending = false;
+              const abortedRacerDraft = lastRacerAbortWasLoop
+                ? ""
+                : watchdog.getLastThinkingDraft(msgCountBefore);
+              racerLastAbortedThinkingChars = Math.max(
+                watchdog.getLastAbortedThinkingChars(),
+                abortedRacerDraft.length,
+              );
               const otherUnparkedIds = [...activeRacerSessions.keys()].filter(
                 (id) => id !== workerId && !parkedAwaitingOracleWorkers.has(id),
               );
+              let hasHealthyPeerForCap = false;
               if (promotedToFrontier) {
                 frontierWatchdogAborts += 1;
                 if (frontierWatchdogAborts >= 3) {
@@ -3196,9 +3477,9 @@ export class RacingSolverRunner {
                     }
                   } else if (
                     !hasInteractiveFrontierRacer &&
-                    !midRaceOracleSucceeded &&
+                    midRaceOracleDeliveries < 2 &&
                     !midRaceOracleInFlight &&
-                    midRaceOracleAttempts < 2
+                    midRaceOracleAttempts < 4
                   ) {
                     void maybeTriggerMidRaceOracle(spiralReason, { focusWorkerId: workerId });
                   }
@@ -3218,6 +3499,7 @@ export class RacingSolverRunner {
                     (racerWatchdogStreaks.get(id) ?? 0) === 0 &&
                     !activeRacerWatchdogs.get(id)?.didFire(),
                 );
+                hasHealthyPeerForCap = hasHealthyPeer;
                 const hasUnreadOracleSteer =
                   pendingIdleOraclePrompt.has(workerId) ||
                   session.getSteeringMessages().some(isOracleSteerText);
@@ -3225,30 +3507,99 @@ export class RacingSolverRunner {
                   !isFrontierRacer &&
                   !isTargetOfPendingPromotion() &&
                   !hasUnreadOracleSteer &&
-                  ((racerIdx > 0 &&
-                    consecutiveRacerWatchdogs >= 3 &&
-                    otherUnparkedIds.some(
-                      (id) =>
-                        isPeerProvenActive(id) ||
-                        (racerWatchdogStreaks.get(id) ?? 0) < consecutiveRacerWatchdogs,
-                    )) ||
-                    (racerIdx === 0 && consecutiveRacerWatchdogs >= 4 && hasHealthyPeer));
+                  hasHealthyPeer &&
+                  ((racerIdx > 0 && consecutiveRacerWatchdogs >= 3) ||
+                    (racerIdx === 0 && consecutiveRacerWatchdogs >= 4));
                 if (shouldEvictFlashSpiral) {
                   break;
                 }
               }
-              const maxWatchdogRecoveries = isStrongWorkerThinking() ? 6 : 10;
-              if (watchdogRecoveries >= maxWatchdogRecoveries) break;
-              const maxTurn0Recoveries = otherUnparkedIds.length === 0 ? 5 : 4;
-              if (sharedState.turnIndex === 0 && watchdogRecoveries >= maxTurn0Recoveries) break;
+              const remTimeForSurvivorSec = budget.maxDurationSec - (Date.now() - startedAtMs) / 1000;
+              const remCostForSurvivorRatio =
+                budget.maxCostUsd > 0 ? (budget.maxCostUsd - totalCurrentCost()) / budget.maxCostUsd : 1;
+              const isLastAliveWithBudget =
+                otherUnparkedIds.length === 0 && remTimeForSurvivorSec >= 35 && remCostForSurvivorRatio >= 0.1;
+              const noHealthyPeerWithBudget =
+                !hasHealthyPeerForCap && remTimeForSurvivorSec >= 35 && remCostForSurvivorRatio >= 0.1;
+              // Bounded survivor caps: never prematurely kill a racer at 5 aborts when NO peer is healthy and
+              // >=35s of wall budget remains — keep climbing the monotonic ladder up to wall/cost budget!
+              const maxWatchdogRecoveries = isLastAliveWithBudget || noHealthyPeerWithBudget ? 14 : 10;
+              const maxTurn0Recoveries = isLastAliveWithBudget || noHealthyPeerWithBudget ? 8 : 5;
+              const maxConsecutiveWatchdogs = isLastAliveWithBudget || noHealthyPeerWithBudget ? 8 : 5;
+              if (
+                watchdogRecoveries >= maxWatchdogRecoveries ||
+                consecutiveRacerWatchdogs >= maxConsecutiveWatchdogs ||
+                (sharedState.turnIndex === 0 && watchdogRecoveries >= maxTurn0Recoveries)
+              ) {
+                break;
+              }
+              // Anti-Amnesia Checkpoint Distiller: compress long non-looping interrupted thinking (>=18k chars)
+              // into a <=160-word structured state checkpoint (`fast` tier, strictly `low` thinking, <=8s)
+              // so consecutive watchdog retries accumulate ruled-out paths instead of re-deriving from scratch!
+              if (
+                !lastRacerAbortWasLoop &&
+                racerLastAbortedThinkingChars >= 18_000 &&
+                abortedRacerDraft.length >= 4_000 &&
+                !raceAbort.signal.aborted &&
+                !acceptedFlag &&
+                remTimeForSurvivorSec >= 25
+              ) {
+                const distRes = await distillAbortedThinkingCheckpoint({
+                  modelPool,
+                  abortedThinkingDraft: abortedRacerDraft,
+                  priorCheckpoint: racerAbortedCheckpoint || undefined,
+                  category: spec.category,
+                  timeoutMs: 8_000,
+                  signal: raceAbort.signal,
+                });
+                midRaceOracleCostUsd += distRes.costUsd;
+                midRaceOracleInTokens += distRes.inputTokens;
+                midRaceOracleOutTokens += distRes.outputTokens;
+                if (!raceExited) {
+                  opts.onRacerCostUpdate?.(totalRacerAndMicroOracleCost());
+                }
+                if (distRes.checkpoint) {
+                  racerAbortedCheckpoint = distRes.checkpoint;
+                }
+              }
               // Permanently step down baseline from "medium" -> "low" after 2 watchdog aborts so legacy medium
               // racers never bounce back into spirals (never permanently downgrade explicit `high` baseline!).
               if (watchdogRecoveries >= 2 && effectiveBaselineThinking === "medium") {
                 effectiveBaselineThinking = "low";
               }
-              if (!isFrontierRacer && !isStrongWorkerThinking() && watchdogRecoveries >= 2) {
-                // Sticky thinking-strip on legacy low-tier Flash racers after 2 total spirals
+              if (!isFrontierRacer && !isStrongBaselineThinking() && watchdogRecoveries >= 2) {
+                // Sticky thinking-strip strictly on legacy low-tier Flash racers after 2 total spirals
                 keepThinkingStripped = true;
+              }
+              // Mid-solve strong-thinking (`high`/`xhigh`) workers STAY at `high` on Abort #1 (`stepDownThreshold = 2`)
+              // to eliminate the `34k -> 24k` regression cliff; only step down to safe `low` on Turn-0 aborts,
+              // confirmed loops, or Abort #2+ (and restore `high` with stripped history for struggling lone survivors at >=3)!
+              const stepDownThreshold =
+                isStrongBaselineThinking() && sharedState.turnIndex > 0 && !lastRacerAbortWasLoop ? 2 : 1;
+              if (
+                (isLastAliveWithBudget || noHealthyPeerWithBudget) &&
+                consecutiveRacerWatchdogs >= 3 &&
+                isStrongBaselineThinking() &&
+                !lastRacerAbortWasLoop
+              ) {
+                restoreRacerThinking = undefined;
+                unlockToolTurnsRemaining = 0;
+                sharedState.stripThinkingNextTurn = true;
+                sharedState.forceToolChoiceNextTurn = true;
+                setRacerThinkingSafe(session, effectiveBaselineThinking);
+              } else if (consecutiveRacerWatchdogs >= stepDownThreshold || Boolean(restoreRacerThinking)) {
+                if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
+                unlockToolTurnsRemaining = Math.max(
+                  unlockToolTurnsRemaining,
+                  isStrongBaselineThinking() ? 1 : 2,
+                );
+                sharedState.forceToolChoiceNextTurn = true;
+                setRacerThinkingSafe(session, resolveSafeLowThinking(activeModelSel));
+              } else {
+                sharedState.forceToolChoiceNextTurn = true;
+                if (effectiveBaselineThinking !== activeRacerThinkingLevel && !restoreRacerThinking) {
+                  setRacerThinkingSafe(session, effectiveBaselineThinking);
+                }
               }
               const nextRacerRecLimits = computeRacerTurnLimits(
                 isFrontierRacer,
@@ -3258,24 +3609,33 @@ export class RacingSolverRunner {
               if (nextRacerRecLimits.stripThinkingNextTurn || keepThinkingStripped) {
                 sharedState.stripThinkingNextTurn = true;
               }
-              if (consecutiveRacerWatchdogs >= (isFrontierRacer ? 2 : 1) || Boolean(restoreRacerThinking)) {
-                if (!restoreRacerThinking) restoreRacerThinking = effectiveBaselineThinking;
-                // Step down at most ONE tier (`high` -> `low`, NEVER `off`/hallucinatory!) for 1 forced-tool
-                // recovery turn (`tool_choice="required"`), restoring `high` right after the tool call finishes!
-                unlockToolTurnsRemaining = isStrongWorkerThinking() ? 1 : 2;
-                sharedState.forceToolChoiceNextTurn = true;
-                try {
-                  session.setThinkingLevel(resolveSafeLowThinking(activeModelSel));
-                } catch {
-                  // ignore
-                }
-              } else if (effectiveBaselineThinking !== activeModelSel.thinkingLevel && !restoreRacerThinking) {
-                try {
-                  session.setThinkingLevel(effectiveBaselineThinking);
-                } catch {
-                  // ignore
-                }
+              // De-stack queued steering/idle Oracle prompts on watchdog recovery so a worker never
+              // receives 3 stacked user messages simultaneously; preserve Oracle #1 / Micro-Oracle blueprints
+              // ahead of shorter reminders, and ALWAYS place `[TURN WATCHDOG]` FIRST so prefix invariants hold!
+              const queuedCustomOnWd =
+                session.pendingMessageCount > 0
+                  ? session.agent.peekQueuedMessages().filter((m) => m && m.role === "custom")
+                  : [];
+              const poppedOnWd =
+                session.pendingMessageCount > 0 ? session.clearQueue() : { steering: [], followUp: [] };
+              for (const cm of queuedCustomOnWd) {
+                session.agent.steer(cm);
               }
+              const idleOnWd = pendingIdleOraclePrompt.get(workerId);
+              pendingIdleOraclePrompt.delete(workerId);
+              const queuedCandidatesOnWd = [
+                ...poppedOnWd.steering,
+                ...poppedOnWd.followUp,
+                ...(idleOnWd ? [idleOnWd] : []),
+              ]
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const oracleCandidateOnWd = [...queuedCandidatesOnWd]
+                .reverse()
+                .find((s) => /\[(?:ASYNC ORACLE|EARLY L0 SNAPSHOT|ORACLE|MID-RACE ORACLE|ANTI-CONVERGENCE|URGENT SUBMIT DIRECTIVE|SENIOR ARCHITECT|OPERATOR)/i.test(s));
+              const latestQueuedDiag = oracleCandidateOnWd ?? queuedCandidatesOnWd.slice(-1)[0];
+              const diagCap = oracleCandidateOnWd ? 3_200 : 1_400;
+
               const activeLimits = watchdog.getActiveLimits();
               const detail =
                 watchdog.getReason() === "thinking_loop"
@@ -3283,26 +3643,31 @@ export class RacingSolverRunner {
                   : racerLengthNoTool || watchdog.getReason() === "thinking_spiral"
                     ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without a tool call`
                     : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing a tool`;
-              const effectiveSalvageCap = lastRacerAbortWasLoop
-                ? 0
-                : sharedState.turnIndex === 0
-                  ? consecutiveRacerWatchdogs === 1
-                    ? Math.min(nextRacerRecLimits.salvageMaxChars, 1_200)
-                    : consecutiveRacerWatchdogs === 2
-                      ? Math.min(nextRacerRecLimits.salvageMaxChars, 1_000)
-                      : 0
+              // Use Anti-Amnesia checkpoint when available; fall back to concluding tail only on non-loop Turn 1+
+              const effectiveSalvageCap =
+                lastRacerAbortWasLoop || sharedState.turnIndex === 0 || Boolean(racerAbortedCheckpoint)
+                  ? 0
                   : nextRacerRecLimits.salvageMaxChars;
               const racerSalvageText =
                 effectiveSalvageCap > 0
                   ? watchdog.getLastThinkingTail(effectiveSalvageCap, msgCountBefore)
                   : "";
-              nextPrompt = buildWatchdogRecoveryPrompt({
+              const recBasePrompt = buildWatchdogRecoveryPrompt({
                 detail,
                 salvageText: racerSalvageText,
+                checkpointBlock: lastRacerAbortWasLoop ? undefined : (racerAbortedCheckpoint || undefined),
                 consecutiveAborts: consecutiveRacerWatchdogs,
                 isLoop: lastRacerAbortWasLoop,
                 target: racerLiveTarget,
+                completedToolTurns: sharedState.turnIndex,
+                hardCapHint: {
+                  chars: nextRacerRecLimits.maxThinkingCharsNoTool,
+                  sec: nextRacerRecLimits.maxSingleTurnNoToolMs / 1000,
+                },
               });
+              nextPrompt = latestQueuedDiag
+                ? `${recBasePrompt}\n\n${latestQueuedDiag.slice(0, diagCap)}`
+                : recBasePrompt;
               continue;
             }
             consecutiveRacerWatchdogs = 0;
@@ -3311,15 +3676,11 @@ export class RacingSolverRunner {
             lastWatchdogSalvage = "";
             if (unlockToolTurnsRemaining === 0) {
               if (restoreRacerThinking) {
-                try {
-                  const safeRestore =
-                    restoreRacerThinking === "off"
-                      ? resolveSafeLowThinking(activeModelSel)
-                      : restoreRacerThinking;
-                  session.setThinkingLevel(safeRestore);
-                } catch {
-                  // ignore
-                }
+                const safeRestore =
+                  restoreRacerThinking === "off"
+                    ? resolveSafeLowThinking(activeModelSel)
+                    : restoreRacerThinking;
+                setRacerThinkingSafe(session, safeRestore);
                 restoreRacerThinking = undefined;
               }
               if (!keepThinkingStripped) {
@@ -3360,7 +3721,7 @@ export class RacingSolverRunner {
                     ? resolveSafeLowThinking(pendingAction.selection)
                     : pendingAction.selection.thinkingLevel;
                 await session.setModel(pendingAction.selection.model);
-                session.setThinkingLevel(safeOpThinking);
+                setRacerThinkingSafe(session, safeOpThinking);
                 activeModelSel = { ...pendingAction.selection, thinkingLevel: safeOpThinking };
                 currentModelLabel = pendingAction.selection.label;
                 isFrontierRacer = isDistinctModelTier(pendingAction.selection, stdTierSel);

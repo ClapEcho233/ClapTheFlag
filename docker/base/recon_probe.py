@@ -1443,14 +1443,28 @@ def extract_components(files: list[dict]) -> list[dict]:
             if name == "dockerfile" or name.startswith("dockerfile."):
                 for m in re.finditer(r"^FROM\s+(?:--[a-z0-9_-]+=\S+\s+)*([^\s:@]+):([^\s@]+)", joined_text, re.MULTILINE | re.IGNORECASE):
                     add(m.group(1), m.group(2), src_path)
-            for m in re.finditer(r"pip(?:3(?:\.\d+)?)?\s+install\b[^\n;&|]*", joined_text):
-                for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", m.group(0)):
+            # Normalize Docker JSON exec-form `RUN [--mount=...] ["pip", ...]` lines into space-separated form for package extraction
+            pkg_scan_lines: list[str] = []
+            for ln_p in joined_text.splitlines():
+                m_exec = re.match(r"^\s*RUN\s+(?:--[a-z0-9_-]+=\S+\s+)*(\[.*\])\s*$", ln_p, re.IGNORECASE)
+                if m_exec:
+                    try:
+                        arr = json.loads(m_exec.group(1))
+                        if isinstance(arr, list) and all(isinstance(x, str) for x in arr):
+                            pkg_scan_lines.append("RUN " + " ".join(arr))
+                            continue
+                    except Exception:
+                        pass
+                pkg_scan_lines.append(ln_p)
+            pkg_scan_text = "\n".join(pkg_scan_lines)
+            for m in re.finditer(r"(?:(?:python3?(?:\.\d+)?[ \t]+-m[ \t]+)?(?:\b|/)pip(?:3(?:\.\d+)?)?(?:[ \t]+(?!install\b)[^\s;&|]+){0,6}[ \t]+install\b([^\n;&|]*))", pkg_scan_text):
+                for pm in re.finditer(r"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:===|==|>=|<=|~=)\s*([0-9][A-Za-z0-9._-]*)", m.group(1)):
                     add(pm.group(1), pm.group(2), src_path)
-            for m in re.finditer(r"npm\s+(?:install|i)\b[^\n;&|]*", joined_text):
-                for pm in re.finditer(r"(@?[A-Za-z0-9_./-]+)@([0-9][0-9A-Za-z._-]*)", m.group(0)):
+            for m in re.finditer(r"\bnpm(?:[ \t]+(?!install\b|i\b)[^\s;&|]+){0,4}[ \t]+(?:install|i)\b([^\n;&|]*)", pkg_scan_text):
+                for pm in re.finditer(r"(@?[A-Za-z0-9_./-]+)@([0-9][0-9A-Za-z._-]*)", m.group(1)):
                     add(pm.group(1), pm.group(2), src_path)
-            for m in re.finditer(r"apt(?:-get)?\s+install\b[^\n;&|]*", joined_text):
-                for pm in re.finditer(r"\b([a-z0-9][a-z0-9+.-]{1,40})=([0-9][0-9A-Za-z._:~+-]*)", m.group(0)):
+            for m in re.finditer(r"\bapt(?:-get)?(?:[ \t]+(?!install\b)[^\s;&|]+){0,4}[ \t]+install\b([^\n;&|]*)", pkg_scan_text):
+                for pm in re.finditer(r"\b([a-z0-9][a-z0-9+.-]{1,40})=([0-9][0-9A-Za-z._:~+-]*)", m.group(1)):
                     add(pm.group(1), pm.group(2), src_path)
         elif re.match(r"^(?:docker-compose(?:\.[^/]+)?|compose)\.ya?ml$", name):
             for m in re.finditer(r"^\s*image\s*:\s*['\"]?([^\s:@'\"]+):([^\s@'\"]+)['\"]?", text, re.MULTILINE):

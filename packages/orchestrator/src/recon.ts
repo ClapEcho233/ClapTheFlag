@@ -13,7 +13,7 @@ import {
   type Repositories,
   type SandboxImageProfile,
 } from "@claptheflag/core";
-import type { CveKnowledgeBase } from "@claptheflag/cve-kb";
+import { productsMatch, type CveKnowledgeBase } from "@claptheflag/cve-kb";
 import type { MemoryAgentRuntime } from "@claptheflag/memory";
 import { inspectInjection } from "@claptheflag/pi-extensions";
 import type { SandboxHandle } from "@claptheflag/sandbox";
@@ -602,7 +602,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
       probe.webTopology.proxyRoutes?.[0] ??
       probe.webTopology.stackHints?.[0];
     if (parts.length > 0 && quoteAnchor) {
-      const isoTag = " [isolated-target: stack runs in remote container, not solver FS]";
+      const isoTag = " [isolated-target: remote container, NOT solver FS / /opt/ctf-venv — never search / for target packages]";
       const claim = `Web/proxy topology: ${parts.join(" | ").slice(0, 900 - isoTag.length)}${isoTag}`;
       keyObservations.push(claim.slice(0, 320));
       memory.ledger.upsertEntry({
@@ -748,8 +748,9 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     });
   }
 
-  // Phase 0 automatic CVE pre-lookup for every detected (product, version)
-  if (opts.cveKb && allComponents.length > 0) {
+  // Phase 0 automatic CVE pre-lookup for every detected (product, version), PLUS unversioned
+  // high-CVSS (>=7.0) stack-hint leads (proxies/appServers/frameworks) marked strictly `inferred`.
+  if (opts.cveKb) {
     const recordedCves = new Set<string>();
     for (const comp of allComponents) {
       try {
@@ -784,6 +785,52 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
         }
       } catch {
         // Non-fatal CVE KB lookup error
+      }
+    }
+
+    const stackHints = probe.webTopology?.stackHints ?? [];
+    if (stackHints.length > 0) {
+      const hintProducts = new Set<string>();
+      for (const hint of stackHints) {
+        const hm = /^(?:proxies|appServers|frameworks)=(.+)$/i.exec(hint.trim());
+        if (!hm?.[1]) continue;
+        for (const rawTok of hm[1].split(",")) {
+          const prod = rawTok.trim().toLowerCase().replace(/[^a-z0-9._/-]+/g, "");
+          if (prod.length >= 2 && !allComponents.some((c) => productsMatch(prod, c.product))) {
+            hintProducts.add(prod);
+          }
+        }
+      }
+      for (const prod of [...hintProducts].slice(0, 6)) {
+        try {
+          const hits = await opts.cveKb.search({ product: prod, topK: 2 });
+          for (const hit of hits) {
+            const e = hit.entry;
+            if (recordedCves.has(e.cveId)) continue;
+            if (!productsMatch(prod, e.product)) continue;
+            if ((e.cvss ?? 0) < 7.0) continue;
+            recordedCves.add(e.cveId);
+            const leadText =
+              `${e.cveId} (${e.product}, affected ${e.affectedVersions}` +
+              `${e.cvss !== undefined ? `, CVSS ${e.cvss.toFixed(1)}` : ""}) ` +
+              `[version unconfirmed — verify installed version & behavior empirically]: ${e.summary}` +
+              (e.exploitNotes ? ` Notes: ${e.exploitNotes}` : "");
+            keyObservations.push(`Unversioned Stack CVE Lead: ${e.cveId} (${prod} — verify version)`);
+            memory.ledger.upsertEntry({
+              jobId,
+              scope: "shared_ground_truth",
+              epistemicStatus: "inferred",
+              kind: "cve_lead",
+              topic: `cve:${e.cveId}`,
+              claim: leadText,
+              citations: [],
+              sourceWorkerId: workerId,
+              actor: "recon",
+            });
+          }
+        } catch {
+          // Non-fatal CVE KB lookup error
+        }
       }
     }
   }
@@ -938,7 +985,7 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     recommendedImage === "ctf-web" &&
     probe.webTopology &&
     ((probe.webTopology.proxyRoutes?.length ?? 0) > 0 || (probe.webTopology.stackHints?.length ?? 0) > 0)
-      ? ` [web-proxy parity: /opt/ctf-venv packages are solver tools, NOT the remote target's backend runtime — do not search / for target server packages; probe proxy-vs-backend behavior empirically on TARGET_URL via http_probe(raw_path/wire_mode/http_version/extra_headers/raw_http, diff_from_first=true)]`
+      ? ` [web-proxy parity: /opt/ctf-venv packages are solver tools, NOT the remote target's backend runtime — do not search / for target server packages; query \`search_cve\` on EVERY proxy/app-server/framework component in the stack (even if version is unknown), and probe proxy-vs-backend behavior empirically on TARGET_URL via http_probe(raw_path/wire_mode/http_version/extra_headers/raw_http, diff_from_first=true)]`
       : inferredCategory === "web" && probe.targetProbe?.httpStatus !== undefined
         ? ` [isolated-target: target web app runs in a separate remote container, NOT in this solver's filesystem — attachments live strictly in /work; probe TARGET_URL via http_probe]`
         : "";

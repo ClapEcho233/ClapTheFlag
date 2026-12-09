@@ -32,6 +32,7 @@ import {
   formatEvalDiffMarkdown,
   formatEvalSummaryMarkdown,
   ModelPool,
+  openOptionalCveKb,
   ProgressiveSolverRunner,
   RacingSolverRunner,
 } from "@claptheflag/orchestrator";
@@ -71,18 +72,6 @@ function assertSupportedSource(
     source === "ctfd" ||
     source === "gzctf"
   );
-}
-
-function openOptionalCveKb(cveDbPath: string): CveKnowledgeBase | undefined {
-  if (!existsSync(cveDbPath)) return undefined;
-  try {
-    return new CveKnowledgeBase({
-      dbPath: cveDbPath,
-      embeddingProvider: resolveEmbeddingProviderFromEnv(process.env),
-    });
-  } catch {
-    return undefined;
-  }
 }
 
 const program = new Command();

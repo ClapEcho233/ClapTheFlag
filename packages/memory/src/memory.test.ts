@@ -2005,6 +2005,35 @@ describe("@claptheflag/memory", () => {
       ]).ok,
     ).toBe(false);
 
+    // R42.1: Caret-tab (^I) tolerance & best-alignment findClosestLineHint on repeated mixed-case tokens
+    const tCaret = createId("tc");
+    repos.toolTraces.insert({
+      id: tCaret,
+      jobId,
+      workerId,
+      turnIndex: 8,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "cat -A /tmp/rows.tsv" }),
+      rawOutput: "64^I10.10.10.21^I1234^I27^I3234a73142687559\nalphaBeta alPhaBeta alPHaBeta aLphAbeta\n",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    expect(
+      validateCitations(repos, jobId, [
+        { traceId: tCaret, exactQuote: "64\t10.10.10.21\t1234\t27\t3234a73142687559" },
+      ]).ok,
+    ).toBe(true);
+    const badCase = validateCitations(repos, jobId, [
+      { traceId: tCaret, exactQuote: "alPHaBeta aLphABeta" },
+    ]);
+    expect(badCase.ok).toBe(false);
+    if (!badCase.ok) {
+      // Best-alignment finds the 3rd token (`alPHaBeta`) and reports the single-char diff near char 15 (not char 2!)
+      expect(badCase.reason).toContain("first diff at char 15");
+    }
+
     memory.dispose();
     db.close();
   });

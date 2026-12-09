@@ -22,7 +22,7 @@ from typing import Any
 
 GHIDRA_HEADLESS = Path(os.environ.get("GHIDRA_HOME", "/opt/ghidra")) / "support" / "analyzeHeadless"
 CACHE_ROOT = Path(os.environ.get("GHIDRA_CACHE_DIR", "/tmp/ghidra_cache"))
-CACHE_SCHEMA_VERSION = "v9"
+CACHE_SCHEMA_VERSION = "v12"
 CANONICAL_PROG_NAME = "program_bin"
 VALID_ACTIONS = {"overview", "list_functions", "decompile", "xrefs", "disasm", "search_strings"}
 
@@ -36,12 +36,19 @@ _C_KEYWORDS = {
 _STD_CALLEE_PREFIXES = (
     "std::allocator", "std::basic_string", "std::__cxx11::basic_string", "std::string::",
     "__stack_chk_fail", "__cxa_", "_Unwind_", "__gxx_personality", "operator.new", "operator.delete",
+    "operator_new", "operator_delete",
     "CONCAT", "SUB", "ZEXT", "SEXT", "CARRY", "SCARRY", "SBORROW",
 )
 _IO_CALL_RE = re.compile(
     r"\b(?:getline|fgets|gets|scanf|__isoc99_scanf|sscanf|read|fread|recv|recvfrom|cin|ifstream|"
     r"fopen|open|openat|write|fwrite|puts|printf|fprintf|send|cout|copy_from_user|copy_to_user|"
-    r"printk|_printk|exit|abort|system|execve|popen)\b"
+    r"printk|_printk|system|execve|popen)\b"
+)
+_EXIT_CALL_RE = re.compile(r"\b(?:exit|_exit|abort)\s*\(")
+_DISPATCH_LIT_CALL_RE = re.compile(
+    r"\b(?!while\b|for\b|switch\b|return\b|sizeof\b|typeof\b|catch\b)"
+    r"((?:[A-Za-z_][A-Za-z0-9_:~<>]{1,48}::)?operator==|[A-Za-z_][A-Za-z0-9_:~<>]{2,48})"
+    r"\s*\((?:(?![;\"\n]|&&|\|\||==|!=).){0,120}\"((?:[^\"\\]|\\.){2,36})\""
 )
 _CMP_CALL_RE = re.compile(
     r"\b(?:strcmp|strncmp|strcasecmp|memcmp|bcmp|compare|operator==)\b|^\s*case\s+[^:]+:|\bFUN_[0-9a-fA-F]+\s*\([^)]*\""
@@ -209,22 +216,57 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
                 cf_items.append(f"L{lno}: {snip}")
     cf_items = cf_items[:10]
 
-    # 3. I/O, File, Network, Kernel-Copy & Exit sites (collapse bursts within 3 lines)
+    # 3. I/O, File, Network, Kernel-Copy sites (separate from exit/abort so error guards NEVER evict getline/scanf!)
+    # Annotate with nearest enclosing Ghidra VA (`try from 0x...` or `LAB_...`), searching backwards first and
+    # strictly excluding `end try from` and unreachable `catch from` exception handler addresses!
+    _NEARBY_TRY_VA_RE = re.compile(r"(?<!end )try from (0x[0-9a-fA-F]{4,16}|[0-9a-fA-F]{6,16})")
+    _NEARBY_LAB_VA_RE = re.compile(r"\bLAB_(0x[0-9a-fA-F]{4,16}|[0-9a-fA-F]{6,16})\b")
+
+    def _find_nearby_va(line_idx: int) -> str:
+        lo = max(exec_start - 1, line_idx - 12)
+        hi = min(code_end, line_idx + 6)
+        # Prefer nearest backward enclosing `try from` or `LAB_`
+        for k in range(line_idx, lo - 1, -1):
+            ln_k = lines[k]
+            m_va = _NEARBY_TRY_VA_RE.search(ln_k) or _NEARBY_LAB_VA_RE.search(ln_k)
+            if m_va:
+                raw_va = m_va.group(1)
+                return f" [@{raw_va if raw_va.startswith('0x') else '0x' + raw_va}]"
+        # Fallback to forward `LAB_` only (never forward `catch from`)
+        for k in range(line_idx + 1, hi):
+            m_va = _NEARBY_LAB_VA_RE.search(lines[k])
+            if m_va:
+                raw_va = m_va.group(1)
+                return f" [@{raw_va if raw_va.startswith('0x') else '0x' + raw_va}]"
+        return ""
+
     io_items: list[str] = []
+    exit_items: list[str] = []
     last_io_ln = -10
+    last_exit_ln = -10
     for i in range(exec_start - 1, code_end):
         s = lines[i].strip()
         if not s or s.startswith("//") or s.startswith("/*"):
             continue
         if _IO_CALL_RE.search(s):
-            if (i + 1) - last_io_ln >= 4:
-                io_items.append(f"L{i + 1}: {s[:72]}")
+            if (i + 1) - last_io_ln >= 4 and len(io_items) < 10:
+                io_items.append(f"L{i + 1}{_find_nearby_va(i)}: {s[:70]}")
                 last_io_ln = i + 1
-                if len(io_items) >= 12:
-                    break
+        elif _EXIT_CALL_RE.search(s):
+            if (i + 1) - last_exit_ln >= 4 and len(exit_items) < 4:
+                exit_items.append(f"L{i + 1}: {s[:60]}")
+                last_exit_ln = i + 1
 
-    # 4. Comparison / Dispatch Hubs (40-line windows merged when dense >= 6 hits)
-    win_hits: list[tuple[int, int, int]] = []
+    # Precompute global string-literal frequencies so hub scoring rewards RARE/unique dispatch handlers
+    # rather than letting 16x repeated helper/register chains evict unique opcode/check blocks!
+    global_lit_freq: dict[str, int] = {}
+    for i in range(exec_start - 1, code_end):
+        for sm in _STR_LIT_RE.finditer(lines[i]):
+            lv = sm.group(1)[:24]
+            global_lit_freq[lv] = global_lit_freq.get(lv, 0) + 1
+
+    # 4. Comparison / Dispatch Hubs (40-line windows merged when dense >= 6 hits, capped at <= 200L span)
+    win_hits: list[tuple[int, int, int, float]] = []
     step = 40
     for start_0 in range(exec_start - 1, code_end, step):
         end_0 = min(code_end, start_0 + step)
@@ -234,14 +276,23 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
             if _CMP_CALL_RE.search(s) or (s.startswith("if (") and ('"' in s or "0x" in s)):
                 hits += 1
         if hits >= 6:
-            if win_hits and start_0 <= win_hits[-1][1] + 5:
-                prev_s, _prev_e, prev_h = win_hits[-1]
-                win_hits[-1] = (prev_s, end_0, prev_h + hits)
+            if win_hits and start_0 <= win_hits[-1][1] + 5 and (end_0 - win_hits[-1][0]) <= 200:
+                prev_s, _prev_e, prev_h, _prev_sc = win_hits[-1]
+                win_hits[-1] = (prev_s, end_0, prev_h + hits, 0.0)
             else:
-                win_hits.append((start_0, end_0, hits))
-    win_hits.sort(key=lambda x: -x[2])
+                win_hits.append((start_0, end_0, hits, 0.0))
+    scored_wins: list[tuple[int, int, int, float]] = []
+    for ws, we, wh, _ in win_hits:
+        uniq_in_win: set[str] = set()
+        for i in range(ws, we):
+            for sm in _STR_LIT_RE.finditer(lines[i]):
+                uniq_in_win.add(sm.group(1)[:24])
+        rarity_score = sum(1.0 / max(1, global_lit_freq.get(lv, 1)) for lv in uniq_in_win)
+        score = rarity_score * 10.0 + min(wh, 20) * 0.25
+        scored_wins.append((ws, we, wh, score))
+    scored_wins.sort(key=lambda x: (-x[3], -x[2], x[0]))
     hub_items: list[str] = []
-    for ws, we, wh in win_hits[:6]:
+    for ws, we, wh, _ in scored_wins[:6]:
         callees_w: dict[str, int] = {}
         lits_w: list[str] = []
         for i in range(ws, we):
@@ -250,13 +301,13 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
                 if cname not in _C_KEYWORDS and not cname.startswith(_STD_CALLEE_PREFIXES):
                     callees_w[cname] = callees_w.get(cname, 0) + 1
             for sm in _STR_LIT_RE.finditer(lines[i]):
-                val = sm.group(1)
-                if val not in lits_w and len(lits_w) < 3:
-                    lits_w.append(f'"{val[:20]}"')
-        top_c = max(callees_w.items(), key=lambda x: x[1])[0] if callees_w else ""
+                qval = f'"{sm.group(1)[:20]}"'
+                if qval not in lits_w and len(lits_w) < 6:
+                    lits_w.append(qval)
+        top_cs = [c for c, _ in sorted(callees_w.items(), key=lambda x: -x[1])[:2]]
         extra = []
-        if top_c:
-            extra.append(f"top={top_c}")
+        if top_cs:
+            extra.append(f"top={','.join(top_cs)}")
         if lits_w:
             extra.append(f"samples={','.join(lits_w)}")
         extra_s = f"; {'; '.join(extra)}" if extra else ""
@@ -290,7 +341,8 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
         for cs, ce, tot, ul in clusters[:6]
     ]
 
-    # 6. Non-Stdlib User Callees (top 14 by count with first 5 line numbers + last line)
+    # 6. Non-Stdlib User Callees — split into High-Frequency (>5 calls, top 6) AND Low-Frequency Core Callees
+    # (1-5 calls, up to 10 in first-line order) so repetitive container/cmp wrappers NEVER evict 1-3x loaders/decoders!
     callee_lines: dict[str, list[int]] = {}
     for i in range(exec_start - 1, code_end):
         ln = lines[i]
@@ -301,14 +353,73 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
             if cname in _C_KEYWORDS or cname.startswith(_STD_CALLEE_PREFIXES) or len(cname) <= 2:
                 continue
             callee_lines.setdefault(cname, []).append(i + 1)
-    top_callees = sorted(callee_lines.items(), key=lambda x: (-len(x[1]), x[1][0]))[:14]
-    callee_items: list[str] = []
-    for cname, lnos in top_callees:
-        if len(lnos) <= 6:
+
+    def _fmt_callee_entry(cname: str, lnos: list[int]) -> str:
+        if len(lnos) <= 5:
             pos_s = ", ".join(f"L{n}" for n in lnos)
         else:
-            pos_s = ", ".join(f"L{n}" for n in lnos[:5]) + f", ..., L{lnos[-1]}"
-        callee_items.append(f"{cname} (x{len(lnos)}: {pos_s})")
+            pos_s = ", ".join(f"L{n}" for n in lnos[:4]) + f", ..., L{lnos[-1]}"
+        return f"{cname} (x{len(lnos)}: {pos_s})"
+
+    # 6b. General Comparator / Dispatch Literal Index (exposes VM/interpreter/protocol/CLI command tables on Turn 0!)
+    disp_map: dict[str, dict[str, list[int]]] = {}
+    _NON_DISP_CALLEES = {"printf", "fprintf", "sprintf", "snprintf", "puts", "fputs", "fopen", "open", "system", "popen", "sscanf"}
+    for i in range(exec_start - 1, code_end):
+        ln = lines[i]
+        if ln.lstrip().startswith(("//", "/*")):
+            continue
+        for dm in _DISPATCH_LIT_CALL_RE.finditer(ln):
+            cname, lit = dm.group(1), dm.group(2)
+            is_std_cmp = cname.endswith(("::compare", "::operator==")) or cname == "operator=="
+            if cname in _C_KEYWORDS or cname in _NON_DISP_CALLEES or (cname.startswith(_STD_CALLEE_PREFIXES) and not is_std_cmp):
+                continue
+            if cname.endswith("::compare") and ("allocator" in cname or "basic_string" in cname):
+                cname = "std::string::compare"
+            disp_map.setdefault(cname, {}).setdefault(lit, []).append(i + 1)
+    dispatch_items: list[str] = []
+    branch_selector_items: list[str] = []
+    for cname, lits_dict in sorted(disp_map.items(), key=lambda x: -sum(len(v) for v in x[1].values())):
+        total_c = sum(len(v) for v in lits_dict.values())
+        if total_c >= 8 and len(lits_dict) >= 4:
+            ranked_lits = sorted(lits_dict.items(), key=lambda x: (-len(x[1]), x[1][0]))[:24]
+            lit_strs = [f'"{k[:20]}"(x{len(v)}@L{v[0]})' for k, v in ranked_lits]
+            more_s = f" (+{len(lits_dict) - len(ranked_lits)} more)" if len(lits_dict) > len(ranked_lits) else ""
+            dispatch_items.append(f"{cname} ({total_c} calls, {len(lits_dict)} distinct literals): {', '.join(lit_strs)}{more_s}")
+            # Group rare/branch-selector literals (1-5 occurrences) in line order into contiguous blocks (gap <= 35L)
+            # so unique opcode/command handlers stand out immediately from repeated boilerplate lookups!
+            rare_entries = sorted(
+                [(lnos[0], k, len(lnos)) for k, lnos in lits_dict.items() if len(lnos) <= 5],
+                key=lambda x: x[0],
+            )
+            if rare_entries and len(branch_selector_items) < 2:
+                blocks: list[tuple[int, int, list[str]]] = []
+                for ln0, lit_k, cnt_k in rare_entries:
+                    tag = f'"{lit_k[:18]}"' + (f"(x{cnt_k})" if cnt_k > 1 else "")
+                    if blocks and ln0 - blocks[-1][1] <= 35:
+                        bs, _be, tags = blocks[-1]
+                        if len(tags) < 8:
+                            tags.append(tag)
+                        blocks[-1] = (bs, ln0, tags)
+                    else:
+                        blocks.append((ln0, ln0, [tag]))
+                blk_strs = [
+                    f"[L{bs}..L{be}] {', '.join(tags)}" if be > bs else f"[L{bs}] {', '.join(tags)}"
+                    for bs, be, tags in blocks[:8]
+                ]
+                branch_selector_items.append(f"{cname} rare/branch-selector literals by line: " + " | ".join(blk_strs))
+            if len(dispatch_items) >= 2:
+                break
+
+    high_freq_callees = sorted(
+        [(c, ls) for c, ls in callee_lines.items() if len(ls) > 5],
+        key=lambda x: (-len(x[1]), x[1][0]),
+    )[:6]
+    low_freq_callees = sorted(
+        [(c, ls) for c, ls in callee_lines.items() if len(ls) <= 5],
+        key=lambda x: (x[1][0], x[0]),
+    )[:16]
+    hi_callee_items = [_fmt_callee_entry(c, ls) for c, ls in high_freq_callees]
+    lo_callee_items = [_fmt_callee_entry(c, ls) for c, ls in low_freq_callees]
 
     footer_lines: list[str] = [
         "",
@@ -321,9 +432,27 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
         if len(cf_items) > 6:
             footer_lines.append(" *   more CF: " + " | ".join(cf_items[6:10]))
     if io_items:
-        footer_lines.append(" * I/O & Exit sites:")
+        footer_lines.append(" * I/O sites:")
         for it in io_items[:8]:
             footer_lines.append(f" *   {it}")
+    if exit_items:
+        footer_lines.append(" * Exit sites: " + " | ".join(exit_items[:4]))
+    if lo_callee_items:
+        footer_lines.append(" * Low-freq / core user callees (1-5 calls, by line):")
+        for ci in lo_callee_items:
+            footer_lines.append(f" *   {ci}")
+    if hi_callee_items:
+        footer_lines.append(" * High-freq user callees:")
+        for ci in hi_callee_items:
+            footer_lines.append(f" *   {ci}")
+    if dispatch_items:
+        footer_lines.append(" * Dispatch/Comparator literal index:")
+        for di in dispatch_items:
+            footer_lines.append(f" *   {di}")
+    if branch_selector_items:
+        footer_lines.append(" * Branch-selector literals (1-5x, grouped by line):")
+        for bi in branch_selector_items:
+            footer_lines.append(f" *   {bi}")
     if hub_items:
         footer_lines.append(" * Comparison/Dispatch hubs: " + " | ".join(hub_items[:4]))
         if len(hub_items) > 4:
@@ -332,25 +461,122 @@ def build_structural_outline(clean_body: str) -> tuple[str, str]:
         footer_lines.append(" * String-literal clusters: " + " | ".join(cluster_items[:3]))
         if len(cluster_items) > 3:
             footer_lines.append(" *   more clusters: " + " | ".join(cluster_items[3:6]))
-    if callee_items:
-        footer_lines.append(" * User callees:")
-        for ci in callee_items[:10]:
-            footer_lines.append(f" *   {ci}")
     footer_lines.append(" */")
 
     full_footer = "\n".join(footer_lines)
-    if len(full_footer) > 2_400:
-        full_footer = full_footer[:2_380].rsplit("\n", 1)[0] + "\n */"
+    if len(full_footer) > 4_000:
+        full_footer = full_footer[:3_980].rsplit("\n", 1)[0] + "\n */"
 
     summary_bits = [f"body=L{exec_start}..L{code_end}"]
+    if cf_items:
+        summary_bits.append(f"cf={','.join(c.split(':', 1)[0] for c in cf_items[:3])}")
+    if io_items:
+        summary_bits.append(f"io={','.join(it.split(':', 1)[0] for it in io_items[:3])}")
     if hub_items:
         summary_bits.append(f"hubs={','.join(h.split(' ', 1)[0] for h in hub_items[:3])}")
     if cluster_items:
         summary_bits.append(f"str_clusters={','.join(c.split(' ', 1)[0] for c in cluster_items[:2])}")
-    if top_callees:
-        summary_bits.append(f"top_callees={','.join(f'{c}(x{len(ls)})' for c, ls in top_callees[:4])}")
-    compact_1line = "; ".join(summary_bits)[:220]
+    if high_freq_callees:
+        summary_bits.append(f"hi={','.join(f'{c}(x{len(ls)})' for c, ls in high_freq_callees[:3])}")
+    if low_freq_callees:
+        summary_bits.append(f"core={','.join(f'{c}@L{ls[0]}' for c, ls in low_freq_callees[:5])}")
+    compact_1line = "; ".join(summary_bits)[:360]
     return full_footer, compact_1line
+
+
+_SKEL_NOISE_RE = re.compile(
+    r"^(?:/\*\s*try\s*\{|/\*\s*\}\s*catch|std::allocator|std::basic_string<[^>]+>::~basic_string|"
+    r"std::__cxx11::basic_string<[^>]+>::~basic_string|std::string::~string|~allocator|"
+    r"__cxa_|_Unwind_Resume|/\*\s*WARNING:)"
+)
+
+
+def build_denoised_skeleton(clean_body: str) -> str:
+    """Pure-Python (<5ms) de-noised control-flow skeleton sidecar for large decompiled C/C++ functions (>=600L).
+    Strips local declaration blocks, C++ RAII/allocator/destructor noise, and collapses >4 consecutive
+    same-callee boilerplate blocks while preserving original 1-indexed `L<n>:` line numbers."""
+    lines = clean_body.splitlines()
+    code_end = len(lines)
+    for idx, ln in enumerate(lines):
+        if ln.startswith("/* Stack Frame Layout") or ln.startswith("/* Referenced Data / Strings:") or ln.startswith("/* === Structural Outline"):
+            code_end = idx
+            break
+    if code_end < 600:
+        return ""
+
+    open_brace_ln = 1
+    for i in range(min(40, code_end)):
+        if "{" in lines[i]:
+            open_brace_ln = i + 1
+            break
+    exec_start = open_brace_ln + 1
+    for i in range(open_brace_ln, code_end):
+        s = lines[i].strip()
+        if not s or s.startswith("//") or s.startswith("/*") or _DECL_LINE_RE.match(lines[i]):
+            exec_start = i + 2
+        else:
+            exec_start = i + 1
+            break
+    if exec_start > code_end:
+        exec_start = open_brace_ln + 1
+
+    out: list[str] = []
+    # Keep signature header
+    for i in range(0, min(open_brace_ln, code_end)):
+        out.append(f"L{i + 1}: {lines[i]}")
+    if exec_start > open_brace_ln + 2:
+        out.append(f"  /* ... L{open_brace_ln + 1}..L{exec_start - 1} local declarations omitted ... */")
+
+    # Filter C++ RAII noise lines and collapse runs of >4 repetitive same-callee statements/branches
+    kept: list[tuple[int, str, str]] = []  # (lno, line, primary_callee_or_empty)
+    for i in range(exec_start - 1, code_end):
+        raw = lines[i]
+        s = raw.strip()
+        if not s:
+            continue
+        if _SKEL_NOISE_RE.search(s):
+            continue
+        if ("allocator<char>" in s or "::~basic_string" in s or "::~allocator" in s) and not _IO_CALL_RE.search(s):
+            continue
+        m_c = _CALLEE_RE.search(s)
+        pc = m_c.group(1) if m_c and m_c.group(1) not in _C_KEYWORDS else ""
+        kept.append((i + 1, raw, pc))
+
+    idx = 0
+    n = len(kept)
+    while idx < n:
+        lno, raw, pc = kept[idx]
+        # Detect repetitive run sharing the same non-empty callee with identical literal-free or lookup structure
+        if pc and not _IO_CALL_RE.search(raw):
+            j = idx + 1
+            same_cnt = 1
+            while (
+                j < n
+                and not _IO_CALL_RE.search(kept[j][1])
+                and (kept[j][2] == pc or kept[j][1].strip() in ("{", "}", "} else {", "else {"))
+            ):
+                if kept[j][2] == pc:
+                    same_cnt += 1
+                j += 1
+            if same_cnt >= 6 and (j - idx) >= 8:
+                # Keep first 2 and last 1 lines of the repetitive chain with exact omitted-call count
+                for k in range(idx, min(idx + 2, j)):
+                    out.append(f"L{kept[k][0]}: {kept[k][1]}")
+                omitted_calls = sum(1 for k in range(idx + 2, j - 1) if kept[k][2] == pc)
+                out.append(f"  /* ... L{kept[idx + 2][0]}..L{kept[j - 2][0]} ({omitted_calls} repeated {pc} calls/branches omitted) ... */")
+                out.append(f"L{kept[j - 1][0]}: {kept[j - 1][1]}")
+                idx = j
+                continue
+        out.append(f"L{lno}: {raw}")
+        idx += 1
+
+    # Preserve structural outline footer if present
+    for idx_f, ln in enumerate(lines):
+        if ln.startswith("/* === Structural Outline"):
+            out.append("")
+            out.extend(lines[idx_f:])
+            break
+    return "\n".join(out) + "\n"
 
 
 def export_query_text(
@@ -363,7 +589,8 @@ def export_query_text(
 ) -> str:
     """Save full decompile/disasm text to /tmp/ghidra_cache/<sha>/exports/ and prepend a 1-line header
     so large functions (>24KB) stay 100% greppable/sliceable via bash/read even after tool truncation.
-    For large decompiled functions (>=250 lines), appends a 1-indexed Structural Outline footer."""
+    For large decompiled functions (>=250 lines), appends a 1-indexed Structural Outline footer,
+    and for >=600L functions also writes a 0ms de-noised `.skel.c` control-flow skeleton sidecar."""
     if action not in ("decompile", "disasm"):
         return body
     exports_dir = base_dir / "exports"
@@ -387,10 +614,19 @@ def export_query_text(
         if overwrite or not exp_path.is_file():
             atomic_write_text(exp_path, clean_body + ("\n" if not clean_body.endswith("\n") else ""))
         nlines = clean_body.count("\n") + 1
-        outline_hint = "; tail -n 45 for structural outline" if action == "decompile" and has_outline else ""
+        skel_hint = ""
+        if action == "decompile" and nlines >= 600:
+            skel_text = build_denoised_skeleton(clean_body)
+            if skel_text:
+                skel_path = exports_dir / f"{action}_{safe}_{th}.skel.c"
+                if overwrite or not skel_path.is_file():
+                    atomic_write_text(skel_path, skel_text)
+                skel_lines = skel_text.count("\n")
+                skel_hint = f"; de-noised skeleton ({skel_lines}L with L<n>: refs): {skel_path}"
+        outline_hint = "; tail -n 55 for structural outline" if action == "decompile" and has_outline else ""
         header = (
             f"// Full output saved ({nlines} lines, {len(clean_body)} chars): {exp_path} "
-            f"(use bash grep/sed/python3 or read(offset,limit) for slices{outline_hint})\n"
+            f"(use bash grep/sed/python3 or read(offset,limit) for slices{outline_hint}{skel_hint})\n"
         )
         return header + clean_body
     except Exception:
@@ -694,9 +930,15 @@ def run_ghidra_batch(
 
             any_output = False
             salvaged = 0
-            # Collect any side-exported full decompiles emitted by `overview` (main + top 2 helpers)
+            # Collect any side-exported full decompiles emitted by `overview` (main + top helpers + small callees)
             auto_export_lines: list[str] = []
-            for sf in sorted(Path(out_dir).glob("auto_decompile__*.out")):
+            inline_outline_blocks: list[str] = []
+
+            def _side_sort_key(p: Path) -> tuple[int, str]:
+                m_idx = re.search(r"__(\d+)\.out$", p.name)
+                return (int(m_idx.group(1)) if m_idx else 9999, p.name)
+
+            for sf in sorted(Path(out_dir).glob("auto_decompile__*.out"), key=_side_sort_key):
                 try:
                     sraw = sf.read_text(encoding="utf-8", errors="replace")
                     fn_name, _, full_body = sraw.partition("\n")
@@ -704,7 +946,7 @@ def run_ghidra_batch(
                     full_clean = full_body.strip()
                     if not fn_name or not full_clean or fn_name in auto_cached:
                         continue
-                    _, outline_1line = build_structural_outline(full_clean)
+                    outline_footer, outline_1line = build_structural_outline(full_clean)
                     exp_txt = export_query_text(base_dir, "decompile", fn_name, full_clean, 0, overwrite=True)
                     auto_cached[fn_name] = exp_txt
                     cp_auto = query_cache_path(results_dir, "decompile", fn_name, 0)
@@ -718,17 +960,30 @@ def run_ghidra_batch(
                     first_hdr = exp_txt.splitlines()[0] if exp_txt else ""
                     m_exp = re.search(r"Full output saved \(([^)]+)\): (\S+)", first_hdr)
                     if m_exp:
-                        auto_export_lines.append(f"- {fn_name} ({m_exp.group(1)}): {m_exp.group(2)}")
+                        m_skel = re.search(r"de-noised skeleton \((\d+L) with L<n>: refs\): ([^\s)]+)", first_hdr)
+                        skel_note = f" | skeleton ({m_skel.group(1)}): {m_skel.group(2)}" if m_skel else ""
+                        auto_export_lines.append(f"- {fn_name} ({m_exp.group(1)}): {m_exp.group(2)}{skel_note}")
                         if outline_1line:
-                            auto_export_lines.append(f"  outline: {outline_1line} (tail -n 45 file for full index)")
+                            auto_export_lines.append(f"  outline: {outline_1line} (tail -n 55 file for full index)")
+                    if outline_footer and len(inline_outline_blocks) < 2:
+                        inline_outline_blocks.append(f"### {fn_name}\n{outline_footer.strip()}")
                 except Exception:
                     pass
 
-            auto_export_footer = (
-                "\n\n## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n"
-                + "\n".join(auto_export_lines)
-                if auto_export_lines
+            inline_outline_section = (
+                "\n\n## Structural Outline of Large Auto-Exported Function(s)\n"
+                + "\n\n".join(inline_outline_blocks)
+                if inline_outline_blocks
                 else ""
+            )
+            auto_export_footer = (
+                inline_outline_section
+                + (
+                    "\n\n## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n"
+                    + "\n".join(auto_export_lines)
+                    if auto_export_lines
+                    else ""
+                )
             )
 
             for q in still_missing:

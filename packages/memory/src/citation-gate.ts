@@ -316,6 +316,18 @@ function matchesCitationQuote(normOutput: string, normQuote: string, rawQuote?: 
       }
     }
   }
+  // Safe caret-rendered tab (`^I` from `cat -A`/`cat -T`) tolerance for substantial quotes (>= 12 chars):
+  // when curator writes a literal tab/space while raw output rendered tabs as `^I`, verify every non-tab char verbatim.
+  if (cleanedQuote.length >= 12 && normOutput.includes("^I")) {
+    const tabExpandedOut = normOutput.replace(/\^I/g, " ").replace(/\s+/g, " ").trim();
+    if (
+      (allowDirectSubstr && tabExpandedOut.includes(cleanedQuote)) ||
+      matchesOrderedEllipsis(tabExpandedOut, cleanedQuote) ||
+      Boolean(rawQuote && matchesOrderedLines(tabExpandedOut, rawQuote))
+    ) {
+      return true;
+    }
+  }
   // Safe Python `b'...'` repr escape tolerance for substantial quotes (>= 12 chars)
   if (
     cleanedQuote.length >= 12 &&
@@ -555,23 +567,48 @@ function findClosestLineHint(rawOutput: string, normQuote: string): { line: stri
   }
   if (bestScore <= 0 || !bestLine) return undefined;
 
-  // Compute first character divergence when the closest line contains a case-insensitive or partial prefix match
+  // Compute first character divergence using the best case-sensitive alignment across up to 32 occurrences
+  // (avoids misleading index-0 mismatches on repeated-token lines like obfuscated scripts/tables).
   let diffNote: string | undefined;
   const lineLower = bestLine.toLowerCase();
   const qLower = normQuote.toLowerCase();
   const anchorLen = Math.min(12, qLower.length);
   if (anchorLen >= 4) {
-    const startIdx = lineLower.indexOf(qLower.slice(0, anchorLen));
-    if (startIdx >= 0) {
-      let k = 0;
-      while (k < normQuote.length && startIdx + k < bestLine.length && normQuote[k] === bestLine[startIdx + k]) {
-        k++;
+    const anchor = qLower.slice(0, anchorLen);
+    let bestStartIdx = -1;
+    let bestExactMatches = -1;
+    let bestPrefixK = -1;
+    let searchFrom = 0;
+    for (let occ = 0; occ < 32; occ++) {
+      const idx = lineLower.indexOf(anchor, searchFrom);
+      if (idx < 0) break;
+      searchFrom = idx + 1;
+      let exactMatches = 0;
+      let prefixK = 0;
+      let prefixOpen = true;
+      const cmpLen = Math.min(normQuote.length, bestLine.length - idx);
+      for (let j = 0; j < cmpLen; j++) {
+        if (normQuote[j] === bestLine[idx + j]) {
+          exactMatches++;
+          if (prefixOpen) prefixK++;
+        } else {
+          prefixOpen = false;
+        }
       }
-      if (k < normQuote.length) {
-        const qCtx = normQuote.slice(Math.max(0, k - 8), Math.min(normQuote.length, k + 14));
-        const lCtx = bestLine.slice(Math.max(0, startIdx + k - 8), Math.min(bestLine.length, startIdx + k + 14));
-        diffNote = ` (first diff at char ${k}: quote "...${qCtx}..." vs trace "...${lCtx}...")`;
+      if (
+        exactMatches > bestExactMatches ||
+        (exactMatches === bestExactMatches && prefixK > bestPrefixK)
+      ) {
+        bestExactMatches = exactMatches;
+        bestPrefixK = prefixK;
+        bestStartIdx = idx;
       }
+    }
+    if (bestStartIdx >= 0 && bestPrefixK < normQuote.length) {
+      const k = bestPrefixK;
+      const qCtx = normQuote.slice(Math.max(0, k - 8), Math.min(normQuote.length, k + 14));
+      const lCtx = bestLine.slice(Math.max(0, bestStartIdx + k - 8), Math.min(bestLine.length, bestStartIdx + k + 14));
+      diffNote = ` (first diff at char ${k}: quote "...${qCtx}..." vs trace "...${lCtx}...")`;
     }
   }
   return { line: bestLine.slice(0, 120), diffNote };

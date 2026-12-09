@@ -58,6 +58,7 @@ import {
   formatEvalSummaryMarkdown,
   formatThinkingSalvageBlock,
   ModelPool,
+  openOptionalCveKb,
   parseFrontierOracleResponse,
   ProgressiveSolverRunner,
   ProviderConcurrencyLimiter,
@@ -4677,25 +4678,26 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       consecutiveAborts: 1,
       lastAbortWasLoop: true,
     });
-    expect(baseStrong.maxThinkingCharsNoTool).toBe(32_000);
-    expect(baseStrong.maxSingleTurnNoToolMs).toBe(95_000);
-    expect(baseStrong.nonLoopCharExtension).toBe(10_000);
-    expect(baseStrong.nonLoopMsExtension).toBe(25_000);
-    expect(rec1Strong.maxThinkingCharsNoTool).toBe(36_000);
+    expect(baseStrong.maxThinkingCharsNoTool).toBe(28_000);
+    expect(baseStrong.maxSingleTurnNoToolMs).toBe(75_000);
+    expect(baseStrong.nonLoopCharExtension).toBe(6_000);
+    expect(baseStrong.nonLoopMsExtension).toBe(15_000);
+    expect(rec1Strong.maxThinkingCharsNoTool).toBe(44_000);
     expect(rec1Strong.maxSingleTurnNoToolMs).toBe(105_000);
-    expect(rec1Strong.stripThinkingNextTurn).toBe(false);
+    expect(rec1Strong.nonLoopCharExtension).toBe(8_000);
+    expect(rec1Strong.stripThinkingNextTurn).toBe(true);
     expect(rec1Strong.salvageMaxChars).toBe(1_600);
-    expect(rec1Frontier.maxThinkingCharsNoTool).toBe(40_000);
+    expect(rec1Frontier.maxThinkingCharsNoTool).toBe(48_000);
     expect(rec1Frontier.maxSingleTurnNoToolMs).toBe(115_000);
-    expect(rec2Strong.maxThinkingCharsNoTool).toBe(40_000);
-    expect(rec2Strong.maxSingleTurnNoToolMs).toBe(115_000);
+    expect(rec2Strong.maxThinkingCharsNoTool).toBe(54_000);
+    expect(rec2Strong.maxSingleTurnNoToolMs).toBe(125_000);
     expect(rec2Strong.stripThinkingNextTurn).toBe(true);
-    expect(rec3Strong.maxThinkingCharsNoTool).toBe(46_000);
+    expect(rec3Strong.maxThinkingCharsNoTool).toBe(54_000);
     expect(rec3Strong.nonLoopCharExtension).toBe(0);
-    // Remaining wall < 90s (65s viable + 25s reserve) stays unclamped so outer wallTimer bounds final turn
-    expect(clampedWall.maxSingleTurnNoToolMs).toBe(115_000);
-    // Remaining wall = 100s (>= 90s) clamps cleanly to 75s (leaving 25s recovery reserve) with 0 ms extension
-    expect(clampedWallAmple.maxSingleTurnNoToolMs).toBe(75_000);
+    // Remaining wall = 50s (< 58s = 38s viable + 20s reserve) stays unclamped at base wall
+    expect(clampedWall.maxSingleTurnNoToolMs).toBe(125_000);
+    // Remaining wall = 100s (>= 58s) clamps cleanly to 80s (leaving 20s recovery reserve) with 0 ms extension
+    expect(clampedWallAmple.maxSingleTurnNoToolMs).toBe(80_000);
     expect(clampedWallAmple.nonLoopMsExtension).toBe(0);
     expect(loopStrong.maxThinkingCharsNoTool).toBe(16_000);
     expect(loopStrong.nonLoopCharExtension).toBe(0);
@@ -5174,10 +5176,11 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       target: { url: "http://target:8080" },
     });
     expect(rec1).toContain("CONCLUDING TAIL ONLY");
-    expect(rec1).toContain("DO NOT finish solving");
+    expect(rec1).toContain("DO NOT re-derive ruled-out ideas");
     const rec2Http = buildWatchdogRecoveryPrompt({
       detail: "exceeded 46000 thinking chars",
       consecutiveAborts: 2,
+      completedToolTurns: 0,
       target: { url: "http://target:8080" },
     });
     expect(rec2Http).toContain("MANDATORY ZERO-DERIVATION UNLOCK");
@@ -5185,9 +5188,21 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     const rec2Tcp = buildWatchdogRecoveryPrompt({
       detail: "exceeded 46000 thinking chars",
       consecutiveAborts: 2,
+      completedToolTurns: 0,
       target: { host: "target", port: 1337 },
     });
     expect(rec2Tcp).toContain("$TARGET_HOST:$TARGET_PORT");
+    // Mid-solve (completedToolTurns >= 1) stops repeating Turn-0 banner-connect instructions!
+    const rec2MidTcp = buildWatchdogRecoveryPrompt({
+      detail: "exceeded 46000 thinking chars",
+      consecutiveAborts: 2,
+      completedToolTurns: 3,
+      checkpointBlock: "- RULED OUT: naive shift",
+      target: { host: "target", port: 1337 },
+    });
+    expect(rec2MidTcp).toContain("MANDATORY EMPIRICAL EXPERIMENT");
+    expect(rec2MidTcp).toContain("CUMULATIVE ANTI-AMNESIA CHECKPOINT");
+    expect(rec2MidTcp).not.toContain("connects once to `$TARGET_HOST:$TARGET_PORT`");
 
     // 4. harvestRecentTraces: preserves `cat > /work/layer3.py <<'EOF' && python3` and earliest `http_probe` baseline
     const db = openDatabase(":memory:");
@@ -5336,6 +5351,285 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     const inspected = buildInspectedArtifactsSummary(repos, jobId, false);
     expect(inspected).toContain("HTTP probes already tested:");
     expect(inspected).toContain("403/555B");
+
+    db.close();
+  });
+
+  it("enforces r42.1 monotonic Turn-0/unlock/wall watchdog ceilings, auto-seeded CVE KB, accurate HTTP/Ghidra summaries", async () => {
+    // 1. computeWatchdogTurnLimits: Turn-0 cap, monotonic (non-shrinking) unlock ladder, and 72s remaining-wall clamp
+    const turn0Heavy = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 0,
+      isHeavyLegacy: true,
+    });
+    expect(turn0Heavy.maxThinkingCharsNoTool).toBe(24_000);
+    expect(turn0Heavy.maxSingleTurnNoToolMs).toBe(65_000);
+    expect(turn0Heavy.nonLoopCharExtension).toBe(0);
+    expect(turn0Heavy.nonLoopMsExtension).toBe(0);
+
+    const turn0Interactive = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 0,
+      isHeavyLegacy: false,
+    });
+    expect(turn0Interactive.maxThinkingCharsNoTool).toBe(22_000);
+    expect(turn0Interactive.maxSingleTurnNoToolMs).toBe(60_000);
+    expect(turn0Interactive.nonLoopCharExtension).toBe(0);
+
+    const unlockT0C0 = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      consecutiveAborts: 0,
+      completedToolTurns: 0,
+      isUnlockTurn: true,
+    });
+    expect(unlockT0C0.maxThinkingCharsNoTool).toBe(20_000);
+    expect(unlockT0C0.maxSingleTurnNoToolMs).toBe(50_000);
+
+    const unlockT0C1 = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      consecutiveAborts: 1,
+      completedToolTurns: 0,
+      isUnlockTurn: true,
+    });
+    expect(unlockT0C1.maxThinkingCharsNoTool).toBe(28_000);
+    expect(unlockT0C1.maxSingleTurnNoToolMs).toBe(70_000);
+
+    const unlockC1 = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      consecutiveAborts: 1,
+      completedToolTurns: 2,
+      isUnlockTurn: true,
+    });
+    expect(unlockC1.maxThinkingCharsNoTool).toBe(42_000);
+    expect(unlockC1.maxSingleTurnNoToolMs).toBe(100_000);
+    expect(unlockC1.nonLoopCharExtension).toBe(0);
+    expect(unlockC1.salvageMaxChars).toBe(1_600);
+
+    const unlockC2 = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      consecutiveAborts: 2,
+      completedToolTurns: 2,
+      isUnlockTurn: true,
+    });
+    expect(unlockC2.maxThinkingCharsNoTool).toBe(52_000);
+    expect(unlockC2.maxSingleTurnNoToolMs).toBe(120_000);
+
+    // Monotonic floor: if prior abort reached 36k, next non-loop retry MUST climb >= 45k!
+    const monoFloor = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 1,
+      completedToolTurns: 2,
+      lastAbortedThinkingChars: 36_000,
+    });
+    expect(monoFloor.maxThinkingCharsNoTool).toBe(45_000);
+
+    // Observed throughput wall clamp: 680 c/s at 52s clampedMs keeps full 28k (no 420 c/s 21k guillotine!)
+    const obsClamped = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 3,
+      remainingWallMs: 72_000,
+      observedCharsPerSec: 680,
+    });
+    expect(obsClamped.maxSingleTurnNoToolMs).toBe(52_000);
+    expect(obsClamped.maxThinkingCharsNoTool).toBe(28_000);
+
+    // Endgame sprint (<=35s remaining on strong worker) bounds turn tightly inside remaining wall time!
+    const sprint24 = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 5,
+      remainingWallMs: 24_000,
+      observedCharsPerSec: 680,
+    });
+    expect(sprint24.maxSingleTurnNoToolMs).toBe(18_000);
+    expect(sprint24.maxThinkingCharsNoTool).toBeLessThanOrEqual(18_000);
+    expect(sprint24.nonLoopCharExtension).toBe(0);
+
+    const unlockLoop = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      consecutiveAborts: 2,
+      lastAbortWasLoop: true,
+      isUnlockTurn: true,
+    });
+    expect(unlockLoop.maxThinkingCharsNoTool).toBe(16_000);
+    expect(unlockLoop.maxSingleTurnNoToolMs).toBe(45_000);
+
+    // Remaining wall = 72s clamps cleanly to 52s (leaving 20s reserve) + scales chars using calibrated speed!
+    const clamped72 = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 3,
+      remainingWallMs: 72_000,
+      observedCharsPerSec: 420,
+    });
+    expect(clamped72.maxSingleTurnNoToolMs).toBe(52_000);
+    expect(clamped72.nonLoopCharExtension).toBe(0);
+    expect(clamped72.nonLoopMsExtension).toBe(0);
+    expect(clamped72.maxThinkingCharsNoTool).toBeGreaterThanOrEqual(18_000);
+    expect(clamped72.maxThinkingCharsNoTool).toBeLessThan(28_000);
+
+    // 2. analyzeThinkingTailHealth: rejects heavy meandering with >=6 dithering/abandonment cues
+    const meanderingTail =
+      "Step 1: wait, hmm, let me reconsider. That doesn't work and won't work either! " +
+      "Wait — scratch that, never mind, impossible to invert, ugh. " +
+      "Hold on, wait, hmm, let me reconsider the prime factor 7919 and 104729.";
+    const healthMeander = analyzeThinkingTailHealth(meanderingTail);
+    expect(healthMeander.isHealthyProgress).toBe(false);
+
+    // 3. buildWatchdogRecoveryPrompt: completedToolTurns === 0 routes directly to minimal-probe unlock directive
+    const t0Prompt = buildWatchdogRecoveryPrompt({
+      detail: "hit the 65s thinking cutoff",
+      consecutiveAborts: 1,
+      completedToolTurns: 0,
+      hardCapHint: { chars: 24_000, sec: 60 },
+      target: { host: "127.0.0.1", port: 1337 },
+    });
+    expect(t0Prompt).toContain("0 empirical tool outputs yet");
+    expect(t0Prompt).toContain("~60s / ~24k thinking chars");
+
+    // 4. buildTestedHttpProbeMatrix & buildDeterministicL0DeadEndSummary:
+    //    - Default target `Host: web.target.local` and app underscore header `key_id: 1` MUST NOT mark `custom_headers` tested!
+    //    - `wire_mode: true` with origin-form `raw_path: "/admin/key"` MUST NOT false-tag "raw HTTP wire / framing / version probing"
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const jobId = createId("job");
+    const wId = createId("wrk");
+    const ts = nowIso();
+    repos.jobs.create({
+      id: jobId,
+      challengeId: "local:r42-test",
+      challenge: {
+        id: "local:r42-test",
+        source: "local",
+        name: "r42-test",
+        category: "web",
+        description: "Test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      imageProfile: "ctf-web",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wId,
+      jobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r42.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 2,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_r42_http",
+      jobId,
+      workerId: wId,
+      turnIndex: 0,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({
+        base_url: "http://web.target.local:80",
+        requests: [
+          {
+            label: "origin_raw",
+            method: "GET",
+            wire_mode: true,
+            raw_path: "/admin/key",
+            extra_headers: ["Host: web.target.local", "key_id: 1234"],
+          },
+        ],
+      }),
+      rawOutput: "- [origin_raw] GET /admin/key -> 403 Forbidden (555B, 3ms, sha=aaaa1111) [BASELINE]",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const r42Matrix = buildTestedHttpProbeMatrix(repos, jobId);
+    expect(r42Matrix).toContain("UNTESTED axes:");
+    expect(r42Matrix).toContain("custom_headers");
+    expect(r42Matrix).toContain("framing_smuggle");
+    const r42DeadEnd = buildDeterministicL0DeadEndSummary(repos, jobId, wId, "stalled", []);
+    expect(r42DeadEnd.methodFamilies).not.toContain("raw HTTP wire / framing / version probing");
+
+    // 5. buildInspectedArtifactsSummary: tracks unread auto-exports AND partial line coverage on >=500L exports
+    repos.toolTraces.insert({
+      id: "tc_r42_gh",
+      jobId,
+      workerId: wId,
+      turnIndex: 1,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/bin", action: "overview" }),
+      rawOutput:
+        "## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n" +
+        "- main (2828 lines, 96420 chars): /tmp/ghidra_cache/abc123/exports/decompile_main_11223344.c\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const r42Inspected = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(r42Inspected).toContain("Ghidra auto-exports NOT YET INSPECTED: main (2828L)");
+    expect(r42Inspected).toContain("Dynamic binary probes: 0 live runs, 0 gdb_probe/debugger traces");
+
+    // r43: a 1-line grep on a 2,828L export must NOT hide unread spans, while `timeout 10 ./bin` counts as a live run!
+    repos.toolTraces.insert({
+      id: "tc_r43_grep",
+      jobId,
+      workerId: wId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "grep -n 'key' decompile_main_11223344.c; timeout 10 ./target_bin arg1" }),
+      rawOutput: "",
+      exitCode: 0,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const r43AfterGrep = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(r43AfterGrep).toContain("UNREAD: L1..L2828; grep/script ran");
+    expect(r43AfterGrep).toContain("Dynamic binary probes: 1 live runs, 0 gdb_probe/debugger traces");
+
+    repos.toolTraces.insert({
+      id: "tc_r42_sed",
+      jobId,
+      workerId: wId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "sed -n '1,600p' decompile_main_11223344.c" }),
+      rawOutput: "/* lines 1..600 */",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const r42Partial = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(r42Partial).not.toContain("NOT YET INSPECTED: main");
+    expect(r42Partial).toContain("UNREAD: L601..L2828");
+
+    // 6. openOptionalCveKb auto-bootstraps embedded SEED_CVE_ENTRIES even when DB file does not exist yet
+    const tmpCveDir = mkdtempSync(join(tmpdir(), "ctf-r421-cve-"));
+    try {
+      const kb = openOptionalCveKb(join(tmpCveDir, "nonexistent-cve-kb.db"));
+      expect(kb).toBeDefined();
+      const hits = await kb!.search({ product: "gunicorn", topK: 3 });
+      expect(hits.length).toBeGreaterThan(0);
+      kb!.close();
+    } finally {
+      rmSync(tmpCveDir, { recursive: true, force: true });
+    }
 
     db.close();
   });

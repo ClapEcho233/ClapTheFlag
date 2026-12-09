@@ -34,7 +34,7 @@ const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_STAGED_FAST_JAVA = `${GHIDRA_STAGE_DIR}/FastAnalysisPreset.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v9";
+const GHIDRA_HOST_CACHE_VERSION = "v12";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -46,7 +46,7 @@ const stagedGhidraContainers = new Map<string, Promise<boolean>>();
 let hostGdbProbeAsset: Buffer | null | undefined;
 const stagedGdbContainers = new Map<string, Promise<boolean>>();
 /**
- * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v9::${itemKey}`.
+ * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v12::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
  * even across fresh containers or copied paths (`/tmp/`, `/work/.prior_solver/`), while tracking warm
  * container projects strictly per `(containerId, binaryPath)` so cold containers always get full cold timeouts!
@@ -630,10 +630,14 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       const failed = res.timedOut || (res.exitCode !== null && res.exitCode !== 0);
 
       if (res.timedOut) {
-        const timeoutMsg =
-          `${rawOut || "(empty ghidra_decompile output)"}\n[GHIDRA TIMEOUT after ${Math.round(execTimeoutMs / 1000)}s] ` +
-          `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
-          `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
+        const isBudgetClamped = execTimeoutMs < 45_000;
+        const timeoutMsg = isBudgetClamped
+          ? `${rawOut || "(empty ghidra_decompile output)"}\n[GHIDRA BUDGET-CLAMPED TIMEOUT after ${Math.round(execTimeoutMs / 1000)}s] ` +
+            `Remaining solve wall-clock budget was too short to complete this Ghidra query (NOT a binary complexity failure). ` +
+            `Use existing /tmp/ghidra_cache exports or fast native tools (objdump -d, readelf, strings, gdb_probe).`
+          : `${rawOut || "(empty ghidra_decompile output)"}\n[GHIDRA TIMEOUT after ${Math.round(execTimeoutMs / 1000)}s] ` +
+            `Binary '${batch.binaryPath}' is likely large or statically linked (e.g. Rust/Go). ` +
+            `Switch to fast native tools (objdump -d, readelf -s, nm, strings, radare2, or gdb -batch) instead of retrying Ghidra.`;
         let timeoutSha = verifiedSha;
         if (ctx.jobId && !timeoutSha && !batchAbort.signal.aborted) {
           try {
@@ -1324,11 +1328,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           name: "gdb_probe",
           label: "Deterministic GDB crash triage & breakpoint probe",
           description:
-            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, custom inspect commands, OR multi-hit dynamic function/breakpoint tracing (`action='trace'` with `max_hits`, `trace_cmds`, `log_return`, `dedup`, and automatic soft-deadline flushing). " +
+            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, custom inspect commands, OR multi-hit dynamic function/breakpoint tracing (`action='trace'` with `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`, and automatic soft-deadline flushing). " +
             "Automatically runs `/tmp/pwn_env/<bin>` when Phase 0 staged bundled libc/ld (set use_pwn_env=false to override). " +
-            "Breakpoints accept symbol names, absolute `*0x...`, or PIE-relative `*+0x1234` offsets.",
+            "Breakpoints accept symbol names (e.g. 'main', 'memcmp'), absolute `*0x...`, PIE-relative `*+0x1234`, or Ghidra synthetic names (`FUN_<hex>`). By default `skip_loader=true` advances past ld.so startup to AT_ENTRY and filters dynamic-linker hits.",
           promptSnippet:
-            "Deterministic GDB crash triage, breakpoint inspection, and multi-hit dynamic function/loop tracing (`action='trace'`, `max_hits`, `trace_cmds`, `log_return`, `dedup`)",
+            "Deterministic GDB crash triage, breakpoint inspection, and multi-hit dynamic function/loop tracing (`action='trace'`, `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`)",
           parameters: Type.Object({
             binary_path: Type.String({ minLength: 1, description: "Path to ELF binary inside container, e.g. /work/vuln" }),
             action: Type.Optional(
@@ -1350,7 +1354,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             breakpoints: Type.Optional(
               Type.Array(Type.String({ minLength: 1 }), {
                 maxItems: 8,
-                description: "Breakpoints: symbol name (e.g. 'main'), absolute ('*0x401234'), or PIE-relative ('*+0x1234')",
+                description: "Breakpoints: symbol name (e.g. 'main', 'memcmp'), absolute ('*0x401234'), PIE-relative ('*+0x1234'), or Ghidra synthetic ('FUN_00401234')",
               }),
             ),
             inspect_cmds: Type.Optional(
@@ -1366,6 +1370,32 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 description: "For action='trace' (or multi-hit breakpoints): max breakpoint hits to record before stopping cleanly (default 1; e.g. 100)",
               }),
             ),
+            ignore_hits: Type.Optional(
+              Type.Number({
+                minimum: 0,
+                maximum: 5000,
+                description: "For action='trace': skip the first N hits of target breakpoints before recording (avoids saturating max_hits during initialization loops)",
+              }),
+            ),
+            start_after_bp: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: "Optional trigger breakpoint (e.g. 'getline', 'fgets', 'read', 'FUN_<hex>', or '*0x...') that must fire BEFORE target `breakpoints` are armed (ideal for tracing hot comparators strictly after user input)",
+              }),
+            ),
+            start_after_hits: Type.Optional(
+              Type.Number({
+                minimum: 1,
+                maximum: 5000,
+                description: "Wait for the Nth hit of `start_after_bp` before arming target breakpoints (default 1 — use e.g. to skip N file-loading calls before user input)",
+              }),
+            ),
+            start_after_cond: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: "Optional GDB breakpoint condition on `start_after_bp` (e.g. '$rdi == 0' for fd=stdin)",
+              }),
+            ),
             trace_cmds: Type.Optional(
               Type.Array(Type.String({ minLength: 1 }), {
                 maxItems: 6,
@@ -1375,6 +1405,17 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             log_return: Type.Optional(
               Type.Boolean({
                 description: "For action='trace': also capture each traced function's return value ($rax/$eax/$x0) via lightweight return-address breakpoint",
+              }),
+            ),
+            ret_cmds: Type.Optional(
+              Type.Array(Type.String({ minLength: 1 }), {
+                maxItems: 4,
+                description: "For action='trace': GDB commands evaluated at callee return (entry arg registers saved in $__arg0..$__arg3 — ideal for inspecting C++ sret / std::string / out-buffers like ['x/s *(char**)$__arg0'])",
+              }),
+            ),
+            skip_loader: Type.Optional(
+              Type.Boolean({
+                description: "Default true: advance past ld.so startup to program AT_ENTRY before installing breakpoints and skip dynamic-linker internal hits so libc breakpoints (e.g. memcmp/strcmp) only trace program execution",
               }),
             ),
             dedup: Type.Optional(

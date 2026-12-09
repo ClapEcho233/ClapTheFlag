@@ -368,7 +368,7 @@ function findEmpiricalTraceProvenance(
     ...jobTraces.filter((t) => t.workerId !== ctx.workerId),
     ...jobTraces.filter((t) => t.workerId === ctx.workerId),
   ];
-  const cleanSources: Array<{ id: string; text: string }> = [];
+  const cleanSources: Array<{ id: string; toolName: string; args: string; text: string }> = [];
   let totalChars = 0;
   for (let i = rawTraces.length - 1; i >= 0 && totalChars < 400_000; i--) {
     const t = rawTraces[i]!;
@@ -391,12 +391,21 @@ function findEmpiricalTraceProvenance(
     }
     const text = (t.rawOutput ?? "").slice(0, 48_000);
     if (!text) continue;
-    cleanSources.push({ id: t.id, text });
+    cleanSources.push({ id: t.id, toolName: t.toolName, args, text });
     totalChars += text.length;
   }
   if (cleanSources.length === 0) return { grounded: false, traceIds: [], coverageRatio: 0 };
 
-  // Find longest matching clean-trace substring covering `inner` greedily in <=4 pieces via 4-char anchor extension
+  const isEchoDividerLine = (text: string, idx: number): boolean => {
+    const ls = text.lastIndexOf("\n", idx) + 1;
+    const leIdx = text.indexOf("\n", idx);
+    const line = text.slice(ls, leIdx < 0 ? text.length : leIdx).trim();
+    return /^(?:---+|===+)\s/.test(line) && /[:=-]\s*$/.test(line);
+  };
+
+  // Find longest matching clean-trace substring covering `inner` greedily in <=4 pieces via 4-char anchor extension.
+  // Strongly prefer computed (non-echoed) trace hits over hits where the chunk literally came from `argsJson`
+  // (e.g. `echo "--- <chunk>:"` zero-match grep headers).
   const coveredTraceIds = new Set<string>();
   let pos = 0;
   let pieces = 0;
@@ -412,8 +421,10 @@ function findEmpiricalTraceProvenance(
     const maxTry = inner.length - pos;
     if (maxTry < 4) break;
     const anchor = inner.slice(pos, pos + 4);
-    let bestLen = 0;
-    let bestTraceId = "";
+    let bestNonEchoLen = 0;
+    let bestNonEchoTraceId = "";
+    let bestEchoLen = 0;
+    let bestEchoTraceId = "";
     if (!/(.)\1{3,}/.test(anchor)) {
       for (const src of cleanSources) {
         let searchFrom = 0;
@@ -428,20 +439,31 @@ function findEmpiricalTraceProvenance(
           while (len < maxTry && hit + len < src.text.length && src.text[hit + len] === inner[pos + len]) {
             len += 1;
           }
-          if (len <= bestLen) continue;
+          if (bestNonEchoLen > 0 && len <= bestNonEchoLen) continue;
           const sub = inner.slice(pos, pos + len);
           if (/(.)\1{4,}/.test(sub)) continue;
           if (GENERIC_BOILERPLATE_CHUNKS.has(sub.toLowerCase())) continue;
           // 4-5 char chunks MUST align to token boundaries so random substrings inside hex dumps don't match
           if (len < 6 && !isWordTokenBoundary(src.text, hit, len)) continue;
           if (looksLikeStaticCommentFlag(src.text, sub, hit)) continue;
-          bestLen = len;
-          bestTraceId = src.id;
-          if (bestLen === maxTry) break;
+          const isEchoed = src.toolName === "bash" && src.args.includes(sub);
+          if (isEchoed && isEchoDividerLine(src.text, hit)) continue;
+          if (!isEchoed) {
+            if (len > bestNonEchoLen) {
+              bestNonEchoLen = len;
+              bestNonEchoTraceId = src.id;
+              if (bestNonEchoLen === maxTry) break;
+            }
+          } else if (len >= 6 && len > bestEchoLen) {
+            bestEchoLen = len;
+            bestEchoTraceId = src.id;
+          }
         }
-        if (bestLen === maxTry) break;
+        if (bestNonEchoLen === maxTry) break;
       }
     }
+    const bestLen = bestNonEchoLen > 0 ? bestNonEchoLen : bestEchoLen;
+    const bestTraceId = bestNonEchoLen > 0 ? bestNonEchoTraceId : bestEchoTraceId;
     if (bestLen > 0) {
       pieces += 1;
       coveredChars += bestLen;
@@ -1128,6 +1150,37 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         }
       }
 
+      // Pre-check whether a Level-2 CRITICAL anti-paralysis grounded-flag nudge will fire after `onTurnEnd`
+      // so `onTurnEnd` can arm the safe `low`-thinking sprint cap for the VERY NEXT turn (0-turn lag!).
+      if (
+        !isSubagent &&
+        dueCandidates.length === 0 &&
+        !ctx.shared.taintWindow &&
+        !ctx.shared.acceptedFlag &&
+        !ctx.shared.pendingRollback &&
+        ctx.shared.nudgedCandidateFlags &&
+        ctx.shared.nudgedCandidateFlags.size > 0
+      ) {
+        const prePool = collectAllUnrejectedKnown();
+        const preLastSubmit = ctx.shared.lastSubmitFlagTurn ?? -1;
+        const willFireCritical = prePool.some((item) => {
+          if (!ctx.shared.nudgedCandidateFlags?.has(item.flag)) return false;
+          if (isSubsumedByStrongerUnrejected(item.flag, item.coverageRatio, prePool, Boolean(item.directClean))) {
+            return false;
+          }
+          const escLevel = ctx.shared.flagEscalationLevel?.get(item.flag) ?? 0;
+          if (escLevel !== 1) return false;
+          const firstSeen = ctx.shared.observedFlagFirstSeenTurn?.get(item.flag) ?? cumulativeTurn;
+          const lastNudged = ctx.shared.flagLastNudgedTurn?.get(item.flag) ?? firstSeen;
+          const justRejOther =
+            preLastSubmit >= lastNudged && cumulativeTurn - preLastSubmit >= 1 && cumulativeTurn - firstSeen >= 2;
+          return cumulativeTurn - lastNudged >= 3 || justRejOther;
+        });
+        if (willFireCritical) {
+          ctx.shared.criticalFlagSprintNextTurn = true;
+        }
+      }
+
       if (ctx.onTurnEnd) {
         const outcome = ctx.onTurnEnd({
           turnIndex: cumulativeTurn,
@@ -1138,6 +1191,7 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
           messageEntryId: event.messageEntryId,
         });
         if (outcome?.abortReason) {
+          ctx.shared.criticalFlagSprintNextTurn = false;
           ctx.shared.stallInterruptReason = outcome.abortReason;
           ctx.shared.stallInterruptTrigger = outcome.trigger;
           extCtx.abort();
@@ -1272,7 +1326,13 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
               if (escLevel >= 2) continue;
               const firstSeen = ctx.shared.observedFlagFirstSeenTurn.get(item.flag) ?? cumulativeTurn;
               const lastNudged = ctx.shared.flagLastNudgedTurn.get(item.flag) ?? firstSeen;
-              if (cumulativeTurn - Math.max(lastNudged, lastSubmit) < 3) continue;
+              // Decouple per-flag anti-paralysis cooldown from unrelated WRONG_FLAG submits:
+              // submitting a DIFFERENT rejected stub makes still-untested grounded flags MORE urgent, not reset!
+              const justRejectedOther =
+                lastSubmit >= lastNudged &&
+                cumulativeTurn - lastSubmit >= 1 &&
+                cumulativeTurn - firstSeen >= 2;
+              if (cumulativeTurn - lastNudged < 3 && !justRejectedOther) continue;
               const directTrace = ctx.shared.observedCleanFlags.get(item.flag);
               const groundedTraces = ctx.shared.groundedAssembledFlags?.get(item.flag);
               const cites = directTrace
@@ -1311,17 +1371,174 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
               const listing = toEscalate.map((e) => `\`${e.flag}\` (${e.cites})`).join(", ");
               if (maxNextLevel === 1) {
                 steerParts.push(
-                  `[URGENT — UNTESTED GROUNDED FLAG PARALYSIS] You have ignored empirically grounded candidate(s) for ${top.ignoredTotal} turn(s) with 0 \`submit_flag\` calls: ${listing}. ` +
+                  `[URGENT — UNTESTED GROUNDED FLAG PARALYSIS] You have ignored empirically grounded candidate(s) for ${top.ignoredTotal} turn(s) without testing this candidate via \`submit_flag\`: ${listing}. ` +
                     `STOP searching auxiliary artifacts or speculating about hidden layers before testing what you already derived. ` +
                     `MANDATORY NEXT ACTION: Call \`submit_flag\` on \`${top.flag}\` on your VERY NEXT turn (optionally in parallel with another tool) — \`submit_flag\` is zero-cost and non-destructive.`,
                 );
               } else {
                 steerParts.push(
-                  `[CRITICAL — 0 SUBMISSIONS AFTER ${top.ignoredTotal} TURNS WITH EMPIRICALLY GROUNDED FLAG] ` +
+                  `[CRITICAL — UNTESTED AFTER ${top.ignoredTotal} TURNS WITH EMPIRICALLY GROUNDED FLAG] ` +
                     `You still have not tested ${listing}. ` +
                     `Call \`submit_flag(flag="${top.flag}", ...)\` FIRST in your next tool batch before doing anything else — if accepted you win immediately, and if rejected you receive concrete feedback.`,
                 );
               }
+            }
+          }
+        }
+
+        // One-shot HTTP protocol-axis saturation steer: if a worker sends >=12 HTTP probes across >=2 clean
+        // http_probe batches focusing almost exclusively on path/method normalization with 0 framing/smuggling,
+        // 0 HTTP version/Host, and 0 proxy/routing-header probes, steer once toward orthogonal protocol axes.
+        const didHttpProbeThisTurn = event.toolResults.some(
+          (r) => (r as { toolName?: string } | undefined)?.toolName === "http_probe",
+        );
+        if (
+          !isSubagent &&
+          didHttpProbeThisTurn &&
+          !ctx.shared.httpAxisSaturationSteered &&
+          !ctx.shared.acceptedFlag &&
+          !ctx.shared.pendingRollback
+        ) {
+          const workerRecent = ctx.repos.toolTraces.listRecentByJob(ctx.jobId, 40, ctx.workerId);
+          const cleanHttpTraces = workerRecent.filter((t) => t.toolName === "http_probe" && t.exitCode === 0);
+          if (cleanHttpTraces.length >= 2) {
+            const PROXY_HDR_RE =
+              /^(?:x[-_]forwarded[-_]|x[-_]original[-_]url|x[-_]rewrite[-_]url|x[-_]accel[-_]redirect|forwarded|via|script[-_]name|x[-_]script[-_]name|x[-_]real[-_]ip|x[-_]custom[-_]ip[-_]authorization)/i;
+            const normHostVal = (v: string): string =>
+              v.trim().toLowerCase().replace(/:(?:80|443)$/, "");
+            let ctxTargetHost = "";
+            if (ctx.liveTarget?.url) {
+              try {
+                ctxTargetHost = normHostVal(new URL(ctx.liveTarget.url).host);
+              } catch {
+                // ignore
+              }
+            } else if (ctx.liveTarget?.host) {
+              ctxTargetHost = normHostVal(
+                ctx.liveTarget.port ? `${ctx.liveTarget.host}:${ctx.liveTarget.port}` : ctx.liveTarget.host,
+              );
+            }
+            let totalReqs = 0;
+            let jsonBodyReqs = 0;
+            let queryParamReqs = 0;
+            let framingCount = 0;
+            let versionCount = 0;
+            let proxyHdrCount = 0;
+            for (const tr of cleanHttpTraces) {
+              try {
+                const parsed = JSON.parse(tr.argsJson ?? "{}") as {
+                  base_url?: string;
+                  keep_alive?: boolean;
+                  requests?: Array<Record<string, unknown>>;
+                };
+                let batchHost = ctxTargetHost;
+                if (typeof parsed.base_url === "string" && parsed.base_url) {
+                  try {
+                    batchHost = normHostVal(new URL(parsed.base_url).host);
+                  } catch {
+                    // ignore
+                  }
+                }
+                const batchKeepAlive = parsed.keep_alive === true;
+                const reqs = Array.isArray(parsed.requests) ? parsed.requests : [];
+                for (const rq of reqs) {
+                  totalReqs += 1;
+                  if (rq.json !== undefined || (typeof rq.body === "string" && /^\s*\{[\s\S]*\}\s*$/.test(rq.body))) {
+                    jsonBodyReqs += 1;
+                  }
+                  const targetPathStr = String(rq.raw_path ?? rq.path ?? "");
+                  if (/\?[^#\s]*=/.test(targetPathStr)) {
+                    queryParamReqs += 1;
+                  }
+                  const hasRaw = Boolean(rq.raw_http || rq.raw_http_b64);
+                  const headersObj =
+                    rq.headers && typeof rq.headers === "object" && !Array.isArray(rq.headers)
+                      ? (rq.headers as Record<string, unknown>)
+                      : {};
+                  const extraHdrs = Array.isArray(rq.extra_headers)
+                    ? rq.extra_headers.map((h) => String(h))
+                    : [];
+                  const headerNames: string[] = [...Object.keys(headersObj)];
+                  const hostValues: string[] = [];
+                  for (const [hk, hv] of Object.entries(headersObj)) {
+                    if (hk.toLowerCase() === "host" && typeof hv === "string") hostValues.push(hv);
+                  }
+                  let malformedExtra = false;
+                  for (const line of extraHdrs) {
+                    const ci = line.indexOf(":");
+                    if (ci <= 0) {
+                      malformedExtra = true;
+                      continue;
+                    }
+                    const nm = line.slice(0, ci);
+                    if (/[\s\r\n]/.test(nm)) malformedExtra = true;
+                    const trimmedNm = nm.trim();
+                    headerNames.push(trimmedNm);
+                    if (trimmedNm.toLowerCase() === "host") {
+                      hostValues.push(line.slice(ci + 1));
+                    }
+                  }
+                  const lowerNames = headerNames.map((n) => n.toLowerCase());
+                  const clCount = lowerNames.filter((n) => n === "content-length").length;
+                  const hasTe = lowerNames.some((n) => n === "transfer-encoding");
+                  const dupNonStandard =
+                    new Set(lowerNames).size < lowerNames.length || malformedExtra;
+                  const hasSpoofedHost = hostValues.some((hv) => {
+                    const nh = normHostVal(hv);
+                    return nh.length > 0 && (!batchHost || nh !== batchHost);
+                  });
+                  if (
+                    hasRaw ||
+                    hasTe ||
+                    clCount >= 2 ||
+                    batchKeepAlive ||
+                    rq.keep_alive === true ||
+                    rq.omit_content_length === true ||
+                    rq.preserve_line_endings === true
+                  ) {
+                    framingCount += 1;
+                  }
+                  const rawVer = typeof rq.http_version === "string" ? rq.http_version : undefined;
+                  const hv = rawVer !== undefined ? rawVer.trim().toUpperCase() : "";
+                  const hasAbsTarget = typeof rq.raw_path === "string" && /^https?:\/\//i.test(rq.raw_path.trim());
+                  if ((rawVer !== undefined && hv !== "HTTP/1.1" && hv !== "1.1") || rq.omit_host === true || hasAbsTarget) {
+                    versionCount += 1;
+                  }
+                  if (dupNonStandard || hasSpoofedHost || headerNames.some((n) => PROXY_HDR_RE.test(n))) {
+                    proxyHdrCount += 1;
+                  }
+                }
+              } catch {
+                // ignore malformed argsJson
+              }
+            }
+            const untestedAxes: string[] = [];
+            if (framingCount === 0) {
+              untestedAxes.push("HTTP framing/desync (`Transfer-Encoding`, duplicate `Content-Length`, `keep_alive=true`, `raw_http`)");
+            }
+            if (versionCount === 0) {
+              untestedAxes.push("HTTP version/Host discrepancies (`http_version=\"HTTP/1.0\"`, `omit_host=true`, absolute-form request target)");
+            }
+            if (proxyHdrCount === 0) {
+              untestedAxes.push("proxy/routing/override headers (spoofed `Host`, `X-Forwarded-*`, `X-Original-URL`, `SCRIPT_NAME`, malformed/duplicate `extra_headers`)");
+            }
+            if (
+              totalReqs >= 12 &&
+              queryParamReqs < Math.ceil(totalReqs * 0.5) &&
+              jsonBodyReqs < Math.ceil(totalReqs * 0.7) &&
+              untestedAxes.length >= 2
+            ) {
+              ctx.shared.httpAxisSaturationSteered = true;
+              const didSearchCve = workerRecent.some((t) => t.toolName === "search_cve");
+              const cveHint =
+                ctx.cveKb && !didSearchCve
+                  ? " Also call `search_cve` on every proxy/app-server/framework component in the target stack (even if exact version is unknown)."
+                  : "";
+              steerParts.push(
+                `[HTTP PROTOCOL AXIS CHECK] You sent ${totalReqs} HTTP probes across ${cleanHttpTraces.length} batches focusing heavily on path/method variants with 0 probes on ${untestedAxes.length} orthogonal HTTP protocol axes. ` +
+                  `Before sending more path variations, test the untested wire-level axes via \`http_probe\`: ` +
+                  `${untestedAxes.map((a, idx) => `(${idx + 1}) ${a}`).join("; ")}.${cveHint}`,
+              );
             }
           }
         }
@@ -1941,16 +2158,20 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
       const sniffed = sniffCandidateFlags(rawText, ctx.challenge.flagPattern);
       for (const candidate of sniffed) {
         const isStaticDecoy = looksLikeStaticCommentFlag(rawText, candidate);
+        // Never promote a flag string that the worker literally hardcoded inside its own bash probe/test
+        // command (`for s in ['PREFIX{guess}']: print(s)`) into `observedCleanFlags` (`directClean: true`),
+        // or self-echoed failed probes will outrank genuinely derived multi-stage flags!
+        const isSelfEchoedInput = event.toolName === "bash" && typeof bashCmd === "string" && bashCmd.includes(candidate);
         if (effectiveRisk !== "none" || isStaticDecoy) {
           sniffedTaintedFlags.add(candidate);
           ctx.shared.honeypotFlags.add(candidate);
-        } else {
+        } else if (!isSelfEchoedInput) {
           ctx.shared.turnHadConcreteProgress = true;
           if (snap?.traceId && ctx.shared.observedCleanFlags.size < 50) {
             ctx.shared.observedCleanFlags.set(candidate, snap.traceId);
           }
         }
-        if (snap?.traceId) {
+        if (snap?.traceId && !isSelfEchoedInput) {
           ctx.memory.ledger.upsertEntry({
             jobId: ctx.jobId,
             scope: `worker:${ctx.workerId}`,
@@ -2176,6 +2397,7 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
             }
             let wrongExtra = "";
             let hasCloseSelfObservedFlag = false;
+            let closeObsFlag: string | undefined;
             if (provenanceTraces.length === 0) {
               const closeObs = findClosestSelfObservedFlag(
                 flag,
@@ -2185,12 +2407,61 @@ export function createGuardrailsVerifyExtension(ctx: CtfExtensionContext): Exten
               );
               if (closeObs) {
                 hasCloseSelfObservedFlag = true;
+                closeObsFlag = closeObs.flag;
                 wrongExtra =
                   `\nNote: '${flag}' was never observed verbatim in your tool outputs. ` +
                   `A close clean candidate '${closeObs.flag}' (edit distance ${closeObs.distance}, ${closeObs.diffHint}) ` +
                   `appeared in #${closeObs.traceId} — verify exact bytes with read_trace("${closeObs.traceId}").`;
               } else {
                 wrongExtra = `\nNote: '${flag}' did not appear verbatim in any raw tool trace — double-check transcription/decoding.`;
+              }
+            }
+            // Surface untested empirically grounded superstring/variant candidates directly in REJECTED feedback
+            // (keep `hasCloseSelfObservedFlag` false for grounded-only hints so WRONG_FLAG Micro-Oracle still fires).
+            if (ctx.shared.groundedAssembledFlags && ctx.shared.groundedAssembledFlags.size > 0) {
+              const rejNorm = normFlagInner(flag);
+              const groundedVariants: Array<{ cand: string; traces: string[]; isSuper: boolean; len: number }> = [];
+              for (const [cand, tids] of ctx.shared.groundedAssembledFlags.entries()) {
+                if (
+                  cand === flag ||
+                  cand === closeObsFlag ||
+                  ctx.shared.rejectedFlags.has(cand) ||
+                  ctx.shared.honeypotFlags.has(cand)
+                ) {
+                  continue;
+                }
+                const candNorm = normFlagInner(cand);
+                if (!candNorm || !rejNorm) continue;
+                const isSuper = candNorm.length > rejNorm.length && candNorm.includes(rejNorm);
+                const isSub = rejNorm.length > candNorm.length && rejNorm.includes(candNorm);
+                let sharedPrefix = 0;
+                while (
+                  sharedPrefix < Math.min(rejNorm.length, candNorm.length) &&
+                  rejNorm[sharedPrefix] === candNorm[sharedPrefix]
+                ) {
+                  sharedPrefix += 1;
+                }
+                let sharedSuffix = 0;
+                while (
+                  sharedSuffix < Math.min(rejNorm.length, candNorm.length) - sharedPrefix &&
+                  rejNorm[rejNorm.length - 1 - sharedSuffix] === candNorm[candNorm.length - 1 - sharedSuffix]
+                ) {
+                  sharedSuffix += 1;
+                }
+                const overlapRatio = (sharedPrefix + sharedSuffix) / Math.max(1, Math.min(rejNorm.length, candNorm.length));
+                if (isSuper || isSub || overlapRatio >= 0.6) {
+                  groundedVariants.push({ cand, traces: [...tids], isSuper, len: candNorm.length });
+                }
+              }
+              groundedVariants.sort((a, b) => Number(b.isSuper) - Number(a.isSuper) || b.len - a.len);
+              if (groundedVariants.length > 0) {
+                const topVar = groundedVariants
+                  .slice(0, 2)
+                  .map((v) => `'${v.cand}' (${v.traces.map((id) => `#${id}`).join(", ") || "clean traces"})`)
+                  .join(", ");
+                wrongExtra +=
+                  `\nUntested empirically grounded superstring/variant(s) exist in your clean traces: ${topVar} — ` +
+                  `test verbatim via \`submit_flag\` before abandoning your derivation!`;
               }
             }
             ctx.onWrongFlag?.({

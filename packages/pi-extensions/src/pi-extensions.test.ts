@@ -2352,7 +2352,7 @@ describe("@claptheflag/pi-extensions", () => {
       );
     }
     expect(steers).toHaveLength(3);
-    expect(steers[2]).toContain("[CRITICAL — 0 SUBMISSIONS AFTER");
+    expect(steers[2]).toContain("[CRITICAL — UNTESTED AFTER");
 
     // Turns 11..14: capped at 2 re-nudges, no spam!
     for (const mid of ["m11", "m12", "m13", "m14"]) {
@@ -2486,6 +2486,240 @@ describe("@claptheflag/pi-extensions", () => {
     expect(partialRes.content[0].text).toContain("int FUN_cached(void)");
     expect(partialRes.content[0].text).toContain("Killed");
     expect(partialRes.details.partialHostCacheFallback).toBe(true);
+
+    // 7. R42: checkBashPreflight catches wrapped offline package commands (timeout/env/sudo/global flags)
+    expect(checkBashPreflight("timeout 25 pip download gunicorn", { offlineInternet: true }).blocked).toBe(true);
+    expect(checkBashPreflight("timeout -k 5 25s pip3 --no-cache-dir install flask", { offlineInternet: true }).blocked).toBe(true);
+    expect(checkBashPreflight("FOO=1 env nice -n 5 python3 -m pip download werkzeug", { offlineInternet: true }).blocked).toBe(true);
+    expect(checkBashPreflight("timeout 25 pip install --no-index /work/pkg.whl", { offlineInternet: true }).blocked).toBe(false);
+
+    // 8. R42: guardrails-verify 1-shot HTTP protocol-axis saturation steer fires when >=12 path-only probes run across >=2 batches
+    const httpSteerJobId = createId("job");
+    const httpSteerWorkerId = createId("wrk");
+    const ts42 = nowIso();
+    repos.jobs.create({
+      id: httpSteerJobId,
+      challengeId: "local:r42-http-steer",
+      challenge: {
+        id: "local:r42-http-steer",
+        source: "local",
+        name: "r42-http-steer",
+        category: "web",
+        description: "Multi-tier proxy test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      imageProfile: "ctf-web",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts42,
+      updatedAt: ts42,
+    });
+    repos.workers.create({
+      id: httpSteerWorkerId,
+      jobId: httpSteerJobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r42_http.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 2,
+      createdAt: ts42,
+      updatedAt: ts42,
+    });
+    for (let b = 0; b < 2; b++) {
+      repos.toolTraces.insert({
+        id: `tc_http_sat_${b}`,
+        jobId: httpSteerJobId,
+        workerId: httpSteerWorkerId,
+        turnIndex: b,
+        toolName: "http_probe",
+        argsJson: JSON.stringify({
+          base_url: "http://target.local:80",
+          requests: Array.from({ length: 6 }, (_, i) => ({
+            label: `p_${b}_${i}`,
+            method: "GET",
+            raw_path: `/admin/v${b}_${i}`,
+            // Include target's own default Host header + one HTTP/1.0 probe to verify >=2 untested axes still steer!
+            extra_headers: ["Host: target.local"],
+            ...(b === 1 && i === 0 ? { http_version: "HTTP/1.0" } : {}),
+          })),
+        }),
+        rawOutput: "http_probe | 6 req(s) -> 403 Forbidden",
+        exitCode: 0,
+        signalScore: 2,
+        injectionRisk: "none",
+        createdAt: ts42,
+      });
+    }
+    const steeredMsgs: string[] = [];
+    let turnEndHandler: ((ev: any, ctxApi?: any) => Promise<void>) | undefined;
+    const shared42 = createSharedExtensionState();
+    createMemoryBridgeExtension({
+      ...extCtx,
+      jobId: httpSteerJobId,
+      workerId: httpSteerWorkerId,
+      shared: shared42,
+      depth: 0,
+      challenge: {
+        id: "local:r42-http-steer",
+        source: "local",
+        name: "r42-http-steer",
+        category: "web",
+        description: "Multi-tier proxy test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+    })({
+      on(ev: string, fn: any) {
+        if (ev === "turn_end") turnEndHandler = fn;
+      },
+      registerTool() {},
+      async sendMessage(msg: { content: string }) {
+        steeredMsgs.push(msg.content);
+      },
+    } as any);
+    await turnEndHandler!(
+      {
+        turnIndex: 1,
+        messageEntryId: "m1",
+        message: { role: "assistant", content: [] },
+        toolResults: [{ toolName: "http_probe", isError: false, content: [] }],
+      },
+      { sessionManager: { getLeafId: () => "m1" } },
+    );
+    expect(shared42.httpAxisSaturationSteered).toBe(true);
+    expect(steeredMsgs.some((m) => m.includes("[HTTP PROTOCOL AXIS CHECK]"))).toBe(true);
+    // Fires strictly once (one-shot)!
+    steeredMsgs.length = 0;
+    await turnEndHandler!(
+      {
+        turnIndex: 2,
+        messageEntryId: "m2",
+        message: { role: "assistant", content: [] },
+        toolResults: [{ toolName: "http_probe", isError: false, content: [] }],
+      },
+      { sessionManager: { getLeafId: () => "m2" } },
+    );
+    expect(steeredMsgs.some((m) => m.includes("[HTTP PROTOCOL AXIS CHECK]"))).toBe(false);
+
+    // r43: 1) Quoted heredoc `<<'EOF'` containing C bitwise shifts `(x<<s)` must NOT swallow trailing `gcc && ./bin`,
+    //         AND quoted `<<` (`python3 -c "print(1 << 8)"\n/tmp/solve`) must NOT trigger false heredoc skipping!
+    const cHeredocCmd = [
+      "cat > /tmp/b.c <<'EOF'",
+      "unsigned rot(unsigned x, int s) { return (x<<s) | (x>>(32-s)); }",
+      "int main() { return 0; }",
+      "EOF",
+      "gcc -O3 /tmp/b.c -o /tmp/b && time /tmp/b",
+    ].join("\n");
+    expect(
+      computeSignalScore("bash", "MATCH: 12345\n", "CTF\\{[^}]+\\}", "none", {
+        exitCode: 0,
+        command: cHeredocCmd,
+      }),
+    ).toBeGreaterThanOrEqual(4);
+    expect(
+      computeSignalScore("bash", "MATCH: 12345\n", "CTF\\{[^}]+\\}", "none", {
+        exitCode: 0,
+        command: "python3 -c \"print(1 << 8)\"\n/tmp/solve",
+      }),
+    ).toBeGreaterThanOrEqual(4);
+
+    // r43: 2) Self-echoed bash test inputs (`for s in ['CTF{GUESS_ONE}']: print(s)`) must NOT poison `observedCleanFlags`,
+    //         and `submit_flag` WRONG_FLAG must surface untested grounded superstrings!
+    const r43JobId = createId("job");
+    const r43WorkerId = createId("wrk");
+    repos.jobs.create({
+      id: r43JobId,
+      challengeId: "local:r43-flag-hygiene",
+      challenge: {
+        id: "local:r43-flag-hygiene",
+        source: "local",
+        name: "r43-flag-hygiene",
+        category: "rev",
+        description: "Test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: r43WorkerId,
+      jobId: r43JobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r43.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 3,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const shared43 = createSharedExtensionState();
+    shared43.groundedAssembledFlags = new Map([["CTF{PART1_EXTRA_PART2}", ["tc_a", "tc_b"]]]);
+    let toolResultHandler43: ((ev: any) => Promise<any>) | undefined;
+    let submitTool43: any;
+    createGuardrailsVerifyExtension({
+      ...extCtx,
+      jobId: r43JobId,
+      workerId: r43WorkerId,
+      shared: shared43,
+      depth: 0,
+      challenge: {
+        id: "local:r43-flag-hygiene",
+        source: "local",
+        name: "r43-flag-hygiene",
+        category: "rev",
+        description: "Test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+      verifyFlag: async () => ({ accepted: false, reason: "wrong flag" }),
+    })({
+      on(ev: string, fn: any) {
+        if (ev === "tool_result") toolResultHandler43 = fn;
+      },
+      registerTool(t: any) {
+        if (t?.name === "submit_flag") submitTool43 = t;
+      },
+      async sendMessage() {},
+    } as any);
+    shared43.traceByCallId.set("call_echo", {
+      traceId: "tc_echo_probe",
+      rawText: "CTF{GUESS_ONE} mismatch",
+      injectionRisk: "none",
+      injectionReasons: [],
+      escapedCount: 0,
+      sanitizedInnerText: "CTF{GUESS_ONE} mismatch",
+    });
+    await toolResultHandler43!({
+      toolCallId: "call_echo",
+      toolName: "bash",
+      isError: false,
+      input: { command: "python3 -c \"for s in ['CTF{GUESS_ONE}']: print(s, 'mismatch')\"" },
+      content: [{ type: "text", text: "CTF{GUESS_ONE} mismatch" }],
+    });
+    expect(shared43.observedCleanFlags.has("CTF{GUESS_ONE}")).toBe(false);
+
+    const wfRes = await submitTool43.execute("call_wf", {
+      flag: "CTF{PART1_PART2}",
+      explanation: "testing shorter stub",
+    });
+    expect(wfRes.content[0].text).toContain("CTF{PART1_EXTRA_PART2}");
 
     memory.dispose();
     db.close();

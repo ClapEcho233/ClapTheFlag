@@ -13,6 +13,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -649,6 +650,139 @@ public class DecompileQuery extends GhidraScript {
         return declCount >= 6;
     }
 
+    private boolean isStraightLineInitCandidate(String trimmed) {
+        if (trimmed.isEmpty() || trimmed.startsWith("/*") || trimmed.startsWith("//") || trimmed.startsWith("*")) {
+            return true;
+        }
+        if (trimmed.contains("{") || trimmed.contains("}")
+                || trimmed.startsWith("if ") || trimmed.startsWith("if(")
+                || trimmed.startsWith("else") || trimmed.startsWith("case ") || trimmed.equals("default:")
+                || trimmed.startsWith("for ") || trimmed.startsWith("for(")
+                || trimmed.startsWith("while ") || trimmed.startsWith("while(")
+                || trimmed.startsWith("switch ") || trimmed.startsWith("switch(")
+                || trimmed.startsWith("return ") || trimmed.equals("return;")
+                || trimmed.startsWith("goto ") || trimmed.equals("break;") || trimmed.equals("continue;")
+                || trimmed.contains("getline") || trimmed.contains("fgets")
+                || trimmed.contains("scanf") || trimmed.contains("printf") || trimmed.contains("puts(")
+                || trimmed.contains("fopen(") || trimmed.contains("open(") || trimmed.contains("read(")
+                || trimmed.contains("cin") || trimmed.contains("cout") || trimmed.contains("exit(")) {
+            return false;
+        }
+        return true;
+    }
+
+    private String extractPrimaryCalleeToken(String trimmed) {
+        // Skip leading assignment target (e.g. `uVar1 = ...`), C casts `(type *)`, and find the real call/operator token
+        int searchFrom = 0;
+        int len = trimmed.length();
+        while (searchFrom < len) {
+            int lp = trimmed.indexOf('(', searchFrom);
+            if (lp < 0) return null;
+            int end = lp - 1;
+            while (end >= 0 && Character.isWhitespace(trimmed.charAt(end))) end--;
+            if (end < 0) {
+                // Leading '(' is likely a C cast like `(basic_string *)` — skip past matching ')'
+                int rp = trimmed.indexOf(')', lp + 1);
+                if (rp < 0) return null;
+                searchFrom = rp + 1;
+                continue;
+            }
+            int start = end;
+            while (start >= 0) {
+                char ch = trimmed.charAt(start);
+                if (Character.isLetterOrDigit(ch) || ch == '_' || ch == ':' || ch == '~' || ch == '<' || ch == '>' || ch == '=') {
+                    start--;
+                } else {
+                    break;
+                }
+            }
+            String tok = trimmed.substring(start + 1, end + 1);
+            if (tok.isEmpty() || tok.equals("=") || tok.equals("int") || tok.equals("char") || tok.equals("void")
+                    || tok.equals("long") || tok.equals("uint") || tok.equals("ulong")
+                    || tok.equals("undefined") || tok.equals("undefined8") || tok.equals("undefined4")) {
+                int rp = trimmed.indexOf(')', lp + 1);
+                if (rp < 0) return null;
+                searchFrom = rp + 1;
+                continue;
+            }
+            if (tok.length() < 3 && !tok.contains("=")) {
+                searchFrom = lp + 1;
+                continue;
+            }
+            return tok;
+        }
+        return null;
+    }
+
+    private boolean isExplicitCxxInitLine(String trimmed) {
+        return trimmed.contains("std::allocator") || trimmed.contains("::allocator(")
+                || trimmed.contains("::~allocator(") || trimmed.contains("basic_string<")
+                || trimmed.contains("std::string::string(") || trimmed.contains("std::string::~string(")
+                || trimmed.contains("::basic_string(") || trimmed.contains("memset(")
+                || trimmed.contains("std::vector<");
+    }
+
+    private String collapseCxxInitRuns(String execPart) {
+        String[] lines = execPart.split("\n", -1);
+        if (lines.length < 16) return execPart;
+        StringBuilder out = new StringBuilder(Math.min(execPart.length(), 16384));
+        int n = lines.length;
+        int i = 0;
+        while (i < n) {
+            String t = lines[i].trim();
+            if (!t.isEmpty() && !t.startsWith("/*") && !t.startsWith("//") && isStraightLineInitCandidate(t)) {
+                int j = i;
+                int stmtCount = 0;
+                int explicitCxxCount = 0;
+                int totalCalls = 0;
+                Map<String, Integer> calleeFreq = new HashMap<>();
+                while (j < n && isStraightLineInitCandidate(lines[j].trim())) {
+                    String tj = lines[j].trim();
+                    if (!tj.isEmpty() && !tj.startsWith("/*") && !tj.startsWith("//") && !tj.startsWith("*")) {
+                        stmtCount++;
+                        if (isExplicitCxxInitLine(tj)) explicitCxxCount++;
+                        String callee = extractPrimaryCalleeToken(tj);
+                        if (callee != null) {
+                            totalCalls++;
+                            calleeFreq.put(callee, calleeFreq.getOrDefault(callee, 0) + 1);
+                        }
+                    }
+                    j++;
+                }
+                int runLen = j - i;
+                boolean isRepetitiveRun = false;
+                if (runLen >= 8 && explicitCxxCount >= 4) {
+                    isRepetitiveRun = true;
+                } else if (stmtCount >= 12 && totalCalls >= 8) {
+                    List<Integer> freqs = new ArrayList<>(calleeFreq.values());
+                    freqs.sort((a, b) -> Integer.compare(b, a));
+                    int top3 = 0;
+                    for (int k = 0; k < Math.min(3, freqs.size()); k++) top3 += freqs.get(k);
+                    if (top3 * 4 >= totalCalls * 3) {
+                        isRepetitiveRun = true;
+                    }
+                }
+                if (isRepetitiveRun) {
+                    int keepHead = Math.min(5, runLen - 4);
+                    if (keepHead >= 2 && (runLen - keepHead - 1) >= 3) {
+                        for (int k = 0; k < keepHead; k++) {
+                            out.append(lines[i + k]).append('\n');
+                        }
+                        out.append("  /* ... ").append(runLen - keepHead - 1)
+                           .append(" repetitive C++/RAII or table-init lines omitted; see full export file ... */\n");
+                        out.append(lines[j - 1]).append('\n');
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+            out.append(lines[i]);
+            if (i + 1 < n) out.append('\n');
+            i++;
+        }
+        return out.toString();
+    }
+
     private String formatOverviewPreview(String fullDecomp, int maxChars) {
         if (fullDecomp == null || maxChars <= 0 || fullDecomp.length() <= maxChars) {
             return fullDecomp;
@@ -662,12 +796,38 @@ public class DecompileQuery extends GhidraScript {
             int openBrace = fullDecomp.indexOf('{', braceIdx);
             int nlAfterBrace = openBrace >= 0 ? fullDecomp.indexOf('\n', openBrace) : -1;
             int bodyStart = nlAfterBrace >= 0 ? nlAfterBrace + 1 : -1;
-            int blankIdx = bodyStart > 0 ? fullDecomp.indexOf("\n\n", bodyStart) : -1;
             int closeBrace = bodyStart > 0 ? fullDecomp.indexOf("\n}\n", bodyStart) : -1;
-            if (bodyStart > 0 && blankIdx > bodyStart
-                    && (closeBrace < 0 || blankIdx < closeBrace)
-                    && (blankIdx - bodyStart) > 1200) {
-                String declSlice = fullDecomp.substring(bodyStart, blankIdx);
+            // Ghidra emits whitespace-only separator lines like "\n  \n" (2 spaces) between local declarations and body,
+            // not just "\n\n" — scan line-by-line for the first blank/whitespace-only line!
+            int blankStart = -1;
+            int blankAfter = -1;
+            if (bodyStart > 0) {
+                int scanLimit = closeBrace > bodyStart ? closeBrace : fullDecomp.length();
+                int pos = bodyStart;
+                while (pos < scanLimit) {
+                    int nl = fullDecomp.indexOf('\n', pos);
+                    int lineEnd = (nl >= 0 && nl < scanLimit) ? nl : scanLimit;
+                    boolean wsOnly = true;
+                    for (int k = pos; k < lineEnd; k++) {
+                        char ch = fullDecomp.charAt(k);
+                        if (ch != ' ' && ch != '\t' && ch != '\r') {
+                            wsOnly = false;
+                            break;
+                        }
+                    }
+                    if (wsOnly && pos > bodyStart) {
+                        blankStart = pos - 1;
+                        blankAfter = (nl >= 0 && nl < scanLimit) ? nl + 1 : lineEnd;
+                        break;
+                    }
+                    if (nl < 0 || nl >= scanLimit) break;
+                    pos = nl + 1;
+                }
+            }
+            if (bodyStart > 0 && blankStart > bodyStart
+                    && (closeBrace < 0 || blankStart < closeBrace)
+                    && (blankStart - bodyStart) > 400) {
+                String declSlice = fullDecomp.substring(bodyStart, blankStart);
                 if (isPureDeclarationBlock(declSlice)) {
                     int declLines = 1;
                     for (int i = 0; i < declSlice.length(); i++) {
@@ -675,7 +835,7 @@ public class DecompileQuery extends GhidraScript {
                     }
                     String prefix = fullDecomp.substring(0, bodyStart)
                         + "  /* ... " + declLines + " local declaration lines omitted; see full export file ... */\n";
-                    String execPart = fullDecomp.substring(blankIdx + 2);
+                    String execPart = collapseCxxInitRuns(fullDecomp.substring(blankAfter));
                     int avail = Math.max(400, maxChars - prefix.length());
                     if (execPart.length() > avail) {
                         return prefix + execPart.substring(0, avail)
@@ -684,9 +844,38 @@ public class DecompileQuery extends GhidraScript {
                     return prefix + execPart;
                 }
             }
+            if (bodyStart > 0) {
+                String prefix = fullDecomp.substring(0, bodyStart);
+                String execPart = collapseCxxInitRuns(fullDecomp.substring(bodyStart));
+                int avail = Math.max(400, maxChars - prefix.length());
+                if (execPart.length() > avail) {
+                    return prefix + execPart.substring(0, avail)
+                        + "\n/* ... truncated at " + maxChars + " chars; see auto-exported .c file or call action='decompile' ... */\n";
+                }
+                return prefix + execPart;
+            }
         }
         return fullDecomp.substring(0, maxChars)
             + "\n/* ... truncated at " + maxChars + " chars; see auto-exported .c file or call action='decompile' ... */\n";
+    }
+
+    private String formatCompactSmallCallee(String fullDecomp, int maxChars, int maxLines) {
+        if (fullDecomp == null) return "";
+        int cut = fullDecomp.indexOf("\n/* Stack Frame Layout");
+        if (cut < 0) cut = fullDecomp.indexOf("\n/* Referenced Data / Strings:");
+        String trimmed = (cut > 0 ? fullDecomp.substring(0, cut) : fullDecomp).trim();
+        StringBuilder sb = new StringBuilder();
+        int emitted = 0;
+        for (String ln : trimmed.split("\n")) {
+            if (ln.trim().isEmpty()) continue;
+            if (emitted >= maxLines || sb.length() + ln.length() + 1 > maxChars) {
+                sb.append("  /* ... see auto-exported .c file ... */\n");
+                break;
+            }
+            sb.append(ln).append('\n');
+            emitted++;
+        }
+        return sb.toString();
     }
 
     private String decompileOne(Function f, int timeoutSec, int maxChars) {
@@ -1149,8 +1338,48 @@ public class DecompileQuery extends GhidraScript {
             Set<Address> alreadyPicked = new HashSet<>();
             for (Function f : autoTargets) alreadyPicked.add(f.getEntryPoint());
             List<Function> helperTargets = pickOverviewHelpers(displayList, primaryMain, alreadyPicked, sigCache);
+            for (Function hf : helperTargets) alreadyPicked.add(hf.getEntryPoint());
+            List<Function> smallMainCallees = new ArrayList<>();
+            Map<Address, Integer> mainCallCounts = new HashMap<>();
+            if (primaryMain != null) {
+                AddressIterator mSrcIter = currentProgram.getReferenceManager()
+                    .getReferenceSourceIterator(primaryMain.getBody(), true);
+                while (mSrcIter.hasNext()) {
+                    Reference[] refs = currentProgram.getReferenceManager().getReferencesFrom(mSrcIter.next());
+                    for (Reference r : refs) {
+                        if (!r.getReferenceType().isCall() && !r.getReferenceType().isJump()) continue;
+                        Address to = r.getToAddress();
+                        if (to != null) {
+                            mainCallCounts.put(to, mainCallCounts.getOrDefault(to, 0) + 1);
+                        }
+                    }
+                }
+                for (Function sc : getDirectUserCallees(primaryMain)) {
+                    if (alreadyPicked.contains(sc.getEntryPoint())) continue;
+                    long sz = sc.getBody().getNumAddresses();
+                    if (sz >= 8 && sz <= 600) {
+                        smallMainCallees.add(sc);
+                    }
+                }
+                // Rank small direct callees of main by call frequency inside main FIRST so hot inner-loop
+                // indexing/comparison/step primitives (e.g. 50-200x calls) are NEVER evicted by 1-call wrappers!
+                smallMainCallees.sort((a, b) -> {
+                    int ca = mainCallCounts.getOrDefault(a.getEntryPoint(), 0);
+                    int cb = mainCallCounts.getOrDefault(b.getEntryPoint(), 0);
+                    int cmpCnt = Integer.compare(cb, ca);
+                    if (cmpCnt != 0) return cmpCnt;
+                    int sa = sigCache.computeIfAbsent(a.getEntryPoint(), k -> countFunctionSignals(a))[0];
+                    int sbStr = sigCache.computeIfAbsent(b.getEntryPoint(), k -> countFunctionSignals(b))[0];
+                    int cmpStr = Integer.compare(sbStr, sa);
+                    if (cmpStr != 0) return cmpStr;
+                    return Long.compare(b.getBody().getNumAddresses(), a.getBody().getNumAddresses());
+                });
+                if (smallMainCallees.size() > 8) {
+                    smallMainCallees = smallMainCallees.subList(0, 8);
+                }
+            }
             long overviewDecompStartMs = System.currentTimeMillis();
-            long overviewDecompCapMs = 18000L;
+            long overviewDecompCapMs = 22000L;
             int sideIdx = 0;
             Set<String> exportedNames = new HashSet<>();
 
@@ -1169,13 +1398,13 @@ public class DecompileQuery extends GhidraScript {
                             String exportKey = displayFuncName(f);
                             if (exportedNames.add(exportKey)) {
                                 try {
-                                    writeUtf8(new File(sideOutDir, "auto_decompile__" + (sideIdx++) + ".out"),
+                                    writeUtf8(new File(sideOutDir, String.format("auto_decompile__%02d.out", sideIdx++)),
                                         exportKey + "\n" + full);
                                 } catch (Exception ignored) {
                                 }
                             }
                         }
-                        sb.append(formatOverviewPreview(full, 6000)).append("\n");
+                        sb.append(formatOverviewPreview(full, 5400)).append("\n");
                     } else {
                         sb.append("// Decompilation timed out or failed for ").append(displayFuncName(f)).append("\n");
                     }
@@ -1193,17 +1422,54 @@ public class DecompileQuery extends GhidraScript {
                             String exportKey = displayFuncName(hf);
                             if (exportedNames.add(exportKey)) {
                                 try {
-                                    writeUtf8(new File(sideOutDir, "auto_decompile__" + (sideIdx++) + ".out"),
+                                    writeUtf8(new File(sideOutDir, String.format("auto_decompile__%02d.out", sideIdx++)),
                                         exportKey + "\n" + full);
                                 } catch (Exception ignored) {
                                 }
                             }
                         }
-                        helperSb.append(formatOverviewPreview(full, 3000)).append("\n");
+                        helperSb.append(formatOverviewPreview(full, 2200)).append("\n");
                     }
                 }
                 if (helperSb.length() > 0) {
                     sb.append("\n## Top Helper / Table Function Decompilation\n").append(helperSb);
+                }
+            }
+            if (!smallMainCallees.isEmpty()) {
+                StringBuilder smallSb = new StringBuilder();
+                for (Function sc : smallMainCallees) {
+                    long remMs = overviewDecompCapMs - (System.currentTimeMillis() - overviewDecompStartMs);
+                    if (remMs < 2500L) break;
+                    int perTimeout = (int) Math.min(3, Math.max(2L, remMs / 1000L));
+                    String full = decompileRaw(sc, perTimeout);
+                    if (full != null) {
+                        if (sideOutDir != null) {
+                            String exportKey = displayFuncName(sc);
+                            if (exportedNames.add(exportKey)) {
+                                try {
+                                    writeUtf8(new File(sideOutDir, String.format("auto_decompile__%02d.out", sideIdx++)),
+                                        exportKey + "\n" + full);
+                                } catch (Exception ignored) {
+                                }
+                            }
+                        }
+                        String compactSmall = formatCompactSmallCallee(full, 340, 7);
+                        int callCnt = mainCallCounts.getOrDefault(sc.getEntryPoint(), 0);
+                        if (!compactSmall.startsWith("// Function:")) {
+                            smallSb.append("// ").append(displayFuncName(sc))
+                                   .append(" (").append(sc.getBody().getNumAddresses()).append("B")
+                                   .append(callCnt > 0 ? ", calls_in_main=" + callCnt : "").append(")\n");
+                        } else if (callCnt > 1) {
+                            int firstNl = compactSmall.indexOf('\n');
+                            if (firstNl > 0) {
+                                compactSmall = compactSmall.substring(0, firstNl) + " [calls_in_main=" + callCnt + "]" + compactSmall.substring(firstNl);
+                            }
+                        }
+                        smallSb.append(compactSmall).append("\n");
+                    }
+                }
+                if (smallSb.length() > 0) {
+                    sb.append("\n## Small Direct Callees of main (<=600B, warm-cached)\n").append(smallSb);
                 }
             }
             return new String[] { "OK", sb.toString() };

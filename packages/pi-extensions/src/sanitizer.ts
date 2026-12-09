@@ -252,17 +252,30 @@ export function sniffCandidateFlags(rawText: string, flagPattern: string): strin
 function stripShellHeredocsAndQuotesForSignal(command: string): string {
   const lines = command.replace(/\r\n/g, "\n").split("\n");
   const kept: string[] = [];
+  // Single left-to-right token scanner on each raw line:
+  // 1) Consumes single/double quoted strings, `$((...))` arithmetic, and `#` comments first so `<<` inside
+  //    quotes/comments/arithmetic (e.g. `python3 -c "print(1 << 8)"`) NEVER triggers false heredoc skipping!
+  // 2) Captures every unquoted heredoc (`<<'EOF'`, `<<"PY"`, `<<-EOF`, `<<\EOF`, `<<EOF`) — excluding bash
+  //    here-strings `<<<` — in left-to-right order and skips each body sequentially.
+  const LINE_TOK_RE =
+    /'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\$\(\([^)]*\)\)|(?:^|[\s;|&(])#[^\n]*|(?<!<)<<(?!<)(-?)\s*(?:'([^'\r\n]+)'|"([^"\r\n]+)"|\\?([A-Za-z0-9_.-]+))/g;
   for (let i = 0; i < lines.length; i += 1) {
     const ln = lines[i]!;
+    const pendingHeredocs: Array<{ delim: string; stripTabs: boolean }> = [];
+    LINE_TOK_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = LINE_TOK_RE.exec(ln)) !== null) {
+      const delim = m[2] ?? m[3] ?? m[4];
+      if (delim) {
+        pendingHeredocs.push({ delim, stripTabs: m[1] === "-" });
+      }
+    }
     const lnUnquoted = ln.replace(/'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"/g, " _ ");
     kept.push(lnUnquoted);
-    const hd = lnUnquoted.match(/(?<!<)<<(-?)\s*\\?([A-Za-z0-9_.-]+)/);
-    if (hd && hd[2] !== "_") {
-      const stripTabs = hd[1] === "-";
-      const delim = hd[2]!;
+    for (const hd of pendingHeredocs) {
       for (let j = i + 1; j < lines.length; j += 1) {
-        const cand = stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
-        if (cand.trimEnd() === delim && !/^\s/.test(cand)) {
+        const cand = hd.stripTabs ? lines[j]!.replace(/^\t+/, "") : lines[j]!;
+        if (cand.trimEnd() === hd.delim && !/^\s/.test(cand)) {
           i = j;
           break;
         }

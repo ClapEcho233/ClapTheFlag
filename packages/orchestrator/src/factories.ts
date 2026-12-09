@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import type { ChallengeSource, SandboxConfig } from "@claptheflag/core";
 import {
   CTFdAdapter,
@@ -86,26 +85,42 @@ export function openOptionalCveKb(
   cveDbPath: string,
   env: NodeJS.ProcessEnv = process.env,
 ): CveKnowledgeBase | undefined {
-  if (!existsSync(cveDbPath)) return undefined;
-  try {
+  const embeddingProvider = resolveEmbeddingProviderFromEnv(env);
+  const seedHash = createHash("sha1")
+    .update(JSON.stringify(SEED_CVE_ENTRIES))
+    .digest("hex")
+    .slice(0, 16);
+  const openAndSeed = (targetPath: string): CveKnowledgeBase => {
     const kb = new CveKnowledgeBase({
-      dbPath: cveDbPath,
-      embeddingProvider: resolveEmbeddingProviderFromEnv(env),
+      dbPath: targetPath,
+      embeddingProvider,
     });
-    const seedHash = createHash("sha1")
-      .update(JSON.stringify(SEED_CVE_ENTRIES))
-      .digest("hex")
-      .slice(0, 16);
-    if (kb.getMeta("seed_pack_hash") !== seedHash) {
-      try {
-        kb.upsertEntries(SEED_CVE_ENTRIES);
-        kb.setMeta("seed_pack_hash", seedHash);
-      } catch {
-        // Non-fatal if DB is read-only
+    try {
+      if (kb.getMeta("seed_pack_hash") !== seedHash) {
+        try {
+          kb.upsertEntries(SEED_CVE_ENTRIES);
+          kb.setMeta("seed_pack_hash", seedHash);
+        } catch {
+          // Non-fatal if DB is read-only
+        }
       }
+      return kb;
+    } catch (err) {
+      try {
+        kb.close();
+      } catch {
+        // ignore close failure
+      }
+      throw err;
     }
-    return kb;
+  };
+  try {
+    return openAndSeed(cveDbPath);
   } catch {
-    return undefined;
+    try {
+      return openAndSeed(":memory:");
+    } catch {
+      return undefined;
+    }
   }
 }
