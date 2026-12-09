@@ -377,6 +377,7 @@ export function attachSessionStreamEvents(params: {
         pendingDelta += delta;
         if (!flushTimer) {
           flushTimer = setTimeout(flushDelta, 150);
+          flushTimer.unref?.();
         }
       }
     } else if (ev.type === "message_end" && ev.message?.role === "assistant") {

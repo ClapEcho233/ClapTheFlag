@@ -145,7 +145,8 @@ export function checkBashPreflight(
       category: "cmd_hallucination",
       reason:
         `Blocked offline package install (this container has NO external internet access; current profile='${profile}'). ` +
-        `Use pre-installed tools/Python stdlib, OR call \`upgrade_sandbox\` to hot-swap into a richer pre-built image while preserving /work: ` +
+        `Pre-installed Python libraries already in ALL containers include: pycryptodome (Crypto), cryptography, z3, sympy, numpy, pillow (PIL), pwntools, pypdf, pyjwt, jwcrypto, pefile, dnfile (plus binwalk, tshark, exiftool, sqlite3, tesseract, rsvg-convert). ` +
+        `Use pre-installed tools/stdlib, OR call \`upgrade_sandbox\` to hot-swap into a richer pre-built image while preserving /work: ` +
         `ctf-rev-pwn (Ghidra, gdb/GEF, pwntools, angr, radare2, monodis/.NET, upx, pycdc, pefile/dnfile), ` +
         `ctf-crypto (SageMath, fpylll, z3, gmpy2, sympy, pycryptodome), ` +
         `ctf-web (Playwright/browser_eval, node, jwt_tool, mitmdump).`,

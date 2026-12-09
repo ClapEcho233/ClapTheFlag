@@ -182,6 +182,21 @@ function recommendImageFromProbe(
   probe: ReconProbeResult,
 ): SandboxImageProfile {
   const base = selectInitialImageProfile(inferredCategory);
+  if (base === "ctf-crypto" && probe.binaries.length > 0) {
+    // Binary-only crypto RE challenges (compiled ELF/PE with ZERO original source code) need Ghidra/gdb/angr;
+    // ctf-rev-pwn already includes pycryptodome/z3/sympy/numpy/pwntools from ctf-base!
+    const SOURCE_EXT_RE = /\.(py|sage|rs|c|cc|cpp|h|hpp|go|js|ts|java|rb|php|sol)$/i;
+    const hasOriginalSource =
+      probe.files.some((f) => SOURCE_EXT_RE.test(f.path)) ||
+      (probe.archives ?? []).some(
+        (a) =>
+          a.sampleMembers.some((m) => SOURCE_EXT_RE.test(m.name)) ||
+          (a.artifactExts ?? []).some((e) => SOURCE_EXT_RE.test(e)),
+      );
+    if (!hasOriginalSource) {
+      return "ctf-rev-pwn";
+    }
+  }
   if (base !== "ctf-base") {
     return base;
   }
@@ -396,7 +411,11 @@ export async function runPhase0Recon(opts: RunPhase0ReconOptions): Promise<Recon
     if (bin.rpath) metaTags.push(`rpath=${bin.rpath}`);
     if (bin.seccompSyms && bin.seccompSyms.length > 0) metaTags.push(`syms=${bin.seccompSyms.join(",")}`);
     if (bin.vulnSyms && bin.vulnSyms.length > 0) metaTags.push(`io/heap=${bin.vulnSyms.slice(0, 10).join(",")}`);
-    if (bin.ropGadgets && Object.keys(bin.ropGadgets).length > 0) {
+    if (
+      challenge.category !== "crypto" &&
+      bin.ropGadgets &&
+      Object.keys(bin.ropGadgets).length > 0
+    ) {
       const gStr = Object.entries(bin.ropGadgets)
         .slice(0, 6)
         .map(([k, v]) => `${k}=${v}`)

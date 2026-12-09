@@ -184,6 +184,210 @@ function hasSpeculativeLocalContext(sourceText: string, cand: string): boolean {
   return false;
 }
 
+function hasHardNoiseContext(sourceText: string, cand: string): boolean {
+  const idx = sourceText.lastIndexOf(cand);
+  if (idx < 0) return false;
+  const before = sourceText.slice(Math.max(0, idx - 65), idx);
+  const after = sourceText.slice(idx + cand.length, Math.min(sourceText.length, idx + cand.length + 35));
+  if (
+    /\b(?:e\.g\.|suppose|example|regex|placeholder|dummy|toy|synthetic|decoy|honeypot|fake|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus|(?:example|placeholder|dummy)\s+format)\b/i.test(
+      before,
+    )
+  ) {
+    return true;
+  }
+  if (/^\s*(?:is|looks|seems)?\s*(?:fake|decoy|honeypot|garbage|garbled|corrupt(?:ed)?|gibberish|nonsense|bogus)\b/i.test(after)) {
+    return true;
+  }
+  return false;
+}
+
+const GENERIC_BOILERPLATE_CHUNKS = new Set([
+  "true",
+  "false",
+  "none",
+  "null",
+  "bytes",
+  "error",
+  "print",
+  "value",
+  "input",
+  "token",
+  "index",
+  "trace",
+  "main",
+  "flag",
+  "file",
+  "data",
+  "code",
+  "line",
+  "hash",
+  "port",
+  "host",
+  "path",
+  "name",
+  "test",
+  "admin",
+  "shell",
+  "stack",
+  "python",
+  "python3",
+  "return",
+  "import",
+  "string",
+  "struct",
+  "output",
+  "module",
+  "kernel",
+  "buffer",
+  "header",
+  "result",
+  "format",
+  "length",
+  "socket",
+  "script",
+  "stdout",
+  "stderr",
+  "status",
+  "object",
+  "method",
+  "server",
+  "client",
+  "cookie",
+  "secret",
+  "target",
+  "memory",
+  "offset",
+  "system",
+  "binary",
+  "decode",
+  "encode",
+]);
+
+function isWordTokenBoundary(text: string, start: number, len: number): boolean {
+  const prev = start > 0 ? text[start - 1]! : "";
+  const next = start + len < text.length ? text[start + len]! : "";
+  const isWord = (ch: string) => /[A-Za-z0-9]/.test(ch);
+  return (!prev || !isWord(prev)) && (!next || !isWord(next));
+}
+
+/**
+ * Verifies whether a candidate flag assembled in assistant reasoning/response is empirically grounded
+ * in this worker's own recent clean execution tool outputs (`>=90%` of inner chars covered by 1-4 verbatim
+ * non-boilerplate chunks, >=6 chars or token-bounded 4-5 chars, excluding meta/recon/write/toy harnesses).
+ * Uses O(N) 4-char anchor extension so worst-case turn_end latency stays <2ms even over 400KB of traces.
+ */
+function findEmpiricalTraceProvenance(
+  ctx: CtfExtensionContext,
+  cand: string,
+): { grounded: boolean; traceIds: string[] } {
+  const openBrace = cand.indexOf("{");
+  const closeBrace = cand.lastIndexOf("}");
+  if (openBrace < 0 || closeBrace <= openBrace) return { grounded: false, traceIds: [] };
+  const inner = cand.slice(openBrace + 1, closeBrace);
+  if (inner.length < 6 || inner.length > 160) return { grounded: false, traceIds: [] };
+  // Flag-safe printable charset (rejects random binary/XOR punctuation noise like ~`^|\;<>)
+  if (!/^[A-Za-z0-9_@!$%?&+:=.,/()#'-]+$/.test(inner)) return { grounded: false, traceIds: [] };
+
+  const EXEC_TOOLS = new Set([
+    "bash",
+    "gdb_probe",
+    "http_probe",
+    "browser_eval",
+    "tty_read",
+    "tty_send",
+    "ghidra_decompile",
+    "read",
+  ]);
+  // Query MOST RECENT 60 traces for this worker (listByWorker is oldest-first and drops trace #61+!)
+  const rawTraces = ctx.repos.toolTraces.listRecentByJob(ctx.jobId, 60, ctx.workerId);
+  const cleanSources: Array<{ id: string; text: string }> = [];
+  let totalChars = 0;
+  for (let i = rawTraces.length - 1; i >= 0 && totalChars < 400_000; i--) {
+    const t = rawTraces[i]!;
+    if (!EXEC_TOOLS.has(t.toolName)) continue;
+    if (t.injectionRisk !== "none") continue;
+    const args = t.argsJson ?? "";
+    if (/(?:^|[/\s"'])(?:toy_lab|probe|mock_|fixture)(?:\.[a-z0-9]+)?\b/i.test(args)) continue;
+    // Skip `read` on source/script files so static literals in challenge code aren't mistaken for runtime outputs
+    if (
+      t.toolName === "read" &&
+      /\.(?:py|sage|sol|js|ts|c|cc|cpp|h|rs|go|java|php|rb|sh|md|html|yml|yaml|json)["'\s}]/i.test(args)
+    ) {
+      continue;
+    }
+    const text = (t.rawOutput ?? "").slice(0, 48_000);
+    if (!text) continue;
+    cleanSources.push({ id: t.id, text });
+    totalChars += text.length;
+  }
+  if (cleanSources.length === 0) return { grounded: false, traceIds: [] };
+
+  // Find longest matching clean-trace substring covering `inner` greedily in <=4 pieces via 4-char anchor extension
+  const coveredTraceIds = new Set<string>();
+  let pos = 0;
+  let pieces = 0;
+  let coveredChars = 0;
+  let maxChunkLen = 0;
+
+  while (pos < inner.length && pieces < 4) {
+    if (/^[_-]$/.test(inner[pos]!) && pos + 1 < inner.length) {
+      // Allow single-character separator connector (`_` or `-`) at boundary or between empirically recovered stages
+      pos += 1;
+      continue;
+    }
+    const maxTry = inner.length - pos;
+    if (maxTry < 4) break;
+    const anchor = inner.slice(pos, pos + 4);
+    let bestLen = 0;
+    let bestTraceId = "";
+    if (!/(.)\1{3,}/.test(anchor)) {
+      for (const src of cleanSources) {
+        let searchFrom = 0;
+        let hitsChecked = 0;
+        while (searchFrom <= src.text.length - 4 && hitsChecked < 64) {
+          const hit = src.text.indexOf(anchor, searchFrom);
+          if (hit < 0) break;
+          hitsChecked += 1;
+          searchFrom = hit + 1;
+          // Extend forward char-by-char as far as `inner` matches `src.text`
+          let len = 4;
+          while (len < maxTry && hit + len < src.text.length && src.text[hit + len] === inner[pos + len]) {
+            len += 1;
+          }
+          if (len <= bestLen) continue;
+          const sub = inner.slice(pos, pos + len);
+          if (/(.)\1{4,}/.test(sub)) continue;
+          if (GENERIC_BOILERPLATE_CHUNKS.has(sub.toLowerCase())) continue;
+          // 4-5 char chunks MUST align to token boundaries so random substrings inside hex dumps don't match
+          if (len < 6 && !isWordTokenBoundary(src.text, hit, len)) continue;
+          if (looksLikeStaticCommentFlag(src.text, sub, hit)) continue;
+          bestLen = len;
+          bestTraceId = src.id;
+          if (bestLen === maxTry) break;
+        }
+        if (bestLen === maxTry) break;
+      }
+    }
+    if (bestLen > 0) {
+      pieces += 1;
+      coveredChars += bestLen;
+      if (bestLen > maxChunkLen) maxChunkLen = bestLen;
+      coveredTraceIds.add(bestTraceId);
+      pos += bestLen;
+    } else {
+      break;
+    }
+  }
+
+  const coverageRatio = coveredChars / inner.length;
+  const meetsStrength = maxChunkLen >= 6 || (pieces === 1 && coveredChars === inner.length && inner.length >= 5);
+  if (coverageRatio >= 0.9 && meetsStrength && coveredTraceIds.size > 0) {
+    return { grounded: true, traceIds: [...coveredTraceIds].slice(0, 3) };
+  }
+  return { grounded: false, traceIds: [] };
+}
+
 function isSpeculativeThinkingFlagCandidate(cand: string, challengeDescription: string): boolean {
   if (/[<>.*?\s[\]$\\|]/.test(cand)) return true;
   if (/(.)\1{5,}/.test(cand)) return true;
@@ -716,7 +920,12 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         if (!isSubagent && !didSubmitThisTurn) {
           ctx.shared.observedFlagFirstSeenTurn ??= new Map();
           ctx.shared.nudgedCandidateFlags ??= new Set();
-          const dueCandidates: Array<{ flag: string; source: string; fromThinking?: boolean }> = [];
+          const dueCandidates: Array<{
+            flag: string;
+            source: string;
+            fromThinking?: boolean;
+            empiricallyGrounded?: boolean;
+          }> = [];
           for (const [flag, traceId] of ctx.shared.observedCleanFlags.entries()) {
             if (ctx.shared.rejectedFlags.has(flag) || ctx.shared.honeypotFlags.has(flag)) continue;
             if (ctx.shared.nudgedCandidateFlags.has(flag)) continue;
@@ -726,20 +935,23 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
             dueCandidates.push({ flag, source: `trace ${traceId}` });
           }
 
-          // Also scan visible assistant text (and thinking blocks strictly on no-tool hesitation turns)
-          // ONLY when the challenge uses a concrete literal flag prefix (e.g. HTB{, flag{, SEKAI{),
-          // outside any taint window, after >=3 empirical turns, capped at 2 nudges.
+          // Scan assistant text/thinking ONLY when the challenge uses a concrete literal flag prefix
+          // (e.g. HTB{, flag{, SEKAI{), outside any taint window, after >=3 empirical turns:
+          // - Empirically grounded piecewise assemblies (matching >=90% of inner chars verbatim in clean execution traces)
+          //   fire EVEN on tool-calling turns (capped separately at 4 nudges so ungrounded nudges never starve them!).
+          // - Ungrounded candidates (text or hesitation-only thinking) are capped at 2 nudges total.
           const thinkingNudgesUsed = ctx.shared.thinkingFlagNudgesUsed ?? 0;
+          const groundedNudgesUsed = ctx.shared.groundedFlagNudgesUsed ?? 0;
           if (
             dueCandidates.length === 0 &&
             !ctx.shared.taintWindow &&
             cumulativeTurn >= 3 &&
-            thinkingNudgesUsed < 2 &&
+            (thinkingNudgesUsed < 2 || groundedNudgesUsed < 4) &&
             hasConcreteLiteralFlagPrefix(ctx.challenge.flagPattern)
           ) {
             const visibleText = extractMessageTextOnly(event.message);
-            const thinkingText =
-              event.toolResults.length === 0 ? extractMessageThinkingOnly(event.message) : "";
+            const thinkingText = extractMessageThinkingOnly(event.message);
+            const isHesitationTurn = event.toolResults.length === 0;
             const scanBuckets: Array<{ text: string; fromThinking: boolean }> = [];
             if (visibleText) scanBuckets.push({ text: visibleText, fromThinking: false });
             if (thinkingText) scanBuckets.push({ text: thinkingText, fromThinking: true });
@@ -757,31 +969,62 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                   continue;
                 }
                 if (isSpeculativeThinkingFlagCandidate(cand, ctx.challenge.description)) continue;
-                if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
-                dueCandidates.push({
-                  flag: cand,
-                  source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
-                  fromThinking: bucket.fromThinking,
-                });
+                const provenance = findEmpiricalTraceProvenance(ctx, cand);
+                if (provenance.grounded) {
+                  if (groundedNudgesUsed >= 4) continue;
+                  // Empirically grounded in worker's own clean traces: suppress ONLY explicit fake/noise markers
+                  // (do NOT suppress self-doubt on unusual recovered text!).
+                  if (hasHardNoiseContext(bucket.text, cand)) continue;
+                  const cites = provenance.traceIds.map((id) => `#${id}`).join(", ");
+                  dueCandidates.push({
+                    flag: cand,
+                    source: `pieces verified in clean trace(s) ${cites}`,
+                    fromThinking: bucket.fromThinking,
+                    empiricallyGrounded: true,
+                  });
+                } else {
+                  if (thinkingNudgesUsed >= 2) continue;
+                  // Ungrounded candidate: keep strict r37 hesitation-only + speculative-context shields!
+                  if (bucket.fromThinking && !isHesitationTurn) continue;
+                  if (bucket.fromThinking && hasSpeculativeLocalContext(bucket.text, cand)) continue;
+                  dueCandidates.push({
+                    flag: cand,
+                    source: bucket.fromThinking ? "assembled in your reasoning notes" : "stated in your response",
+                    fromThinking: bucket.fromThinking,
+                    empiricallyGrounded: false,
+                  });
+                }
               }
             }
           }
 
           if (dueCandidates.length > 0) {
-            const toNudge = dueCandidates.slice(-3);
-            let usedThinkingNudge = false;
-            const allFromThinking = toNudge.every((c) => Boolean(c.fromThinking));
+            // Never mix grounded and ungrounded candidates into the same `[EMPIRICALLY ASSEMBLED]` banner!
+            const groundedOnly = dueCandidates.filter((c) => Boolean(c.empiricallyGrounded));
+            const selectedPool = groundedOnly.length > 0 ? groundedOnly : dueCandidates;
+            const toNudge = selectedPool.slice(-3);
+            const allEmpiricallyGrounded = toNudge.every((c) => Boolean(c.empiricallyGrounded));
+            const allFromThinkingUngrounded = toNudge.every((c) => Boolean(c.fromThinking) && !c.empiricallyGrounded);
+            const anyUngroundedFromAssistant = toNudge.some(
+              (c) => !c.empiricallyGrounded && (c.fromThinking || c.source === "stated in your response"),
+            );
             for (const c of toNudge) {
               ctx.shared.nudgedCandidateFlags.add(c.flag);
-              if (c.fromThinking) usedThinkingNudge = true;
             }
-            if (usedThinkingNudge) {
+            if (allEmpiricallyGrounded) {
+              ctx.shared.groundedFlagNudgesUsed = groundedNudgesUsed + 1;
+            } else if (anyUngroundedFromAssistant) {
               ctx.shared.thinkingFlagNudgesUsed = thinkingNudgesUsed + 1;
             }
             const listing = toNudge
               .map((c) => `\`${c.flag}\` (${c.source})`)
               .join(", ");
-            if (allFromThinking) {
+            if (allEmpiricallyGrounded) {
+              steerParts.push(
+                `[EMPIRICALLY ASSEMBLED CANDIDATE FLAG] Candidate(s) matching the challenge flag format are grounded in your own clean tool outputs: ${listing}. ` +
+                  `Even if the text looks unusual, \`submit_flag\` is zero-cost and non-destructive — call \`submit_flag\` on your next turn (optionally in parallel with any further investigation).`,
+              );
+            } else if (allFromThinkingUngrounded) {
               steerParts.push(
                 `[POSSIBLE CANDIDATE FLAG IN NOTES] Candidate(s) matching the challenge flag format appeared in your reasoning: ${listing}. ` +
                   `If this is your derived answer (not a discarded guess), verify it via \`submit_flag\` on your next turn (zero-cost and non-destructive).`,

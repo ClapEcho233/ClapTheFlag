@@ -67,8 +67,9 @@ export class SshDockerAgent extends http.Agent {
   private readonly createClientFn: () => SshClient;
 
   private conn: SshClient | null = null;
+  private connectingClient: SshClient | null = null;
   private connectPromise: Promise<SshClient> | null = null;
-  private activeChannels = 0;
+  private readonly channelsByConn = new WeakMap<SshClient, Set<object>>();
   private idleTimer: NodeJS.Timeout | null = null;
   private destroyedAgent = false;
 
@@ -100,15 +101,20 @@ export class SshDockerAgent extends http.Agent {
     }
   }
 
+  private getActiveChannelCount(target: SshClient | null = this.conn): number {
+    if (!target) return 0;
+    return this.channelsByConn.get(target)?.size ?? 0;
+  }
+
   private scheduleIdleClose(): void {
     this.clearIdleTimer();
-    if (this.activeChannels > 0 || !this.conn || this.idleTimeoutMs <= 0) return;
+    if (this.getActiveChannelCount() > 0 || !this.conn || this.idleTimeoutMs <= 0) return;
     const sock = this.getUnderlyingSocket(this.conn);
     sock?.unref?.();
     const targetConn = this.conn;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
-      if (this.activeChannels === 0 && this.conn === targetConn) {
+      if (this.getActiveChannelCount(targetConn) === 0 && this.conn === targetConn) {
         this.invalidateConnection(targetConn);
         try {
           targetConn.end();
@@ -120,9 +126,34 @@ export class SshDockerAgent extends http.Agent {
     this.idleTimer.unref?.();
   }
 
+  private teardownClient(target: SshClient | null): void {
+    if (!target) return;
+    this.channelsByConn.get(target)?.clear();
+    try {
+      target.end();
+    } catch {
+      // ignore
+    }
+    try {
+      (target as unknown as { destroy?: () => void }).destroy?.();
+    } catch {
+      // ignore
+    }
+    try {
+      // Force immediate underlying socket teardown so ssh2 clears its ref'd keepalive interval (`katimer`)!
+      (this.getUnderlyingSocket(target) as { destroy?: () => void } | undefined)?.destroy?.();
+    } catch {
+      // ignore
+    }
+  }
+
   private invalidateConnection(target: SshClient): void {
+    this.channelsByConn.get(target)?.clear();
     if (this.conn === target) {
       this.conn = null;
+    }
+    if (this.connectingClient === target) {
+      this.connectingClient = null;
     }
     this.clearIdleTimer();
   }
@@ -140,6 +171,7 @@ export class SshDockerAgent extends http.Agent {
 
     const promise = new Promise<SshClient>((resolve, reject) => {
       const client = this.createClientFn();
+      this.connectingClient = client;
       let settled = false;
 
       const onDrop = () => {
@@ -151,14 +183,22 @@ export class SshDockerAgent extends http.Agent {
 
       client.once("ready", () => {
         settled = true;
-        this.conn = client;
+        if (this.connectingClient === client) {
+          this.connectingClient = null;
+        }
         if (this.connectPromise === promise) {
           this.connectPromise = null;
         }
+        if (this.destroyedAgent) {
+          this.teardownClient(client);
+          reject(new Error("SshDockerAgent has been destroyed"));
+          return;
+        }
+        this.conn = client;
         const sock = this.getUnderlyingSocket(client);
         sock?.setNoDelay?.(true);
         sock?.setKeepAlive?.(true, 15_000);
-        if (this.activeChannels === 0) {
+        if (this.getActiveChannelCount(client) === 0) {
           this.scheduleIdleClose();
         }
         resolve(client);
@@ -210,7 +250,18 @@ export class SshDockerAgent extends http.Agent {
   private openChannel(attempt: number, callback: (err: Error | null, stream?: any) => void): void {
     this.ensureConnected()
       .then((conn) => {
-        this.activeChannels += 1;
+        if (this.destroyedAgent) {
+          this.teardownClient(conn);
+          callback(new Error("SshDockerAgent has been destroyed"));
+          return;
+        }
+        let connChannels = this.channelsByConn.get(conn);
+        if (!connChannels) {
+          connChannels = new Set<object>();
+          this.channelsByConn.set(conn, connChannels);
+        }
+        const token = {};
+        connChannels.add(token);
         this.clearIdleTimer();
         this.getUnderlyingSocket(conn)?.ref?.();
 
@@ -218,8 +269,8 @@ export class SshDockerAgent extends http.Agent {
         const releaseChannel = () => {
           if (channelDone) return;
           channelDone = true;
-          this.activeChannels = Math.max(0, this.activeChannels - 1);
-          if (this.activeChannels === 0) {
+          this.channelsByConn.get(conn)?.delete(token);
+          if (this.conn === conn && this.getActiveChannelCount(conn) === 0) {
             this.scheduleIdleClose();
           }
         };
@@ -265,8 +316,29 @@ export class SshDockerAgent extends http.Agent {
                 handleOpenFailure(err ?? new Error("Failed to open SSH streamlocal channel"));
                 return;
               }
+              let sawEnd = false;
+              let sawFinish = false;
+              const checkHalfClosed = () => {
+                if (sawEnd && sawFinish) releaseChannel();
+              };
               stream.once("close", releaseChannel);
+              stream.once("end", () => {
+                sawEnd = true;
+                checkHalfClosed();
+              });
+              stream.once("finish", () => {
+                sawFinish = true;
+                checkHalfClosed();
+              });
               stream.on("error", () => releaseChannel());
+              // ssh2 Channel.prototype.destroy() does not always emit 'close' on unread streams — release proactively
+              const origDestroy = typeof stream.destroy === "function" ? stream.destroy : undefined;
+              if (origDestroy) {
+                stream.destroy = function (...args: unknown[]) {
+                  releaseChannel();
+                  return (origDestroy as (...a: unknown[]) => typeof stream).apply(stream, args);
+                };
+              }
               callback(null, stream);
             },
           );
@@ -295,16 +367,25 @@ export class SshDockerAgent extends http.Agent {
     this.destroyedAgent = true;
     this.clearIdleTimer();
     const active = this.conn;
+    const connecting = this.connectingClient;
     this.conn = null;
+    this.connectingClient = null;
     this.connectPromise = null;
-    if (active) {
-      try {
-        active.end();
-      } catch {
-        // ignore
-      }
+    this.teardownClient(active);
+    if (connecting && connecting !== active) {
+      this.teardownClient(connecting);
     }
     super.destroy();
+  }
+}
+
+/** Cleanly destroys any underlying HTTP/SSH agent attached to a dockerode client so CLI commands exit immediately. */
+export function closeDockerClient(docker: Docker): void {
+  try {
+    const modem = (docker as unknown as { modem?: { agent?: { destroy?: () => void } } }).modem;
+    modem?.agent?.destroy?.();
+  } catch {
+    // ignore
   }
 }
 

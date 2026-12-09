@@ -71,6 +71,7 @@ export interface SandboxProvider {
   create(options: SandboxCreateOptions): Promise<SandboxHandle>;
   ping(): Promise<{ ok: boolean; detail: string }>;
   hasImage(profile: SandboxImageProfile): Promise<boolean>;
+  close?(): Promise<void> | void;
 }
 
 /**

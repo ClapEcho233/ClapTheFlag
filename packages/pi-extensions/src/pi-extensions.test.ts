@@ -36,6 +36,7 @@ import {
 import {
   checkBashPreflight,
   classifyErrorFingerprint,
+  computeSignalScore,
   createCtfAciExtension,
   createPhase1ExtensionFactories,
   createPhase2ExtensionFactories,
@@ -1904,6 +1905,173 @@ describe("@claptheflag/pi-extensions", () => {
     } finally {
       server.close();
     }
+
+    memory.dispose();
+    db.close();
+  });
+
+  it("grounds empirically assembled multi-stage candidate flags during tool turns and boosts partial prefix signal (r38)", async () => {
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const workerId = createId("wrk");
+    const ts = nowIso();
+    const challenge: ChallengeSpec = {
+      id: "c:r38-grounded",
+      source: "local",
+      name: "r38-grounded",
+      category: "rev",
+      description: "Multi-stage binary",
+      flagPattern: "CTF\\{[^}\\s]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: challenge.id,
+      challenge,
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: workerId,
+      jobId,
+      role: "solver",
+      modelId: "mock/model",
+      piSessionFile: "/tmp/r38.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const faux = fauxProvider({
+      provider: "faux-r38-ext",
+      models: [{ id: "m", contextWindow: 200_000, maxTokens: 1024 }],
+    });
+    const modelRuntime = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    modelRuntime.registerNativeProvider(faux.provider);
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime,
+      maxAsyncCostUsd: 0,
+    });
+    const shared = createSharedExtensionState();
+    shared.turnIndex = 4;
+
+    // Insert clean execution traces whose outputs contain separate flag stages (never full flag on one line)
+    repos.toolTraces.insert({
+      id: "tc_stage1",
+      jobId,
+      workerId,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "./solve_parts" }),
+      rawOutput: "STAGE1: alpha77\nSTAGE2: beta_omega99}\n",
+      exitCode: 0,
+      durationMs: 25,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    // Verify partial prefix signal boost in sanitizer: bare `CTF{ ` does NOT false-boost, genuine `CTF{stage1_77` boosts to >= 4!
+    expect(computeSignalScore("bash", "Unlocked prefix CTF{ ok", challenge.flagPattern, "none")).toBe(1);
+    expect(computeSignalScore("bash", "Unlocked prefix CTF{stage1_77 ok", challenge.flagPattern, "none")).toBeGreaterThanOrEqual(4);
+
+    const sentSteers: string[] = [];
+    const handlers = new Map<string, (ev: any, extCtx: any) => Promise<any>>();
+    const mockPi = {
+      on: (name: string, fn: (ev: any, extCtx: any) => Promise<any>) => {
+        handlers.set(name, fn);
+      },
+      registerTool: () => {},
+      sendMessage: async (msg: { content: string }) => {
+        sentSteers.push(msg.content);
+      },
+    };
+    const extCtx: CtfExtensionContext = {
+      jobId,
+      workerId,
+      challenge,
+      budget: { ...DEFAULT_SOLVE_BUDGET, maxDurationSec: 300 },
+      sandbox: new MockSandboxHandle("ctf-rev-pwn"),
+      memory,
+      repos,
+      eventBus,
+      depth: 0,
+      startedAtMs: Date.now(),
+      shared,
+      verifyFlag: async () => ({ accepted: false, reason: "nope" }),
+    };
+    createMemoryBridgeExtension(extCtx)(mockPi as never);
+    const turnEnd = handlers.get("turn_end")!;
+
+    // 1. Ungrounded mid-tool scratchpad guess must NOT fire when toolResults is non-empty
+    await turnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [{ type: "thinking", thinking: "Maybe CTF{totally_invented_guess}?" }],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "m1",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(0);
+
+    // 2. Empirically grounded multi-stage assembly in thinking DOES fire EVEN on an active tool-calling turn
+    //    AND even when solver expresses self-doubt ("looks weird / maybe wrong")!
+    await turnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [
+            {
+              type: "thinking",
+              thinking: "Combining stages gives CTF{alpha77beta_omega99}, looks weird / maybe wrong, let me search another file.",
+            },
+          ],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "m2",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(1);
+    expect(sentSteers[0]).toContain("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]");
+    expect(sentSteers[0]).toContain("CTF{alpha77beta_omega99}");
+    expect(sentSteers[0]).toContain("#tc_stage1");
+
+    // 3. Explicit hard-noise context ("decoy") suppresses even grounded candidates
+    await turnEnd(
+      {
+        message: {
+          stopReason: "toolUse",
+          content: [{ type: "thinking", thinking: "That decoy CTF{alpha77_beta_omega99} is obviously fake." }],
+        },
+        toolResults: [{ toolName: "bash" }],
+        messageEntryId: "m3",
+      },
+      { abort: () => {} },
+    );
+    expect(sentSteers).toHaveLength(1);
 
     memory.dispose();
     db.close();

@@ -17,7 +17,7 @@ import {
   packDirectoryToTar,
   packSingleFileToTar,
 } from "./archive.js";
-import { createDockerClient } from "./docker-client.js";
+import { closeDockerClient, createDockerClient } from "./docker-client.js";
 import { shellQuote, TmuxTtyManager } from "./tty.js";
 import type {
   ExecOptions,
@@ -212,6 +212,7 @@ function runSshCommand(
       }
       done(new Error(`SSH cache command timed out after ${timeoutMs}ms`));
     }, timeoutMs);
+    timer.unref?.();
 
     proc.stderr?.on("data", (d: Buffer) => {
       if (stderr.length < 2000) stderr += d.toString("utf8");
@@ -362,6 +363,7 @@ export class DockerSandboxHandle implements SandboxHandle {
         killContainerProcessGroup();
         finish();
       }, hostSafetyMs);
+      timer.unref?.();
 
       if (options?.signal) {
         if (options.signal.aborted) {
@@ -725,5 +727,10 @@ export class DockerSandboxProvider implements SandboxProvider {
       this.config.backend === "remote_ssh" ? this.config.remoteSsh : undefined,
       this.config.backend === "remote_ssh" ? this.remoteAttachCache : undefined,
     );
+  }
+
+  close(): void {
+    this.remoteAttachCache.clear();
+    closeDockerClient(this.docker);
   }
 }

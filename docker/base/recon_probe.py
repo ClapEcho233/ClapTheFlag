@@ -950,6 +950,7 @@ def inspect_archives(files: list[dict]) -> list[dict]:
                         if Path(i.filename).suffix.lower() in {
                             ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".apk", ".dex", ".wasm",
                             ".pcap", ".pcapng", ".sage", ".java", ".class", ".py",
+                            ".rs", ".c", ".cc", ".cpp", ".go", ".sol",
                         }
                     })[:10]
                     entry: dict = {
@@ -974,6 +975,7 @@ def inspect_archives(files: list[dict]) -> list[dict]:
                         if Path(m.name).suffix.lower() in {
                             ".exe", ".dll", ".elf", ".so", ".ko", ".pyc", ".apk", ".dex", ".wasm",
                             ".pcap", ".pcapng", ".sage", ".java", ".class", ".py",
+                            ".rs", ".c", ".cc", ".cpp", ".go", ".sol",
                         }
                     })[:10]
                     entry = {
@@ -1088,22 +1090,36 @@ def summarize_crypto(files: list[dict]) -> list[dict]:
         ("Symmetric", r"\b(?:AES\.new|ChaCha20|DES\.new|MODE_CBC|MODE_ECB|MODE_CTR|MODE_GCM)\b"),
         ("PRNG", r"\b(?:random\.getrandbits|Mersenne|MT19937|LCG)\b"),
     ]
-    for f in files:
+    # Scan Python/Sage/PEM/JSON first so multi-file C/Rust/Go repos never saturate the 10-item cap before crypto specs
+    def _crypto_scan_priority(entry: dict) -> int:
+        nm = Path(entry["path"]).name.lower()
+        if nm.endswith((".py", ".sage")):
+            return 0
+        if nm.endswith((".pem", ".pub", ".key", ".json")):
+            return 1
+        return 2
+
+    for f in sorted(files, key=_crypto_scan_priority):
         if len(summaries) >= 10:
             break
         p = Path(f["path"])
         lower = p.name.lower()
-        if lower.endswith((".py", ".sage")) and 0 < f["sizeBytes"] <= 262_144:
+        is_py_sage = lower.endswith((".py", ".sage"))
+        if (is_py_sage or lower.endswith((".rs", ".c", ".cc", ".cpp", ".go"))) and 0 < f["sizeBytes"] <= 262_144:
             try:
                 text = p.read_text(encoding="utf-8", errors="ignore")[:65_536]
             except OSError:
                 continue
-            imports = sorted(set(crypto_mod_re.findall(text)))[:10]
-            jails = sorted(set(jail_re.findall(text)))[:6]
-            prims = [tag for tag, pat in prim_pats if re.search(pat, text)]
+            imports = sorted(set(crypto_mod_re.findall(text)))[:10] if is_py_sage else []
+            jails = sorted(set(jail_re.findall(text)))[:6] if is_py_sage else []
+            prims = [
+                tag
+                for tag, pat in prim_pats
+                if re.search(pat, text) and (is_py_sage or tag != "Poly/GF" or "crc32" not in pat or re.search(r"\b(?:PolynomialRing|GF\(|Zmod\(|GF2)\b", text))
+            ]
             if not imports and not jails and not prims and not lower.endswith(".sage"):
                 continue
-            defs = re.findall(r"^(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:12]
+            defs = re.findall(r"^(?:pub\s+)?(?:async\s+)?(?:def|class|fn|func)\s+([A-Za-z_][A-Za-z0-9_]*)", text, re.MULTILINE)[:12]
             params_found: list[str] = []
             for pm in re.finditer(
                 r"^([A-Z][A-Z0-9_]{0,18})\s*=\s*(0x[0-9a-fA-F]+|\d{1,12})\b",

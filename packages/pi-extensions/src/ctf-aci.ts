@@ -1066,6 +1066,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                 const timer = setTimeout(() => {
                   void flushGhidraBatch(batchKey);
                 }, GHIDRA_COALESCE_WINDOW_MS);
+                timer.unref?.();
                 batch = { binaryPath, callers: [], timer };
                 pendingGhidraBatches.set(batchKey, batch);
               }

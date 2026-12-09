@@ -167,6 +167,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     let latestSubCost = 0;
     let wrapUpTriggered = false;
     let inWrapUp = false;
+    let terminationReason: "finished" | "turn_cap" | "time_cap" | "watchdog" | "parent_aborted" | "error" = "finished";
 
     const subExtCtx: CtfExtensionContext = {
       jobId: opts.jobId,
@@ -195,10 +196,12 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         // Reserve the final turn or final ~22% of wall-clock so sub-agent synthesizes cleanly instead of dying mid-tool
         if (turnInfo.turnIndex >= Math.max(2, subMaxTurns - 1)) {
           wrapUpTriggered = true;
+          terminationReason = "turn_cap";
           return { abortReason: "subagent_turn_cap_wrapup" };
         }
         if (Date.now() - subStartedAtMs >= softWrapUpMs) {
           wrapUpTriggered = true;
+          terminationReason = "time_cap";
           return { abortReason: "subagent_time_cap_wrapup" };
         }
         return undefined;
@@ -284,6 +287,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
     const softWrapTimer = setTimeout(() => {
       if (!inWrapUp && !timedOut && !parentAborted) {
         wrapUpTriggered = true;
+        if (terminationReason === "finished") terminationReason = "time_cap";
         try {
           void session.abort();
         } catch {
@@ -291,18 +295,21 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         }
       }
     }, softWrapUpMs);
+    softWrapTimer.unref?.();
     const timer = setTimeout(() => {
       timedOut = true;
+      if (terminationReason === "finished") terminationReason = "time_cap";
       if (!subAbort.signal.aborted) subAbort.abort();
       void session.abort();
     }, subWallCapMs);
+    timer.unref?.();
 
     const filesSection =
       req.files && req.files.length > 0
         ? `\n## Focus Files\n${req.files.map((f) => `- \`${f}\``).join("\n")}\n`
         : "";
     const contextSection = req.context?.trim()
-      ? `\n## Parent Handoff Context (re-verify critical values empirically)\n${req.context.trim().slice(0, 4500)}\n`
+      ? `\n## Parent Handoff Context (Pre-Loaded — Skip Redundant ls/cat of Provided Files; Verify Runtime Behavior Empirically)\n${req.context.trim().slice(0, 4500)}\n`
       : "";
     const targetUrl = opts.targetHandle?.url ?? opts.challenge.target?.url;
     const targetHost = opts.targetHandle?.host ?? opts.challenge.target?.host;
@@ -352,6 +359,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         } catch (err) {
           if (!wrapUpTriggered && !watchdog.didFire() && !parentAborted) {
             status = timedOut ? "aborted" : "failed";
+            terminationReason = timedOut ? "time_cap" : "error";
             summary = `Sub-agent ${status}: ${err instanceof Error ? err.message : String(err)}`;
             break;
           }
@@ -376,19 +384,29 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         break;
       }
       summary = session.getLastAssistantText()?.trim() || summary;
-      if (parentAborted || timedOut || watchdog.didFire()) status = "aborted";
+      if (parentAborted) {
+        status = "aborted";
+        terminationReason = "parent_aborted";
+      } else if (timedOut || wrapUpTriggered || watchdog.didFire()) {
+        status = "aborted";
+        if (terminationReason === "finished") {
+          terminationReason = timedOut ? "time_cap" : watchdog.didFire() ? "watchdog" : "time_cap";
+        }
+      }
     } finally {
       clearTimeout(softWrapTimer);
       clearTimeout(timer);
     }
 
-    // Final synthesis wrap-up if sub-agent hit turn cap, watchdog, or timeout without emitting a summary
+    // Final synthesis wrap-up if sub-agent made >=1 empirical turn and hit turn/time/watchdog cap,
+    // or finished cleanly without emitting final prose (skip 0-turn aborts to avoid wasted wrap-up latency).
     let wrapUpProducedText = false;
+    const hitBudgetCap = Boolean(wrapUpTriggered || timedOut || watchdog.didFire());
     const parentLeftAfterMs = opts.budget.maxDurationSec * 1000 - (Date.now() - opts.startedAtMs);
     if (
       !parentAborted &&
       !promptForcedAbort &&
-      (wrapUpTriggered || timedOut || watchdog.didFire() || !summary) &&
+      ((hitBudgetCap && sharedState.turnIndex > 0) || (!hitBudgetCap && !summary)) &&
       parentLeftAfterMs > 15_000
     ) {
       await session.waitForIdle().catch(() => {});
@@ -402,6 +420,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       }
       inWrapUp = true;
       sharedState.blockAllToolsForWrapUp = true;
+      const wrapCapMs = Math.min(18_000, Math.max(8_000, Math.floor(subWallCapMs * 0.4)));
       let wrapTimer: NodeJS.Timeout | undefined;
       const armWrap = (ms: number) => {
         if (wrapTimer) clearTimeout(wrapTimer);
@@ -412,12 +431,13 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
             // ignore
           }
         }, ms);
+        wrapTimer.unref?.();
       };
-      armWrap(35_000);
+      armWrap(wrapCapMs);
       const unsubWrap = session.subscribe((ev) => {
         const t = ev as { type?: string; message?: { role?: string } };
         if (t.type === "message_start" && t.message?.role === "assistant") {
-          armWrap(20_000);
+          armWrap(Math.min(14_000, wrapCapMs));
         }
       });
       const wrapAbort = new AbortController();
@@ -435,7 +455,7 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
           ),
           {
             signal: wrapAbort.signal,
-            hardTimeoutMs: 36_000,
+            hardTimeoutMs: wrapCapMs + 2_000,
             abortGraceMs: 4_000,
             onAbort: () => {
               try {
@@ -450,7 +470,9 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
         if (wrapText) {
           summary = wrapText;
           wrapUpProducedText = true;
-          if (!parentAborted && (wrapUpTriggered || sharedState.turnIndex > 0)) {
+          // Preserve truthful `aborted` status whenever the sub-agent hit its turn/time/watchdog budget cap;
+          // only mark `completed` when it finished naturally and merely needed a closing summary.
+          if (!parentAborted && !hitBudgetCap) {
             status = "completed";
           }
         }
@@ -547,6 +569,8 @@ export function createSubagentSpawner(opts: SubagentSpawnerFactoryOptions): Suba
       topTraces,
       costUsd,
       turns: sharedState.turnIndex,
+      hitBudgetWrapUp: hitBudgetCap,
+      terminationReason,
     };
   };
 }

@@ -374,6 +374,8 @@ export class ProgressiveSolverRunner {
       let l0WrongFlags = 0;
       let pendingL0WrongFlagReason: string | undefined;
       const recentConcreteProgress: boolean[] = [];
+      let lastObservedCount = initialObservedCount;
+      let lastObservedGrowthTurn = -1;
       let restoreThinkingLevelAfterUnlock: typeof solverModelSel.thinkingLevel | undefined;
       let pendingRestoreModelAfterUnlock:
         | { model: typeof solverModelSel.model; thinkingLevel: typeof solverModelSel.thinkingLevel; label: string }
@@ -511,6 +513,10 @@ export class ProgressiveSolverRunner {
           const observedVerifiedCount = repos.memory.countLedger(jobId, {
             statuses: ["observed", "verified"],
           });
+          if (observedVerifiedCount > lastObservedCount) {
+            lastObservedCount = observedVerifiedCount;
+            lastObservedGrowthTurn = turnInfo.turnIndex;
+          }
           const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
           const evalRes = stallDetector.evaluateTurn({
             turnIndex: turnInfo.turnIndex,
@@ -528,7 +534,8 @@ export class ProgressiveSolverRunner {
           if (evalRes.stalled && evalRes.reason) {
             // Never abort an actively progressing branch prematurely because of a single rc=1 turn:
             // - Frontier / L2: protect on branch_time_share / no_progress_time whenever ANY of last 3 turns progressed.
-            // - L0 in oracle_plus_flash_swarm: protect actively progressing L0 up to 42% wall-clock (e.g. QuickScan 39/128!)
+            // - L0 in oracle_plus_flash_swarm: protect actively progressing L0 up to 40% wall-clock, extending to 50%
+            //   ONLY when genuinely converging (unsubmitted clean flag OR recent new verified/observed ledger growth).
             const hadRecentProgress = recentConcreteProgress.some(Boolean);
             const hadVeryRecentProgress = recentConcreteProgress.slice(-2).some(Boolean);
             if (
@@ -539,9 +546,6 @@ export class ProgressiveSolverRunner {
             ) {
               return undefined;
             }
-            // Milestone-aware L0 grace: keep fast 32% escalation for stuck/spiraling tasks, extend to 42% for
-            // active progress, and extend to 50% when error-free & actively converging (not post-watchdog AND
-            // non-edit execution succeeded, new ledger facts beyond Phase-0 were observed, or an unsubmitted clean flag exists)!
             let hasUnsubmittedCleanFlag = false;
             for (const cand of sharedState.observedCleanFlags.keys()) {
               if (!sharedState.rejectedFlags.has(cand) && !sharedState.honeypotFlags.has(cand)) {
@@ -549,14 +553,16 @@ export class ProgressiveSolverRunner {
                 break;
               }
             }
+            const hasRecentLedgerGrowth =
+              observedVerifiedCount > initialObservedCount &&
+              lastObservedGrowthTurn >= 0 &&
+              turnInfo.turnIndex - lastObservedGrowthTurn <= 4;
             const isActivelyConvergingL0 =
               hadVeryRecentProgress &&
               !turnInfo.hadError &&
               !wasPostWatchdog &&
-              (hasUnsubmittedCleanFlag ||
-                turnInfo.hadConcreteProgress ||
-                observedVerifiedCount > initialObservedCount);
-            const l0GraceRatio = isActivelyConvergingL0 ? 0.50 : 0.42;
+              (hasUnsubmittedCleanFlag || hasRecentLedgerGrowth);
+            const l0GraceRatio = isActivelyConvergingL0 ? 0.50 : !turnInfo.hadError ? 0.40 : 0.32;
             if (
               isSwarmPolicy &&
               escalationLevel === 0 &&
@@ -633,6 +639,7 @@ export class ProgressiveSolverRunner {
           solverWallAbort.abort();
           void session.abort();
         }, remainingMs);
+        wallTimer.unref?.();
       };
       armWallTimer();
       const unsubBudget = control?.onBudgetUpdated(() => armWallTimer());
@@ -708,13 +715,13 @@ export class ProgressiveSolverRunner {
         repos.memory.getBrief(jobId, "shared_ground_truth")?.markdown ??
         memory.ledger.renderDeterministicBrief(jobId, ["shared_ground_truth"]);
 
-      // Deterministically pre-load up to 6KB of clean (injection-free) priority-ranked original source snippets
-      // into L0 Turn-0 so multi-file challenges align on Tier-0 code immediately across every repeated trial.
+      // Deterministically pre-load up to 8.5KB of clean (injection-free) priority-ranked original source snippets
+      // into L0 Turn-0 so single- and multi-file challenges align on Tier-0 code immediately across repeated trials.
       let l0PreloadedSources: string | undefined;
       try {
-        const harvestedTurn0 = await harvestWorkspaceSourceSnippets(sandbox, 6_000, solverWallAbort.signal);
+        const harvestedTurn0 = await harvestWorkspaceSourceSnippets(sandbox, 8_500, solverWallAbort.signal);
         const origRaw = harvestedTurn0.originalOnly.trim();
-        if (origRaw && origRaw.length <= 6_400 && inspectInjection(origRaw).injectionRisk === "none") {
+        if (origRaw && origRaw.length <= 9_000 && inspectInjection(origRaw).injectionRisk === "none") {
           l0PreloadedSources = origRaw;
         }
       } catch {
@@ -738,7 +745,6 @@ export class ProgressiveSolverRunner {
       let l0ProviderRetries = 0;
       let l0ContentFilterRecoveries = 0;
       let l0FrontierConsecutiveErrors = 0;
-      let cryptoEmpLabBootstrapped = false;
 
       const upgradeInPlaceToFrontier = async (reasonText: string, promptText: string): Promise<void> => {
         escalationLevel = 2;
@@ -1099,12 +1105,12 @@ export class ProgressiveSolverRunner {
           // Adaptive watchdog ceilings:
           // - Interactive Crypto Turn-0: 16k/42s on full `high` thinking so multi-round protocols probe live
           //   parameters & toy behavior quickly before deep algebraic derivations (offline crypto keeps full 28k/65s!).
-          // - 1-turn `low` recovery turns tighten to 8k/25s (immediately restored to `high` on turn_end).
+          // - 1-turn `low` recovery turns calibrate to observed throughput (~275 chars/s + 3s TTFT): 55s/14k heavy, 48s/12k normal
+          //   (immediately restored to `high` on turn_end once a tool executes!).
           const onFrontier = isRunningOnFrontier && !pendingRestoreModelAfterUnlock;
           const isInteractiveCryptoTurn0 =
             isCryptoMathTask &&
             Boolean(targetHandle) &&
-            !cryptoEmpLabBootstrapped &&
             sharedState.turnIndex === 0 &&
             consecutiveWatchdogAborts === 0 &&
             isStrongL0Thinking;
@@ -1125,8 +1131,8 @@ export class ProgressiveSolverRunner {
                   }
               : consecutiveWatchdogAborts >= 1 && isStrongL0Thinking
                 ? {
-                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, 25_000),
-                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, 8_000),
+                    maxSingleTurnNoToolMs: Math.min(maxSingleTurnNoToolMs, isHeavyReasoningTask ? 55_000 : 48_000),
+                    maxThinkingCharsNoTool: Math.min(maxThinkingCharsNoTool, isHeavyReasoningTask ? 14_000 : 12_000),
                   }
                 : isInteractiveCryptoTurn0
                   ? {
@@ -1526,10 +1532,10 @@ export class ProgressiveSolverRunner {
             }
             const salvagedBlock = formatThinkingSalvageBlock(salvagedTail);
 
-            // Escalate L0 Flash on 2 total L0 spirals (or 0-code timeout: >=95s while Crypto emp_lab has not yet run,
-            // >=40s for all other categories, or >=28% elapsed).
+            // Escalate L0 Flash on 2 total L0 spirals (or 0-code timeout after giving Turn-0 Abort #1 one warm
+            // `low` + `tool_choice="required"` unlock turn, or >=28% elapsed).
             const l0ElapsedSec = (Date.now() - solveStartedAtMs) / 1000;
-            const zeroCodeEscalateSec = isCryptoMathTask && !cryptoEmpLabBootstrapped ? 95 : 40;
+            const zeroCodeEscalateSec = Math.max(95, Math.ceil(maxSingleTurnNoToolMs / 1000) + 35);
             const shouldEscalateOnWatchdog =
               !isFrontierFirst &&
               escalationLevel < 2 &&
@@ -1562,61 +1568,6 @@ export class ProgressiveSolverRunner {
                   `You are now running on the frontier model. Immediately emit a concrete tool call (write/run a short Python verification script via \`bash\`) instead of lengthy in-head derivations.`,
               );
               continue;
-            }
-
-            // Reactive BeforeTurn1 Fast Empirical Lab Bootstrap for Crypto/Math tasks:
-            // If Turn-0 spiraled with 0 code execution, run a bounded 22s `fast` (`low`) empirical lab probe
-            // to collect live parameters + scaled-down toy table, then inject real empirical data straight back
-            // into L0 on full `high` thinking! (Zero latency tax when Phase-1 Turn 0 executes normally.)
-            if (
-              isCryptoMathTask &&
-              !cryptoEmpLabBootstrapped &&
-              l0CodeExecTurns === 0 &&
-              consecutiveWatchdogAborts === 1 &&
-              !timedOut &&
-              !solverWallAbort.signal.aborted
-            ) {
-              cryptoEmpLabBootstrapped = true;
-              const empRemSec = budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000;
-              if (empRemSec >= 45) {
-                const empAbort = new AbortController();
-                const onWallForEmp = () => empAbort.abort();
-                solverWallAbort.signal.addEventListener("abort", onWallForEmp, { once: true });
-                const empHardTimer = setTimeout(() => empAbort.abort(), 26_000);
-                empHardTimer.unref?.();
-                try {
-                  const empRes = await spawnSubagent({
-                    goal:
-                      `MECHANICAL PHASE-1 EMPIRICAL LAB ONLY (DO NOT derive or solve the full math!). ` +
-                      `Inspect /work data files, bit-lengths, dimensions, and available crypto libraries (\`which sage; python3 -c "import gmpy2, z3, sympy, Crypto"\`). ` +
-                      `If TARGET_HOST/TARGET_PORT or TARGET_URL exists, connect once with timeout=5, save the banner/parameters (+ 1-2 trivial queries) to \`/tmp/live_sample.json\`, and print exact dimensions. ` +
-                      `If custom cipher/protocol source code is present in /work, also write & run \`/work/toy_lab.py\` (<=45 lines, placed directly at /work/toy_lab.py) running a tiny scaled-down local toy instance printing empirical input->output behavior. ` +
-                      `Return the exact observed stdout and created file paths immediately.`,
-                    context: l0PreloadedSources?.slice(0, 4_500),
-                    workingSubdir: "emp_lab",
-                    modelTier: "fast",
-                    timeoutSec: 20,
-                    maxCostUsd: Math.min(0.05, Math.max(0.02, budget.maxCostUsd * 0.08)),
-                    signal: empAbort.signal,
-                  });
-                  if (empRes.status === "completed" && empRes.summary.trim().length > 40) {
-                    consecutiveWatchdogAborts = 0;
-                    sharedState.stripThinkingNextTurn = true;
-                    sharedState.forceToolChoiceNextTurn = true;
-                    nextPrompt =
-                      `[EMPIRICAL LAB READY — PHASE 2]\n` +
-                      `Your Turn-0 pure-reasoning attempt timed out before executing code, so a fast empirical lab probe ran for you:\n\n` +
-                      `${empRes.summary.slice(0, 3_000)}\n\n` +
-                      `Now analyze the REAL empirical observations/sample above, write & run your attack script via \`bash\` (verifying on a small toy case with an \`assert\` first if non-trivial), and scale to recover the flag.`;
-                    continue;
-                  }
-                } catch {
-                  // Fall through to standard 1-turn low action-unlock recovery below
-                } finally {
-                  clearTimeout(empHardTimer);
-                  solverWallAbort.signal.removeEventListener("abort", onWallForEmp);
-                }
-              }
             }
 
             // On early non-Frontier L0 Abort #1: step down at most to `low` (never `off`/hallucinatory!)
@@ -1684,9 +1635,9 @@ export class ProgressiveSolverRunner {
                 : formatThinkingSalvageBlock(salvagedTail.slice(-900));
             nextPrompt = pendingRestoreModelAfterUnlock
               ? `[ACTION-UNLOCK TURN] Previous deep-reasoning turn ${detail}.${compactRecoverySalvage}` +
-                `Execute ONE concrete empirical tool call right now (e.g. probe the target or run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
+                `Execute ONE concrete empirical tool call right now (skip re-reading pre-loaded files; set timeout=5 on live probes; run a minimal test script via \`bash\`/\`write\`) — flagship reasoning will resume automatically once the tool output returns.`
               : `[TURN WATCHDOG] Your previous LLM turn ${detail}.${compactRecoverySalvage}` +
-                `STOP trying to derive the full solution in your head! Your ONLY goal on this turn is ONE fast empirical tool call (<=20 lines of Python/bash to probe the live target or test a tiny toy-parameter instance in /work/probe.py). Keep reasoning under 200 words and call a tool immediately.`;
+                `STOP trying to derive the full solution in your head! Skip re-reading pre-loaded files (\`ls\`/\`cat\`), set explicit short timeouts (\`timeout=5\`) on live probes, and emit ONE fast empirical tool call (<=25 lines via \`bash\`/\`write\`) immediately.`;
             continue;
           }
 
@@ -2029,6 +1980,7 @@ export class ProgressiveSolverRunner {
             timedOut = true;
             handoffAbort.abort();
           }, remMs);
+          handoffWallTimer.unref?.();
         };
         const onControlCancelHandoff = () => handoffAbort.abort();
         if (control?.cancelled || solverWallAbort.signal.aborted) {
@@ -2121,7 +2073,7 @@ export class ProgressiveSolverRunner {
             ) {
               return await abortHandoffAndReturn();
             }
-            if (harvested.originalOnly) {
+            if (harvested.originalOnly && inspectInjection(harvested.originalOnly).injectionRisk === "none") {
               oracleSourceSnippets = harvested.originalOnly;
             }
             const oracleAbort = new AbortController();
@@ -2187,6 +2139,15 @@ export class ProgressiveSolverRunner {
               waitForBeforeTurn0: plan.waitForBeforeTurn0,
               waitCleanRacersForOracle: true,
             };
+          } else if (!oracleSourceSnippets && sandbox) {
+            // Even when same-tier Oracle #1 is skipped, harvest up to 14KB of original sources before handoff
+            // so Clean Racer #2, Anti-Convergence Brief, and Mid-Race Micro-Oracle have complete Tier-0 code!
+            const harvested = await harvestWorkspaceSourceSnippets(sandbox, 14_000, handoffAbort.signal).catch(
+              () => ({ combined: "", originalOnly: "" }),
+            );
+            if (harvested.originalOnly && inspectInjection(harvested.originalOnly).injectionRisk === "none") {
+              oracleSourceSnippets = harvested.originalOnly;
+            }
           }
 
           if (

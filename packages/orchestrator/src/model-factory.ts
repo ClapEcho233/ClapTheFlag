@@ -507,7 +507,12 @@ function isUnsubmittedCandidateFlagTurn(context: unknown): boolean {
               .map((p) => p.text)
               .join("\n")
           : "";
-    if (text.includes("[UNSUBMITTED CANDIDATE FLAG]")) return true;
+    if (
+      text.includes("[UNSUBMITTED CANDIDATE FLAG]") ||
+      text.includes("[EMPIRICALLY ASSEMBLED CANDIDATE FLAG]")
+    ) {
+      return true;
+    }
   }
   return false;
 }

@@ -153,7 +153,7 @@ export function createSubagentSpawnerExtension(ctx: CtfExtensionContext): Extens
               {
                 type: "text",
                 text:
-                  `[Sub-Agent ${result.subWorkerId} | status=${result.status} | turns=${result.turns} | cost=$${result.costUsd.toFixed(4)}]\n` +
+                  `[Sub-Agent ${result.subWorkerId} | status=${result.status}${result.terminationReason && result.terminationReason !== "finished" ? ` (${result.terminationReason})` : ""} | turns=${result.turns} | cost=$${result.costUsd.toFixed(4)}]\n` +
                   `${result.summary}${artifactLines}${traceLines}`,
               },
             ],

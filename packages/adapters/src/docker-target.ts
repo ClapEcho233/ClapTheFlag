@@ -975,6 +975,7 @@ async function uploadDirOverSsh(
             const timer = setTimeout(() => {
               fail(new Error(`SSH target upload timed out after ${attemptTimeoutMs}ms`));
             }, attemptTimeoutMs);
+            timer.unref?.();
             const cleanupTimer = () => clearTimeout(timer);
             const fail = (err: Error) => {
               if (settled) return;

@@ -53,6 +53,9 @@ export interface SubagentSpawnResult {
   topTraces?: Array<{ traceId: string; toolName: string; chars: number }>;
   costUsd: number;
   turns: number;
+  /** True when the sub-agent hit its turn/time/watchdog cap and exited via wrap-up rather than finishing naturally. */
+  hitBudgetWrapUp?: boolean;
+  terminationReason?: "finished" | "turn_cap" | "time_cap" | "watchdog" | "parent_aborted" | "error";
 }
 
 export type SubagentSpawnerFn = (req: SubagentSpawnRequest) => Promise<SubagentSpawnResult>;
@@ -167,8 +170,10 @@ export interface CtfExtensionContext {
     lastTurnFailedToolChoiceRequired?: boolean;
     /** Candidate flags already nudged for zero-cost submit_flag verification (at most once per candidate) */
     nudgedCandidateFlags?: Set<string>;
-    /** Count of assistant-text/thinking candidate flag nudges delivered to this worker (capped at 2) */
+    /** Count of ungrounded assistant-text/thinking candidate flag nudges delivered to this worker (capped at 2) */
     thinkingFlagNudgesUsed?: number;
+    /** Count of empirically grounded piecewise candidate flag nudges delivered to this worker (capped at 4) */
+    groundedFlagNudgesUsed?: number;
     /** Turn index when each clean candidate flag was first observed in tool output */
     observedFlagFirstSeenTurn?: Map<string, number>;
     /** Active assigned Oracle #1 / Micro-Oracle plan text preserved across compaction & 1301 resets */

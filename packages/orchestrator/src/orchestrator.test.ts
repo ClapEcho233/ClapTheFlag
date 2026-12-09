@@ -22,7 +22,9 @@ import { CveKnowledgeBase, syncSeedCves } from "@claptheflag/cve-kb";
 import { MemoryAgentRuntime } from "@claptheflag/memory";
 import { MockSandboxProvider } from "@claptheflag/sandbox";
 import {
+  buildDeterministicL0DeadEndSummary,
   capOracleThinkingLevel,
+  consultAntiConvergenceBrief,
   consultFrontierOracle,
   formatOraclePlanForRacer,
   harvestRecentTraces,
@@ -4374,5 +4376,255 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("enforces post-thinking_end watchdog grace, deterministic L0 dead-end fingerprint, fast anti-convergence brief, P3 empirical flag priority, and truthful subagent budget status (r38)", async () => {
+    // 1. P3 priority for [EMPIRICALLY ASSEMBLED CANDIDATE FLAG]
+    expect(
+      inferRequestPriority({
+        systemPrompt: "You are an autonomous Jeopardy CTF solver",
+        messages: [{ role: "user", content: "[EMPIRICALLY ASSEMBLED CANDIDATE FLAG] Candidate `CTF{a}`" }],
+      }),
+    ).toBe(3);
+
+    // 2. Post-thinking_end grace window in attachLlmTurnWatchdog
+    const listeners = new Set<(ev: unknown) => void>();
+    let abortCalls = 0;
+    const fakeSession = {
+      subscribe: (fn: (ev: unknown) => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      abort: async () => {
+        abortCalls += 1;
+      },
+      state: { messages: [] as unknown[] },
+    };
+    const emit = (ev: unknown) => {
+      for (const l of listeners) l(ev);
+    };
+    const wd = attachLlmTurnWatchdog({
+      session: fakeSession as any,
+      maxSingleTurnNoToolMs: 120,
+      maxThinkingCharsNoTool: 50_000,
+      shouldSuppress: () => false,
+    });
+    const guard = wd.beginPrompt();
+    emit({ type: "message_start", message: { role: "assistant" } });
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "reasoning..." } });
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_end" } });
+    expect(wd.getCurrentTurnStats().thinkingEnded).toBe(true);
+    // Sleep 200ms (> 120ms maxSingleTurnNoToolMs) while still in 12s post-thinking grace -> MUST NOT abort!
+    await new Promise((r) => setTimeout(r, 200));
+    expect(wd.didFire()).toBe(false);
+    expect(abortCalls).toBe(0);
+    guard.stopTimer();
+    wd.dispose();
+
+    // 3. Deterministic L0 dead-end fingerprint + fast Anti-Convergence Pivot Brief
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const eventBus = new ClapEventBus();
+    const jobId = createId("job");
+    const l0Id = createId("wrk");
+    const ts = nowIso();
+    const spec = {
+      id: "c:r38-pivot",
+      source: "local" as const,
+      name: "r38-pivot",
+      category: "forensics" as const,
+      description: "Inspect encoded data",
+      flagPattern: "CTF\\{[^}\\s]+\\}",
+      metadata: {},
+    };
+    repos.jobs.create({
+      id: jobId,
+      challengeId: spec.id,
+      challenge: spec,
+      strategyMode: "progressive",
+      imageProfile: "ctf-base",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: l0Id,
+      jobId,
+      role: "solver",
+      modelId: "mock/flash",
+      piSessionFile: "/tmp/r38-l0.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_l0_1",
+      jobId,
+      workerId: l0Id,
+      turnIndex: 1,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/freq_analysis.py" }),
+      rawOutput: "frequency check complete",
+      exitCode: 0,
+      durationMs: 10,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_l0_2",
+      jobId,
+      workerId: l0Id,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/freq_analysis.py" }),
+      rawOutput: "ValueError: non-hexadecimal number found",
+      exitCode: 1,
+      durationMs: 10,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const deadEnd = buildDeterministicL0DeadEndSummary(repos, jobId, l0Id, "branch_time_share", ["CTF{bad}"]);
+    expect(deadEnd.methodFamilies).toContain("statistical frequency analysis");
+    expect(deadEnd.scriptsTouched.some((s) => s.startsWith("freq_analysis.py(ok=1,err=1)"))).toBe(true);
+    expect(deadEnd.markdown).toContain("DO NOT REPEAT");
+    expect(deadEnd.markdown).toContain("CTF{bad}");
+
+    const appCfg = loadAppConfig(process.cwd());
+    const rt = await ModelRuntime.create({
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+      modelsPath: null,
+    });
+    const faux = fauxProvider({
+      provider: "faux-r38-pivot",
+      models: [{ id: "flash-r38", reasoning: true, contextWindow: 200_000, maxTokens: 4096 }],
+    });
+    rt.registerNativeProvider(faux.provider);
+    faux.setResponses([
+      fauxAssistantMessage(
+        JSON.stringify({
+          l0Trap: "Fixated on statistical XOR frequency analysis without testing byte/nibble encoding transforms.",
+          untestedRecoveries: [],
+          forbiddenMethods: ["statistical/XOR/frequency analysis"],
+          racer1Fix: "Inspect raw byte distribution before assuming cipher.",
+          racer2Plan: {
+            title: "Representation & Encoding Sweep",
+            angle: "Test byte/nibble/bit transforms instead of stream cipher assumptions.",
+            step1Probe: "Run 10-line nibble-swap + reverse-hex + base64 decode probe.",
+            verifyCheck: "Decoded output is printable ASCII or valid container magic.",
+          },
+        }),
+      ),
+    ]);
+    const pool = await ModelPool.create(appCfg.models, {
+      modelRuntime: rt,
+      fast: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r38/flash" },
+      standard: { model: faux.getModel(), thinkingLevel: "high", label: "faux-r38/flash" },
+      memory: { model: faux.getModel(), thinkingLevel: "low", label: "faux-r38/flash" },
+      frontier: [{ model: faux.getModel(), thinkingLevel: "xhigh", label: "faux-r38/flash" }],
+    });
+    const memory = new MemoryAgentRuntime({
+      jobId,
+      challenge: spec,
+      repos,
+      eventBus,
+      model: faux.getModel(),
+      modelRuntime: rt,
+      maxAsyncCostUsd: 0,
+    });
+    const pivot = await consultAntiConvergenceBrief({
+      jobId,
+      spec,
+      reconReport: {
+        inferredCategory: "forensics",
+        recommendedImage: "ctf-base",
+        summary: "Recon",
+        keyObservations: [],
+        detectedComponents: [],
+      },
+      memory,
+      repos,
+      modelPool: pool,
+      l0WorkerId: l0Id,
+      stallReason: "branch_time_share",
+      rejectedFlags: ["CTF{bad}"],
+    });
+    expect(pivot.brief?.racer2Plan.title).toBe("Representation & Encoding Sweep");
+    expect(pivot.brief?.forbiddenMethods).toContain("statistical/XOR/frequency analysis");
+
+    // 4. Truthful subagent budget status: hitting turn cap + wrap-up MUST remain status="aborted" & hitBudgetWrapUp=true!
+    const tmp = mkdtempSync(join(tmpdir(), "ctf-r38-sub-"));
+    try {
+      const subFaux = fauxProvider({
+        provider: "faux-r38-sub",
+        models: [{ id: "sub-r38", reasoning: true, contextWindow: 128_000, maxTokens: 4096 }],
+      });
+      rt.registerNativeProvider(subFaux.provider);
+      subFaux.setResponses([
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo step1" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo step2" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo step3" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo step4" })]),
+        fauxAssistantMessage([fauxToolCall("bash", { command: "echo step5" })]),
+        fauxAssistantMessage("[VERIFIED_FINDINGS]\nPartial wrap-up summary after turn cap."),
+      ]);
+      const subPool = await ModelPool.create(appCfg.models, {
+        modelRuntime: rt,
+        fast: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r38-sub/fast" },
+        standard: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r38-sub/fast" },
+        memory: { model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r38-sub/fast" },
+        frontier: [{ model: subFaux.getModel(), thinkingLevel: "low", label: "faux-r38-sub/fast" }],
+      });
+      const sbx = await new MockSandboxProvider().create({
+        jobId,
+        workerId: l0Id,
+        imageProfile: "ctf-base",
+      });
+      const spawner = createSubagentSpawner({
+        jobId,
+        parentWorkerId: l0Id,
+        challenge: spec,
+        sandbox: sbx,
+        memory,
+        repos,
+        eventBus,
+        modelPool: subPool,
+        appConfig: appCfg,
+        budget: {
+          maxCostUsd: 1.0,
+          maxDurationSec: 300,
+          maxTurnsPerWorker: 6,
+          memoryBudgetRatio: 0.15,
+          maxSubagentCalls: 2,
+          subagentMaxCostUsd: 0.1,
+        },
+        startedAtMs: Date.now(),
+        sessionDir: join(tmp, "sess"),
+      });
+      const subRes = await spawner({
+        goal: "Inspect files",
+        modelTier: "fast",
+        timeoutSec: 30,
+        maxCostUsd: 0.05,
+      });
+      expect(subRes.status).toBe("aborted");
+      expect(subRes.hitBudgetWrapUp).toBe(true);
+      expect(subRes.terminationReason).toBe("turn_cap");
+      expect(subRes.summary).toContain("Partial wrap-up summary");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+
+    memory.dispose();
+    db.close();
   });
 });

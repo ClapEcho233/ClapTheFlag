@@ -159,16 +159,20 @@ program
     }
 
     const sandboxProvider = createDockerSandboxProvider(cfg.sandbox);
-    const ping = await sandboxProvider.ping();
-    console.log(`Docker Backend: ${ping.ok ? "OK" : "UNAVAILABLE"} — ${ping.detail}`);
-    if (ping.ok) {
-      const profiles: SandboxImageProfile[] = ["ctf-base", "ctf-web", "ctf-rev-pwn", "ctf-crypto"];
-      for (const p of profiles) {
-        const ready = await sandboxProvider.hasImage(p);
-        console.log(
-          `Image ${p.padEnd(11)}: ${resolveImageTag(cfg.sandbox, p)} (${ready ? "READY" : "NOT BUILT"})`,
-        );
+    try {
+      const ping = await sandboxProvider.ping();
+      console.log(`Docker Backend: ${ping.ok ? "OK" : "UNAVAILABLE"} — ${ping.detail}`);
+      if (ping.ok) {
+        const profiles: SandboxImageProfile[] = ["ctf-base", "ctf-web", "ctf-rev-pwn", "ctf-crypto"];
+        for (const p of profiles) {
+          const ready = await sandboxProvider.hasImage(p);
+          console.log(
+            `Image ${p.padEnd(11)}: ${resolveImageTag(cfg.sandbox, p)} (${ready ? "READY" : "NOT BUILT"})`,
+          );
+        }
       }
+    } finally {
+      await sandboxProvider.close?.();
     }
   });
 
@@ -649,6 +653,7 @@ program
         console.log(`[memory] CONTESTED ${e.entry.topic}: ${e.entry.claim}`),
       );
 
+      let sandboxProvider: ReturnType<typeof createDockerSandboxProvider> | undefined;
       try {
         const rootOrUrl =
           opts.source === "ctfd" || opts.source === "gzctf"
@@ -663,7 +668,7 @@ program
           gameId: opts.gameId,
           dryRun: opts.dryRun,
         });
-        const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
+        sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
 
         const runner =
@@ -699,6 +704,7 @@ program
         console.log(`Inspect  : pnpm ctf inspect ${res.job.id}`);
         if (!res.solved) process.exitCode = 1;
       } finally {
+        await sandboxProvider?.close?.();
         cveKb?.close();
         db.close();
       }
@@ -797,6 +803,7 @@ const evalCmd = program
         }
       });
 
+      let sandboxProvider: ReturnType<typeof createDockerSandboxProvider> | undefined;
       try {
         const rootOrUrl =
           opts.source === "ctfd" || opts.source === "gzctf"
@@ -812,7 +819,7 @@ const evalCmd = program
           skipSolved: opts.skipSolved,
           dryRun: opts.dryRun,
         });
-        const sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
+        sandboxProvider = createDockerSandboxProvider(appConfig.sandbox);
         const modelPool = await ModelPool.create(appConfig.models);
 
         const runner = new EvalRunner();
@@ -856,6 +863,7 @@ const evalCmd = program
           console.log(`\nReport saved to ${outPath}`);
         }
       } finally {
+        await sandboxProvider?.close?.();
         cveKb?.close();
         db.close();
       }
