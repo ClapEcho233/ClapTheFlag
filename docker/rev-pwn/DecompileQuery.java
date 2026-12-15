@@ -46,6 +46,9 @@ import ghidra.program.model.symbol.SymbolIterator;
 
 public class DecompileQuery extends GhidraScript {
 
+    private static final java.util.regex.Pattern CXX_STR_BIND_PAT = java.util.regex.Pattern.compile(
+        "(?:basic_string|std::string::string|::string)\\s*\\(\\s*(&?[A-Za-z_][A-Za-z0-9_>-]{0,30})\\s*,\\s*\"((?:[^\"\\\\]|\\\\.){1,28})\""
+    );
     private static final Set<String> MAIN_NAMES = new HashSet<>(
         Arrays.asList("main", "_main", "wmain", "WinMain", "wWinMain", "init_module")
     );
@@ -768,8 +771,27 @@ public class DecompileQuery extends GhidraScript {
                         for (int k = 0; k < keepHead; k++) {
                             out.append(lines[i + k]).append('\n');
                         }
+                        // Preserve any distinct `(var="literal")` string bindings hidden inside collapsed C++ init runs
+                        List<String> hiddenBindings = new ArrayList<>();
+                        Set<String> seenHidden = new HashSet<>();
+                        for (int k = i + keepHead; k < j - 1 && hiddenBindings.size() < 12; k++) {
+                            java.util.regex.Matcher bm = CXX_STR_BIND_PAT.matcher(lines[k]);
+                            while (bm.find() && hiddenBindings.size() < 12) {
+                                String safeLit = bm.group(2).replace("*/", "* /");
+                                String entry = bm.group(1) + "=\"" + safeLit + "\"";
+                                if (seenHidden.add(entry)) {
+                                    hiddenBindings.add(entry);
+                                }
+                            }
+                        }
                         out.append("  /* ... ").append(runLen - keepHead - 1)
-                           .append(" repetitive C++/RAII or table-init lines omitted; see full export file ... */\n");
+                           .append(" repetitive C++/RAII or table-init lines omitted");
+                        if (!hiddenBindings.isEmpty()) {
+                            out.append(" [string bindings: ")
+                               .append(String.join(", ", hiddenBindings))
+                               .append("]");
+                        }
+                        out.append("; see full export file ... */\n");
                         out.append(lines[j - 1]).append('\n');
                         i = j;
                         continue;

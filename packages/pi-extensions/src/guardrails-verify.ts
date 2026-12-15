@@ -1392,18 +1392,20 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
         const didHttpProbeThisTurn = event.toolResults.some(
           (r) => (r as { toolName?: string } | undefined)?.toolName === "http_probe",
         );
+        const steerCount =
+          ctx.shared.httpAxisSaturationSteerCount ?? (ctx.shared.httpAxisSaturationSteered ? 1 : 0);
         if (
           !isSubagent &&
           didHttpProbeThisTurn &&
-          !ctx.shared.httpAxisSaturationSteered &&
+          steerCount < 2 &&
           !ctx.shared.acceptedFlag &&
           !ctx.shared.pendingRollback
         ) {
           const workerRecent = ctx.repos.toolTraces.listRecentByJob(ctx.jobId, 40, ctx.workerId);
           const cleanHttpTraces = workerRecent.filter((t) => t.toolName === "http_probe" && t.exitCode === 0);
           if (cleanHttpTraces.length >= 2) {
-            const PROXY_HDR_RE =
-              /^(?:x[-_]forwarded[-_]|x[-_]original[-_]url|x[-_]rewrite[-_]url|x[-_]accel[-_]redirect|forwarded|via|script[-_]name|x[-_]script[-_]name|x[-_]real[-_]ip|x[-_]custom[-_]ip[-_]authorization)/i;
+            const ROUTING_OVERRIDE_HDR_RE =
+              /^(?:x[-_]original[-_]url|x[-_]rewrite[-_]url|x[-_]accel[-_]redirect|x[-_]forwarded[-_](?:prefix|host|uri|path|proto)|script[-_]name|x[-_]script[-_]name|x[-_]http[-_]method[-_]override|x[-_]method[-_]override|forwarded|via)$/i;
             const normHostVal = (v: string): string =>
               v.trim().toLowerCase().replace(/:(?:80|443)$/, "");
             let ctxTargetHost = "";
@@ -1419,12 +1421,16 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
               );
             }
             let totalReqs = 0;
-            let jsonBodyReqs = 0;
+            let bodyReqs = 0;
             let queryParamReqs = 0;
             let framingCount = 0;
             let versionCount = 0;
-            let proxyHdrCount = 0;
+            let routingHdrCount = 0;
+            let sawAuthzOrRawTarget = false;
             for (const tr of cleanHttpTraces) {
+              if (/\b(?:401|403)\b/.test(tr.rawOutput ?? "")) {
+                sawAuthzOrRawTarget = true;
+              }
               try {
                 const parsed = JSON.parse(tr.argsJson ?? "{}") as {
                   base_url?: string;
@@ -1443,14 +1449,35 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                 const reqs = Array.isArray(parsed.requests) ? parsed.requests : [];
                 for (const rq of reqs) {
                   totalReqs += 1;
-                  if (rq.json !== undefined || (typeof rq.body === "string" && /^\s*\{[\s\S]*\}\s*$/.test(rq.body))) {
-                    jsonBodyReqs += 1;
+                  if (
+                    rq.json !== undefined ||
+                    (typeof rq.body === "string" && rq.body.trim().length > 0) ||
+                    (typeof rq.body_b64 === "string" && rq.body_b64.trim().length > 0)
+                  ) {
+                    bodyReqs += 1;
+                  }
+                  if (typeof rq.raw_path === "string" && rq.raw_path.trim().length > 0) {
+                    sawAuthzOrRawTarget = true;
                   }
                   const targetPathStr = String(rq.raw_path ?? rq.path ?? "");
                   if (/\?[^#\s]*=/.test(targetPathStr)) {
                     queryParamReqs += 1;
                   }
-                  const hasRaw = Boolean(rq.raw_http || rq.raw_http_b64);
+                  // Match http_probe.py precedence: `raw_http_b64` wins over `raw_http`
+                  let decodedRawHttp = "";
+                  let isRawB64 = false;
+                  if (typeof rq.raw_http_b64 === "string" && rq.raw_http_b64) {
+                    sawAuthzOrRawTarget = true;
+                    isRawB64 = true;
+                    try {
+                      decodedRawHttp = Buffer.from(rq.raw_http_b64, "base64").toString("latin1");
+                    } catch {
+                      decodedRawHttp = "";
+                    }
+                  } else if (typeof rq.raw_http === "string" && rq.raw_http) {
+                    sawAuthzOrRawTarget = true;
+                    decodedRawHttp = rq.raw_http;
+                  }
                   const headersObj =
                     rq.headers && typeof rq.headers === "object" && !Array.isArray(rq.headers)
                       ? (rq.headers as Record<string, unknown>)
@@ -1478,6 +1505,53 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                       hostValues.push(line.slice(ci + 1));
                     }
                   }
+                  let rawHasFraming = false;
+                  let rawNon11Version = false;
+                  let rawOmittedHost = false;
+                  if (decodedRawHttp) {
+                    const hdrEndCrLf = decodedRawHttp.indexOf("\r\n\r\n");
+                    const hdrEndLf = decodedRawHttp.indexOf("\n\n");
+                    const hdrEnd =
+                      hdrEndCrLf >= 0 && (hdrEndLf < 0 || hdrEndCrLf <= hdrEndLf) ? hdrEndCrLf : hdrEndLf;
+                    const hdrBlock = hdrEnd >= 0 ? decodedRawHttp.slice(0, hdrEnd) : decodedRawHttp;
+                    const bodyBlock =
+                      hdrEnd >= 0 ? decodedRawHttp.slice(hdrEnd + (hdrEnd === hdrEndCrLf ? 4 : 2)) : "";
+                    const rawLines = hdrBlock.split(/\r?\n/);
+                    const reqLine = rawLines[0] ?? "";
+                    const verMatch = reqLine.match(/\bHTTP\/(\d+(?:\.\d+)?)\b/i);
+                    if (verMatch && verMatch[1] !== "1.1") {
+                      rawNon11Version = true;
+                    }
+                    let rawSawHost = false;
+                    for (const hl of rawLines.slice(1)) {
+                      const ci = hl.indexOf(":");
+                      if (ci > 0) {
+                        const nm = hl.slice(0, ci);
+                        if (/[\s]/.test(nm)) malformedExtra = true;
+                        const trimmedNm = nm.trim();
+                        headerNames.push(trimmedNm);
+                        if (trimmedNm.toLowerCase() === "host") {
+                          rawSawHost = true;
+                          hostValues.push(hl.slice(ci + 1));
+                        }
+                      }
+                    }
+                    if (rawLines.length >= 1 && reqLine.trim().length > 0 && !rawSawHost) {
+                      rawOmittedHost = true;
+                    }
+                    // Only credit raw_http bare-LF when http_probe actually preserves bare LFs on the wire
+                    // (raw_http_b64, preserve_line_endings=true, or mixed CRLF+LF), NOT when http_probe normalizes \n -> \r\n!
+                    const preservesWireLf =
+                      isRawB64 || rq.preserve_line_endings === true || decodedRawHttp.includes("\r\n");
+                    const hasBareLf = preservesWireLf && /(?:^|[^\r])\n/.test(hdrBlock);
+                    const hasPipelinedReq =
+                      /(?:^|\r?\n)(?:GET|POST|PUT|HEAD|DELETE|OPTIONS|PATCH|TRACE)\s+\S+\s+HTTP\/\d+(?:\.\d+)?/i.test(
+                        bodyBlock,
+                      );
+                    if (hasBareLf || hasPipelinedReq) {
+                      rawHasFraming = true;
+                    }
+                  }
                   const lowerNames = headerNames.map((n) => n.toLowerCase());
                   const clCount = lowerNames.filter((n) => n === "content-length").length;
                   const hasTe = lowerNames.some((n) => n === "transfer-encoding");
@@ -1485,10 +1559,11 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                     new Set(lowerNames).size < lowerNames.length || malformedExtra;
                   const hasSpoofedHost = hostValues.some((hv) => {
                     const nh = normHostVal(hv);
-                    return nh.length > 0 && (!batchHost || nh !== batchHost);
+                    // Ignore http_probe's `{HOST}` template placeholder (expanded to real target host at send time!)
+                    return nh.length > 0 && nh !== "{host}" && (!batchHost || nh !== batchHost);
                   });
                   if (
-                    hasRaw ||
+                    rawHasFraming ||
                     hasTe ||
                     clCount >= 2 ||
                     batchKeepAlive ||
@@ -1500,12 +1575,20 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                   }
                   const rawVer = typeof rq.http_version === "string" ? rq.http_version : undefined;
                   const hv = rawVer !== undefined ? rawVer.trim().toUpperCase() : "";
-                  const hasAbsTarget = typeof rq.raw_path === "string" && /^https?:\/\//i.test(rq.raw_path.trim());
-                  if ((rawVer !== undefined && hv !== "HTTP/1.1" && hv !== "1.1") || rq.omit_host === true || hasAbsTarget) {
+                  if (
+                    (rawVer !== undefined && hv !== "HTTP/1.1" && hv !== "1.1") ||
+                    rawNon11Version ||
+                    rawOmittedHost ||
+                    rq.omit_host === true
+                  ) {
                     versionCount += 1;
                   }
-                  if (dupNonStandard || hasSpoofedHost || headerNames.some((n) => PROXY_HDR_RE.test(n))) {
-                    proxyHdrCount += 1;
+                  if (
+                    dupNonStandard ||
+                    hasSpoofedHost ||
+                    headerNames.some((n) => ROUTING_OVERRIDE_HDR_RE.test(n))
+                  ) {
+                    routingHdrCount += 1;
                   }
                 }
               } catch {
@@ -1514,21 +1597,31 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
             }
             const untestedAxes: string[] = [];
             if (framingCount === 0) {
-              untestedAxes.push("HTTP framing/desync (`Transfer-Encoding`, duplicate `Content-Length`, `keep_alive=true`, `raw_http`)");
+              untestedAxes.push(
+                "HTTP framing/desync (`Transfer-Encoding`, duplicate `Content-Length`, `keep_alive=true` pipelining, `raw_http` smuggle)",
+              );
             }
             if (versionCount === 0) {
-              untestedAxes.push("HTTP version/Host discrepancies (`http_version=\"HTTP/1.0\"`, `omit_host=true`, absolute-form request target)");
+              untestedAxes.push(
+                "HTTP version/Host discrepancies (`http_version=\"HTTP/1.0\"`, `omit_host=true`)",
+              );
             }
-            if (proxyHdrCount === 0) {
-              untestedAxes.push("proxy/routing/override headers (spoofed `Host`, `X-Forwarded-*`, `X-Original-URL`, `SCRIPT_NAME`, malformed/duplicate `extra_headers`)");
+            if (routingHdrCount === 0) {
+              untestedAxes.push(
+                "routing/WSGI override & malformed headers (spoofed `Host`, `X-Original-URL`, `X-Rewrite-URL`, `SCRIPT_NAME`, `X-Forwarded-Prefix`, duplicate/malformed `extra_headers`)",
+              );
             }
-            if (
-              totalReqs >= 12 &&
+            const passesBodyQueryGuard =
               queryParamReqs < Math.ceil(totalReqs * 0.5) &&
-              jsonBodyReqs < Math.ceil(totalReqs * 0.7) &&
+              bodyReqs < Math.ceil(totalReqs * 0.7);
+            if (
+              steerCount === 0 &&
+              totalReqs >= 12 &&
+              passesBodyQueryGuard &&
               untestedAxes.length >= 2
             ) {
               ctx.shared.httpAxisSaturationSteered = true;
+              ctx.shared.httpAxisSaturationSteerCount = 1;
               const didSearchCve = workerRecent.some((t) => t.toolName === "search_cve");
               const cveHint =
                 ctx.cveKb && !didSearchCve
@@ -1538,6 +1631,23 @@ export function createMemoryBridgeExtension(ctx: CtfExtensionContext): Extension
                 `[HTTP PROTOCOL AXIS CHECK] You sent ${totalReqs} HTTP probes across ${cleanHttpTraces.length} batches focusing heavily on path/method variants with 0 probes on ${untestedAxes.length} orthogonal HTTP protocol axes. ` +
                   `Before sending more path variations, test the untested wire-level axes via \`http_probe\`: ` +
                   `${untestedAxes.map((a, idx) => `(${idx + 1}) ${a}`).join("; ")}.${cveHint}`,
+              );
+            } else if (
+              steerCount === 1 &&
+              cleanHttpTraces.length >= 4 &&
+              totalReqs >= 28 &&
+              sawAuthzOrRawTarget &&
+              passesBodyQueryGuard &&
+              framingCount === 0 &&
+              routingHdrCount === 0
+            ) {
+              ctx.shared.httpAxisSaturationSteered = true;
+              ctx.shared.httpAxisSaturationSteerCount = 2;
+              steerParts.push(
+                `[HTTP PROTOCOL AXIS ESCALATION] You have now sent ${totalReqs} HTTP probes across ${cleanHttpTraces.length} batches with ZERO HTTP framing/desync probes AND ZERO routing/WSGI override header probes. ` +
+                  `STOP sending additional URI/path normalization variants until you execute ONE \`http_probe\` batch empirically testing BOTH: ` +
+                  `(1) HTTP framing/desync (\`Transfer-Encoding\` / duplicate \`Content-Length\` / \`keep_alive=true\` pipelined 2-request raw_http) AND ` +
+                  `(2) routing/WSGI override & malformed headers (\`SCRIPT_NAME\`, \`X-Original-URL\`, \`X-Rewrite-URL\`, spoofed \`Host\`, duplicate/malformed \`extra_headers\`).`,
               );
             }
           }

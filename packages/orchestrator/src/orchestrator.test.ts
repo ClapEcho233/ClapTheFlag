@@ -32,6 +32,7 @@ import {
   formatOraclePlanForRacer,
   harvestRecentTraces,
   harvestWorkerLatestScripts,
+  isDistilledCheckpointGrounded,
   sliceHeadTailDraft,
 } from "./frontier-oracle.js";
 import { inferRequestPriority } from "./model-factory.js";
@@ -42,6 +43,7 @@ import {
   buildWatchdogRecoveryPrompt,
   computeWatchdogTurnLimits,
   detectDegenerateThinkingLoop,
+  detectImminentActionTail,
   isContentFilterProviderError,
   isTransientProviderError,
   isTruncatedToolArgsError,
@@ -3883,11 +3885,11 @@ describe("@claptheflag/orchestrator end-to-end", () => {
   });
 
   it("capOracleThinkingLevel preserves high tier on same-model frontier (capping xhigh->high for crisp JSON) while capping cross-model flagship to low", () => {
-    const fakeModel = { id: "DeepSeek-Flash", reasoning: true } as never;
-    const std = { model: fakeModel, thinkingLevel: "low" as const, label: "qoder/DeepSeek-Flash" };
-    const sameHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "qoder/DeepSeek-Flash" };
-    const sameXhigh = { model: fakeModel, thinkingLevel: "xhigh" as const, label: "qoder/DeepSeek-Flash" };
-    const crossHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "bigmodel/glm-5.3" };
+    const fakeModel = { id: "fast-reasoning-model", reasoning: true } as never;
+    const std = { model: fakeModel, thinkingLevel: "low" as const, label: "fast-prov/fast-reasoning-model" };
+    const sameHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "fast-prov/fast-reasoning-model" };
+    const sameXhigh = { model: fakeModel, thinkingLevel: "xhigh" as const, label: "fast-prov/fast-reasoning-model" };
+    const crossHigh = { model: fakeModel, thinkingLevel: "high" as const, label: "flagship-prov/flagship-model" };
 
     expect(capOracleThinkingLevel(sameHigh, std)).toBe("high");
     expect(capOracleThinkingLevel(sameXhigh, std)).toBe("high");
@@ -3930,7 +3932,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
         id: wid,
         jobId: jid,
         role: "solver",
-        modelId: "qoder/DeepSeek-Flash",
+        modelId: "fast-prov/fast-reasoning-model",
         piSessionFile: "/tmp/h.jsonl",
         status: "running",
         costUsd: 0,
@@ -4106,38 +4108,38 @@ describe("@claptheflag/orchestrator end-to-end", () => {
   it("enforces P0 foreground headroom & ceiling-bounded aging, builds safe modelOverrides compaction, and recovers L0 thrown network & 400:1301 errors (r37)", async () => {
     // 1. ProviderConcurrencyLimiter: 8-slot provider caps active P0 <= 2, preserves 2 headroom slots for P2/P3,
     //    and prevents aged P0 from beating fresh P2 or aged P1 from beating fresh P3.
-    const lim = new ProviderConcurrencyLimiter({ qoder: { maxConcurrent: 8, minIntervalMs: 0 } });
+    const lim = new ProviderConcurrencyLimiter({ "fast-prov": { maxConcurrent: 8, minIntervalMs: 0 } });
     const p2Releases: Array<() => void> = [];
     for (let i = 0; i < 6; i++) {
-      p2Releases.push(await lim.acquire("qoder", { priority: 2 }));
+      p2Releases.push(await lim.acquire("fast-prov", { priority: 2 }));
     }
     // 6 of 8 slots busy -> P0 MUST queue (leaving 2 slots of foreground headroom), while P2 acquires slot #7 immediately!
     let p0Acquired = false;
-    const p0Promise = lim.acquire("qoder", { priority: 0 }).then((rel) => {
+    const p0Promise = lim.acquire("fast-prov", { priority: 0 }).then((rel) => {
       p0Acquired = true;
       return rel;
     });
-    const rel7 = await lim.acquire("qoder", { priority: 2 });
+    const rel7 = await lim.acquire("fast-prov", { priority: 2 });
     expect(p0Acquired).toBe(false);
-    const rel8 = await lim.acquire("qoder", { priority: 3 });
+    const rel8 = await lim.acquire("fast-prov", { priority: 3 });
     expect(p0Acquired).toBe(false);
 
     // Enqueue fresh P2 behind an aged P0 and fresh P3 behind an aged P1 -> verify strict ceiling ordering
     const order: string[] = [];
-    const p1Wait = lim.acquire("qoder", { priority: 1 }).then((r) => {
+    const p1Wait = lim.acquire("fast-prov", { priority: 1 }).then((r) => {
       order.push("P1");
       return r;
     });
-    const p2Wait = lim.acquire("qoder", { priority: 2 }).then((r) => {
+    const p2Wait = lim.acquire("fast-prov", { priority: 2 }).then((r) => {
       order.push("P2");
       return r;
     });
-    const p3Wait = lim.acquire("qoder", { priority: 3 }).then((r) => {
+    const p3Wait = lim.acquire("fast-prov", { priority: 3 }).then((r) => {
       order.push("P3");
       return r;
     });
     // Artificially age P0 and P1 by 45s inside the bucket queue
-    const rawBucket = (lim as unknown as { buckets: Map<string, { queue: Array<{ priority: number; enqueuedAt: number }> }> }).buckets.get("qoder")!;
+    const rawBucket = (lim as unknown as { buckets: Map<string, { queue: Array<{ priority: number; enqueuedAt: number }> }> }).buckets.get("fast-prov")!;
     for (const w of rawBucket.queue) {
       if (w.priority === 0 || w.priority === 1) {
         w.enqueuedAt -= 45_000;
@@ -4191,7 +4193,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       ...appCfg.models,
       customProviders: [
         {
-          name: "qoder_test",
+          name: "fast_prov_test",
           baseUrl: "http://127.0.0.1:1/v1",
           apiKeyEnv: "DUMMY",
           api: "openai-completions",
@@ -4199,7 +4201,7 @@ describe("@claptheflag/orchestrator end-to-end", () => {
           minRequestIntervalMs: 120,
           models: [
             {
-              id: "DeepSeek-Flash",
+              id: "fast-reasoning-model",
               reasoning: true,
               contextWindow: 200_000,
               maxTokens: 32_768,
@@ -4211,8 +4213,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       ],
     };
     const dedupPool = await ModelPool.create(dedupCfg as never);
-    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("qoder_test")).toBe(true);
-    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("qoder_test/DeepSeek-Flash")).toBe(false);
+    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("fast_prov_test")).toBe(true);
+    expect(dedupPool.concurrencyLimiter?.hasExplicitPolicy("fast_prov_test/fast-reasoning-model")).toBe(false);
 
     // 4. Unified provider error classifiers + buildCompactionSettingsForModels + crypto Phase-1 prompt
     expect(isTransientProviderError("TypeError: fetch failed (ECONNRESET)")).toBe(true);
@@ -4222,12 +4224,12 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(isContentFilterProviderError('{"error":{"code":"1301","message":"系统检测到输入或生成内容可能包含不安全或敏感内容"}}')).toBe(true);
 
     const compactCfg = buildCompactionSettingsForModels([
-      { provider: "qoder", id: "DeepSeek-Flash", contextWindow: 200_000 },
+      { provider: "fast-prov", id: "fast-reasoning-model", contextWindow: 200_000 },
       { provider: "small", id: "tiny-64k", contextWindow: 64_000 },
     ]);
     expect(compactCfg.reserveTokens).toBe(16_384);
     expect(compactCfg.keepRecentTokens).toBe(24_000);
-    expect(compactCfg.modelOverrides["qoder/DeepSeek-Flash"]?.reserveTokens).toBe(110_000);
+    expect(compactCfg.modelOverrides["fast-prov/fast-reasoning-model"]?.reserveTokens).toBe(110_000);
     expect(compactCfg.modelOverrides["small/tiny-64k"]).toBeUndefined();
 
     const cryptoPrompt = buildInitialUserPrompt(
@@ -4694,8 +4696,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     expect(rec2Strong.stripThinkingNextTurn).toBe(true);
     expect(rec3Strong.maxThinkingCharsNoTool).toBe(54_000);
     expect(rec3Strong.nonLoopCharExtension).toBe(0);
-    // Remaining wall = 50s (< 58s = 38s viable + 20s reserve) stays unclamped at base wall
-    expect(clampedWall.maxSingleTurnNoToolMs).toBe(125_000);
+    // Remaining wall = 50s (< 58s = 38s viable + 20s reserve) clamps monotonically to 38s (never jumping above minViableTurnMs!)
+    expect(clampedWall.maxSingleTurnNoToolMs).toBe(38_000);
     // Remaining wall = 100s (>= 58s) clamps cleanly to 80s (leaving 20s recovery reserve) with 0 ms extension
     expect(clampedWallAmple.maxSingleTurnNoToolMs).toBe(80_000);
     expect(clampedWallAmple.nonLoopMsExtension).toBe(0);
@@ -5384,8 +5386,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       completedToolTurns: 0,
       isUnlockTurn: true,
     });
-    expect(unlockT0C0.maxThinkingCharsNoTool).toBe(20_000);
-    expect(unlockT0C0.maxSingleTurnNoToolMs).toBe(50_000);
+    expect(unlockT0C0.maxThinkingCharsNoTool).toBe(24_000);
+    expect(unlockT0C0.maxSingleTurnNoToolMs).toBe(60_000);
 
     const unlockT0C1 = computeWatchdogTurnLimits({
       isStrongThinking: false,
@@ -5393,8 +5395,8 @@ describe("@claptheflag/orchestrator end-to-end", () => {
       completedToolTurns: 0,
       isUnlockTurn: true,
     });
-    expect(unlockT0C1.maxThinkingCharsNoTool).toBe(28_000);
-    expect(unlockT0C1.maxSingleTurnNoToolMs).toBe(70_000);
+    expect(unlockT0C1.maxThinkingCharsNoTool).toBe(30_000);
+    expect(unlockT0C1.maxSingleTurnNoToolMs).toBe(75_000);
 
     const unlockC1 = computeWatchdogTurnLimits({
       isStrongThinking: false,
@@ -5630,6 +5632,454 @@ describe("@claptheflag/orchestrator end-to-end", () => {
     } finally {
       rmSync(tmpCveDir, { recursive: true, force: true });
     }
+
+    db.close();
+  });
+
+  it("enforces r44 imminent-action grace, whole-turn backtrack gating, Turn-0/endgame cap fixes, .skel.c coverage & clean-room filename isolation", async () => {
+    // 1. detectImminentActionTail: true on concrete code synthesis or clean action handoff, false on heavy backtracking
+    expect(
+      detectImminentActionTail(
+        "The reduction is verified. I'll write /work/solve.py now:\n```python\nimport sys\ndef solve():\n    pass\n",
+      ),
+    ).toBe(true);
+    expect(
+      detectImminentActionTail(
+        "Wait, hmm, let me reconsider, that doesn't work, wait, never mind.\nimport sys\n",
+      ),
+    ).toBe(false);
+
+    // 2. computeWatchdogTurnLimits r44 fixes:
+    // (a) Strong baseline stepped down to `low` during endgame (23s left) keeps strong floor (NOT legacy 10k!)
+    const strongEndgameLow = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      isStrongBaseline: true,
+      consecutiveAborts: 0,
+      completedToolTurns: 2,
+      remainingWallMs: 23_000,
+      observedCharsPerSec: 720,
+    });
+    expect(strongEndgameLow.maxThinkingCharsNoTool).toBeGreaterThan(10_000);
+    expect(strongEndgameLow.maxSingleTurnNoToolMs).toBe(17_000);
+
+    // (b) <=10s and <=6s remaining stay tightly clamped instead of bouncing back to 105s / 44k!
+    const endgame10s = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      isStrongBaseline: true,
+      consecutiveAborts: 3,
+      completedToolTurns: 2,
+      remainingWallMs: 10_000,
+      observedCharsPerSec: 720,
+    });
+    expect(endgame10s.maxSingleTurnNoToolMs).toBe(9_500);
+    expect(endgame10s.maxThinkingCharsNoTool).toBeLessThanOrEqual(8_000);
+    const endgame4s = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      isStrongBaseline: true,
+      consecutiveAborts: 3,
+      completedToolTurns: 2,
+      remainingWallMs: 4_000,
+      observedCharsPerSec: 720,
+    });
+    expect(endgame4s.maxSingleTurnNoToolMs).toBe(3_500);
+    expect(endgame4s.maxThinkingCharsNoTool).toBeLessThanOrEqual(4_000);
+
+    // (c) Deep post-breakthrough recovery (prevAborted=42k, 28s left) keeps >=20s / >=14k instead of chopping to 13k!
+    const deepPostBreak = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      isStrongBaseline: true,
+      consecutiveAborts: 1,
+      completedToolTurns: 2,
+      lastAbortedThinkingChars: 42_000,
+      remainingWallMs: 28_000,
+      observedCharsPerSec: 720,
+    });
+    expect(deepPostBreak.maxSingleTurnNoToolMs).toBe(22_000);
+    expect(deepPostBreak.maxThinkingCharsNoTool).toBeGreaterThanOrEqual(15_000);
+
+    // (d) Turn-0 ignores monotonicFloor even after a 52k abort (breaks 52k -> 52k -> 52k lockup!)
+    //     while restored `high`-thinking survivors (`isUnlockTurn: false`) keep full high headroom!
+    const turn0No52k = computeWatchdogTurnLimits({
+      isStrongThinking: false,
+      isStrongBaseline: true,
+      isUnlockTurn: true,
+      consecutiveAborts: 1,
+      completedToolTurns: 0,
+      lastAbortedThinkingChars: 52_000,
+    });
+    expect(turn0No52k.maxThinkingCharsNoTool).toBe(30_000);
+    expect(turn0No52k.maxSingleTurnNoToolMs).toBe(75_000);
+    const turn0HighSurvivor = computeWatchdogTurnLimits({
+      isStrongThinking: true,
+      isStrongBaseline: true,
+      isUnlockTurn: false,
+      consecutiveAborts: 1,
+      completedToolTurns: 0,
+    });
+    expect(turn0HighSurvivor.maxThinkingCharsNoTool).toBeGreaterThanOrEqual(40_000);
+
+    // 3. attachLlmTurnWatchdog: grants one-shot imminent-action finalization grace when drafting Python code at cap,
+    //    and denies nonLoopCharExtension when whole-turn semantic backtrack density exceeds 1.8 / 1k chars!
+    let listeners: Array<(ev: any) => void> = [];
+    let abortCount = 0;
+    const fakeSession = {
+      subscribe(fn: (ev: any) => void) {
+        listeners.push(fn);
+        return () => {
+          listeners = listeners.filter((x) => x !== fn);
+        };
+      },
+      async abort() {
+        abortCount += 1;
+      },
+      state: { messages: [] },
+    } as any;
+    const wdGrace = attachLlmTurnWatchdog({
+      session: fakeSession,
+      maxSingleTurnNoToolMs: 60_000,
+      maxThinkingCharsNoTool: 8_000,
+      nonLoopCharExtension: 0,
+      getRemainingWallMs: () => 120_000,
+      shouldSuppress: () => false,
+    });
+    const hGrace = wdGrace.beginPrompt();
+    const emit = (ev: any) => listeners.forEach((fn) => fn(ev));
+    emit({ type: "turn_start" });
+    emit({ type: "message_start", message: { role: "assistant" } });
+    // Stream ~7,950 unique chars (just under 8,000) then cross 8,000c while drafting concrete Python code!
+    const uniqPrefix = Array.from({ length: 300 }, (_, i) => `step_${i}_value_${i * 13 + 7}_checked_ok `).join("").slice(0, 7_950);
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: uniqPrefix } });
+    emit({
+      type: "message_update",
+      assistantMessageEvent: {
+        type: "thinking_delta",
+        delta: "\nNow let's write the script:\n```python\nimport struct\ndef solve_instance(n, e):\n    return n ^ e\n",
+      },
+    });
+    expect(abortCount).toBe(0);
+    expect(wdGrace.didFire()).toBe(false);
+    expect(wdGrace.getActiveLimits().maxThinkingCharsNoTool).toBeGreaterThan(8_000);
+    hGrace.stopTimer();
+    wdGrace.dispose();
+
+    // Whole-turn rumination denies +6k extension at 21k chars even when the final 1,600 chars look calm!
+    abortCount = 0;
+    const wdRum = attachLlmTurnWatchdog({
+      session: fakeSession,
+      maxSingleTurnNoToolMs: 60_000,
+      maxThinkingCharsNoTool: 21_000,
+      nonLoopCharExtension: 6_000,
+      getRemainingWallMs: () => 180_000,
+      shouldSuppress: () => false,
+    });
+    const hRum = wdRum.beginPrompt();
+    emit({ type: "turn_start" });
+    emit({ type: "message_start", message: { role: "assistant" } });
+    const noisyEarly = Array.from(
+      { length: 45 },
+      (_, i) => `Wait hmm maybe approach_${i} doesn't work, let me reconsider path_${i * 3}. `,
+    ).join("");
+    const calmTail = Array.from(
+      { length: 420 },
+      (_, i) => `analyzing_component_${i}_offset_${i * 17}_field_${i + 99}_relation `,
+    ).join("");
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: noisyEarly } });
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: calmTail } });
+    expect(wdRum.didFire()).toBe(true);
+    expect(wdRum.getReason()).toBe("thinking_spiral");
+    expect(abortCount).toBe(1);
+    hRum.stopTimer();
+    wdRum.dispose();
+
+    // 4. buildInspectedArtifactsSummary (.skel.c partial read fix, I/O VA extraction, ALREADY READ line)
+    //    & buildDeterministicL0DeadEndSummary (`omitPrivateScriptNames: true`)
+    const db = openDatabase(":memory:");
+    const repos = createRepositories(db);
+    const ts = nowIso();
+    const jobId = createId("job");
+    const wId = createId("wrk");
+    repos.jobs.create({
+      id: jobId,
+      challengeId: "local:r44-cov",
+      challenge: {
+        id: "local:r44-cov",
+        source: "local",
+        name: "r44-cov",
+        category: "rev",
+        description: "Test",
+        flagPattern: "CTF\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      imageProfile: "ctf-rev-pwn",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: wId,
+      jobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r44-cov.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 2,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_r44_ov",
+      jobId,
+      workerId: wId,
+      turnIndex: 1,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/app", action: "overview" }),
+      rawOutput:
+        " * I/O sites:\n" +
+        " *   L1714 [@0x0040b4e3]: std::getline(&cin, &buf)\n" +
+        "## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n" +
+        "- FUN_00407037 (2844 lines, 99000 chars): /tmp/ghidra_cache/abc/exports/decompile_FUN_00407037_865d13ed.c\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    // Partial `tail -60 *.skel.c` must NOT silence UNREAD spans!
+    repos.toolTraces.insert({
+      id: "tc_r44_tail_skel",
+      jobId,
+      workerId: wId,
+      turnIndex: 2,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "tail -60 /tmp/ghidra_cache/abc/exports/decompile_FUN_00407037_865d13ed.skel.c" }),
+      rawOutput: "/* footer */",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_r44_priv_script",
+      jobId,
+      workerId: wId,
+      turnIndex: 3,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/private_attempt.py" }),
+      rawOutput: "no match",
+      exitCode: 1,
+      signalScore: 1,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const sumAfterTail = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(sumAfterTail).toContain("Ghidra I/O call-site VAs");
+    expect(sumAfterTail).toContain("@0x0040b4e3");
+    expect(sumAfterTail).toContain("Large Ghidra exports partially read");
+    expect(sumAfterTail).toContain("UNREAD: L1..L2844");
+
+    // Full `cat *.skel.c` DOES mark FUN_00407037 broadly read and emits ALREADY READ line!
+    repos.toolTraces.insert({
+      id: "tc_r44_cat_skel",
+      jobId,
+      workerId: wId,
+      turnIndex: 4,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "cat /tmp/ghidra_cache/abc/exports/decompile_FUN_00407037_865d13ed.skel.c" }),
+      rawOutput: "/* full skeleton */",
+      exitCode: 0,
+      signalScore: 3,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const sumAfterCat = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(sumAfterCat).toContain("Ghidra auto-exports ALREADY READ: FUN_00407037 (2844L)");
+    expect(sumAfterCat).not.toContain("Large Ghidra exports partially read");
+
+    // Clean-room dead-end summary omits private L0 script filenames (`private_attempt.py`)!
+    const cleanDeadEnd = buildDeterministicL0DeadEndSummary(repos, jobId, wId, "stalled", [], {
+      omitPrivateScriptNames: true,
+    });
+    expect(cleanDeadEnd.markdown).not.toContain("private_attempt.py");
+    expect(cleanDeadEnd.markdown).toContain("NOT mounted in your clean container");
+
+    // 5. Compact decompile preservation in harvestRecentTraces + explicit middle-omission marker
+    //    + full-span ALREADY READ coverage in buildInspectedArtifactsSummary (r44.1)
+    repos.toolTraces.insert({
+      id: "tc_r441_ov_small",
+      jobId,
+      workerId: wId,
+      turnIndex: 5,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/mod.ko", action: "overview" }),
+      rawOutput:
+        "## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n" +
+        "- device_ioctl (81 lines, 2543 chars): /tmp/ghidra_cache/abc/exports/decompile_device_ioctl_11223344.c\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const middleBranchMarker = "if (cmd == 0x7002) { check_stage2_unique(); }";
+    const compactDecompileBody =
+      `${"/* header */\n".repeat(95)}${middleBranchMarker}\n${"/* footer */\n".repeat(95)}`; // ~2500 chars
+    repos.toolTraces.insert({
+      id: "tc_r441_read_small",
+      jobId,
+      workerId: wId,
+      turnIndex: 6,
+      toolName: "read",
+      argsJson: JSON.stringify({ path: "/tmp/ghidra_cache/abc/exports/decompile_device_ioctl_11223344.c" }),
+      rawOutput: compactDecompileBody,
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const hugeBashOut = `${"H".repeat(900)}MIDDLE_SKIPPED_TEXT${"T".repeat(900)}`;
+    repos.toolTraces.insert({
+      id: "tc_r441_huge_bash",
+      jobId,
+      workerId: wId,
+      turnIndex: 7,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "python3 /work/dump_all.py" }),
+      rawOutput: hugeBashOut,
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const sumAfterSmallRead = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(sumAfterSmallRead).toContain("device_ioctl (81L)");
+    expect(sumAfterSmallRead).toContain("Ghidra auto-exports ALREADY READ:");
+    // Failed command (`rc=1`) and piped `head -n 600 | tail -n 50` on a 550L export must NOT mark ALREADY READ!
+    repos.toolTraces.insert({
+      id: "tc_r441_ov_550",
+      jobId,
+      workerId: wId,
+      turnIndex: 8,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/mod2", action: "overview" }),
+      rawOutput:
+        "## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n" +
+        "- big_fn (550 lines, 18000 chars): /tmp/ghidra_cache/abc/exports/decompile_big_fn_22334455.c\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_r441_fail_head",
+      jobId,
+      workerId: wId,
+      turnIndex: 9,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "head -n 600 /tmp/ghidra_cache/abc/exports/decompile_big_fn_22334455.c" }),
+      rawOutput: "Permission denied",
+      exitCode: 1,
+      signalScore: 0,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    repos.toolTraces.insert({
+      id: "tc_r441_pipe_slice",
+      jobId,
+      workerId: wId,
+      turnIndex: 10,
+      toolName: "bash",
+      argsJson: JSON.stringify({ command: "head -n 550 /tmp/ghidra_cache/abc/exports/decompile_big_fn_22334455.c | tail -n 50" }),
+      rawOutput: "/* 50 lines */",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const sumAfterPipeSlice = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(sumAfterPipeSlice).not.toContain("ALREADY READ: device_ioctl (81L), big_fn");
+    expect(sumAfterPipeSlice).toContain("big_fn (550L");
+    expect(sumAfterPipeSlice).toContain("UNREAD: L1..L500");
+
+    const harvestedCompact = harvestRecentTraces(repos, jobId, 10_500, wId, ["tc_r441_read_small", "tc_r441_huge_bash"]);
+    expect(harvestedCompact).toContain(middleBranchMarker);
+    expect(harvestedCompact).toContain("HOST PREVIEW OMITTED");
+    expect(harvestedCompact).toContain("NOT UNREAD BY WORKER");
+
+    // Casual `hmm`/`wait` fillers at ~2.5/1k MUST still receive +6k extension (zero false-positive chop!),
+    // while strong abandonment rumination (`doesn't work`/`let me reconsider`) denies +6k!
+    abortCount = 0;
+    const wdCasual = attachLlmTurnWatchdog({
+      session: fakeSession,
+      maxSingleTurnNoToolMs: 60_000,
+      maxThinkingCharsNoTool: 21_000,
+      nonLoopCharExtension: 6_000,
+      getRemainingWallMs: () => 180_000,
+      shouldSuppress: () => false,
+    });
+    const hCasual = wdCasual.beginPrompt();
+    emit({ type: "turn_start" });
+    emit({ type: "message_start", message: { role: "assistant" } });
+    const casualStepFillers = Array.from(
+      { length: 30 },
+      (_, i) => `Hmm checking equation_${i} with modulus_factor_${i * 19 + 3} wait verifying residue_${i + 11}. `,
+    ).join("");
+    const vocab = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "theta", "lambda", "sigma", "omega", "kappa", "prime", "basis", "matrix", "vector", "scalar", "oracle", "lattice", "kernel", "branch", "offset", "buffer", "cipher", "digest"];
+    const calmSuffix = Array.from(
+      { length: 420 },
+      (_, i) =>
+        `${vocab[i % vocab.length]}${i} ${vocab[(i * 7 + 3) % vocab.length]}_${(i * 31 + 17) % 997} ` +
+        `${vocab[(i * 13 + 5) % vocab.length]}(${i * 3 + 1},${(i * 29) % 521}) `,
+    ).join("");
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: casualStepFillers } });
+    emit({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: calmSuffix.slice(0, 19_000) } });
+    expect(wdCasual.didFire()).toBe(false);
+    expect(abortCount).toBe(0);
+    hCasual.stopTimer();
+    wdCasual.dispose();
+
+    // 6. isDistilledCheckpointGrounded: rejects cross-challenge hallucinations & accepts grounded checkpoints
+    //    (including zero-padded 1-2 nibble hex literals like `0x0a` / `0x00ff`!)
+    const samplePwnDraft =
+      "Examining nononode and goodbye stack frame: node2.buffer is 15 bytes, node1.buffer is 15 bytes, GNU_STACK is RWE executable stack, offsets 0x0a and 0x00ff. " +
+      "We can place a 13-byte shellcode chunk in node2.buffer ending with a 2-byte short jump to node1.buffer.";
+    const hallucinatedCheckpoint =
+      "- RULED OUT IN PRIOR THINKING: Black/white pixel block-count comparison, ret2dlresolve gadget chain, SROP sigreturn frame, and execl stub.\n" +
+      "- HIGHEST-LEVERAGE UNTESTED IDEA: Probe the JPEG quantization matrix header for hidden LSB watermark bits.\n" +
+      "- IMMEDIATE EXECUTABLE EXPERIMENT: Run PIL histogram analysis over image channels.";
+    const groundedCheckpoint =
+      "- RULED OUT IN PRIOR THINKING: Missing NUL termination leak on node1.buffer because padding byte is 0x0a and mask is 0x00ff.\n" +
+      "- HIGHEST-LEVERAGE UNTESTED IDEA: Place 13-byte shellcode in node2.buffer with 2-byte short jump to node1.buffer on GNU_STACK RWE.\n" +
+      "- IMMEDIATE EXECUTABLE EXPERIMENT: Test two-part shellcode split across node2.buffer and node1.buffer locally.";
+    expect(isDistilledCheckpointGrounded(hallucinatedCheckpoint, samplePwnDraft)).toBe(false);
+    expect(isDistilledCheckpointGrounded(groundedCheckpoint, samplePwnDraft)).toBe(true);
+
+    // 7. buildInspectedArtifactsSummary surfaces auto-extracted Ghidra `.handlers.txt` & `.tables.json` sidecars!
+    repos.toolTraces.insert({
+      id: "tc_r442_v14_ov",
+      jobId,
+      workerId: wId,
+      turnIndex: 11,
+      toolName: "ghidra_decompile",
+      argsJson: JSON.stringify({ binary_path: "/work/vm", action: "overview" }),
+      rawOutput:
+        "## Auto-Exported Full Pseudo-C Files (0ms cached — grep/sed/read directly)\n" +
+        "- vm_dispatch (1200 lines, 42000 chars): /tmp/ghidra_cache/deadbeef/exports/decompile_vm_dispatch_11112222.c" +
+        " | handlers (12 handlers): /tmp/ghidra_cache/deadbeef/exports/decompile_vm_dispatch_11112222.handlers.txt" +
+        " | tables (96 str_to_int): /tmp/ghidra_cache/deadbeef/exports/decompile_init_tbl_33334444.tables.json\n",
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const sumWithSidecars = buildInspectedArtifactsSummary(repos, jobId, true);
+    expect(sumWithSidecars).toContain("Ghidra auto-extracted tables/handlers");
+    expect(sumWithSidecars).toContain(".handlers.txt");
+    expect(sumWithSidecars).toContain(".tables.json");
 
     db.close();
   });

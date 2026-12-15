@@ -34,7 +34,7 @@ const GHIDRA_STAGED_JAVA = `${GHIDRA_STAGE_DIR}/DecompileQuery.java`;
 const GHIDRA_STAGED_FAST_JAVA = `${GHIDRA_STAGE_DIR}/FastAnalysisPreset.java`;
 const GHIDRA_COALESCE_WINDOW_MS = 15;
 const GHIDRA_MAX_BATCH_QUERIES = 16;
-const GHIDRA_HOST_CACHE_VERSION = "v12";
+const GHIDRA_HOST_CACHE_VERSION = "v14";
 const GHIDRA_HOST_CACHE_MAX_ENTRIES = 512;
 
 const WEB_STAGE_PY = "/tmp/_ctf_web/browser_eval.py";
@@ -46,7 +46,7 @@ const stagedGhidraContainers = new Map<string, Promise<boolean>>();
 let hostGdbProbeAsset: Buffer | null | undefined;
 const stagedGdbContainers = new Map<string, Promise<boolean>>();
 /**
- * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v12::${itemKey}`.
+ * Job-scoped host-side Ghidra result cache keyed by `${jobId}::${sha256}::v14::${itemKey}`.
  * Shares Ghidra results instantaneously (~50ms sha256 check) across L0, Swarm Racers, and Subagents
  * even across fresh containers or copied paths (`/tmp/`, `/work/.prior_solver/`), while tracking warm
  * container projects strictly per `(containerId, binaryPath)` so cold containers always get full cold timeouts!
@@ -484,9 +484,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
       }
 
       // Materialize exported files referenced by host-cache hits (both direct `decompile`/`disasm`
-      // hits AND `overview` auto-exported main/helper `.c` files) inside the current container if missing,
-      // so Clean Racer #2 can immediately `grep`/`sed`/`read` large functions without hitting Ghidra!
+      // hits, `overview` auto-exported `.c` files, AND `.skel.c`/`.handlers.txt`/`.tables.json` sidecars)
+      // inside the current container if missing, so Clean Racer #2 never gets ENOENT on cached exports!
       const filesToMaterialize = new Map<string, string>();
+      const sidecarPathRe =
+        /(\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+(?:\.skel\.c|\.handlers\.txt|\.tables\.json))/g;
       for (const hit of hostCachedByKey.values()) {
         const m = /^\/\/ Full output saved \([^)]+\): (\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+)\s/.exec(hit.text);
         if (m?.[1]) {
@@ -494,9 +496,21 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           const cleanBody = nlIdx >= 0 ? hit.text.slice(nlIdx + 1) : hit.text;
           filesToMaterialize.set(m[1], cleanBody);
         }
+        if (ctx.jobId && verifiedSha) {
+          for (const sm of hit.text.matchAll(sidecarPathRe)) {
+            const scPath = sm[1]!;
+            if (filesToMaterialize.has(scPath)) continue;
+            const scHit = hostGhidraResultCache.get(
+              `${ctx.jobId}::${verifiedSha}::${GHIDRA_HOST_CACHE_VERSION}::sidecar|${scPath}`,
+            );
+            if (scHit?.text) {
+              filesToMaterialize.set(scPath, scHit.text);
+            }
+          }
+        }
         if (ctx.jobId && verifiedSha && hit.text.includes("## Auto-Exported Full Pseudo-C Files")) {
           const autoRe =
-            /^- (.+?) \(\d+ lines, \d+ chars\): (\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+)$/gm;
+            /^- (.+?) \(\d+ lines, \d+ chars\): (\/tmp\/ghidra_cache\/[0-9a-f]+\/exports\/[A-Za-z0-9_.-]+)(?:\s|$)/gm;
           let am: RegExpExecArray | null;
           while ((am = autoRe.exec(hit.text)) !== null) {
             const fnName = am[1]!.trim();
@@ -509,6 +523,16 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               const nlIdx = autoHit.text.startsWith("// Full output saved (") ? autoHit.text.indexOf("\n") : -1;
               const cleanBody = nlIdx >= 0 ? autoHit.text.slice(nlIdx + 1) : autoHit.text;
               filesToMaterialize.set(expPath, cleanBody);
+              for (const sm of autoHit.text.matchAll(sidecarPathRe)) {
+                const scPath = sm[1]!;
+                if (filesToMaterialize.has(scPath)) continue;
+                const scHit = hostGhidraResultCache.get(
+                  `${ctx.jobId}::${verifiedSha}::${GHIDRA_HOST_CACHE_VERSION}::sidecar|${scPath}`,
+                );
+                if (scHit?.text) {
+                  filesToMaterialize.set(scPath, scHit.text);
+                }
+              }
             }
           }
         }
@@ -666,6 +690,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
         project_ready?: boolean;
         results?: Record<string, { ok: boolean; cached: boolean; text: string }>;
         auto_cached?: Record<string, string>;
+        auto_sidecars?: Record<string, string>;
       } | null = null;
       try {
         const jsonLine = res.stdout.trim().split("\n").reverse().find((l) => l.trim().startsWith("{"));
@@ -710,6 +735,16 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
                   setHostGhidraCacheEntry(
                     `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::decompile|${fnName}|0`,
                     { ok: true, text: expText },
+                  );
+                }
+              }
+            }
+            if (parsed.auto_sidecars && typeof parsed.auto_sidecars === "object") {
+              for (const [scPath, scText] of Object.entries(parsed.auto_sidecars)) {
+                if (scPath && typeof scText === "string" && scText.trim()) {
+                  setHostGhidraCacheEntry(
+                    `${ctx.jobId}::${sha}::${GHIDRA_HOST_CACHE_VERSION}::sidecar|${scPath}`,
+                    { ok: true, text: scText },
                   );
                 }
               }
@@ -1328,11 +1363,11 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
           name: "gdb_probe",
           label: "Deterministic GDB crash triage & breakpoint probe",
           description:
-            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, custom inspect commands, OR multi-hit dynamic function/breakpoint tracing (`action='trace'` with `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`, and automatic soft-deadline flushing). " +
+            "Run a binary non-interactively under `gdb -nx -batch` (~1s) to inspect exact cyclic crash offsets, PIE/libc/ld/heap/stack base addresses, `rsp % 16` stack alignment, stack annotations, disassembly, custom inspect commands, OR multi-hit dynamic function/breakpoint tracing (`action='trace'` with `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `bp_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`, and automatic soft-deadline flushing). " +
             "Automatically runs `/tmp/pwn_env/<bin>` when Phase 0 staged bundled libc/ld (set use_pwn_env=false to override). " +
             "Breakpoints accept symbol names (e.g. 'main', 'memcmp'), absolute `*0x...`, PIE-relative `*+0x1234`, or Ghidra synthetic names (`FUN_<hex>`). By default `skip_loader=true` advances past ld.so startup to AT_ENTRY and filters dynamic-linker hits.",
           promptSnippet:
-            "Deterministic GDB crash triage, breakpoint inspection, and multi-hit dynamic function/loop tracing (`action='trace'`, `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`)",
+            "Deterministic GDB crash triage, breakpoint inspection, and multi-hit dynamic function/loop tracing (`action='trace'`, `max_hits`, `ignore_hits`, `start_after_bp`, `start_after_hits`, `start_after_cond`, `bp_cond`, `trace_cmds`, `log_return`, `ret_cmds`, `skip_loader`, `dedup`)",
           parameters: Type.Object({
             binary_path: Type.String({ minLength: 1, description: "Path to ELF binary inside container, e.g. /work/vuln" }),
             action: Type.Optional(
@@ -1380,7 +1415,7 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
             start_after_bp: Type.Optional(
               Type.String({
                 minLength: 1,
-                description: "Optional trigger breakpoint (e.g. 'getline', 'fgets', 'read', 'FUN_<hex>', or '*0x...') that must fire BEFORE target `breakpoints` are armed (ideal for tracing hot comparators strictly after user input)",
+                description: "Optional trigger breakpoint (e.g. '*0x...' from ghidra_decompile overview `I/O sites [@0x...]`, 'FUN_<hex>', 'getline', 'fgets', 'read') that must fire BEFORE target `breakpoints` are armed (fails fast with symbol suggestions if unbound; prefer exact I/O call-site VAs when generic symbols also fire during file loading)",
               }),
             ),
             start_after_hits: Type.Optional(
@@ -1394,6 +1429,12 @@ export function createCtfAciExtension(ctx: CtfExtensionContext): ExtensionFactor
               Type.String({
                 minLength: 1,
                 description: "Optional GDB breakpoint condition on `start_after_bp` (e.g. '$rdi == 0' for fd=stdin)",
+              }),
+            ),
+            bp_cond: Type.Optional(
+              Type.String({
+                minLength: 1,
+                description: "Optional GDB breakpoint condition applied to target `breakpoints` (e.g. '$rdi != $rsi' or '*(char*)$rsi == 0x66')",
               }),
             ),
             trace_cmds: Type.Optional(

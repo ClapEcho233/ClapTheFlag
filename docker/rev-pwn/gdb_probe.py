@@ -485,28 +485,211 @@ def _resolve_bp_spec(raw_bp, pie_base, ptr_sz):
     return b, None, None
 
 
-def _install_breakpoints(raw_bps, pie_base):
+_IFUNC_DYNSYM_CACHE = {}  # lib_path -> (dict[sym_name, set[int]], list[(p_off, p_vaddr, p_flags)])
+
+def _parse_elf_ifuncs(lib_path):
+    """Parse ELF32/ELF64 .dynsym for STT_GNU_IFUNC (st_type == 10) symbols via bounded seek reads (zero huge RAM spikes)."""
+    if lib_path in _IFUNC_DYNSYM_CACHE:
+        return _IFUNC_DYNSYM_CACHE[lib_path]
+    res = {}
+    load_segs = []
+    try:
+        file_sz = os.path.getsize(lib_path)
+        if file_sz < 64:
+            _IFUNC_DYNSYM_CACHE[lib_path] = (res, load_segs)
+            return res, load_segs
+        with open(lib_path, "rb") as f:
+            hdr = f.read(64)
+            if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+                _IFUNC_DYNSYM_CACHE[lib_path] = (res, load_segs)
+                return res, load_segs
+            ei_class = hdr[4]
+            endian = "<" if hdr[5] == 1 else ">"
+            if ei_class == 2 and len(hdr) >= 64:
+                e_phoff, e_shoff = struct.unpack_from(f"{endian}QQ", hdr, 32)
+                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(f"{endian}HHHH", hdr, 54)
+                if e_phentsize >= 56 and 0 < e_phnum <= 128 and e_phoff + e_phnum * e_phentsize <= file_sz:
+                    f.seek(e_phoff)
+                    ph_buf = f.read(e_phnum * e_phentsize)
+                    for i in range(e_phnum):
+                        off = i * e_phentsize
+                        p_type, p_flags, p_offset, p_vaddr = struct.unpack_from(f"{endian}IIQQ", ph_buf, off)
+                        if p_type == 1:
+                            load_segs.append((p_offset, p_vaddr, p_flags))
+                if e_shentsize >= 64 and 0 < e_shnum <= 4096 and e_shoff + e_shnum * e_shentsize <= file_sz:
+                    f.seek(e_shoff)
+                    sh_buf = f.read(e_shnum * e_shentsize)
+                    shdrs = []
+                    for i in range(e_shnum):
+                        off = i * e_shentsize
+                        sh_type, _flags, _addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = struct.unpack_from(
+                            f"{endian}IQQQQIIQQ", sh_buf, off + 4
+                        )
+                        shdrs.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+                    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in shdrs:
+                        if sh_type == 11 and sh_entsize >= 24 and 0 < sh_size <= 8 * 1024 * 1024 and 0 <= sh_link < len(shdrs):
+                            _, str_off, str_sz, _, _ = shdrs[sh_link]
+                            if str_sz <= 0 or str_sz > 8 * 1024 * 1024 or str_off + str_sz > file_sz or sh_offset + sh_size > file_sz:
+                                continue
+                            f.seek(str_off)
+                            strtab = f.read(str_sz)
+                            f.seek(sh_offset)
+                            sym_buf = f.read(sh_size)
+                            count = sh_size // sh_entsize
+                            for j in range(count):
+                                soff = j * sh_entsize
+                                st_name, st_info, _other, st_shndx, st_value, _sz = struct.unpack_from(f"{endian}IBBHQQ", sym_buf, soff)
+                                if (st_info & 0xF) == 10 and st_shndx != 0 and st_value:
+                                    end_z = strtab.find(b"\x00", st_name)
+                                    if end_z > st_name:
+                                        name = strtab[st_name:end_z].decode("ascii", errors="ignore")
+                                        if name:
+                                            res.setdefault(name, set()).add(st_value)
+            elif ei_class == 1:
+                e_phoff, e_shoff = struct.unpack_from(f"{endian}II", hdr, 28)
+                e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from(f"{endian}HHHH", hdr, 42)
+                if e_phentsize >= 32 and 0 < e_phnum <= 128 and e_phoff + e_phnum * e_phentsize <= file_sz:
+                    f.seek(e_phoff)
+                    ph_buf = f.read(e_phnum * e_phentsize)
+                    for i in range(e_phnum):
+                        off = i * e_phentsize
+                        p_type, p_offset, p_vaddr, _paddr, _fsz, _msz, p_flags = struct.unpack_from(f"{endian}IIIIIII", ph_buf, off)
+                        if p_type == 1:
+                            load_segs.append((p_offset, p_vaddr, p_flags))
+                if e_shentsize >= 40 and 0 < e_shnum <= 4096 and e_shoff + e_shnum * e_shentsize <= file_sz:
+                    f.seek(e_shoff)
+                    sh_buf = f.read(e_shnum * e_shentsize)
+                    shdrs = []
+                    for i in range(e_shnum):
+                        off = i * e_shentsize
+                        sh_type, _flags, _addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = struct.unpack_from(
+                            f"{endian}IIIIIIIII", sh_buf, off + 4
+                        )
+                        shdrs.append((sh_type, sh_offset, sh_size, sh_link, sh_entsize))
+                    for sh_type, sh_offset, sh_size, sh_link, sh_entsize in shdrs:
+                        if sh_type == 11 and sh_entsize >= 16 and 0 < sh_size <= 8 * 1024 * 1024 and 0 <= sh_link < len(shdrs):
+                            _, str_off, str_sz, _, _ = shdrs[sh_link]
+                            if str_sz <= 0 or str_sz > 8 * 1024 * 1024 or str_off + str_sz > file_sz or sh_offset + sh_size > file_sz:
+                                continue
+                            f.seek(str_off)
+                            strtab = f.read(str_sz)
+                            f.seek(sh_offset)
+                            sym_buf = f.read(sh_size)
+                            count = sh_size // sh_entsize
+                            for j in range(count):
+                                soff = j * sh_entsize
+                                st_name, st_value, _sz, st_info, _other, st_shndx = struct.unpack_from(f"{endian}IIIBBH", sym_buf, soff)
+                                if (st_info & 0xF) == 10 and st_shndx != 0 and st_value:
+                                    end_z = strtab.find(b"\x00", st_name)
+                                    if end_z > st_name:
+                                        name = strtab[st_name:end_z].decode("ascii", errors="ignore")
+                                        if name:
+                                            res.setdefault(name, set()).add(st_value)
+    except Exception:
+        pass
+    _IFUNC_DYNSYM_CACHE[lib_path] = (res, load_segs)
+    return res, load_segs
+
+def _find_dynsym_ifunc_addrs(sym_name, pid):
+    """Return set of runtime GNU IFUNC resolver addresses for `sym_name` across mapped .so libraries."""
+    out = set()
+    if not pid or not sym_name:
+        return out
+    try:
+        page_mask = ~(os.sysconf("SC_PAGE_SIZE") - 1)
+    except Exception:
+        page_mask = ~0xFFF
+    maps_by_path = {}
+    try:
+        with open(f"/proc/{pid}/maps", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                m = re.match(r"^([0-9a-fA-F]+)-[0-9a-fA-F]+\s+(\S+)\s+([0-9a-fA-F]+)\s+\S+\s+\d+\s+(/.*\.so(?:\.[\d.]+)?)$", line.strip())
+                if not m:
+                    continue
+                lo, perms, foff, path = int(m.group(1), 16), m.group(2), int(m.group(3), 16), m.group(4).strip()
+                maps_by_path.setdefault(path, []).append((lo, perms, foff))
+    except OSError:
+        return out
+    ordered_paths = sorted(maps_by_path.keys(), key=lambda p: (0 if "libc" in os.path.basename(p) else 1, p))
+    for path in ordered_paths[:16]:
+        if not os.path.isfile(path):
+            continue
+        ifuncs, load_segs = _parse_elf_ifuncs(path)
+        st_vals = ifuncs.get(sym_name)
+        if not st_vals:
+            continue
+        load_bias = None
+        segs = maps_by_path[path]
+        # Prefer exact permission+offset PT_LOAD match (handles multi-segment pages and 64KB ARM64 pages)
+        for lo, perms, foff in segs:
+            for p_off, p_vaddr, pf in load_segs:
+                if foff == (p_off & page_mask) and ("x" in perms) == bool(pf & 1) and ("w" in perms) == bool(pf & 2):
+                    load_bias = lo - (p_vaddr & page_mask)
+                    break
+            if load_bias is not None:
+                break
+        if load_bias is None:
+            for lo, perms, foff in segs:
+                for p_off, p_vaddr, _pf in load_segs:
+                    if foff == (p_off & page_mask):
+                        load_bias = lo - (p_vaddr & page_mask)
+                        break
+                if load_bias is not None:
+                    break
+        if load_bias is None and segs:
+            load_bias = segs[0][0] - segs[0][2]
+        if load_bias is not None:
+            for st_val in st_vals:
+                if load_bias + st_val > 0x1000:
+                    out.add(load_bias + st_val)
+    return out
+
+
+def _collect_bp_addrs(bp_out, bp_num):
+    """Extract all bound addresses from `b` output AND `info breakpoint <num>` for multi-location breakpoints."""
+    addrs = set()
+    for am in re.finditer(r"\bat\s+(0x[0-9a-fA-F]+)", bp_out):
+        try:
+            addrs.add(int(am.group(1), 16))
+        except Exception:
+            pass
+    if bp_num and ("locations)" in bp_out or not addrs):
+        ib = safe_exec(f"info breakpoint {bp_num}")
+        for am in re.finditer(r"\b(0x[0-9a-fA-F]{4,16})\b", ib):
+            try:
+                val = int(am.group(1), 16)
+                if val > 0x1000:
+                    addrs.add(val)
+            except Exception:
+                pass
+    return addrs
+
+
+def _install_breakpoints(raw_bps, pie_base, bp_cond=""):
     _, ptr_sz = detect_arch()
     bound = 0
     errors = []
     notes = []
     bound_addrs = set()
     ifunc_resolvers = {}  # addr -> (spec, bp_num, plt_bp_num_or_None)
+    cur_pid = get_pid()
     for bp in raw_bps[:8]:
         spec, note, resolved_addr = _resolve_bp_spec(bp, pie_base, ptr_sz)
         if not spec:
             continue
         is_bare_sym = resolved_addr is None and not spec.startswith("*") and "@" not in spec
-        resolver_addr = None
+        resolver_addrs = set()
         if is_bare_sym:
             info_addr = safe_exec(f"info address {spec}").strip()
             if "indirect function" in info_addr.lower():
                 m_ra = re.search(r"\bat\s+(0x[0-9a-fA-F]+)", info_addr)
                 if m_ra:
                     try:
-                        resolver_addr = int(m_ra.group(1), 16)
+                        resolver_addrs.add(int(m_ra.group(1), 16))
                     except Exception:
-                        resolver_addr = None
+                        pass
+            if cur_pid:
+                resolver_addrs.update(_find_dynsym_ifunc_addrs(spec, cur_pid))
         out = safe_exec(f"b {spec}").strip()
         if "Breakpoint " in out and "<gdb error:" not in out:
             bound += 1
@@ -516,44 +699,46 @@ def _install_breakpoints(raw_bps, pie_base):
                 bound_addrs.add(resolved_addr)
             bp_m = re.search(r"Breakpoint\s+(\d+)", out)
             bp_num = bp_m.group(1) if bp_m else None
-            hit_resolver = False
-            for am in re.finditer(r"\bat\s+(0x[0-9a-fA-F]+)", out):
-                try:
-                    a_val = int(am.group(1), 16)
-                    bound_addrs.add(a_val)
-                    # Only treat as an IFUNC resolver if `b <spec>` ACTUALLY bound the resolver address
-                    # (modern GDB often auto-resolves straight to `__memcmp_avx2`, which MUST NOT be deleted!)
-                    if resolver_addr is not None and a_val == resolver_addr and bp_num:
-                        hit_resolver = True
-                except Exception:
-                    pass
-            if hit_resolver and resolver_addr is not None and bp_num:
+            bp_locs = _collect_bp_addrs(out, bp_num)
+            bound_addrs.update(bp_locs)
+            matched_resolvers = [a for a in bp_locs if a in resolver_addrs] if bp_num else []
+            if matched_resolvers and bp_num:
                 plt_bp_num = None
                 plt_out = safe_exec(f"b {spec}@plt").strip()
                 if "Breakpoint " in plt_out and "<gdb error:" not in plt_out:
                     plt_m = re.search(r"Breakpoint\s+(\d+)", plt_out)
                     plt_bp_num = plt_m.group(1) if plt_m else None
+                    if bp_cond and plt_bp_num:
+                        pc_out = safe_exec(f"condition {plt_bp_num} {bp_cond}").strip()
+                        if "<gdb error:" in pc_out:
+                            notes.append(f"bp_cond '{bp_cond}' failed on {spec}@plt: {pc_out[:90]}")
                     notes.append(f"{spec} (GNU IFUNC) -> also bound {spec}@plt")
-                    for am in re.finditer(r"\bat\s+(0x[0-9a-fA-F]+)", plt_out):
-                        try:
-                            bound_addrs.add(int(am.group(1), 16))
-                        except Exception:
-                            pass
-                ifunc_resolvers[resolver_addr] = (spec, bp_num, plt_bp_num)
+                    bound_addrs.update(_collect_bp_addrs(plt_out, plt_bp_num))
+                for ra in matched_resolvers:
+                    ifunc_resolvers[ra] = (spec, bp_num, plt_bp_num)
+            elif bp_cond and bp_num:
+                cond_out = safe_exec(f"condition {bp_num} {bp_cond}").strip()
+                if "<gdb error:" in cond_out:
+                    notes.append(f"bp_cond '{bp_cond}' failed on bp#{bp_num}: {cond_out[:90]}")
         else:
             compact_err = " ".join(ln.strip() for ln in out.splitlines()[:2])[:180]
             errors.append(f"{bp} ({spec}): {compact_err or 'failed to bind'}")
     return bound, notes, errors, bound_addrs, ifunc_resolvers
 
 
-def _handle_ifunc_handoff(pc_val, ifunc_resolvers):
+def _handle_ifunc_handoff(pc_val, ifunc_resolvers, bp_cond=""):
     """When stopped at a glibc GNU IFUNC resolver, step to caller return, bind the real resolved target
-    address in $rax/$x0, delete both the resolver and any temporary @plt breakpoint, and return True."""
+    address in $rax/$x0, delete both the resolver and any temporary @plt breakpoint, and return
+    (handled, next_stop_output, resolved_bp_num_or_None)."""
     if not ifunc_resolvers or pc_val not in ifunc_resolvers:
-        return False, None
+        return False, None, None
     spec_if, bp_num_if, plt_bp_num_if = ifunc_resolvers.pop(pc_val)
+    # Remove any sibling versioned resolver entries pointing to the same bp_num_if
+    for k_ra in [k for k, v in ifunc_resolvers.items() if v[1] == bp_num_if]:
+        ifunc_resolvers.pop(k_ra, None)
     ret_addr_if = _read_caller_ret_addr()
     safe_exec(f"delete {bp_num_if}")
+    new_bp_num = None
     if ret_addr_if and ret_addr_if > 0x1000:
         tb_if = safe_exec(f"tbreak *0x{ret_addr_if:x}")
         if "Temporary breakpoint" in tb_if and "<gdb error:" not in tb_if:
@@ -565,13 +750,19 @@ def _handle_ifunc_handoff(pc_val, ifunc_resolvers):
                 if real_target and real_target > 0x1000:
                     b_real = safe_exec(f"b *0x{real_target:x}").strip()
                     if "Breakpoint " in b_real and "<gdb error:" not in b_real:
+                        rm = re.search(r"Breakpoint\s+(\d+)", b_real)
+                        new_bp_num = rm.group(1) if rm else None
+                        if bp_cond and new_bp_num:
+                            rc_out = safe_exec(f"condition {new_bp_num} {bp_cond}").strip()
+                            if "<gdb error:" in rc_out:
+                                log(f"[BP WARNING] bp_cond '{bp_cond}' failed on IFUNC target *0x{real_target:x}: {rc_out[:90]}")
                         if plt_bp_num_if:
                             safe_exec(f"delete {plt_bp_num_if}")
                         log(f"[BP IFUNC RESOLVED] {spec_if} -> *0x{real_target:x}")
             elif not get_pid():
-                return True, stop_if
+                return True, stop_if, new_bp_num
     nxt = safe_exec("continue") if get_pid() else ""
-    return True, nxt
+    return True, nxt, new_bp_num
 
 
 def _read_caller_ret_addr():
@@ -625,19 +816,41 @@ def _eval_trace_cmds(cmds):
                     continue
         if out:
             compact = " ".join(ln.strip() for ln in out.splitlines()[:2])[:220]
+            # Auto-deref C++ `std::string*` when `x/s $reg` prints non-printable pointer bytes
+            # whose first pointer word `*(char**)$reg` points to a readable printable ASCII string!
+            m_bare = re.match(r"^x/s\s+(\$[a-zA-Z0-9_]+)$", tc)
+            if m_bare and ("Cannot access memory" not in out) and ("<gdb error:" not in out):
+                m_q = re.search(r'"((?:[^"\\]|\\.)*)"', compact)
+                if m_q is not None:
+                    q_str = m_q.group(1)
+                    looks_ptr_bytes = (not q_str) or bool(re.search(r"\\[0-7]{3}|\\x[0-9a-fA-F]{2}|\\[rntabfv]", q_str))
+                    if looks_ptr_bytes:
+                        dr = safe_exec(f"x/s *(char**){m_bare.group(1)}").strip()
+                        if dr and "Cannot access memory" not in dr and "<gdb error:" not in dr:
+                            # Extract quoted string BEFORE truncating so long >165-char C++ std::string*
+                            # values are never silently dropped when the closing quote falls past col 180!
+                            dr_one = " ".join(ln.strip() for ln in dr.splitlines()[:2])
+                            m_dq = re.search(r'"((?:[^"\\]|\\.)*)(?:"|$)', dr_one)
+                            dq = (m_dq.group(1) if m_dq else "")[:180]
+                            if len(dq) >= 2 and not re.search(r"\\[0-7]{3}|\\x[0-9a-fA-F]{2}", dq):
+                                printable = sum(1 for ch in dq if 32 <= ord(ch) <= 126)
+                                if printable * 5 >= len(dq) * 4:
+                                    compact_dr = dr_one[:180]
+                                    compact = f"{compact} [std::string* -> {compact_dr}]"
             parts.append(f"{tc} => {compact}")
     return parts
 
 
 def _normalize_dedup_key(rec):
-    # Strip incrementing GDB value-history counters (`$1 = `, `$42 = `) and dynamic heap pointers
-    # before string literals (`0x14eb3860:\t"..."` and `0x14eb3860 "..."`) so identical hits collapse cleanly!
+    # Strip incrementing GDB value-history counters (`$1 = `, `$42 = `), dynamic heap pointers,
+    # and raw pointer-byte prefixes before auto-dereferenced `[std::string* -> ...]` so identical hits collapse cleanly!
     k = re.sub(r"\$\d+\s*=\s*", "$N = ", rec)
     k = re.sub(r"0x[0-9a-fA-F]+(?::\s*|\s+)\"", "<ptr>: \"", k)
+    k = re.sub(r'<ptr>: "(?:[^"\\]|\\.)*"\s*(\[std::string\* ->)', r'\1', k)
     return k
 
 
-def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
+def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None, bp_cond=""):
     ifunc_resolvers = dict(ifunc_resolvers or {})
     trace_cmds = [str(c).strip() for c in (CFG.get("trace_cmds") or CFG.get("inspect_cmds") or []) if str(c).strip()][:6]
     ret_cmds = [str(c).strip() for c in (CFG.get("ret_cmds") or []) if str(c).strip()][:4]
@@ -645,8 +858,11 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
     dedup = bool(CFG.get("dedup", CFG.get("action") == "trace"))
     ignore_hits = max(0, min(int(CFG.get("ignore_hits", 0)), 5000))
     soft_deadline = SCRIPT_START + max(2.0, float(CFG.get("timeout_sec", 20)) - 2.0)
+    # Under dedup=True, `max_hits` caps UNIQUE records (with a generous raw-hit safety cap bounded by soft_deadline)
+    # so tight interpreter/init loops never starve post-input comparison hits!
+    max_raw_hits = min(20000, max(max_hits * 25, 5000)) if dedup else max_hits
 
-    header = f"=== GDB TRACE (bps={bps[:8]}, max_hits={max_hits}, dedup={dedup}, log_return={log_return}, skip_loader={skip_loader}{f', ignore_hits={ignore_hits}' if ignore_hits else ''}) ==="
+    header = f"=== GDB TRACE (bps={bps[:8]}, max_hits={max_hits}, dedup={dedup}, log_return={log_return}, skip_loader={skip_loader}{f', ignore_hits={ignore_hits}' if ignore_hits else ''}{f', bp_cond={bp_cond}' if bp_cond else ''}) ==="
     log(header)
     _flush_line(header)
 
@@ -660,7 +876,7 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
     stop_reason = "completed"
     cur_stop = first_stop_out
 
-    while hits < max_hits:
+    while (len(dedup_order) < max_hits and hits < max_raw_hits) if dedup else (hits < max_hits):
         if time.monotonic() >= soft_deadline:
             stop_reason = "soft_deadline"
             break
@@ -682,7 +898,7 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
             continue
 
         # Automatic GNU IFUNC resolver handoff
-        handled_if, nxt_if = _handle_ifunc_handoff(pc_val, ifunc_resolvers)
+        handled_if, nxt_if, _ = _handle_ifunc_handoff(pc_val, ifunc_resolvers, bp_cond)
         if handled_if:
             cur_stop = nxt_if or ""
             continue
@@ -764,9 +980,12 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
         if not get_pid():
             stop_reason = "exited"
             break
-        if hits >= max_hits or time.monotonic() >= soft_deadline:
-            if time.monotonic() >= soft_deadline and hits < max_hits:
+        hit_cap_reached = (len(dedup_order) >= max_hits or hits >= max_raw_hits) if dedup else (hits >= max_hits)
+        if hit_cap_reached or time.monotonic() >= soft_deadline:
+            if time.monotonic() >= soft_deadline and not hit_cap_reached:
                 stop_reason = "soft_deadline"
+            elif dedup and hits >= max_raw_hits and len(dedup_order) < max_hits:
+                stop_reason = f"max_raw_hits({max_raw_hits})"
             break
         if already_advanced_stop is not None:
             cur_stop = already_advanced_stop
@@ -774,7 +993,7 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
             cur_stop = safe_exec("continue")
 
     if dedup:
-        for idx, dkey in enumerate(dedup_order[:200], 1):
+        for idx, dkey in enumerate(dedup_order[:250], 1):
             cnt = dedup_counts[dkey]
             rec = dedup_display[dkey]
             prefix = f"[x{cnt}] " if cnt > 1 else ""
@@ -790,9 +1009,9 @@ def _run_trace_loop(first_stop_out, loader_ranges, ifunc_resolvers=None):
         extra_notes.append(f"skipped {loader_skips} ld.so hits")
     skip_note = (", " + ", ".join(extra_notes)) if extra_notes else ""
     if stop_reason == "soft_deadline":
-        footer = f"=== TRACE STOPPED AT SOFT DEADLINE (captured {hits} hits, {len(dedup_order) if dedup else len(unique_records)} unique{skip_note}) ==="
+        footer = f"=== TRACE STOPPED AT SOFT DEADLINE (captured {hits} raw hits, {len(dedup_order) if dedup else len(unique_records)} unique{skip_note}) ==="
     else:
-        footer = f"=== TRACE END ({stop_reason}; captured {hits} hits, {len(dedup_order) if dedup else len(unique_records)} unique{skip_note}) ==="
+        footer = f"=== TRACE END ({stop_reason}; captured {hits} raw hits, {len(dedup_order) if dedup else len(unique_records)} unique{skip_note}) ==="
     log(footer)
     _flush_line(footer)
 
@@ -851,27 +1070,65 @@ elif bps:
             start_after_fired = False
             start_after_hits = max(1, min(int(CFG.get("start_after_hits", 1) or 1), 5000))
             start_after_cond = str(CFG.get("start_after_cond") or "").strip()
+            bp_cond = str(CFG.get("bp_cond") or "").strip()
+            start_after_bind_failed = False
             if start_after_bp and pid0:
                 _, ptr_sz_t = detect_arch()
                 trig_spec, trig_note, trig_res_addr = _resolve_bp_spec(start_after_bp, pie_base, ptr_sz_t)
                 b_trig = safe_exec(f"b {trig_spec}").strip()
                 b_tm = re.search(r"Breakpoint\s+(\d+)", b_trig)
+                if (not b_tm or "<gdb error:" in b_trig) and trig_res_addr is None and not trig_spec.startswith("*") and "@" not in trig_spec:
+                    # Try @plt fallback for stripped C/C++ imports before failing fast
+                    b_plt = safe_exec(f"b {trig_spec}@plt").strip()
+                    b_pm = re.search(r"Breakpoint\s+(\d+)", b_plt)
+                    if b_pm and "<gdb error:" not in b_plt:
+                        b_trig, b_tm = b_plt, b_pm
+                        trig_spec = f"{trig_spec}@plt"
                 if not b_tm or "<gdb error:" in b_trig:
-                    log(f"[START_AFTER_BP WARNING] Failed to bind trigger '{start_after_bp}' ({trig_spec}): {b_trig[:140]}")
+                    tail_sym = trig_spec.rsplit("::", 1)[-1].split("@", 1)[0]
+                    sugg = []
+                    if tail_sym and len(tail_sym) >= 2:
+                        esc = re.sub(r"[^A-Za-z0-9_]", "", tail_sym)
+                        if len(esc) >= 2:
+                            fn_out = safe_exec(f"info functions {esc}").splitlines()
+                            for fln in fn_out:
+                                fln_s = fln.strip()
+                                if fln_s.startswith("0x") and len(sugg) < 5:
+                                    sugg.append(fln_s[:90])
+                    sugg_s = (" Matching symbols: " + " | ".join(sugg)) if sugg else ""
+                    log(
+                        f"[START_AFTER_BP ERROR] Failed to bind trigger '{start_after_bp}' ({trig_spec}): {b_trig[:140]}.{sugg_s} "
+                        f"Tip: pass an exact VA '*0x...' from ghidra_decompile overview `I/O sites [@0x...]` or an exported symbol."
+                    )
+                    start_after_bind_failed = True
+                    trigger_aborted = True
                 else:
                     trig_bp_num = b_tm.group(1)
-                    if start_after_cond:
+                    trig_addrs = _collect_bp_addrs(b_trig, trig_bp_num)
+                    if trig_res_addr is not None:
+                        trig_addrs.add(trig_res_addr)
+                    # Detect GNU IFUNC resolvers BEFORE applying `start_after_cond` so we don't attach
+                    # a user-argument condition onto the ld.so resolver (where $rdi is CPUID/hwcap)!
+                    trig_ifunc = {}
+                    if trig_res_addr is None and not trig_spec.startswith("*") and "@" not in trig_spec:
+                        trig_res_set = set()
+                        ia_t = safe_exec(f"info address {trig_spec}").strip()
+                        if "indirect function" in ia_t.lower():
+                            m_rat = re.search(r"\bat\s+(0x[0-9a-fA-F]+)", ia_t)
+                            if m_rat:
+                                try:
+                                    trig_res_set.add(int(m_rat.group(1), 16))
+                                except Exception:
+                                    pass
+                        if pid0:
+                            trig_res_set.update(_find_dynsym_ifunc_addrs(trig_spec, pid0))
+                        for rat_val in trig_res_set:
+                            if rat_val in trig_addrs:
+                                trig_ifunc[rat_val] = (trig_spec, trig_bp_num, None)
+                    if start_after_cond and not trig_ifunc:
                         cond_out = safe_exec(f"condition {trig_bp_num} {start_after_cond}").strip()
                         if "<gdb error:" in cond_out:
                             log(f"[START_AFTER_BP WARNING] Condition '{start_after_cond}' failed: {cond_out[:120]}")
-                    trig_addrs = set()
-                    if trig_res_addr is not None:
-                        trig_addrs.add(trig_res_addr)
-                    for am in re.finditer(r"\bat\s+(0x[0-9a-fA-F]+)", b_trig):
-                        try:
-                            trig_addrs.add(int(am.group(1), 16))
-                        except Exception:
-                            pass
                     if trig_note:
                         log(f"[START_AFTER_BP RESOLVED] {trig_note}")
                     _, cur_pc_pre = _read_pc()
@@ -889,6 +1146,7 @@ elif bps:
                     if (
                         start_after_hits == 1
                         and not start_after_cond
+                        and not trig_ifunc
                         and cur_pc_pre
                         and (cur_pc_pre in trig_addrs or (start_after_bp in ("_start", "entry") and entry_addr and cur_pc_pre == entry_addr))
                     ):
@@ -896,27 +1154,19 @@ elif bps:
                         start_after_fired = True
                         log(f"[START_AFTER_BP] Trigger '{start_after_bp}' hit #1 at 0x{cur_pc_pre:x}{_caller_note()}; arming trace breakpoints now.")
                     else:
-                        # Check if `b {trig_spec}` itself landed on a GNU IFUNC resolver or has ld.so sub-locations:
-                        # When `skip_loader` is active and multi-location or `start_after_hits <= 50`, count non-loader
-                        # hits in Python so `ld.so` hits NEVER decrement GDB's `ignore` counter!
-                        trig_ifunc = {}
-                        if trig_res_addr is None and not trig_spec.startswith("*") and "@" not in trig_spec:
-                            ia_t = safe_exec(f"info address {trig_spec}").strip()
-                            if "indirect function" in ia_t.lower():
-                                m_rat = re.search(r"\bat\s+(0x[0-9a-fA-F]+)", ia_t)
-                                if m_rat:
-                                    try:
-                                        rat_val = int(m_rat.group(1), 16)
-                                        if rat_val in trig_addrs:
-                                            trig_ifunc[rat_val] = (trig_spec, trig_bp_num, None)
-                                    except Exception:
-                                        pass
+                        # When `skip_loader` is active and multi-location or `start_after_hits <= 50` or IFUNC,
+                        # count non-loader hits in Python so `ld.so` / resolver hits NEVER decrement GDB's `ignore`!
                         has_loader_loc = bool(loader_ranges and any(_is_in_ranges(a, loader_ranges) for a in trig_addrs))
                         use_py_hit_count = (
                             start_after_hits > 1
-                            and skip_loader
-                            and bool(loader_ranges)
-                            and (has_loader_loc or "locations)" in b_trig or start_after_hits <= 50)
+                            and (
+                                bool(trig_ifunc)
+                                or (
+                                    skip_loader
+                                    and bool(loader_ranges)
+                                    and (has_loader_loc or "locations)" in b_trig or start_after_hits <= 50)
+                                )
+                            )
                         )
                         if start_after_hits > 1 and not use_py_hit_count:
                             safe_exec(f"ignore {trig_bp_num} {start_after_hits - 1}")
@@ -929,8 +1179,10 @@ elif bps:
                             and time.monotonic() < trig_deadline
                         ):
                             _, t_pc = _read_pc()
-                            h_if, nxt_t = _handle_ifunc_handoff(t_pc, trig_ifunc)
+                            h_if, nxt_t, resolved_trig_bp = _handle_ifunc_handoff(t_pc, trig_ifunc, start_after_cond)
                             if h_if:
+                                if resolved_trig_bp:
+                                    trig_bp_num = resolved_trig_bp
                                 trig_stop = nxt_t or ""
                                 continue
                             if skip_loader and loader_ranges and _is_in_ranges(t_pc, loader_ranges) and trig_skips < 250:
@@ -964,7 +1216,7 @@ elif bps:
                             trig_hits_seen = start_after_hits
                             log(f"[START_AFTER_BP] Trigger '{start_after_bp}' hit #{trig_hits_seen} at 0x{trig_pc:x}{_caller_note()}; arming trace breakpoints now.")
             if not trigger_aborted:
-                bound_cnt, bp_notes, bp_errors, bound_addrs, ifunc_resolvers = _install_breakpoints(bps, pie_base)
+                bound_cnt, bp_notes, bp_errors, bound_addrs, ifunc_resolvers = _install_breakpoints(bps, pie_base, bp_cond)
                 for note in bp_notes:
                     log(f"[BP RESOLVED] {note}")
                 for err in bp_errors:
@@ -992,7 +1244,7 @@ elif bps:
                             and time.monotonic() < nt_deadline
                         ):
                             _, nt_pc = _read_pc()
-                            h_nt_if, nxt_nt_if = _handle_ifunc_handoff(nt_pc, ifunc_resolvers)
+                            h_nt_if, nxt_nt_if, _ = _handle_ifunc_handoff(nt_pc, ifunc_resolvers, bp_cond)
                             if h_nt_if:
                                 stop_out = nxt_nt_if or ""
                                 continue
@@ -1008,10 +1260,10 @@ elif bps:
 else:
     stop_out = safe_exec(f"run {run_args}".strip())
 
-if bp_bind_failed_all:
+if bp_bind_failed_all or locals().get("start_after_bind_failed"):
     pass
 elif is_trace_mode:
-    _run_trace_loop(stop_out, loader_ranges, locals().get("ifunc_resolvers"))
+    _run_trace_loop(stop_out, loader_ranges, locals().get("ifunc_resolvers"), str(CFG.get("bp_cond") or "").strip())
 elif not is_script_mode:
     stop_summary = " | ".join(
         ln.strip() for ln in stop_out.splitlines()
@@ -1168,6 +1420,7 @@ def main() -> None:
             "start_after_bp": str(params.get("start_after_bp") or "").strip(),
             "start_after_hits": max(1, min(int(params.get("start_after_hits") or 1), 5000)),
             "start_after_cond": str(params.get("start_after_cond") or "").strip(),
+            "bp_cond": str(params.get("bp_cond") or "").strip(),
             "log_return": bool(params.get("log_return", False)),
             "skip_loader": skip_loader_val,
             "dedup": dedup_val,
@@ -1247,7 +1500,7 @@ def main() -> None:
                 out_parts.append(f"\n## Program Stdout/Stderr{suffix}\n{tail}")
 
         print("\n".join(p for p in out_parts if p))
-        if not result_text or "[BREAKPOINT ERROR] 0/" in result_text:
+        if not result_text or "[BREAKPOINT ERROR] 0/" in result_text or "[START_AFTER_BP ERROR]" in result_text:
             sys.exit(1)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

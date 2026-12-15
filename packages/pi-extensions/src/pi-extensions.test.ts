@@ -2721,6 +2721,102 @@ describe("@claptheflag/pi-extensions", () => {
     });
     expect(wfRes.content[0].text).toContain("CTF{PART1_EXTRA_PART2}");
 
+    // r44: HTTP protocol axis saturation accuracy — non-framing raw_http path probes & X-Forwarded-For alone
+    // must NOT falsely credit framing_desync / routing_override_headers, and persistent saturation fires Steer #2!
+    const r44JobId = createId("job");
+    const r44WorkerId = createId("wrk");
+    repos.jobs.create({
+      id: r44JobId,
+      challengeId: "local:r44-http-axis",
+      challenge: {
+        id: "local:r44-http-axis",
+        source: "local",
+        name: "r44-http-axis",
+        category: "web",
+        description: "Test proxy axis",
+        flagPattern: "flag\\{[^}]+\\}",
+        metadata: {},
+      },
+      strategyMode: "progressive",
+      imageProfile: "ctf-web",
+      status: "solving",
+      totalCostUsd: 0,
+      memoryCostUsd: 0,
+      totalInputTokens: 0,
+      totalOutputTokens: 0,
+      durationMs: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    repos.workers.create({
+      id: r44WorkerId,
+      jobId: r44JobId,
+      role: "solver",
+      modelId: "faux/std",
+      piSessionFile: "/tmp/r44.jsonl",
+      status: "running",
+      costUsd: 0,
+      turns: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    const shared44 = createSharedExtensionState();
+    const steers44: string[] = [];
+    let turnEndHandler44: ((ev: any) => Promise<void>) | undefined;
+    createMemoryBridgeExtension({
+      ...extCtx,
+      jobId: r44JobId,
+      workerId: r44WorkerId,
+      shared: shared44,
+      depth: 0,
+      liveTarget: { url: "http://target.local:80" },
+    })({
+      on(ev: string, fn: any) {
+        if (ev === "turn_end") turnEndHandler44 = fn;
+      },
+      registerTool() {},
+      async sendMessage(msg: any) {
+        if (typeof msg?.content === "string") steers44.push(msg.content);
+      },
+    } as any);
+    const makePathBatch = (turn: number, withRawPathAndXff: boolean) => ({
+      id: createId("tc"),
+      jobId: r44JobId,
+      workerId: r44WorkerId,
+      turnIndex: turn,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({
+        base_url: "http://target.local:80",
+        requests: Array.from({ length: 8 }, (_, k) =>
+          withRawPathAndXff && k === 0
+            ? {
+                // Single HTTP/1.1 raw_http path test (NOT framing/desync!)
+                raw_http_b64: Buffer.from("GET /admin\t/key HTTP/1.1\r\nHost: target.local\r\n\r\n").toString("base64"),
+              }
+            : withRawPathAndXff && k === 1
+              ? { method: "GET", raw_path: "http://x/admin/key", headers: { "X-Forwarded-For": "127.0.0.1" } }
+              : { method: "GET", raw_path: `/admin%2${k}/key` },
+        ),
+      }),
+      rawOutput: "http_probe: 8 request(s)\n- [r0] GET /admin/key -> 403 Forbidden (555B, 1ms)",
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none" as const,
+      createdAt: ts,
+    });
+    repos.toolTraces.insert(makePathBatch(1, true));
+    repos.toolTraces.insert(makePathBatch(2, true));
+    await turnEndHandler44!({ toolResults: [{ toolName: "http_probe" }], message: { role: "assistant", content: [] } });
+    expect(steers44.some((s) => s.includes("[HTTP PROTOCOL AXIS CHECK]"))).toBe(true);
+    expect(shared44.httpAxisSaturationSteerCount).toBe(1);
+
+    // 2 more path-only batches (32 reqs total, STILL 0 framing & 0 routing override) -> Steer #2 escalation!
+    repos.toolTraces.insert(makePathBatch(3, false));
+    repos.toolTraces.insert(makePathBatch(4, false));
+    await turnEndHandler44!({ toolResults: [{ toolName: "http_probe" }], message: { role: "assistant", content: [] } });
+    expect(steers44.some((s) => s.includes("[HTTP PROTOCOL AXIS ESCALATION]"))).toBe(true);
+    expect(shared44.httpAxisSaturationSteerCount).toBe(2);
+
     memory.dispose();
     db.close();
   });

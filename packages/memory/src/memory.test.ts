@@ -2034,6 +2034,67 @@ describe("@claptheflag/memory", () => {
       expect(badCase.reason).toContain("first diff at char 15");
     }
 
+    // R44: Suffix-anchor fallback in findClosestLineHint pinpoints leading diffs (chars 0..11)
+    // WITHOUT weakening interior-quote or method anti-hallucination verification!
+    const tLead = createId("tc");
+    repos.toolTraces.insert({
+      id: tLead,
+      jobId,
+      workerId,
+      turnIndex: 9,
+      toolName: "http_probe",
+      argsJson: JSON.stringify({ requests: [{ method: "POST", path: "/%2564ecrypt" }] }),
+      rawOutput:
+        '- [pct2564] POST /%2564ecrypt -> 404 NOT FOUND (232B, 3ms)\n' +
+        '"ALERT!" All services are currently offline.\n',
+      exitCode: 0,
+      signalScore: 2,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const badMethod = validateCitations(repos, jobId, [
+      { traceId: tLead, exactQuote: "GET /%2564ecrypt -> 404 NOT FOUND" },
+    ]);
+    expect(badMethod.ok).toBe(false);
+    if (!badMethod.ok) {
+      expect(badMethod.reason).toContain("first diff at char 0");
+      expect(badMethod.reason).toContain("POST /%2564");
+    }
+    const strippedInnerQuote = validateCitations(repos, jobId, [
+      { traceId: tLead, exactQuote: "ALERT! All services are currently offline." },
+    ]);
+    expect(strippedInnerQuote.ok).toBe(false);
+    if (!strippedInnerQuote.ok) {
+      expect(strippedInnerQuote.reason).toContain("first diff at char");
+    }
+
+    // R44.1: Rich decompile traces up to 4500 chars are preserved verbatim without middle-splicing!
+    const memPriv = memory as unknown as {
+      formatTracesBatch: (
+        traces: ReturnType<typeof repos.toolTraces.listByJob>,
+        proposals: unknown[],
+        claims: unknown[],
+      ) => { text: string };
+    };
+    const midDecompile = "if (cmd == 0x7002) { verify_stage2(); }";
+    const tDecomp = createId("tc");
+    repos.toolTraces.insert({
+      id: tDecomp,
+      jobId,
+      workerId,
+      turnIndex: 10,
+      toolName: "read",
+      argsJson: JSON.stringify({ path: "/tmp/ghidra_cache/abc/exports/decompile_device_ioctl_12345678.c" }),
+      rawOutput: `${"/* lead */\n".repeat(170)}${midDecompile}\n${"/* tail */\n".repeat(170)}`, // ~3780 chars (<4500)
+      exitCode: 0,
+      signalScore: 4,
+      injectionRisk: "none",
+      createdAt: ts,
+    });
+    const formattedDecomp = memPriv.formatTracesBatch([repos.toolTraces.getById(tDecomp)!], [], []).text;
+    expect(formattedDecomp).toContain(midDecompile);
+    expect(formattedDecomp).not.toContain("preview truncated");
+
     memory.dispose();
     db.close();
   });

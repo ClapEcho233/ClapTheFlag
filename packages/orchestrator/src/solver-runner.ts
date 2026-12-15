@@ -384,6 +384,7 @@ export class ProgressiveSolverRunner {
       let l0CodeExecTurns = 0;
       let lastL0SalvagedTail = "";
       let l0AbortedCheckpoint = "";
+      let l0DistilledThisStreak = false;
       let l0LastAbortedThinkingChars = 0;
       let lastL0StallReason: string | undefined;
       let l0EscalatedFromWatchdog = false;
@@ -516,6 +517,7 @@ export class ProgressiveSolverRunner {
           if (turnInfo.toolCount > 0 && pendingRestoreModelAfterUnlock) {
             // Fast action-unlock turn succeeded in executing a tool — hand control straight back to flagship Frontier!
             l0AbortedCheckpoint = "";
+            l0DistilledThisStreak = false;
             l0LastAbortedThinkingChars = 0;
             return {
               abortReason: "restore_model_after_unlock",
@@ -524,6 +526,7 @@ export class ProgressiveSolverRunner {
           }
           if (turnInfo.toolCount > 0) {
             l0AbortedCheckpoint = "";
+            l0DistilledThisStreak = false;
             l0LastAbortedThinkingChars = 0;
             if (l0UnlockToolTurnsRemaining > 0) {
               l0UnlockToolTurnsRemaining -= 1;
@@ -687,8 +690,17 @@ export class ProgressiveSolverRunner {
           maxTimeoutSec: Math.max(90, Math.ceil(appConfig.sandbox.limits.defaultExecTimeoutMs / 1000)),
           maxOutputBytes: appConfig.sandbox.limits.maxOutputBytes,
           getRemainingBudgetSec: () => Math.max(0, budget.maxDurationSec - (Date.now() - solveStartedAtMs) / 1000),
-          // Prevent blind Turn-0 brute-force/Z3 scripts from burning 90s before producing any empirical output
-          getDynamicMaxTimeoutSec: () => (sharedState.turnIndex === 0 ? 30 : undefined),
+          // Prevent blind Turn-0 scripts from burning 90s, and bound L0 Phase-1 bash commands
+          // against L0's ~42% escalation window so an unbenchmarked L0 brute-force never traps L0 past ~48% wall-clock!
+          getDynamicMaxTimeoutSec: () => {
+            if (sharedState.turnIndex === 0) return 30;
+            if (escalationLevel === 0 && isSwarmPolicy && !isFrontierFirst) {
+              const elapsedSec = (Date.now() - solveStartedAtMs) / 1000;
+              const escalationCap = Math.min(90, Math.max(30, Math.ceil(budget.maxDurationSec * 0.42 - elapsedSec) + 12));
+              return elapsedSec >= budget.maxDurationSec * 0.25 ? Math.min(60, escalationCap) : escalationCap;
+            }
+            return undefined;
+          },
         }),
         resourceLoader: loader,
         sessionManager,
@@ -772,16 +784,14 @@ export class ProgressiveSolverRunner {
           solverModelSel.thinkingLevel === "high" ||
           solverModelSel.thinkingLevel === "xhigh" ||
           Boolean(isRunningOnFrontier);
-        const endgameSprint =
-          Boolean(sharedState.criticalFlagSprintNextTurn) ||
-          (sharedState.turnIndex >= 1 &&
-            remainingWallMs > 15_000 &&
-            remainingWallMs <= 35_000 &&
-            (strongThinking || isUnlock || l0StrongBaseline));
+        // Pass ONLY `criticalFlagSprintNextTurn` as `endgameSprint` so `computeWatchdogTurnLimits`'s internal
+        // `isEndgameWall` handles wall-clock endgame AND preserves `isDeepPostBreakthrough` protection!
+        const endgameSprint = Boolean(sharedState.criticalFlagSprintNextTurn);
         if (pendingRestoreModelAfterUnlock) {
           // `pendingRestoreModelAfterUnlock` runs `fastSel` at `low` thinking — monotonic across retries!
           const unlockLims = computeWatchdogTurnLimits({
             isStrongThinking: false,
+            isStrongBaseline: l0StrongBaseline,
             isFrontier: false,
             isHeavyLegacy: isHeavyReasoningTask,
             consecutiveAborts: Math.max(1, consecutive),
@@ -799,6 +809,7 @@ export class ProgressiveSolverRunner {
         }
         return computeWatchdogTurnLimits({
           isStrongThinking: strongThinking,
+          isStrongBaseline: l0StrongBaseline,
           isFrontier: onFrontier,
           isHeavyLegacy: isHeavyReasoningTask,
           consecutiveAborts: consecutive,
@@ -825,6 +836,7 @@ export class ProgressiveSolverRunner {
         firstDeltaTimeoutMs: baseL0Limits.firstDeltaTimeoutMs,
         nonLoopCharExtension: baseL0Limits.nonLoopCharExtension,
         nonLoopMsExtension: baseL0Limits.nonLoopMsExtension,
+        getRemainingWallMs: () => Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now()),
         shouldSuppress: () => Boolean(timedOut || control?.cancelled || control?.paused || sharedState.acceptedFlag),
       });
       watchdogRef = watchdog;
@@ -1008,7 +1020,7 @@ export class ProgressiveSolverRunner {
 
         // Adaptive Async / Pipelined Oracle #1 (Option B2):
         // Enable whenever Frontier differs from standard (either distinct model OR distinct higher thinking tier
-        // on a high-concurrency provider with >= 6 slots like Qoder), so warm Racer #1 iterates immediately while
+        // on a high-concurrency provider with >= 6 slots), so warm Racer #1 iterates immediately while
         // Racer #2 pre-boots its clean container in parallel and awaits Plan #2 before Turn-0.
         const asyncOracleEnabled = process.env.CLAPTHEFLAG_ASYNC_ORACLE !== "0";
         const allStats = modelPool.concurrencyLimiter?.getStats();
@@ -1544,6 +1556,7 @@ export class ProgressiveSolverRunner {
           if (!turnWatchdogFired) {
             consecutiveWatchdogAborts = 0;
             lastAbortWasLoop = false;
+            l0DistilledThisStreak = false;
             sharedState.stripThinkingNextTurn = false;
             // Restore full reasoning once all unlock stabilization turn(s) finish!
             if (l0UnlockToolTurnsRemaining === 0 && restoreThinkingLevelAfterUnlock) {
@@ -1730,10 +1743,19 @@ export class ProgressiveSolverRunner {
             );
             const remL0WallMs = Math.max(0, solveStartedAtMs + budget.maxDurationSec * 1000 - Date.now());
             // Anti-Amnesia Checkpoint Distiller: compress long non-looping interrupted thinking (>=18k chars)
-            // into a <=160-word structured state checkpoint (`fast` tier, strictly `low` thinking, <=8s)
-            // so neither L0 retries nor post-0-tool Racing handoffs suffer Groundhog-Day re-derivation!
+            // into a <=160-word structured state checkpoint (`fast` tier, strictly `low` thinking, <=12s)
+            // ONLY storing genuinely distilled output (`!usedFallback`) so raw tail fragments never masquerade
+            // as structured checkpoints, and always preserving fresh salvage when distillation is skipped/falls back!
+            let l0CheckpointUpdatedThisTurn = false;
+            const skipL0Turn0LowUnlockDistill =
+              sharedState.turnIndex === 0 &&
+              activeL0ThinkingLevel !== "high" &&
+              activeL0ThinkingLevel !== "xhigh" &&
+              l0LastAbortedThinkingChars < 28_000;
             if (
               !lastAbortWasLoop &&
+              !l0DistilledThisStreak &&
+              !skipL0Turn0LowUnlockDistill &&
               l0LastAbortedThinkingChars >= 18_000 &&
               abortedDraft.length >= 4_000 &&
               remL0WallMs >= 25_000 &&
@@ -1741,19 +1763,21 @@ export class ProgressiveSolverRunner {
               !control?.cancelled &&
               !solverWallAbort.signal.aborted
             ) {
+              l0DistilledThisStreak = true;
               const distRes = await distillAbortedThinkingCheckpoint({
                 modelPool,
                 abortedThinkingDraft: abortedDraft,
                 priorCheckpoint: l0AbortedCheckpoint || undefined,
                 category: spec.category,
-                timeoutMs: 8_000,
+                timeoutMs: 7_000,
                 signal: solverWallAbort.signal,
               });
               oracleCostUsd += distRes.costUsd;
               oracleInTokens += distRes.inputTokens;
               oracleOutTokens += distRes.outputTokens;
-              if (distRes.checkpoint) {
+              if (!distRes.usedFallback && distRes.checkpoint) {
                 l0AbortedCheckpoint = distRes.checkpoint;
+                l0CheckpointUpdatedThisTurn = true;
               }
             }
 
@@ -1773,6 +1797,7 @@ export class ProgressiveSolverRunner {
             if (shouldEscalateOnWatchdog) {
               consecutiveWatchdogAborts = 0;
               lastAbortWasLoop = false;
+              l0DistilledThisStreak = false;
               if (isSwarmPolicy) {
                 const curC = getCurrentCostUsd();
                 const remC = budget.maxCostUsd > 0 ? (budget.maxCostUsd - curC) / budget.maxCostUsd : 0;
@@ -1873,10 +1898,17 @@ export class ProgressiveSolverRunner {
                 : turnWatchdogReason === "thinking_spiral"
                   ? `exceeded ${activeLimits.maxThinkingCharsNoTool} thinking chars without emitting a tool call`
                   : `exceeded ${Math.round(activeLimits.maxSingleTurnNoToolMs / 1000)}s without executing any tool`;
-            // Use distilled Anti-Amnesia checkpoint when available; fall back to concluding tail only on Turn 1+
+            // Use fresh distilled Anti-Amnesia checkpoint when updated this turn, AND preserve a compact
+            // `~550c` verbatim concluding tail on Turn 1+ even when distilled so a distiller summary can NEVER
+            // erase a last-second breakthrough!
+            const freshSalvageCap = !lastAbortWasLoop && sharedState.turnIndex > 0
+              ? l0CheckpointUpdatedThisTurn
+                ? 550
+                : Math.max(nextRecoveryLimits.salvageMaxChars, 1_400)
+              : 0;
             const recoverySalvageText =
-              !l0AbortedCheckpoint && sharedState.turnIndex > 0 && nextRecoveryLimits.salvageMaxChars > 0
-                ? watchdog.getLastThinkingTail(nextRecoveryLimits.salvageMaxChars, msgCountBefore)
+              freshSalvageCap > 0
+                ? watchdog.getLastThinkingTail(freshSalvageCap, msgCountBefore)
                 : "";
             nextPrompt = buildWatchdogRecoveryPrompt({
               detail,
@@ -1907,6 +1939,7 @@ export class ProgressiveSolverRunner {
             pendingRestoreModelAfterUnlock = undefined;
             restoreThinkingLevelAfterUnlock = undefined;
             l0AbortedCheckpoint = "";
+            l0DistilledThisStreak = false;
             l0LastAbortedThinkingChars = 0;
             l0UnlockToolTurnsRemaining = 0;
             consecutiveWatchdogAborts = 0;

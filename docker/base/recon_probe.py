@@ -104,11 +104,22 @@ def compact_checksec_summary(checksec_out: str) -> str:
     if not checksec_out:
         return ""
     tags: list[str] = []
+    m_relro = re.search(r"RELRO:\s*([^\n]+)", checksec_out)
+    if m_relro:
+        tags.append(f"RELRO={m_relro.group(1).strip()}")
+    # Capture ALL `Stack:` lines so both `Stack: No canary found` AND `Stack: Executable` are preserved!
+    for sv in re.findall(r"Stack:\s*([^\n]+)", checksec_out):
+        sv_clean = sv.strip()
+        if not sv_clean:
+            continue
+        if "canary" in sv_clean.lower():
+            tags.append(f"Canary={sv_clean}")
+        else:
+            tags.append(f"Stack={sv_clean}")
     for pat, label in (
-        (r"RELRO:\s*([^\n]+)", "RELRO"),
-        (r"Stack:\s*([^\n]+)", "Canary"),
         (r"NX:\s*([^\n]+)", "NX"),
         (r"PIE:\s*([^\n]+)", "PIE"),
+        (r"RWX:\s*([^\n]+)", "RWX"),
     ):
         m = re.search(pat, checksec_out)
         if m:
@@ -508,6 +519,24 @@ def inspect_binaries_and_libs(files: list[dict]) -> tuple[list[dict], list[dict]
             im = re.search(r"Requesting program interpreter:\s*([^\]]+)\]", re_out)
             if im:
                 interp = im.group(1).strip()
+            # Ground-truth ELF GNU_STACK flags from readelf -lW: anchor to the 5 hex columns so `R E` / `RWE` parse
+            # identically on ELF32/ELF64, and prepend if checksec was empty so [:400] truncation never chops it off!
+            m_gs = re.search(
+                r"^\s*GNU_STACK(?:\s+0x[0-9a-fA-F]+){5}\s+([RWE ]{1,3})\s+0x[0-9a-fA-F]+",
+                re_out,
+                re.MULTILINE,
+            )
+            if m_gs:
+                gs_flags = re.sub(r"\s+", "", m_gs.group(1))
+                if "E" in gs_flags:
+                    checksec_out = re.sub(
+                        r"NX=NX enabled on new kernels",
+                        f"NX=DISABLED (GNU_STACK={gs_flags}, stack executable)",
+                        checksec_out,
+                    )
+                    if f"GNU_STACK={gs_flags}" not in checksec_out:
+                        tag_gs = f"GNU_STACK={gs_flags} (stack executable)"
+                        checksec_out = f"{tag_gs}; {checksec_out}" if len(checksec_out) > 260 else (f"{checksec_out}, {tag_gs}" if checksec_out else tag_gs)
             rm = re.search(r"\((?:RPATH|RUNPATH)\)\s+Library (?:rpath|runpath):\s*\[([^\]]+)\]", re_out)
             if rm:
                 rpath = rm.group(1).strip()

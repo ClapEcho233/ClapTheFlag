@@ -604,6 +604,36 @@ function findClosestLineHint(rawOutput: string, normQuote: string): { line: stri
         bestStartIdx = idx;
       }
     }
+    if (bestStartIdx < 0 && qLower.length > anchorLen) {
+      const suffixAnchor = qLower.slice(-anchorLen);
+      let sufFrom = 0;
+      for (let occ = 0; occ < 32; occ++) {
+        const idx = lineLower.indexOf(suffixAnchor, sufFrom);
+        if (idx < 0) break;
+        sufFrom = idx + 1;
+        const candStart = Math.max(0, idx + anchorLen - normQuote.length);
+        let exactMatches = 0;
+        let prefixK = 0;
+        let prefixOpen = true;
+        const cmpLen = Math.min(normQuote.length, bestLine.length - candStart);
+        for (let j = 0; j < cmpLen; j++) {
+          if (normQuote[j] === bestLine[candStart + j]) {
+            exactMatches++;
+            if (prefixOpen) prefixK++;
+          } else {
+            prefixOpen = false;
+          }
+        }
+        if (
+          exactMatches > bestExactMatches ||
+          (exactMatches === bestExactMatches && prefixK > bestPrefixK)
+        ) {
+          bestExactMatches = exactMatches;
+          bestPrefixK = prefixK;
+          bestStartIdx = candStart;
+        }
+      }
+    }
     if (bestStartIdx >= 0 && bestPrefixK < normQuote.length) {
       const k = bestPrefixK;
       const qCtx = normQuote.slice(Math.max(0, k - 8), Math.min(normQuote.length, k + 14));

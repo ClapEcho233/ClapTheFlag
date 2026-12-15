@@ -207,6 +207,8 @@ export interface CtfExtensionContext {
     blockAllToolsForWrapUp?: boolean;
     /** One-shot HTTP protocol axis saturation steer already delivered to this worker */
     httpAxisSaturationSteered?: boolean;
+    /** Number of HTTP protocol axis saturation steers delivered (capped at 2) */
+    httpAxisSaturationSteerCount?: number;
   };
 }
 
