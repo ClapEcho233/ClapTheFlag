@@ -2,27 +2,26 @@
   "name": "claptheflag",
   "version": "0.1.0",
   "private": true,
-  "description": "Autonomous Jeopardy CTF Agent framework & evaluation platform built on pi-agent",
   "type": "module",
-  "packageManager": "pnpm@11.23.0",
   "engines": {
-    "node": ">=22.0.0",
-    "pnpm": ">=10.0.0"
+    "node": ">=26"
   },
   "scripts": {
-    "build": "tsc -b && pnpm --filter @claptheflag/dashboard build",
-    "typecheck": "tsc -b && pnpm --filter @claptheflag/dashboard typecheck",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "clean": "tsc -b --clean && pnpm -r clean",
-    "ctf": "pnpm --filter @claptheflag/cli exec tsx src/index.ts",
-    "dev:server": "pnpm --filter @claptheflag/server dev",
-    "dev:dashboard": "pnpm --filter @claptheflag/dashboard dev"
+    "build": "tsc && node scripts/bundle.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/test/*.test.js",
+    "test:host": "npm run build && node --test dist/test/*.integration.js",
+    "preview": "npm run build --silent && node dist/src/preview-cli.js",
+    "demo": "npm run build --silent && node dist/src/offline/cli.js demo",
+    "report": "npm run build --silent && node dist/src/offline/cli.js report",
+    "evidence": "npm run build --silent && node dist/src/offline/cli.js evidence"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0",
-    "tsx": "^4.19.4",
-    "typescript": "^5.8.3",
-    "vitest": "^3.1.4"
+    "@saturn-universe/cli": "0.1.5-dev.8",
+    "@saturn-universe/plugin-sdk": "0.1.5-dev.8",
+    "@saturn-universe/protocol": "0.1.5-dev.8",
+    "@saturn-universe/runtime-host": "0.1.5-dev.8",
+    "@types/node": "24.10.1",
+    "typescript": "6.0.3"
   }
 }

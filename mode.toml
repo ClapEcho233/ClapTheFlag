@@ -1,0 +1,29 @@
+[bundle]
+name = "claptheflag"
+version = "0.1.0"
+min_saturn_version = "0.1.5-dev.8"
+
+[modes."claptheflag@1"]
+display_name = "ClapTheFlag"
+description = "离线验证模式，仅供合成输入和本地假模型使用。"
+instructions = "仅检查获准的模拟记录。宿主完成和模型自述不能确认通过。"
+
+[modes."claptheflag@1".tools]
+permission_mode = "strict"
+workspace_tools = false
+process_manager = false
+builtin_agent_tools = false
+allowed_tools = ["ctf_status"]
+
+[modes."claptheflag@1".plugins.claptheflag]
+enabled = true
+entry = "./plugin.js"
+allowed_tools = ["ctf_status"]
+read_only_tools = ["ctf_status"]
+
+[[commands]]
+name = "ctf-preview"
+description = "预览离线计划、默认值与缺失能力"
+plugin = "claptheflag"
+mode = "claptheflag@1"
+scope = "mode"

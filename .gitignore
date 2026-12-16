@@ -1,3 +1,6 @@
+# Private source archives and local handoff files
+/archive/
+
 # Dependencies
 node_modules/
 .pnpm-store/
