@@ -19,6 +19,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 
 export type TeamOptions = {
   sourcePages?:boolean;
+  signalProgress?:boolean;
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
@@ -157,6 +158,14 @@ export function teamTools(o:TeamOptions, role:Role,
         (o.sharePublished?'同伴明确发布的文件请用 published_files。':'');
       if (name==='consult' && o.independent) description+=' independent 先独立检查再对照。evidence 传可见黑板的 id 与 rev。';
     }
+    if (o.signalProgress && name==='signal') {
+      parameters=obj({kind:oneOf(['progress','help','handoff','end']),reason:text});
+      description='管理者看不到你的私有尝试。可同轮用 progress 在 reason 中显式分享已验证的进展、排除条件或疑点，'+
+        '供管理者下次醒来时参考，不暂停、不唤醒。需立即协助用 help 说明要核对的问题，自己继续工作。'+
+        'handoff 暂停供恢复，end 结束本分支且不可恢复。';
+    }
+    if (o.signalProgress && name==='arrange') description+=' changes 中的 progress 是 Solver 自述。'+
+      '若只有活动记录，可在 wait 时询问进展。意见可附具体核验方法。';
     return {name,label:name,description,parameters,executionMode:'sequential',
       execute:(id,args,signal)=>run(name,id,args as Record<string,unknown>,signal)};
   });
@@ -188,11 +197,12 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal','sourcePages'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('sourcePages')===false) fields.delete('sourcePages');
+  if (fields.get('signalProgress')===false) fields.delete('signalProgress');
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('passProposal')===false) fields.delete('passProposal');
   if (fields.get('waitForAdvice')===false) fields.delete('waitForAdvice');
@@ -228,6 +238,7 @@ export function teamOptions(options:TeamOptions) {
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.sourcePages || o.showResumption || o.solvers!==1) ||
       o.passProposal && (!o.handoffHints || !o.showAdvice) ||
+      o.signalProgress && o.passProposal!=='direct' ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||

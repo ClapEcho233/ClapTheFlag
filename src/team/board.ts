@@ -200,8 +200,8 @@ export class Board {
   }
 }
 
-export type EventKind='help'|'handoff'|'end'|'dispute'|'invalidated'|'judgment'|'goal'|'artifact'|'fact'|'state'|'activity'|'review';
-export type Change={key:string;kind:EventKind;session:string;object?:string;detail?:string};
+export type EventKind='help'|'handoff'|'end'|'dispute'|'invalidated'|'judgment'|'goal'|'artifact'|'fact'|'state'|'activity'|'review'|'progress';
+export type Change={key:string;kind:EventKind;session:string;object?:string;detail?:string;classification?:'author_opinion'};
 export type InboxState={events:(Change & {seq:number;status:'pending'|'handled'|'deferred';reason?:string})[];
   subscriptions:string[]; afterSec?:number; afterMicros?:number; at:number; cost:number; activity:number; checked:number};
 export const emptyInbox=(at:number):InboxState=>({events:[],subscriptions:[],at,cost:0,activity:0,checked:0});
@@ -223,8 +223,10 @@ export class Inbox {
     if (s.activity>s.checked && (subscribed || elapsed>=o.reviewSec*1000 || spent>=o.reviewMicros))
       this.push({key:'review/'+s.checked,kind:'review',session:'system',detail:subscribed?'subscription':'interval'});
     const pending=s.events.filter(e=>e.status==='pending');
-    const needed=pending.some(e=>['help','handoff','end','dispute','invalidated','review'].includes(e.kind) ||
-      s.subscriptions.includes(e.kind) || e.object && s.subscriptions.includes(e.object));
+    // Explicit progress rides the next wake. Even a matching subscription
+    // cannot turn a status update into an extra management request.
+    const needed=pending.some(e=>e.kind!=='progress' && (['help','handoff','end','dispute','invalidated','review'].includes(e.kind) ||
+      s.subscriptions.includes(e.kind) || e.object && s.subscriptions.includes(e.object)));
     return needed?[...pending,...s.events.filter(e=>e.status==='deferred')]:[];
   }
   // Only acknowledge the actual snapshot. Events committed while processing

@@ -108,6 +108,8 @@ npm run team -- rehearse clean
 
 本机 Flash 赛事协作配对和开发计划可选 `"handoffHints":true`，管理者可见剩余分支名额和可恢复状态，工具说明标明目标编号、恢复和原文访问范围。只影响协作组，默认关闭。见[串行探索](DESIGN.md#67-串行探索独立实验默认关闭)。
 
+同一范围可选 `"waitForAdvice":true`，管理和顾问请求在原期限内[等待空闲名额](DESIGN.md#43-硬限制与结算)。启用 `handoffHints` 和 `showAdvice` 后，还可选 `"passProposal":true`，让管理者[向运行中的 Solver 转达已登记的提议](DESIGN.md#510-分歧与独立纠错)。`"passProposal":"direct"` 还允许一步登记并转达。`"sourcePages":true` 可让协作组按页读取黑板上的长附件。一步转达还可配合 `"signalProgress":true`，由 Solver 明确分享进度，管理者下次唤醒时可见。这些选项默认关闭。
+
 macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits":["misc","scientific"]`。需要 Apple 命令行工具和 uv 已安装的 `cpython-3.13.12-macos-aarch64-none`。在受信工作区显式运行 `/usr/bin/python3 -IBS scripts/prepare-python-kits.py`，首次准备仅从锁定来源下载指定 wheel。加 `--verify` 离线复核。用 `npm run build && CTF_TEST_PYTHON_KITS=1 node --test --test-name-pattern='native Python environments' dist/test/bench.integration.js` 验证双臂实际运行。库版本与计算限额见[研究环境](DESIGN.md#35-研究环境的预览与冻结)。
 
 另加 `"kitMemoryMiB":256` 可将预装库命令的默认内存设为已有上限。接受 128 至 256 的整数，省略时仍为 128 MiB。基础环境仍为 64 MiB。

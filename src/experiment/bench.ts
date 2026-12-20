@@ -30,6 +30,7 @@ export type BenchRecipe = {
   waitForAdvice?: boolean;
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
+  signalProgress?: boolean;
   compactReceipts?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
@@ -37,7 +38,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -132,6 +133,11 @@ export function benchRecipe(input: BenchRecipe) {
         input.passProposal && (!r.handoffHints || !r.showAdvice))
       throw new Error('passProposal requires handoffHints and showAdvice');
     if(input.passProposal)r.passProposal=input.passProposal;
+  }
+  if(fields.has('signalProgress')){
+    if(typeof input.signalProgress!=='boolean' || input.signalProgress && r.passProposal!=='direct')
+      throw new Error('signalProgress requires direct proposal delivery');
+    if(input.signalProgress)r.signalProgress=true;
   }
   for(const purpose of ['organize','semantic'] as const){
     if(!fields.has(purpose))continue;
@@ -247,6 +253,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
     ...(full && r.sourcePages && {sourcePages:true}),
+    ...(full && r.signalProgress && {signalProgress:true}),
     ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
@@ -312,6 +319,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
         spec.team.options.sourcePages!==recipe.sourcePages ||
+        spec.team.options.signalProgress!==recipe.signalProgress ||
         spec.team.options.passProposal!==recipe.passProposal ||
         spec.team.options.waitForAdvice!==recipe.waitForAdvice ||
         spec.team.options.handoffHints!==recipe.handoffHints ||

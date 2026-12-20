@@ -469,6 +469,13 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       }
       case 'signal': {
         if (!solver || solver.switch) throw new Error('Not active');
+        if (args.kind==='progress') {
+          if (!o.signalProgress) throw new Error('Unsupported progress update');
+          // The author's explicit message is the entire disclosure. Do not
+          // copy the private activity, goal, workspace or command result.
+          event({key:action,kind:'progress',session:a.session,detail:readText(args.reason),classification:'author_opinion'});
+          return {registered:true};
+        }
         const kind=args.kind as 'help'|'handoff'|'end';
         emit(kind,solver.goal,readText(args.reason));
         if (kind!=='help') solver.switch=kind==='end'?'end':'pause';

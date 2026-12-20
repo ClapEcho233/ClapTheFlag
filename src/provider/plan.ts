@@ -353,6 +353,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('passProposal is a team option');
   if (practice && Object.hasOwn(practice,'sourcePages') || records && Object.hasOwn(records,'sourcePages'))
     throw new Error('sourcePages is a team option');
+  if (practice && Object.hasOwn(practice,'signalProgress') || records && Object.hasOwn(records,'signalProgress'))
+    throw new Error('signalProgress is a team option');
   if (practice && Object.hasOwn(practice,'waitForAdvice')) throw new Error('waitForAdvice is a benchmark option');
   if (practice && Object.hasOwn(practice,'waitForCompression')) throw new Error('waitForCompression is a benchmark option');
   if (practice && Object.hasOwn(practice,'briefSummary')) throw new Error('briefSummary is a benchmark option');

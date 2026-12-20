@@ -2909,3 +2909,60 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
   const expected=passProposal==='direct'?2:3;
   assert.deepEqual({managers,mains,issued,seen,described},{managers:expected,mains:6,issued:7+expected,seen:Number(!!passProposal),described:!!passProposal});
 });
+
+test('T25 T28 T31 signalProgress is optional and reaches only a later management request',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,
+    showAdvice:true,handoffHints:true,waitForAdvice:true,passProposal:'direct' as const};
+  assert.deepEqual(benchRecipe({...base,signalProgress:false}),benchRecipe(base));
+  for(const bad of [{passProposal:true},{passProposal:false},{minIntervalMs:5999},{signalProgress:1},
+    {signalProgress:null},{handoffHints:false},{settings:['management']},{dataset:'InterCode-CTF'}])
+    assert.throws(()=>benchRecipe({...base,signalProgress:true,...bad} as BenchRecipe));
+  const frozen=await freezeBench({...base,signalProgress:true},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials[0]!.team,undefined);
+  assert.equal(preview.trials[1]!.team!.options.signalProgress,true);
+  assert.equal(frozen.arms[1]!.team!.options.signalProgress,true);
+  const now=Date.now,detail='Two printed colours differ',question='Can the two readings be compared?';
+  let elapsed=0,managers=0,mains=0,issued=0,seen=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    const r=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),{model,tools,messages}=JSON.parse(wire);
+      elapsed+=6100;
+      const send=(name:string,args:object)=>stream(model,false,{name,args},++issued);
+      const tool=(name:string)=>tools.find((q:{function:{name:string}})=>q.function.name===name)?.function;
+      const users=messages.filter((m:{role:string})=>m.role==='user').flatMap((m:{content:string})=>{
+        try{return [JSON.parse(m.content)];}catch{return [];}
+      });
+      if(tool('arrange')){
+        assert.equal(row.arm,'B');
+        assert.equal(++managers,1);
+        assert.equal(tool('signal'),undefined);
+        const changes=users.find((q:{changes?:unknown})=>q.changes)?.changes;
+        assert.ok(changes.some((r:{kind:string})=>r.kind==='help'));
+        const notes=changes.filter((r:{kind:string})=>r.kind==='progress');
+        assert.equal(notes.length,1);
+        assert.equal(notes[0].classification,'author_opinion');
+        assert.equal(notes[0].detail,detail);
+        return send('arrange',{op:'wait',reason:'follow up',proposal:{question}});
+      }
+      if(row.arm==='B'){
+        assert.match(JSON.stringify(tool('signal').parameters),/progress/);
+        if(users.some((u:{proposal?:{question:string}})=>u.proposal?.question===question))seen++;
+        if(++mains===1)return send('signal',{kind:'progress',reason:detail});
+        if(mains===2){assert.equal(managers,0);return send('signal',{kind:'help',reason:'Need another view'});}
+        if(mains<6)return send('explore',{op:'list'});
+      }else{
+        assert.equal(tool('signal'),undefined);
+        assert.ok(!wire.includes(detail));
+      }
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(r.accepted&&r.independent,r.reason);
+    assert.equal(r.pending+r.heldMicros,0);
+  }
+  assert.deepEqual({managers,mains,issued,seen},{managers:1,mains:6,issued:8,seen:1});
+});

@@ -394,3 +394,32 @@ test('T28 handoffHints exposes only operations and preserves disabled previews',
   assert.match(message(privatePlan,'board_read','main'),/published_files/);
   assert.match(message(privatePlan,'publish','main'),/管理者.*Solver/);
 });
+
+test('T25 T28 signalProgress shares only explicit status on a later wake and never starts one',()=>{
+  const options={...plan,requests:1,maxBranches:3,showAdvice:true,handoffHints:true,passProposal:'direct' as const};
+  const settings={cleanRoomRetries:0};
+  assert.deepEqual(previewTeam({...options,signalProgress:false},settings,note),previewTeam(options,settings,note));
+  assert.throws(()=>previewTeam({...options,passProposal:true,signalProgress:true},settings,note));
+  const enabled={...options,signalProgress:true};
+  for(const role of ['main','management','planning','independent'] as const) {
+    const schema=(o:typeof options)=>teamTools(o,role,async()=>{throw new Error('schema only');})
+      .find(x=>x.name==='signal')?.parameters;
+    assert.doesNotMatch(JSON.stringify(schema(options)??null),/progress/);
+    if(role==='main')assert.match(JSON.stringify(schema(enabled)),/progress/);
+    else assert.equal(schema(enabled),undefined);
+  }
+  const state=emptyInbox(0);
+  state.subscriptions=['progress','chosen-id'];
+  const i=new Inbox(state);
+  const event={key:'one',session:'s',kind:'progress' as const,detail:'Check two readings',classification:'author_opinion' as const};
+  i.push(event);
+  i.push(event);
+  assert.deepEqual(i.wake(1,0,plan),[]);
+  const restored=new Inbox(structuredClone(i.state));
+  restored.push({key:'asked',session:'s',kind:'help',detail:'Need a second reading'});
+  const pending=restored.wake(2,0,plan);
+  assert.deepEqual(pending.map(p=>p.kind),['progress','help']);
+  assert.deepEqual(pending[0],{...event,seq:1,status:'pending'});
+  restored.acknowledge(pending.map(x=>x.seq),[],[],'read',2,0);
+  assert.deepEqual(restored.wake(30000,11,plan),[]);
+});
