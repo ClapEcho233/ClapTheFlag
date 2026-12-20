@@ -15,7 +15,7 @@ jq -r 'select(.type == "tool_start" and .tool == "run_command") | .args.code // 
 
 **运行边界**　Pi 提供唯一求解循环和底层模型调用。项目负责授权、逐请求计量、工具、证据、恢复、判定和控制面。常规入口使用合成材料、进程内假模型与模拟判题器。[provider 单题练习](#供应商与单题练习)沿用同一 Pi 循环，在授权范围内使用指定模型、独立离线工作区和本地独立判题。没有远程执行或平台提交。预览值不授予支出或外发权限，模拟通过不计真实成绩，泛化未测。
 
-**解题环境**　[离线 Python 工作区](#离线-python-工作区)可在 Linux x86-64 和 macOS arm64 上按命令选择图像处理、科学计算或两者组合，并在同一分支复用[脚本与文件版本](DESIGN.md#84-持久化工作区与文件操作)。普通公开单题默认使用轻量环境。Shell、多进程和内部服务仍是[后续目标](DESIGN.md#127-后续能力路线与验收)。
+**解题环境**　普通公开单题默认使用轻量离线命令。按需选用[离线 Python 工作区](#离线-python-工作区)或[Linux 研究环境](#linux-研究环境)，在同一分支复用[脚本与文件版本](DESIGN.md#84-持久化工作区与文件操作)。
 
 **持续编程离线试验**　仅本地合成夹具可在 `simulateCheck` 显式选择 `offlineWork: true`。每分支可保存脚本、精确编辑、执行当前版本、读取历史文本及复用中间结果。每次命令仍启动独立隔离进程，只能写声明的 `work/` 文件。公开题入口没有此选项。另加 `workIndex: true` 可选用[目标和成果关联](DESIGN.md#58-尝试记录与工作成果索引部分离线验证)。用 `ask_memory` 的 `id` 查找目标、动作或文件版本，再用 `list_files` 核对当前版本。查看[发布与恢复回归](DESIGN.md#a19-文件发布恢复和成果检索)及[脚本迭代与异常回收结果](DESIGN.md#a18-分支持久工作区的离线验收)。
 
@@ -89,9 +89,67 @@ CTF_TEST_PYTHON_KITS=1 node --test --test-concurrency=1 dist/test/python-kits-in
 
 可用 `write_file` 保存 Python 模块，下一条命令先 `import sys`，再用 `sys.path.insert(0,"work")` 加入模块目录。标准库 `wave` 可读写 PCM WAV，`csv` 可处理表格。要保存命令生成的文件，须在 `writes` 声明路径。如文件已存在，还须提供当前版本。
 
-启用预装库的命令默认 4 CPU 秒、128 MiB。上述配置将默认内存调至 256 MiB，可选范围为 128 至 256 的整数。单次最高 8 CPU 秒、12 秒墙钟、256 MiB。轻量环境及非 Python 命令上限为 2 CPU 秒、5 秒墙钟、64 MiB。两类命令在同一试验内共享 900 CPU 秒。详见[选择和冻结](DESIGN.md#35-研究环境的预览与冻结)、[计算计量](DESIGN.md#45-执行资源申请)和[平台支持范围](DESIGN.md#85-可组合的-linux-研究环境)。
+启用预装库的命令默认 4 CPU 秒、128 MiB。上述配置将默认内存调至 256 MiB，可选范围为 128 至 256 的整数。单次最高 8 CPU 秒、12 秒墙钟、256 MiB。轻量环境及基础文本命令上限为 2 CPU 秒、5 秒墙钟、64 MiB。两类命令在同一试验内共享 900 CPU 秒。详见[选择和冻结](DESIGN.md#35-研究环境的预览与冻结)、[计算计量](DESIGN.md#45-执行资源申请)和[平台支持范围](DESIGN.md#85-可组合的-linux-研究环境)。
 
 Linux 的 128 MiB 双库环境可以执行小型矩阵乘法，同时加载 Pillow 时 `numpy.linalg.solve` 可能因内存不足退出。可单选 `scientific`，或为这条双库命令明确申请 `memoryBytes=268435456`。系统不会自动加额或重试。
+
+## Linux 研究环境
+
+[九类环境与权限](DESIGN.md#85-可组合的-linux-研究环境)列出每个包的工具和验收目标。按实际要用的功能选择，可在同一条命令组合多个包。选择不会改变题目分类、模型或判题。受限 Shell 只在 Linux 显式开启，支持文本管道、重定向、自写程序构建和本次命令内的临时服务。没有外网、宿主服务访问、图形桌面或跨命令常驻进程。
+
+**在执行主机离线准备。** 使用非特权 Debian 13 x86-64 用户、非 setuid bubblewrap、系统 CPython 3.13.5、`dpkg-deb` 和 Node.js 26。在受信项目目录内设置一个本人独占的 `TMPDIR`。若使用已核验的非系统 bubblewrap，设置 `CTF_BWRAP`。提前准备 npm 锁定依赖的离线缓存，将[两份 Python wheel](scripts/python-kits.linux-x86_64.lock.json)放入 `WHEEL_DIR`，将[研究包清单](scripts/research-packs.linux-x86_64.lock.json)中的 Debian 包及 wheel 按 URL 末段原名放入 `ARCHIVE_DIR`。以下命令只在隔离验证用的 Linux 目录运行。
+
+```sh
+npm ci --offline
+/usr/bin/python3 -IBS scripts/prepare-python-kits.py --wheel-dir "$WHEEL_DIR"
+/usr/bin/python3 -IBS scripts/prepare-python-kits.py --verify
+/usr/bin/python3 -IBS scripts/prepare-research-packs.py --archive-dir "$ARCHIVE_DIR"
+/usr/bin/python3 -IBS scripts/prepare-research-packs.py --verify
+npm run build
+/usr/bin/python3 -IBS scripts/isolation/probe.py research crypto,development,forensics,linux,misc,pwn,re,scientific,web
+CTF_TEST_RESEARCH=1 node --test --test-concurrency=1 --test-reporter=spec dist/test/research.integration.js
+```
+
+安装器核对归档和目录摘要，生成项目内只读目录，不安装系统包。缺包或摘要变化时停止。`--verify` 只查安装内容。最后两步分别核对隔离与使用合成材料、假模型的 Pi 工作区，不使用模型密钥。真实评测已暂停。
+
+[Linux 合成验收](DESIGN.md#122-离线验收清单)通过 12/12，含默认关闭、九类工作区操作、协作与取消。另验四段管道均分 8 CPU 秒和 256 MiB，双进程耗尽 CPU 时实际计入 8.152404 秒，含监督和终止开销。双进程超时在 12.087 秒回收。临时服务只能在本次私有回环中访问，外层同端口服务不可达。
+
+**授权与使用。** [普通公开单题](#供应商与单题练习)的 `freeze`、`preview` 和获准后的 `run` 使用同一套参数。以下两种配置任选一种，只展示正式入口的冻结和预览语法。将 `dir` 设为相对 `benchmarks/` 的单题目录，`id` 用对应冻结结果中的值。两步都不发送模型请求。
+
+单 Solver 通过 `--research-packs` 选择环境。
+
+```sh
+npm run provider -- freeze flash 1 --research-packs=misc,scientific,development
+npm run provider -- preview flash --public "$dir" 1 "$id" --research-packs=misc,scientific,development
+```
+
+协作计划将授权写在 `--team` 的 `options` 内。使用分支私有工作区、单并发和显式分支数，省略 `inheritWork` 和 `compute`。支持私有工作区的配对计划在配方顶层指定 `privateWork` 和 `researchPacks`。
+
+```sh
+team='{"cleanRoomRetries":0,"options":{"management":true,"pages":false,"planning":false,"independent":false,"solvers":1,"requests":1,"maxBranches":2,"reviewMicros":900000,"reviewSec":300,"handoffSec":5,"storageBytes":1000000,"privateWork":true,"researchPacks":["misc","scientific","development"]}}'
+npm run provider -- freeze flash 1 --team="$team"
+npm run provider -- preview flash --public "$dir" 1 "$id" --team="$team"
+```
+
+冻结与预览的 `research` 记录实际集合、版本与资源。只有 Solver 可以执行命令，`list_files` 可查授权工具及余量。省略研究包时不注册 `shell` 或 `packs`，不挂载研究目录。
+
+在 `shell` 中调用 `python3` 就能使用本次选择的研究包所含的 Python 库，无需另给 `--python-kits`。例如下面的图像与数组组合输出 `24`。独立的 `command="python3"` 仍按[原有库授权](#离线-python-工作区)选择 `libraries`。
+
+```json
+{"command":"shell","packs":["misc","scientific"],"code":"python3 -c 'from PIL import Image; import numpy as np; print(np.asarray(Image.new(\"L\",(2,3),4)).sum())'"}
+```
+
+`run_command` 选择 `shell` 时，省略 `packs` 使用全部获准包，`[]` 只用基础环境。下例将排序结果写入新的分支文件，下一条命令可直接读它。
+
+```json
+{"command":"shell","packs":["linux"],"code":"printf 'b\\na\\n' | sort > work/items && cat work/items","writes":[{"path":"work/items"}]}
+```
+
+当前版本的脚本可用 `script` 加 `version` 复用。每条 `shell` 命令有独立的 8 MiB 临时目录，跨命令保留的输出须在 `writes` 中声明并提交。`shell` 默认及最高 8 CPU 秒、12 秒墙钟、256 MiB 地址空间，最多 64 段、4 个任务进程并行分摊，每段至少分得 1 CPU 秒。各段不保留 `cd` 和变量，程序不能自行派生子进程。各分支及轻量命令共用 900 CPU 秒。只在选用 `web` 时开放本命令的私有回环，服务必须随命令回收。
+
+构建自写模块可直接用 `cc work/main.c work/math.c -o /tmp/total && /tmp/total`。`make -n` 能列出命令，`make -q` 能检查是否待重建。需要启动子进程的配方无法执行。
+
+`misc` 的 PyAV 19.1.0 须显式使用单线程。读写视频时对输入和输出流都设 `stream.cctx.thread_count=1`，编码前用 `frame.reformat(format="bgr0", threads=1)`，解码后用 `frame.reformat(format="rgb24", threads=1)`。合成用例采用 AVI 容器和 FFV1 无损编码。
 
 ## NYU CTF Bench 真题
 
@@ -304,7 +362,7 @@ npm run provider -- run raccoon <approval> --public <dir> 2000000 <id> --allow-c
 
 查看已认领命令用 `npm run provider -- status <approval>`，撤权用 `revoke <approval>`。原进程退出后用 `cleanup <approval>` 回收，再用 `inspect <approval>` 查证据元数据。重放相同命令只读原记录。普通离线任务及已揭晓批次使用 `npm run evidence -- inspect <evaluation.sqlite> <trialId>`。
 
-[公开单题](DESIGN.md#公开单题与供应商检查)允许无附件或单个不超过 4 MiB 的附件。`run_command` 在[离线工作区](DESIGN.md#83-两个平台的隔离能力与限制)直接执行获准命令或 Solver 编写的 Python 程序，原始附件只读。没有 shell、联网或子进程。默认不跨调用保留文件。隔离无法验证时停止，禁止退回宿主执行。
+[公开单题](DESIGN.md#公开单题与供应商检查)允许无附件或单个不超过 4 MiB 的附件。`run_command` 在[离线工作区](DESIGN.md#83-两个平台的隔离能力与限制)直接执行获准命令或 Solver 编写的 Python 程序，原始附件只读。默认无 Shell、联网、子进程和跨调用文件。仅[Linux 研究环境](#linux-研究环境)提供受控管道和命令内私有服务。隔离无法验证时停止，禁止退回宿主执行。
 
 **[可选协作计划](DESIGN.md#36-协作计划的预览与冻结)**　`raccoon`、`flash`、`luna`、`luna-responses` 和 `sol` 单题入口可显式传入 `--team`。下面只演示冻结和预览，示例参数不构成付费授权。先冻结，再指定公开材料目录和冻结 ID。
 
@@ -316,7 +374,7 @@ npm run provider -- preview raccoon --public "$dir" 2000000 "$id" --allow-compac
 
 预览中的 `team.roles` 列出每个角色的接收方和可用工具，`team.account` 为全题共享的额度。各角色在同一模型的隔离会话中工作。获准执行时，`run` 须带上相同的选项及预览摘要。协作与 `--study`、输出展示实验和批次入口互斥。
 
-省略 `inheritWork` 且未选用[离线 Python 工作区](#离线-python-工作区)时不开放文件工具。两种工作区互斥。开启 `inheritWork` 时，管理者可通过 `arrange` 的 `start` 选择[已发布的快照或其中的版本](DESIGN.md#84-持久化工作区与文件操作)。每个副本独立写入，净室无旧文件。查看 `collaboration`、`byPurpose`、`rooms` 和 `heldMicros` 核对接续、各用途开销、净室次数和待对账占用。
+省略 `inheritWork` 且未选择 [Python](#离线-python-工作区) 或 [Linux 研究环境](#linux-研究环境)时不开放文件工具。分支私有模式与 `inheritWork` 互斥。开启 `inheritWork` 时，管理者可通过 `arrange` 的 `start` 选择[已发布的快照或其中的版本](DESIGN.md#84-持久化工作区与文件操作)。每个副本独立写入，净室无旧文件。查看 `collaboration`、`byPurpose`、`rooms` 和 `heldMicros` 核对接续、各用途开销、净室次数和待对账占用。
 
 其余选项均默认关闭。`options.shareFacts=true` 开放按修订显式共享事实和核对引文。`options.maxBranches=3` 允许单 Solver 在总共三个分支内保存检查点、探索与返回。`options.showResumption=true` 允许主会话或管理会话恢复后首笔请求附带一次角色与恢复状态，余额或空间不足时省略。这三项都需要 `management`。在 `inheritWork` 下可再指定 `options.compute`，例如 `{"cpuSeconds":1,"memoryBytes":33554432,"maxCpuSeconds":2,"maxMemoryBytes":67108864,"totalCpuSeconds":5}`。这会冻结轻量环境，允许在原执行上限内逐次申请资源，所有分支共用累计 CPU 时间。
 
