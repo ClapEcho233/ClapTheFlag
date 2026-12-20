@@ -29,7 +29,7 @@ export interface MemoryPort {
   isolated(expired?:()=>void): boolean;
   workGoal?(input: unknown, currentBoardGoal?: (ref: Ref) => boolean): (Ref & { boardGoal?: true }) | undefined;
   reconcileWork?(action?: string): void;
-  validHistory?(outputs: readonly string[], briefs: readonly string[], pending?: string): boolean;
+  validHistory?(outputs: readonly string[], briefs: readonly string[], pending?: string,clock?:import('../evidence/store.js').ReadDeadline): boolean;
   validOutput?(action: string): boolean;
   validBrief?(id: string, historical?: boolean): boolean;
   inline(id: string, parts: { field: string; text: string; version: string }[], status: Delivery): unknown;
@@ -177,9 +177,10 @@ export async function executeBranch(params: BranchParams) {
   const briefs = new Set(params.continuation?.briefs);
   let inFlight: string[] = [];
   let dependencies: string[] = [];
-  const validHistory = (actions: readonly string[], ids: readonly string[], pending?: string) => {
+  const validHistory = (actions: readonly string[], ids: readonly string[], pending?: string,expired?:()=>void) => {
     if (!actions.length && !ids.length && pending === undefined) return true;
-    if (memory.validHistory) return memory.validHistory(actions, ids, pending);
+    if (memory.validHistory) return memory.validHistory(actions, ids, pending,
+      expired && {book,binding,solveAt:w.plan.solveAt,expired});
     return actions.every(action => !memory.validOutput || memory.validOutput(action)) &&
       ids.every(id => !memory.validBrief || memory.validBrief(id, true)) &&
       (pending === undefined || !memory.validBrief || memory.validBrief(pending));
@@ -208,7 +209,7 @@ export async function executeBranch(params: BranchParams) {
       if(!deadline)stop = 'safety_stop';
       return false;
     }
-    return validHistory(inFlight, dependencies, previousBrief || undefined);
+    return validHistory(inFlight, dependencies, previousBrief || undefined,clock);
   };
   const ready = (expired?:()=>void) => {
     if(session && !session.active() || closed || stop || room || calls.signal.aborted)return false;

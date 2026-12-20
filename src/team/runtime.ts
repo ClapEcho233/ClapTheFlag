@@ -123,6 +123,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       s.board.records.some(r=>r.id.startsWith('snapshot/') || r.kind==='attempt' && r.title!=='ctf_material')))
     throw new Refusal('authorization');
   let revision=saved?.revision??0;
+  if(p.finishPair)options.teamRevision=()=>revision;
   const board=new Board(s.board), inbox=new Inbox(s.inbox);
   const agents=()=>s.solvers.map(x=>x.agent);
   const files=o.inheritWork?new TeamFiles(root,memory,agents):undefined;
@@ -186,10 +187,13 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       if(gate.reason==='deadline')expired?.();
       return false;
     }
-    return !!main && now()<main.expires && plan.sources.every(v=>main.versions.includes(v)) &&
-      inspectWorkspace(p.workspace)===w.workspace && !memory.isolated(expired) &&
+    if(!main || !plan.sources.every(v=>main.versions.includes(v)))return false;
+    const clock=expired && main.expires===scope.solveAt?{book,binding,solveAt:scope.solveAt,expired}:undefined;
+    const at=now();
+    if(clock && store.stopAtDeadline(trialId,at,clock,revision))return false;
+    return at<main.expires && inspectWorkspace(p.workspace)===w.workspace && !memory.isolated(expired) &&
       !s.solvers.some(x=>store.isolationPending(trialId,x.agent.branch)) &&
-      store.validTeam(trialId,revision) && !!corrections() && (!plan.work || workReadable(root,memory,agents(),expired));
+      store.validTeam(trialId,revision,clock) && !!corrections() && (!plan.work || workReadable(root,memory,agents(),expired));
   };
   const available=()=>!cause && !switching && !receive() && permitted();
   const ongoing=()=>s.solvers.filter(x=>x.state==='running');

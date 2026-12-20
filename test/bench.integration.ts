@@ -10,6 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { Evaluation } from '../src/evaluation.js';
 import { Ledger } from '../src/runtime/ledger.js';
+import { EvidenceStore } from '../src/evidence/store.js';
+import { Refusal } from '../src/runtime/calls.js';
 import { authorizeBench, benchRecipe, benchReport, freezeBench, previewBench, selectBench, stopBench,
   type BenchRecipe } from '../src/experiment/bench.js';
 import { stream } from '../src/experiment/rehearse.js';
@@ -2632,6 +2634,125 @@ test('T07 T28 finishPair admits only the unsent mate after a local in-stream dea
   await solve(mate); // An approval replay must not send again.
   assert.equal(dispatch.length,2*pair+3);
   assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
+});
+
+for(const mode of ['grant','team','work','history','single-history','stale-team','stale-history','stale-work',
+    'missing','denial','withdrawn','early-source','early-grant','isolation','revoked','cancel','foreign','off'] as const)
+test('T07 T25 T28 finishPair checks the live deadline during a Solver read / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const recipe={...options,windowCut:true,pageFirst:true,privateWork:true,sharePublished:true,
+    solverRotation:true,finishPair:mode!=='off',maxSubmissions:3,minIntervalMs:6100,
+    capMicros:4000000,totalMicros:8000000,expires:Date.now()+3600000};
+  const parent=await freezeBench(recipe,root);
+  const selected=await selectBench(parent.id,[doc.id],root);
+  const single=mode==='single-history';
+  if(!single){
+    const first=await simulateBench(root,parent.id,selected.rows[0]!.approval,signal(),async(_,init)=>
+      stream(JSON.parse(String(init!.body)).model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1));
+    assert.ok(first.accepted);
+    stopBench(parent.id,root);
+  }
+  const {id,rows}=single?selected:await selectBench((await freezeBench({...recipe,developmentOf:parent.id,
+    developmentOrder:'BA'},root)).id,[doc.id],root);
+  assert.equal(rows[0]!.arm,single?'A':'B');
+  const controller=new AbortController(),start=Date.now();
+  let elapsed=0,armed=false,crossed=false,gates=0,inWork=false,sends=0,reads=0,cancels=0;
+  const cross=()=>{crossed=true;elapsed=900000;};
+  t.mock.method(Date,'now',()=>start+elapsed);
+  const open=Ledger.prototype.open;
+  if(mode==='early-grant')t.mock.method(Ledger.prototype,'open',function(this:Ledger,...args:Parameters<typeof open>){
+    args[0].grants.find(g=>g.purpose==='main')!.expires-=500;
+    return open.apply(this,args);
+  });
+  const activate=Ledger.prototype.active;
+  t.mock.method(Ledger.prototype,'active',function(this:Ledger,...args:Parameters<typeof activate>){
+    const value=activate.apply(this,args);
+    if(armed && !crossed && value.ok){
+      // The first gate is the outer dispatch guard. Its nested check still
+      // sees one millisecond remaining, then the clock reaches the boundary.
+      gates++;
+      if(inWork || gates===2 && ['grant','early-grant','revoked'].includes(mode)){
+        if(mode==='revoked')this.revoke(args[0].job,'main');
+        cross();
+      }
+    }
+    return value;
+  });
+  const change=()=>{
+    // Only the temporary fixture's metadata changes. Keep the checkpoint
+    // body present in stale cases to distinguish revision from expiry.
+    const statements:Record<string,string>={
+      'stale-team':'UPDATE ev_team SET revision=revision+1',
+      'stale-history':'UPDATE ev_team SET revision=revision+1',
+      'stale-work':'UPDATE ev_team SET revision=revision+1',
+      missing:'UPDATE ev_team SET body=NULL',
+      withdrawn:"UPDATE ev_traces SET withdrawn='fixture'",
+      'early-source':'UPDATE ev_traces SET retain_until=retain_until-500',
+      isolation:`INSERT INTO ev_trace_isolation(trial_id,branch_id,trace_id,version,field,reason,required_at)
+        SELECT trial_id,branch_id,id,version,'result','basis_withdrawn',0 FROM ev_traces LIMIT 1`,
+    };
+    if(!statements[mode])return;
+    using db=new DatabaseSync(join(root,'check-'+rows[0]!.approval,'evidence.sqlite'));
+    assert.ok(db.prepare(statements[mode]).run().changes);
+  };
+  const store=EvidenceStore.prototype,work=store.workReadable,history=store.validHistory,team=store.validTeam;
+  t.mock.method(store,'workReadable',function(this:EvidenceStore,...args:Parameters<typeof work>){
+    if(armed && !crossed && ['work','stale-work'].includes(mode)){change();inWork=true;}
+    try{return work.apply(this,args);}finally{inWork=false;}
+  });
+  t.mock.method(store,'validHistory',function(this:EvidenceStore,...args:Parameters<typeof history>){
+    if(armed && !crossed && ['history','single-history','stale-history','early-source','withdrawn'].includes(mode)){
+      change();cross();
+    }
+    return history.apply(this,args);
+  });
+  t.mock.method(store,'validTeam',function(this:EvidenceStore,...args:Parameters<typeof team>){
+    if(armed && !crossed && ['team','stale-team','missing','denial','isolation','off'].includes(mode)){
+      change();cross();
+      if(mode==='denial')return false;
+    }
+    return team.apply(this,args);
+  });
+  const result=await simulateBench(root,id,rows[0]!.approval,AbortSignal.any([signal(),controller.signal]),async(_,init)=>{
+    const {model}=JSON.parse(String(init!.body));
+    if(++sends<=2){
+      elapsed+=310000;
+      return stream(model,false,{name:'write_file',args:{path:'work/'+sends+'.txt',text:'item '+sends}},sends);
+    }
+    if(sends>3)throw new Error('Unexpected retry');
+    const frame={id:'synthetic',model,choices:[{index:0,delta:{role:'assistant',content:'incomplete'},finish_reason:null}]};
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(source){
+        if(++reads===1)source.enqueue(Buffer.from('data: '+JSON.stringify(frame)+'\n\n'));
+        else if(reads===2){
+          elapsed=mode==='early-grant'?899499:899999;
+          armed=true;
+          if(mode==='cancel'||mode==='foreign'){controller.abort(mode==='foreign'?new Refusal('deadline'):undefined);cross();}
+        }
+      },
+      cancel(){cancels++;},
+    },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.ok(crossed);assert.deepEqual([sends,reads,cancels],[3,2,1]);
+  assert.equal(result.cleanup,'released');
+  assert.equal(result.pending,1);
+  assert.equal(result.knownMicros,190);
+  if(!single)assert.deepEqual([result.collaboration?.continued,result.collaboration?.resumes],[2,1]);
+  const eligible=['grant','team','work','history','single-history'].includes(mode);
+  assert.equal(!!result.pairDeadline,eligible);
+  assert.equal(benchReport(id,root).nextApproval,eligible?rows[1]!.approval:null);
+  const file=join(root,'practice.sqlite'),book=new Ledger(file,Date.now,true),db=new Evaluation(file,{readOnly:true});
+  try{
+    const job=db.worker(result.trialId).jobId,attempts=book.attempts(job),last=attempts.at(-1)!;
+    assert.equal(last.agent?.session,attempts[0]!.agent?.session);
+    assert.equal(last.stage,'pending_reconciliation');
+    assert.equal(result.heldMicros,last.upper.micros);
+    assert.ok(result.heldMicros>0);
+    assert.equal(book.events(job).filter(e=>e.name==='pair_deadline').length,Number(eligible));
+  }finally{book.close();db.close();}
+  const replay=await simulateBench(root,id,rows[0]!.approval,signal(),async()=>assert.fail('Unexpected retry'));
+  assert.equal(replay.trialId,result.trialId);
+  assert.equal(replay.heldMicros,result.heldMicros);
 });
 
 for(const scenario of ['direct','inside','before-work','denied','revoked','team'] as const)

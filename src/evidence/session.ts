@@ -5,7 +5,7 @@ import { intentFacts } from './intents.js';
 import { omitted, organizerReply, semanticReply, semanticSnapshot } from './experiments.js';
 import { CHANNEL_KINDS, parseCitation, traceKey, type Entry, type Reader } from './ledger.js';
 import { inlineRange, retention, type History, type HistoryFilter, type Inline, type RetentionPolicy } from './materials.js';
-import { EvidenceStore, type Receipt, type Revision } from './store.js';
+import { EvidenceStore, type Receipt, type Revision, type ReadDeadline } from './store.js';
 import { byteLength, byteSpan, PAGE_BYTES, sliceBytes, type TraceCitation } from './traces.js';
 import { DEFAULT_BUDGET, estimateTokens, type LivingBrief } from './views.js';
 
@@ -17,6 +17,7 @@ export type MemoryOptions = RetentionPolicy & {
   sourcePolicies?: Readonly<Record<string, RetentionPolicy>>;
   memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean; wordHits?: boolean|'scoped';
   semanticHints?: boolean;
+  teamRevision?:()=>number;
   work?: { book: import('../runtime/ledger.js').Ledger; binding: import('../runtime/ledger.js').Binding };
   regional?: boolean; alreadyVisible?: (hit: TraceCitation, inline: boolean) => boolean;
   queryRoom?: (brief: string) => number; rangeReads?: boolean; simulated?: boolean; deadline?: number;
@@ -213,7 +214,8 @@ export class SolverMemory {
     if (this.#deadline !== null && this.#clock() >= this.#deadline) this.#cleanup();
     const w = this.options.work;
     let deadline=false;
-    if(w && !this.store.workReadable(this.reader,w.book,w.binding,expired && (()=>{deadline=true;}))){
+    if(w && !this.store.workReadable(this.reader,w.book,w.binding,expired && (()=>{deadline=true;}),
+        this.options.teamRevision?.())){
       // Still inaccessible. A genuine isolation has priority over the clock.
       if(deadline && !this.store.isolationPending(this.options.trialId,this.options.branchId))expired?.();
       return true;
@@ -253,8 +255,9 @@ export class SolverMemory {
     this.store.reconcileWork(this.reader, w.book, w.binding, action);
   }
 
-  validHistory(outputs: readonly string[], briefs: readonly string[], pending?: string) {
-    return !this.#lifetime.signal.aborted && this.store.validHistory(this.reader, outputs, briefs, pending);
+  validHistory(outputs: readonly string[], briefs: readonly string[], pending?: string,clock?:ReadDeadline) {
+    return !this.#lifetime.signal.aborted && this.store.validHistory(this.reader, outputs, briefs, pending,clock,
+      this.options.teamRevision?.());
   }
 
   validOutput(action: string) {

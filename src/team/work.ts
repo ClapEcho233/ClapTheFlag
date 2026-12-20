@@ -12,7 +12,8 @@ export function workReadable(root:Calls, memory:SolverMemory, agents:Agent[], ex
   const {store,options:{trialId}}=memory;
   if (!book.verifyWork(binding,expired)) return false;
   return agents.every(a=>!book.workProof(binding,a.branch,a.worker) ||
-    store.workReadable({trialId,id:'solver:'+a.branch,workerId:a.worker,branchId:a.branch},book,binding,expired));
+    store.workReadable({trialId,id:'solver:'+a.branch,workerId:a.worker,branchId:a.branch},
+      book,binding,expired,memory.options.teamRevision?.()));
 }
 
 // The shared index only names committed snapshots from the currently authorized isolation group.

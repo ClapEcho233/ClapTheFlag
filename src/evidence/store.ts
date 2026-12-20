@@ -22,6 +22,7 @@ import {
 } from './views.js';
 
 type Options = { now?: () => number; readOnly?: boolean };
+export type ReadDeadline = {book:Ledger;binding:Binding;solveAt:number;expired:()=>void};
 type Row = Record<string, unknown>;
 type Ctx = {
   trialId: string; jobId: string; now: number; nextExpiry: number; ledgerRev: number; bumped: boolean;
@@ -252,9 +253,38 @@ export class EvidenceStore {
       .get(trialId,this.#now());
   }
 
-  validTeam(trialId:string,revision:number) {
+  // Only the live request guard can stop a read at the original solve
+  // boundary. Never infer a deadline from an unsuccessful evidence lookup.
+  // This path reads metadata only, including after retention has ended.
+  stopAtDeadline(trialId:string,at:number,clock:ReadDeadline,revision?:number) {
+    if(at<clock.solveAt)return false;
+    const {book,binding,solveAt}=clock;
+    const w=book.state(binding.job);
+    if(!Number.isSafeInteger(at) || w.phase!=='running' || w.plan.trial!==trialId ||
+       w.plan.solveAt!==solveAt || !isDeepStrictEqual(w.active,binding) ||
+       !isDeepStrictEqual(w.grants,w.plan.grants) || w.grants.some(g=>g.expires!==solveAt))return true;
+    if(w.plan.team && (!Number.isSafeInteger(revision) || !revision))return true;
+    // Earlier source expiry, withdrawal, or an isolation pending for any
+    // branch precludes certifying the cutoff, even if the clocks coincide.
+    const checkpoint=w.plan.team ? `AND EXISTS (SELECT 1 FROM ev_team WHERE trial_id=ev_trials.id
+        AND body IS NOT NULL AND expires=? AND revision=?)` : '';
+    if(this.#db.prepare(`SELECT 1 FROM ev_trials WHERE id=? AND job_id=? ${checkpoint}
+        AND NOT EXISTS (SELECT 1 FROM ev_isolation WHERE trial_id=? AND confirmed_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM ev_trace_isolation WHERE trial_id=? AND confirmed_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM ev_traces WHERE trial_id=? AND
+          (withdrawn IS NOT NULL OR tainted IS NOT NULL OR retain_until<?))
+        AND NOT EXISTS (SELECT 1 FROM ev_grants WHERE trial_id=? AND (revoked_at IS NOT NULL OR expires_at<?))
+        AND NOT EXISTS (SELECT 1 FROM ev_trace_usage WHERE trial_id=? AND use_until<?)`)
+        .get(trialId,binding.job,...(w.plan.team?[solveAt,revision!]:[]),
+          trialId,trialId,trialId,solveAt,trialId,solveAt,trialId,solveAt))clock.expired();
+    return true;
+  }
+
+  validTeam(trialId:string,revision:number,clock?:ReadDeadline) {
+    const at=this.#now();
+    if(clock && this.stopAtDeadline(trialId,at,clock,revision))return false;
     return !!this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=? AND revision=? AND body IS NOT NULL AND expires>?')
-      .get(trialId,revision,this.#now());
+      .get(trialId,revision,at);
   }
 
   // The execution ledger commits the new binding before the evidence store
@@ -953,7 +983,7 @@ export class EvidenceStore {
     return row ? JSON.parse(String(row.details)) as WorkSettlement & { action: string; snapshot?: string } : undefined;
   }
 
-  workReadable(reader: Reader, book: Ledger, binding: Binding, expired?:()=>void) {
+  workReadable(reader: Reader, book: Ledger, binding: Binding, expired?:()=>void,revision?:number) {
     const branch=reader.branchId;
     if (!branch || !reader.workerId) return false;
     const gate=book.active(binding);
@@ -968,7 +998,10 @@ export class EvidenceStore {
     if (!committed.length) return true;
     return this.#read(reader.trialId, ctx => {
       const gate = this.#gate(ctx, reader, 'query');
-      return ctx.jobId === binding.job && !ctx.isolating.has(branch) && committed.every(e => {
+      if(ctx.jobId!==binding.job || ctx.isolating.has(branch) || gate.access.identity!=='worker')return false;
+      if(expired && [...ctx.traces.values()].some(t=>t.expired) &&
+         this.stopAtDeadline(ctx.trialId,ctx.now,{book,binding,expired,solveAt:book.state(binding.job).plan.solveAt},revision))return false;
+      return committed.every(e => {
         const ref = e.work!.settlement;
         const t = ref && ctx.traces.get(traceKey(ref.traceId, ref.version));
         return e.work!.workspace===proof && t && t.branchId === branch && t.callId === e.id && !restricted(t, 'result') &&
@@ -2324,13 +2357,14 @@ export class EvidenceStore {
   // Share one snapshot within a check only. A deadline can pass while the
   // snapshot is being read. Recheck against fresh state in that case so an
   // unrelated expiry cannot invalidate otherwise usable history.
-  validHistory(reader: Reader, outputs: readonly string[], briefs: readonly string[], pending?: string) {
+  validHistory(reader: Reader, outputs: readonly string[], briefs: readonly string[], pending?: string,clock?:ReadDeadline,revision?:number) {
     let floor = -Infinity;
     for (;;) {
       const snapshot = this.#read(reader.trialId, ctx => {
         const gate = this.#gate(ctx, reader, 'query');
         if (ctx.now < floor || !reader.branchId || gate.access.identity !== 'worker' ||
             ctx.isolating.has(reader.branchId)) return null;
+        if(clock && this.stopAtDeadline(ctx.trialId,ctx.now,clock,revision))return null;
         if (!outputs.every(action => this.#validOutput(ctx, reader, gate, action)) ||
             !briefs.every(id => this.#validBrief(ctx, reader, id, true)) ||
             (pending !== undefined && !this.#validBrief(ctx, reader, pending, false))) return null;
