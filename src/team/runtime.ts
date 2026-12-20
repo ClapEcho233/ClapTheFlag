@@ -523,7 +523,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         return board.record(v,'disposition',readText(args.decision),readText(args.reason),[record.answer]);
       }
       case 'arrange': {
-        const d=args as Decision;
+        const {proposal,...decision}=args;
+        const d=decision as Decision;
+        const direct=proposal as {question:string;basis?:Ref[]}|undefined;
+        if (direct!==undefined && (o.passProposal!=='direct' || d.op!=='wait' || d.goal!==undefined))
+          throw new Error('Unavailable proposal');
         if (!s.wake || s.wake.action!==t.action()) throw new Error('No active wake');
         if (d.op==='start' || d.op==='resume') {
           // A new branch allowance does not provide a concurrent Solver slot.
@@ -548,11 +552,23 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           throw new Error('Unknown solver');
         if (d.defer?.some(i=>!s.wake?.ids.includes(i))) throw new Error('Unknown event');
         let target:Solver|undefined;
-        if (o.passProposal && d.op==='wait' && d.goal) {
-          const proposal=board.get(v,d.goal);
+        if (o.passProposal && d.op==='wait' && (d.goal || direct)) {
           target=ongoing()[0];
-          if (proposal?.kind!=='proposal' || proposal.author!==a.session || !target || target.switch ||
-              d.session!==undefined && d.session!==target.agent.session) throw new Error('Unavailable proposal');
+          if (!target || target.switch || d.session!==undefined && d.session!==target.agent.session)
+            throw new Error('Unavailable proposal');
+          if (direct) {
+            // Check the intended reader and every dependency before publishing.
+            // The durable decision keeps the same reference as a two-step wait.
+            const basis=direct.basis??[];
+            if (!currentRefs(v,basis) || !currentRefs(sessionView(target.agent),basis))
+              throw new Error('Unavailable proposal');
+            const ref=board.record(v,'proposal',readText(direct.question),'open',basis);
+            retain(ref);
+            d.goal=ref.id;
+          } else {
+            const item=board.get(v,d.goal!);
+            if (item?.kind!=='proposal' || item.author!==a.session) throw new Error('Unavailable proposal');
+          }
         }
         t.decision=structuredClone(d);
         // Bind at registration, so a later handoff cannot redirect this question.

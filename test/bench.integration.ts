@@ -2699,13 +2699,13 @@ test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requ
   assert.deepEqual({manager,planning,seen},{manager:3,planning:1,seen:true});
 });
 
-for(const passProposal of [false,true])
+for(const passProposal of [false,true,'direct'] as const)
 test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solver delivery / '+passProposal,async t=>{
   const {root,doc,options}=contestLab(t);
   const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,
     showAdvice:true,handoffHints:true,waitForAdvice:true};
   assert.deepEqual(benchRecipe({...base,passProposal:false}),benchRecipe(base));
-  for(const bad of [{passProposal:1},{passProposal:null},{passProposal:undefined},
+  for(const bad of [{passProposal:1},{passProposal:null},{passProposal:undefined},{passProposal:'raw'},
       {showAdvice:false},{handoffHints:false},{dataset:'InterCode-CTF'},{minIntervalMs:2500}])
     assert.throws(()=>benchRecipe({...base,passProposal:true,...bad} as BenchRecipe));
   const frozen=await freezeBench({...base,passProposal},root);
@@ -2726,6 +2726,12 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
       const manage=tools.find((q:{function:{name:string}})=>q.function.name==='arrange');
       if(manage){
         described=manage.function.description.includes('保留当前会话');
+        if(passProposal==='direct'){
+          assert.ok(Object.hasOwn(manage.function.parameters.properties,'proposal'));
+          if(++managers===1)return send('arrange',{op:'start',reason:'continue'});
+          return send('arrange',{op:'wait',reason:'keep working',proposal:{question}});
+        }
+        assert.ok(!Object.hasOwn(manage.function.parameters.properties,'proposal'));
         if(++managers===1)return send('goal',{question,basis:[]});
         if(managers===2){
           const message=messages.findLast((m:{role:string})=>m.role==='tool');
@@ -2741,6 +2747,7 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
         try{value=JSON.parse(m.content);}catch{continue;}
         if(value?.proposal){
           assert.equal(row.arm,'B');
+          if(passProposal==='direct')goal=value.proposal.id;
           assert.deepEqual(value.proposal,{id:goal,rev:1,classification:'author_opinion',
             author:'management',question,basis:[]});
           seen++;
@@ -2761,5 +2768,6 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
     }
   }
   assert.match(goal,/^proposal\//);
-  assert.deepEqual({managers,mains,issued,seen,described},{managers:3,mains:6,issued:10,seen:Number(passProposal),described:passProposal});
+  const expected=passProposal==='direct'?2:3;
+  assert.deepEqual({managers,mains,issued,seen,described},{managers:expected,mains:6,issued:7+expected,seen:Number(!!passProposal),described:!!passProposal});
 });

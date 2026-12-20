@@ -20,7 +20,7 @@ export type TeamOptions = {
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean; passProposal?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean; passProposal?:boolean|'direct'; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -124,6 +124,15 @@ export function teamTools(o:TeamOptions, role:Role,
       if (name==='arrange') description+=' 有 Solver 在运行时，可用 wait 加 goal 传递自己已登记的 proposal/ 编号。该问题仅作为建议，保留当前会话和目标。';
       if (name==='goal') description+=' 只登记提议。向当前 Solver 转达须用 arrange 的 wait 和返回的 id。';
     }
+    if (o.passProposal==='direct') {
+      if (name==='arrange' && role==='management') {
+        parameters=obj({...arrangement,...(o.inheritWork && {inherit:opt(inherit)}),
+          proposal:opt(obj({question:text,basis:opt(arr(ref))}))});
+        description+=' wait 也可直接带 proposal={question,basis?} 登记并转达一个可核对的问题，与 goal 二选一。'+
+          '活动记录只表明仍在工作。可询问已有进展，同一时间只能一方请求模型。';
+      }
+      if (name==='publish' && role==='main') description+=' 可与其他工具同轮简述已有进展、排除依据或待核对的问题，供管理者和后继会话查阅。';
+    }
     if (o.handoffHints) {
       if (name==='arrange') description+=' 可省略 goal。若指定，仅填当前黑板 goal/ 或 proposal/ 的完整 id。'+
         '新目标先用 goal 登记，说明写 reason。solverSlots 是空闲 Solver 数，start、resume 均需空位。start 还需剩余新建名额 branchSlots。'+
@@ -194,7 +203,8 @@ export function teamOptions(options:TeamOptions) {
   }
   const o = Object.freeze(Object.fromEntries(fields) as TeamOptions);
   for (const k of switches) if (typeof o[k]!=='boolean') throw new Error('Invalid switch');
-  for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean') throw new Error('Invalid collaboration switch');
+  for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean' &&
+      !(k==='passProposal' && o[k]==='direct')) throw new Error('Invalid collaboration switch');
   for (const k of numbers) integer(o[k],1);
   if (fields.has('maxBranches')) {
     integer(o.maxBranches,1);

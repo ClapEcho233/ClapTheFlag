@@ -1841,3 +1841,51 @@ test('T25 T28 passProposal offers only the selected manager question to the runn
   assert.ok(!events.some(e=>e.type==='team_delivery' && e.advice?.automatic));
   assert.equal(n,6);
 });
+
+for (const mode of ['direct','no-slot','session','mixed','stale','non-wait'] as const)
+test('T25 T28 passProposal direct validates the target before any board write / '+mode,async t=>{
+  let m=0,n=0;
+  const question='Do the sample stickers use the same unit?';
+  const page=(previous:number)=>tool('page_write',{id:'labels',title:'units',previous,state:'active',
+    paragraphs:[{text:'sample index',basis:[]}],links:[]});
+  const basis=[{id:'page/labels',rev:1}];
+  const ask=()=>tool('arrange',{op:mode==='non-wait'?'no_direction':'wait',reason:'check',
+    proposal:{question,basis},...(mode==='session' && {session:'absent'}),...(mode==='mixed' && {goal:'a'})});
+  const {r,events,requests,contexts}=await run(t,({request:q,context})=>{
+    if(q.purpose==='management'){
+      ++m;
+      if(m===1)return page(0);
+      if(m===2 && mode==='stale')return page(1);
+      if(m===2 && mode==='no-slot')return ask();
+      if(m===(mode==='stale'||mode==='no-slot'?3:2))return command('start');
+      if(m===(mode==='stale'?4:3) && mode!=='no-slot')return ask();
+      return command('wait');
+    }
+    n++;
+    if(n===1)return tool('signal',{kind:'end',reason:'finished first branch'});
+    if(n===2)return tool('signal',{kind:'help',reason:'a second view'});
+    if(n===5)return tool('board_read',{});
+    if(n<6)return tool('explore',{op:'list'});
+    const latest=context.messages.findLast(x=>x.role==='toolResult') as {content:{text:string}[]};
+    const index=JSON.parse(latest.content[0]!.text) as {kind:string;title:string}[];
+    assert.equal(index.filter(x=>x.kind==='proposal' && x.title===question).length,Number(mode==='direct'));
+    return pass();
+  },{team:{...adviceTeam(true),handoffHints:true,passProposal:'direct'},now:()=>100});
+  assert.equal(r.outcome,'solved',r.reason);
+  const delivered=events.filter(e=>e.type==='team_delivery' && e.advice?.proposal);
+  const seen=contexts.flatMap((ctx,i)=>requests[i]?.purpose==='main'?ctx.messages.flatMap(x=>{
+    if(x.role!=='user' || typeof x.content!=='string')return [];
+    try{return JSON.parse(x.content)?.proposal??[]}catch{return []}
+  }):[]);
+  assert.equal(seen.length,Number(mode==='direct'));
+  assert.equal(delivered.length,seen.length);
+  const action=events.find(e=>e.type==='team_tool' && e.name==='arrange' && e.args.proposal);
+  assert.ok(action);
+  assert.equal(!!action.result.isError,mode!=='direct');
+  if(mode==='direct'){
+    const decision=events.find(e=>e.type==='collaboration' && e.name==='wake_end' && e.decision?.goal).decision;
+    assert.deepEqual(seen[0],{id:decision.goal,rev:1,classification:'author_opinion',author:'management',question,basis});
+    assert.equal(decision.session,delivered[0].agent.session);
+    assert.ok(!Object.hasOwn(decision,'proposal'));
+  }
+});

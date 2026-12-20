@@ -28,7 +28,7 @@ export type BenchRecipe = {
   developmentOf?: string;
   waitForCompression?: boolean;
   waitForAdvice?: boolean;
-  passProposal?: boolean;
+  passProposal?: boolean|'direct';
   compactReceipts?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
@@ -121,9 +121,10 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.showAdvice)r.showAdvice=true;
   }
   if(fields.has('passProposal')){
-    if(typeof input.passProposal!=='boolean' || input.passProposal && (!r.handoffHints || !r.showAdvice))
+    if(typeof input.passProposal!=='boolean' && input.passProposal!=='direct' ||
+        input.passProposal && (!r.handoffHints || !r.showAdvice))
       throw new Error('passProposal requires handoffHints and showAdvice');
-    if(input.passProposal)r.passProposal=true;
+    if(input.passProposal)r.passProposal=input.passProposal;
   }
   for(const purpose of ['organize','semantic'] as const){
     if(!fields.has(purpose))continue;
@@ -238,7 +239,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.passProposal && {passProposal:true}),...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
