@@ -1,4 +1,5 @@
 import { rotationFor, solverRotation, type RotationMode } from '../team/rotation.js';
+import {researchNames,verifyResearch,type ResearchPack} from '../runtime/research.js';
 import {kitMemory, kitNames, verifyKits, type PythonKit} from '../runtime/python-kits.js';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -45,14 +46,14 @@ export type BenchRecipe = {
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
-  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean|'limits'; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:TurnSpace|false; organize?:boolean; semantic?:boolean; contestRevision?:string;
+  researchPacks?: ResearchPack[]; pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean|'limits'; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:TurnSpace|false; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
     ...(Object.hasOwn(input,'developmentProof')?['developmentProof']:[]),
-    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder','perspective','solverRotation'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','researchPacks','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder','perspective','solverRotation'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   const devPair=fields.has('developmentOrder');
   if (devPair && (!dev || input.developmentOrder!=='AB' && input.developmentOrder!=='BA'))
@@ -202,6 +203,13 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('sharePublished requires a private collaboration workspace');
     if (input.sharePublished) r.sharePublished=true;
   }
+  if (fields.has('researchPacks')) {
+    const enabled=researchNames(input.researchPacks);
+    if (enabled.length) {
+      if (!r.privateWork) throw new Error('Research packs require private work');
+      r.researchPacks=enabled;
+    }
+  }
   if (fields.has('pythonKits')) {
     const enabled=kitNames(input.pythonKits);
     if (enabled.length) {
@@ -308,7 +316,10 @@ function source(recipe:BenchRecipe) {
   const {dataset,revision}=catalog(recipe).selection;
   return {dataset,revision};
 }
-const kitOptions=(r:BenchRecipe)=>r.pythonKits && {pythonKits:r.pythonKits,...(r.kitMemoryMiB && {kitMemoryMiB:r.kitMemoryMiB})};
+const kitOptions=(r:BenchRecipe)=>({
+  ...(r.pythonKits && {pythonKits:r.pythonKits,...(r.kitMemoryMiB && {kitMemoryMiB:r.kitMemoryMiB})}),
+  ...(r.researchPacks && {researchPacks:r.researchPacks}),
+});
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
@@ -322,7 +333,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.semanticHints && {semanticHints:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOrder && {developmentOrder:r.developmentOrder,paired:true as const}),
-  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.showTime==='limits' || r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
+  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.showTime==='limits' || r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.researchPacks || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:r.showTime})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
@@ -407,6 +418,11 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     // File sharing is always explicit and restricted to the collaboration Solver.
     const share=!!recipe.sharePublished && setting==='collaboration';
     const sharing=['published_files','publish_file'];
+    if (!isDeepStrictEqual(spec.research?.initial,recipe.researchPacks) ||
+        !isDeepStrictEqual(spec.experiment?.researchPacks,recipe.researchPacks) ||
+        !isDeepStrictEqual(spec.research,first.research) ||
+        spec.team && !isDeepStrictEqual(spec.team.options.researchPacks,recipe.researchPacks))
+      throw new Error('Incompatible research environment');
     if (spec.experiment?.compactReceipts!==recipe.compactReceipts ||
         !isDeepStrictEqual(spec.pythonKits?.initial,recipe.pythonKits) ||
         spec.pythonKits?.kitMemoryMiB!==recipe.kitMemoryMiB || spec.experiment?.kitMemoryMiB!==recipe.kitMemoryMiB ||
@@ -484,6 +500,8 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
   const p=await policy(input,local,true);
   const kits=p.policies[0]!.spec.pythonKits;
   if(kits)verifyKits(kits);
+  const research=p.policies[0]!.spec.research;
+  if(research)verifyResearch(research);
   const {id,at}=p.recipe.developmentProof?
     freezeDevelopment(local.root,p.recipe,()=>freezePolicy(local.root,p)):freezePolicy(local.root,p);
   return {id,at,recipe:p.recipe,selection:p.selection,network:p.network,order:p.order,metric:p.metric,stop:p.stop,
@@ -493,6 +511,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
       ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}),
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
+      ...(spec.research && {research:spec.research}),
       ...(spec.experiment?.compactReceipts && {compactReceipts:true}),
       ...(spec.experiment?.materialReplayPages && {materialReplayPages:true}),
       ...(spec.experiment?.lowEffort && {reasoningEffort:'low' as const}),
@@ -606,6 +625,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       preview.experiment?.directSummary!==spec.experiment?.directSummary || spec.experiment?.directSummary!==r.directSummary ||
       preview.experiment?.semanticHints!==spec.experiment?.semanticHints ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
+      !isDeepStrictEqual(preview.research,spec.research) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
       !isDeepStrictEqual(preview.team?.rotation,spec.team?.rotation) ||
@@ -691,6 +711,8 @@ export async function previewBench(id:string,lab?:string) {
   verifyPolicy(local.root,id,await policy(p.recipe,local,false));
   const kits=p.policies[0]!.spec.pythonKits;
   if(kits)verifyKits(kits);
+  const research=p.policies[0]!.spec.research;
+  if(research)verifyResearch(research);
   const slots=schedule(p.recipe);
   const trials=[];
   for (const [i,row] of rows.entries()) {
@@ -703,6 +725,7 @@ export async function previewBench(id:string,lab?:string) {
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
       ...(item.preview.memoryStudy && {memoryStudy:item.preview.memoryStudy}),
       ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
+      ...(item.preview.research && {research:item.preview.research}),
       ...(item.preview.experiment?.compactReceipts && {compactReceipts:true}),
       ...(item.preview.experiment?.materialReplayPages && {materialReplayPages:true}),
       ...(item.preview.experiment?.lowEffort && {reasoningEffort:'low' as const}),
@@ -775,6 +798,7 @@ export async function authorizeBench(id:string,approval:string,lab?:string) {
   if (familyConflict(local,id,row,p.recipe.developmentOf))
     throw new Error(p.recipe.developmentOf?'Lost development exposure':'Family claimed by another plan');
   if(item.preview.pythonKits)verifyKits(item.preview.pythonKits);
+  if(item.preview.research)verifyResearch(item.preview.research);
   return {id,plan:item.plan,preview:item.preview,expected:item.expected,row,route:p.recipe.route,
     familyId:row.family,network:local.network,expires:p.recipe.expires,totalMicros:p.recipe.totalMicros,replay:false as const};
 }

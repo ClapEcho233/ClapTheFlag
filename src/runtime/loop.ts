@@ -567,7 +567,7 @@ export async function executeBranch(params: BranchParams) {
 
   const tools = buildTools(config, (name, id, args, signal) => calls.track(invoke(name, id, args,
     signal ? AbortSignal.any([signal, calls.signal]) : calls.signal)), calls.solver, work, !!w.plan.workIndex, !!drafts,w.plan.team?.options.compute,w.plan.pythonKits,
-    w.plan.team?.options.signalProgress==='command')
+    w.plan.team?.options.signalProgress==='command',w.plan.research)
     .filter(tool => !calls.diagnostic || calls.solver && !calls.submitOnly || tool.name === 'ctf_submit');
   if (session) tools.push(...session.tools);
   const uncheck = calls.require(verified);

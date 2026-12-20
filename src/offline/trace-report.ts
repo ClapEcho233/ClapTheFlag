@@ -60,7 +60,7 @@ function command(value: unknown, original: unknown) {
     'version_conflict', 'script_version', 'invalid_command', 'path', 'file_limit', 'file_limit_or_path']);
   const reason = skipped || c.reason == null ? '' : label(c.reason, ['timeout', 'output_limit', 'memory_limit', 'cpu_limit']);
   return { exit, reason, publication, failure, skipped, failed: exit !== 0 || reason !== '', ms: integer(c.durationMs),
-    name: label(c.command, ['python3', 'wc', 'head', 'tail', 'od', 'sort', 'uniq', 'cut']),
+    name: label(c.command, ['python3', 'wc', 'head', 'tail', 'od', 'sort', 'uniq', 'cut', 'shell']),
     code: integer(c.codeBytes), bytes: integer(c.bytes) };
 }
 

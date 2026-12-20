@@ -1,3 +1,4 @@
+import type {ResearchPolicy} from './research.js';
 import {kitMemoryNote,type KitPolicy} from './python-kits.js';
 import type { ToolCall } from '@earendil-works/pi-ai';
 import { fileJSON } from '../evidence/capture.js';
@@ -45,7 +46,7 @@ const note = obj({ kind: oneOf(noteKinds), topic: text, assertion: text, citatio
   appliesTo: opt(text), reopenWhen: opt(text), scope: opt(oneOf(['branch', 'worker'])), verify: opt(bool()) });
 const observe = obj({ kind: lit('observe'), citation: union([material, pointer]) });
 
-function schemas(config: Resolved, commands: boolean, work: boolean, index: boolean, drafts:boolean, compute?:ComputePlan, python?:KitPolicy) {
+function schemas(config: Resolved, commands: boolean, work: boolean, index: boolean, drafts:boolean, compute?:ComputePlan, python?:KitPolicy, research?:ResearchPolicy) {
   const link = work && index && config.intentView ? { goal: opt(ref) } : {};
   const proposals = [note, observe] as object[];
   if (config.intentView) proposals.push(obj({
@@ -61,10 +62,11 @@ function schemas(config: Resolved, commands: boolean, work: boolean, index: bool
     write_file: obj({ ...link, path: text, version: opt(text), text: str() }),
     edit_file: obj({ ...link, path: text, version: text, find: text, text: str() }),
     delete_file: obj({ path: text, version: text }),
-    run_command: obj({ ...link, ...(python && {libraries:opt(arr(oneOf(python.initial),{maxItems:python.initial.length}))}),
+    run_command: obj({ ...link, ...(research && {packs:opt(arr(oneOf(research.initial),{maxItems:research.initial.length}))}),
+      ...(python && {libraries:opt(arr(oneOf(python.initial),{maxItems:python.initial.length}))}),
       ...(compute && {resources:opt(obj({
       cpuSeconds:opt(int({minimum:1})),memoryBytes:opt(int({minimum:1}))}))}), ...(work && { script: opt(text), version: opt(text),
-      writes: opt(arr(obj({ path: text, version: opt(text) }), { maxItems: 16 })) }), command: oneOf(commandNames),
+      writes: opt(arr(obj({ path: text, version: opt(text) }), { maxItems: 16 })) }), command: oneOf(research?[...commandNames,'shell']:commandNames),
       args: opt(arr(str({ maxLength: 4096 }), { maxItems: 64 })), code: opt(str({ minLength: 1, maxLength: 65536 })) }),
     ctf_submit: drafts ? { type:'object', anyOf:[obj({candidate:text}),obj({draftId:text})] } : obj({ candidate: text }),
     ctf_draft: {type:'object',anyOf:[
@@ -103,12 +105,30 @@ const labels: Record<ToolName, string> = {
   reference_lookup: '查询获准的只读资料快照，结果仅供参考',
 };
 
-export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan, python?:KitPolicy,commandProgress=false): AgentTool[] {
+function researchCommand(policy:ResearchPolicy, python?:KitPolicy) {
+  return '离线命令。附件文件为 input，已提交的 work/ 文件可读。shell、python3 用 code 或 work/ 下的 script 和当前 version。'+
+    '用 writes 声明持久写入，逐项指定 path 和现有文件 version，新增文件省略 version。单文件和输出各限 65536 字节。'+
+    'command="shell" 支持分号、换行、&&、||、管道和 <、>、>>。args 对应 $1 等。每段独立执行，不继承 cd、变量，程序不能另启进程。'+
+    '用 packs 选本次环境，可组合，省略用全部，[] 仅 linux。在 shell 内执行 python3 可直接导入所选包的库。'+
+    policy.initial.map(p=>p+' ('+policy.tools[p]+')').join('；')+'。'+
+    (policy.privateLoopback?'仅 web 开放本命令内的私有回环。':'')+
+    '无外网。shell 的 /tmp 临时盘限 8 MiB，仅本次可用。work/ 仍按声明版本写回。'+
+    'shell 默认及最高 8 CPU 秒、256 MiB、墙钟 12 秒，最多 64 段、4 并行，管道均分，& 后台预留剩余一半直至 wait，单段 CPU 至少 1 整秒。'+
+    (python?'独立 python3 命令用 libraries 选 '+python.initial.join(',')+'，省略用全部，[] 用轻量环境。选库默认 '+
+      python.compute.cpuSeconds+' CPU 秒、'+python.compute.memoryBytes/(1<<20)+' MiB，上限 8 CPU 秒、256 MiB、墙钟 12 秒。'+(kitMemoryNote(python)??''):'')+
+    '其余命令和轻量 python3 限 2 CPU 秒、64 MiB、墙钟 5 秒。可按次指定 resources={cpuSeconds,memoryBytes}。'+
+    '全题共享 900 CPU 秒，list_files 可查可用工具和余量。';
+}
+
+export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan, python?:KitPolicy,commandProgress=false,research?:ResearchPolicy): AgentTool[] {
   if(python && (!work || !commands || compute))throw new Error('Incompatible Python command plan');
-  const schema = schemas(config,commands,work,index,drafts,python?.compute??compute,python);
+  if(research && (!work || !index || !commands || compute))throw new Error('Incompatible research command plan');
+  const schema = schemas(config,commands,work,index,drafts,research?.compute??python?.compute??compute,python,research);
   const tools:AgentTool[]=[...toolsFor(config), ...(commands ? ['run_command'] : []), ...(work ? fileTools : []), ...(drafts ? ['ctf_draft'] : [])].map(tool => {
     const name = tool as ToolName;
-    const label = work && name === 'run_command' ?
+    const label = research && name==='list_files' ? labels.list_files+' 另列 research 中获准环境、可用工具和 compute 余量。' :
+      research && name==='run_command' ? researchCommand(research,python) :
+      work && name === 'run_command' ?
       '独立离线进程。' + commandInput + 'python3 用 code 或已有 work/ 脚本 script 和当前 version。写入前用 writes 指定目标列表，每项含 path 和已有文件的 version；新文件预建为空。其余只读。没有 shell、网络、子进程。' +
       (python?'预装 Python '+python.versions.runtime+'，可导入 '+
         python.initial.map(k=>k==='misc'?'PIL（Pillow '+python.versions.misc+'，misc）':'numpy（'+python.versions.scientific+'，scientific）').join(' 和 ')+

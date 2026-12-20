@@ -1,4 +1,5 @@
 import type {KitMount} from './python-kits.js';
+import type {ResearchMount} from './research.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fs, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
   readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -256,16 +257,16 @@ export function isolatedRead(ws: Workspace, index: number, signal: AbortSignal, 
 }
 
 type Command = { command: string; args?: string[]; code?: string };
-export function validCommand(spec: Command, script = false) {
-  try { encodeCommand(spec, script); return true; }
+export function validCommand(spec: Command, script = false, shell = false) {
+  try { encodeCommand(spec, script,shell); return true; }
   catch { return false; }
 }
 const commands:readonly string[] = commandNames;
-function encodeCommand(spec: Command, script = false) {
+function encodeCommand(spec: Command, script = false, shell = false) {
   const fields = readPlainObject(spec, Object.keys(spec));
   const command = fields.get('command');
   if ([...fields.keys()].some(k => !['command', 'args', 'code'].includes(k)) ||
-      typeof command !== 'string' || !commands.includes(command)) throw new Error('Unsupported command');
+      typeof command !== 'string' || !(shell ? command==='shell' : commands.includes(command))) throw new Error('Unsupported command');
   const values = fields.has('args') ? fields.get('args') : [];
   if (!Array.isArray(values) || Object.getPrototypeOf(values) !== Array.prototype || values.length > 64 ||
       Reflect.ownKeys(values).length !== values.length + 1) throw new Error('Invalid command arguments');
@@ -277,8 +278,8 @@ function encodeCommand(spec: Command, script = false) {
     return arg;
   });
   const code = fields.get('code');
-  if (script && command !== 'python3') throw new Error('Invalid script command');
-  if (command === 'python3' && !script ? (typeof code !== 'string' || !code || !code.isWellFormed() || code.includes('\0') ||
+  if (script && command !== 'python3' && !shell) throw new Error('Invalid script command');
+  if ((command === 'python3' || shell) && !script ? (typeof code !== 'string' || !code || !code.isWellFormed() || code.includes('\0') ||
       Buffer.byteLength(code) > CAP) : fields.has('code')) throw new Error('Invalid command code');
   const encoded = Buffer.from(JSON.stringify({ command, args, code }));
   if (encoded.length > 2 * CAP) throw new Error('Command exceeds frame limit');
@@ -329,10 +330,10 @@ export function snapshotBytes(ws: Workspace, hash: string, data?: Buffer) {
 }
 
 export async function workCommand(ws: Workspace, spec: Command, work: {
-  files: Record<string, string>; writes: string[]; script?: string; kits?: KitMount;
+  files: Record<string, string>; writes: string[]; script?: string; kits?: KitMount; research?: ResearchMount;
 }, signal: AbortSignal, meter?:{effective:Resources;started:()=>void;notStarted:()=>void;settle:(reading:Reading)=>void}) {
-  if (work.kits && !meter) throw new Error('Python kits require compute metering');
-  if (!ws.workOwner || ws.files.length > 1 || !validCommand(spec, !!work.script)) throw new Error('No work grant');
+  if (work.kits && work.research || (work.kits || work.research) && !meter) throw new Error('Invalid command environment');
+  if (!ws.workOwner || ws.files.length > 1 || !validCommand(spec, !!work.script, !!work.research)) throw new Error('No work grant');
   const input = verifiedInput(ws, 0) ?? Buffer.alloc(0);
   const proof = digest(ws);
   const encoded = Buffer.from(JSON.stringify({ ...spec, work:meter?{...work,resources:meter.effective}:work }));
@@ -342,7 +343,7 @@ export async function workCommand(ws: Workspace, spec: Command, work: {
   header.writeUInt32BE(input.length, 4);
   let spawned=false;
   const response = await requestGuardian('work', Buffer.concat([header, encoded, input]), 2 << 20, signal,undefined,
-    meter && (()=>{spawned=true;meter.started();}),work.kits && meter?14000:7000);
+    meter && (()=>{spawned=true;meter.started();}),work.research?16000:work.kits && meter?14000:7000);
   const r = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(response));
   if (meter) {
     if (!spawned) {
@@ -359,10 +360,19 @@ export async function workCommand(ws: Workspace, spec: Command, work: {
   if (inspectWorkspace(ws) !== proof) throw new Error('Workspace changed');
   if (!Number.isInteger(r.exit) || r.exit < -128 || r.exit > 255 || typeof r.output !== 'string' ||
       ![null, 'timeout', 'memory_limit', 'output_limit'].includes(r.reason) ||
-      Buffer.byteLength(r.output.replaceAll('\uFFFD', '?')) > CAP ||
-      Object.keys(r.files).length !== work.writes.length ||
+      Buffer.byteLength(r.output.replaceAll('\uFFFD', '?')) > CAP) throw new Error('Invalid work receipt');
+  const status={exit:r.exit as number,reason:r.reason as string|null,output:r.output as string};
+  // A verified length overflow can discard every output without losing the
+  // measured execution. A missing or malformed file receipt remains fatal.
+  if (Object.hasOwn(r,'publicationError')) {
+    if (!work.research || !work.writes.length || r.publicationError!=='file_limit')
+      throw new Error('Invalid work receipt');
+    readPlainObject(r.files,[]);
+    return {...status,publicationError:'file_limit' as const};
+  }
+  if (Object.keys(r.files).length !== work.writes.length ||
       !work.writes.every(name => typeof r.files[name] === 'string' &&
         Buffer.from(r.files[name], 'base64').toString('base64') === r.files[name] &&
         Buffer.byteLength(r.files[name], 'base64') <= CAP)) throw new Error('Invalid work receipt');
-  return {exit:r.exit as number,reason:r.reason as string|null,output:r.output as string,files:r.files as Record<string,string>};
+  return {...status,files:r.files as Record<string,string>};
 }

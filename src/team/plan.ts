@@ -1,3 +1,4 @@
+import {researchNames,researchPolicy,type ResearchPack} from '../runtime/research.js';
 import {kitMemory,kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
 import { toToolDeclaration, normalizeContext, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
@@ -27,6 +28,7 @@ export type TeamOptions = {
   signalProgress?:boolean|'reply'|'command';
   teamStatus?:boolean;
   kitMemoryMiB?:number;
+  researchPacks?:ResearchPack[];
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
   storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean|'measured'; passProposal?:boolean|'direct'; maxBranches?:number; compute?:ComputePlan;
@@ -225,7 +227,8 @@ const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
 export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
   const work=!!(o.inheritWork || o.privateWork);
   const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,
-    o.pythonKits && kitPolicy(o.pythonKits,o.kitMemoryMiB),o.signalProgress==='command'):[];
+    o.pythonKits && kitPolicy(o.pythonKits,o.kitMemoryMiB),o.signalProgress==='command',
+    o.researchPacks && researchPolicy(o.researchPacks)):[];
   return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
 }
 
@@ -234,7 +237,7 @@ export function teamOptions(options:TeamOptions) {
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
   const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','perspective','solverRotation'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
-    ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
+    ...['maxBranches','compute','pythonKits','kitMemoryMiB','researchPacks'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('solverRotation')===false) fields.delete('solverRotation');
   if (fields.get('perspective')===false) fields.delete('perspective');
@@ -249,6 +252,12 @@ export function teamOptions(options:TeamOptions) {
   if (fields.get('advicePages')===false) fields.delete('advicePages');
   if (fields.get('privateWork')===false) fields.delete('privateWork');
   if (fields.get('sharePublished')===false) fields.delete('sharePublished');
+  if (fields.has('researchPacks')) {
+    const packs=researchNames(fields.get('researchPacks'));
+    if(!packs.length)fields.delete('researchPacks');
+    else if(!fields.get('privateWork') || fields.has('compute'))throw new Error('Research packs require private work');
+    else fields.set('researchPacks',packs);
+  }
   if (fields.has('pythonKits')) {
     const kits=kitNames(fields.get('pythonKits'));
     if(!kits.length)fields.delete('pythonKits');

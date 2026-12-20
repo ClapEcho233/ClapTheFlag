@@ -1,3 +1,4 @@
+import {assertResearch,selectResearch,type ResearchPolicy} from './research.js';
 import {assertKits,kitResources,selectKits,type KitPolicy} from './python-kits.js';
 import { rotationDuration, rotationFor, solverRotation } from '../team/rotation.js';
 import type { Agent, TeamPlan } from '../team/plan.js';
@@ -33,6 +34,7 @@ export type Scope = {
   turnSpace?:TurnSpace;
   briefSummary?: true;
   pythonKits?: KitPolicy;
+  research?: ResearchPolicy;
   compactReceipts?: true;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
@@ -170,6 +172,14 @@ function checkScope(p: Scope) {
   if (p.compactReceipts!==undefined && (p.compactReceipts!==true || !p.pythonKits ||
       p.recipient!==contestMemoryRecipient || !p.taskHash || team && (team.options.solvers!==1 || team.options.requests!==1)))
     throw new Error('Invalid compactReceipts scope');
+  if (p.research) {
+    assertResearch(p.research);
+    if (!p.offlineWork || !p.workIndex || !p.estimateCurrency || !p.flexibleOutput || !p.taskHash || !p.family ||
+        benchmark && (p.estimateCurrency!=='TOK' || !p.family.freshOnly && !dev) ||
+        p.team && (!p.team.options.privateWork || p.team.options.compute ||
+          digest(p.team.options.researchPacks??[])!==digest(p.research.initial)))
+      throw new Error('Invalid research environment scope');
+  } else if (p.team?.options.researchPacks) throw new Error('Missing research environment');
   if (p.pythonKits) {
     assertKits(p.pythonKits);
     if(!p.offlineWork || !p.workIndex || !p.estimateCurrency || p.team?.options.compute ||
@@ -1349,15 +1359,17 @@ export class Ledger {
   }
   computeUsage(job:string) {
     const scope=this.state(job).plan;
-    const plan=scope.pythonKits?.compute??scope.team?.options.compute;
+    const plan=scope.research?.compute??scope.pythonKits?.compute??scope.team?.options.compute;
     if(plan)return computeSummary(plan,this.effects(job).flatMap(e=>e.compute?[e.compute]:[]));
     return undefined;
   }
   reserveCompute(binding:Binding,id:string,args:Record<string,unknown>) {
     return this.#change(binding.job,w=>{
-      const python=w.plan.pythonKits;
-      const use=python && selectKits(python,String(args.command),args);
-      const plan=python && use ? kitResources(python,use) : w.plan.team?.options.compute;
+      const python=w.plan.pythonKits, research=w.plan.research;
+      const selected=selectResearch(research,args);
+      const use=python && !selected ? selectKits(python,String(args.command),args) : undefined;
+      const plan=research && selected ? research.compute : python && use ? kitResources(python,use) :
+        research ? kitResources(research,[]) : w.plan.team?.options.compute;
       const entries=this.effects(binding.job);
       const entry=entries.find(e=>e.id===id);
       if(!plan || !entry?.work || entry.kind!=='run_command' || entry.hash!==digest(args) ||
@@ -1369,7 +1381,7 @@ export class Ledger {
       const resource=Object.hasOwn(args,'resources')?args.resources:{};
       const value=entry.compute=allocation(plan,records,resource,w.at);
       this.#db.prepare('UPDATE rt_effects SET data=? WHERE job=? AND id=?').run(JSON.stringify(entry),binding.job,id);
-      this.#log(w,'compute_request',{id,...value,...(use && {libraries:use})});
+      this.#log(w,'compute_request',{id,...value,...(use && {libraries:use}),...(selected && {packs:selected.packs})});
       // A refusal must quote a valid retry in the selected environment.
       // The overall trial may also allow a higher ceiling for other commands.
       return {record:value,budget:value.stage==='rejected'?computeSummary(plan,[...records,value]):undefined};
@@ -1412,7 +1424,7 @@ export class Ledger {
       if (entry.state === 'done') return entry.result === resultRef;
       if (!this.#canAct(w,entry.agent,entry.kind,entry.work) || (change || settlement) && !entry.work) return false;
       if (entry.compute?.stage==='held' || entry.compute?.stage==='cancelled_before_start' ||
-          entry.kind==='run_command' && (w.plan.team?.options.compute || w.plan.pythonKits) &&
+          entry.kind==='run_command' && (w.plan.team?.options.compute || w.plan.pythonKits || w.plan.research) &&
           (!settlement || (settlement.exit!==null)!==(entry.compute?.stage==='settled') ||
             entry.compute?.stage==='settled' && (entry.compute.reading.exit!==settlement.exit ||
               entry.compute.reading.reason!==settlement.reason || settlement.reason==='cancelled'))) return false;

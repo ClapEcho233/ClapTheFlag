@@ -1,6 +1,6 @@
-"""Supervise one non-forking offline process. Only the supervisor is trusted."""
+"""Supervise an offline command. Only the supervisors are trusted."""
 import base64
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import errno
 import re
 import hashlib
@@ -11,6 +11,7 @@ import platform
 import selectors
 import resource
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -20,6 +21,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE / 'worker.py'
+RESEARCH = HERE / 'research_runner.py'
 DARWIN = sys.platform == 'darwin'
 CAP = 65536
 # Non-system backends are allowed only for the checksum-verified, privately
@@ -68,7 +70,7 @@ def backend(override=None):
     return path
 
 
-def seccomp(work=False):
+def seccomp(work=False, *, supervisor=False, web=False, stage=False):
     # Linux x86-64. Require the native ABI. Block process creation, debugging,
     # communication, namespace changes and io_uring even in a new namespace.
     rules = [(0x20, 0, 0, 4), (0x15, 1, 0, 0xc000003e), (6, 0, 0, 0x80000000),
@@ -76,7 +78,27 @@ def seccomp(work=False):
     # Writable bind targets must remain non-executable and cannot carry
     # unmetered extended attributes. Linux x86-64 chmod and xattr families.
     extra = (90, 91, 188, 189, 190, 197, 198, 199, 268, 452, 463) if work else ()
-    for nr in (41, 42, 49, 50, 53, 56, 57, 58, 101, 165, 166, 272, 308, 310, 311, 321, 425, 426, 427, 435) + extra:
+    if web:
+        # The only route in --unshare-net is private loopback. Require
+        # AF_INET + SOCK_STREAM even here, excluding local/packet sockets.
+        rules += [(0x15, 0, 7, 41),
+                  (0x20, 0, 0, 16), (0x15, 1, 0, 2), (6, 0, 0, 0x50001),
+                  (0x20, 0, 0, 24), (0x54, 0, 0, 15), (0x15, 1, 0, 1), (6, 0, 0, 0x50001),
+                  (0x20, 0, 0, 0)]
+    else:
+        extra += (41, 42, 49, 50)
+    if not supervisor:
+        extra += (56, 57, 58, 435)
+    if stage:
+        # Untrusted stages cannot signal their supervisor, use namespace
+        # IPC, modify another task's limits, create anonymous file stores
+        # or install additional kernel communication endpoints.
+        extra += (29, 30, 31, 62, 64, 65, 66, 67, 68, 69, 70, 71, 129, 200, 234,
+                  240, 241, 242, 243, 244, 245, 246, 248, 249, 250, 297, 319,
+                  323, 424, 428, 429, 430, 431, 432, 433, 434, 438, 440, 442)
+        rules += [(0x15, 0, 3, 302), (0x20, 0, 0, 16), (0x15, 1, 0, 0),
+                  (6, 0, 0, 0x50001), (0x20, 0, 0, 0)]
+    for nr in (53, 101, 165, 166, 272, 308, 310, 311, 321, 425, 426, 427) + extra:
         rules.extend([(0x15, 0, 1, nr), (6, 0, 0, 0x50001)])
     rules.append((6, 0, 0, 0x7fff0000))
     return b''.join(struct.pack('HBBI', *rule) for rule in rules)
@@ -109,9 +131,9 @@ def command(root, operation, tests, filters):
     return args + [operation, json.dumps(tests)]
 
 
-def apply_limits(cpu=2, memory=64 << 20):
+def apply_limits(cpu=2, memory=64 << 20, file_size=CAP):
     # The supervisor sets immutable ceilings before launching the backend.
-    for key, value in ((resource.RLIMIT_FSIZE, CAP), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_CPU, cpu)):
+    for key, value in ((resource.RLIMIT_FSIZE, file_size), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_CPU, cpu)):
         resource.setrlimit(key, (value, value))
     if not DARWIN:
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
@@ -310,7 +332,7 @@ def kit_mode(path, libc):
         libc.acl_free(acl)
 
 
-def kit_hash(base, libc):
+def kit_hash(base, libc, *, programs=False):
     entries = []
     pending = [base]
     while pending:
@@ -319,7 +341,8 @@ def kit_hash(base, libc):
         if re.search(r'[\x00-\x1f\x7f-\x9f]', name):
             raise ValueError('invalid kit path')
         info = kit_mode(path, libc)
-        if not DARWIN and stat.S_IMODE(info.st_mode) != (0o555 if stat.S_ISDIR(info.st_mode) else 0o444):
+        executable = stat.S_ISDIR(info.st_mode) or programs and name.startswith('bin/')
+        if not DARWIN and stat.S_IMODE(info.st_mode) != (0o555 if executable else 0o444):
             raise ValueError('unsealed Linux kit entry')
         if stat.S_ISDIR(info.st_mode):
             pending.extend(path.iterdir())
@@ -418,13 +441,185 @@ _start()
 """
 
 
+RESEARCH_LOCK = HERE.parent / 'research-packs.linux-x86_64.lock.json'
+RESEARCH_PACKS = ('crypto', 'development', 'forensics', 'linux', 'misc', 'pwn', 're', 'scientific', 'web')
+SCRATCH = 8 << 20
+
+
+def private_outputs(root, writes, transport):
+    """Called only in the trusted child, before exec of non-setuid bwrap.
+
+    FSIZE is per process, so cannot distinguish a scratch image from a
+    declared 64 KiB result. Give each result a separate size-limited tmpfs.
+    These mounts exist only in our new namespace. The parent receives open
+    files, never mounts or paths supplied by a stage.
+    """
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or uid != os.geteuid() or gid != os.getegid():
+        raise RuntimeError('nonprivileged child required')
+    def namespaces():
+        return tuple(os.stat('/proc/self/ns/' + name).st_ino for name in ('user', 'mnt'))
+    before = namespaces()
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+    if any(a == b for a, b in zip(before, namespaces(), strict=True)):
+        raise RuntimeError('missing private output namespace')
+    Path('/proc/self/setgroups').write_text('deny')
+    Path('/proc/self/uid_map').write_text('%d %d 1\n' % (uid, uid))
+    Path('/proc/self/gid_map').write_text('%d %d 1\n' % (gid, gid))
+    # MS_PRIVATE | MS_REC first. Never propagate a mount, in either direction.
+    if os.getuid() != uid or os.getgid() != gid or libc.mount(None, b'/', None, (1 << 18) | (1 << 14), None):
+        raise RuntimeError('output namespace unavailable')
+    files = []
+    with ExitStack() as stack:
+        for i, name in enumerate(writes):
+            directory = root / ('slot%d' % i)
+            # MS_NOSUID | MS_NODEV | MS_NOEXEC, one regular file and root.
+            if libc.mount(b'tmpfs', os.fsencode(directory), b'tmpfs', 14,
+                          b'size=%d,nr_inodes=2,mode=0700' % CAP):
+                raise RuntimeError('output filesystem unavailable')
+            output = stack.enter_context((directory / 'value').open('xb+', buffering=0))
+            output.write((root / name).read_bytes())
+            os.fchmod(output.fileno(), 0o600)
+            files.append(output.fileno())
+        # Drop namespace setup capabilities and prevent privilege changes
+        # before the original independent bubblewrap isolation is applied.
+        header = (ctypes.c_uint * 2)(0x20080522, 0)
+        empty = (ctypes.c_uint * 6)()
+        if libc.capset(header, empty) or libc.prctl(38, 1, 0, 0, 0):
+            raise RuntimeError('cannot seal output namespace')
+        if socket.send_fds(transport, [b'O'], files) != 1:
+            raise RuntimeError('cannot pin output files')
+
+
+def pinned_outputs(stack, receiver, writes):
+    receiver.settimeout(1)
+    marker, fds, flags, _ = socket.recv_fds(receiver, 1, len(writes), socket.MSG_CMSG_CLOEXEC)
+    for fd in fds:
+        stack.callback(os.close, fd)
+    if marker != b'O' or flags & socket.MSG_CTRUNC or len(fds) != len(writes):
+        raise RuntimeError('missing output descriptors')
+    return dict(zip(writes, fds, strict=True))
+
+
+def collect_outputs(files):
+    result = {}
+    oversize = False
+    for name, fd in files.items():
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid()
+                or stat.S_IMODE(st.st_mode) != 0o600):
+            raise ValueError('invalid output file')
+        # Physical blocks are capped independently. A sparse file may
+        # nevertheless claim a larger logical size. Reject the whole update
+        # without losing the execution receipt or reading a single hole.
+        if st.st_size > CAP:
+            oversize = True
+            continue
+        data = os.pread(fd, CAP + 1, 0)
+        if len(data) != st.st_size:
+            raise ValueError('changed output file')
+        result[name] = base64.b64encode(data).decode('ascii')
+    return None if oversize else result
+
+
+def locked(path, expected):
+    info = kit_mode(path, None)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 1 << 20 or path.resolve() != path:
+        raise ValueError('invalid runtime manifest')
+    raw = path.read_bytes()
+    if digest(raw) != expected:
+        raise ValueError('runtime manifest changed')
+    return json.loads(raw)
+
+
+def verify_research(grant):
+    if (sys.platform != 'linux' or platform.machine() != 'x86_64' or not isinstance(grant, dict) or
+            set(grant) != {'packs', 'manifest', 'pythonManifest'}):
+        raise ValueError('invalid Linux package grant')
+    packs = grant['packs']
+    if (not isinstance(packs, list) or len(packs) > len(RESEARCH_PACKS) or
+            packs != [p for p in RESEARCH_PACKS if p in packs] or 'linux' not in packs or
+            'pwn' in packs and 'development' not in packs):
+        raise ValueError('invalid Linux package selection')
+    lock = locked(RESEARCH_LOCK, grant['manifest'])
+    py = locked(LINUX_LOCK, grant['pythonManifest'])
+    if (not re.fullmatch(r'[A-Za-z0-9][.a-zA-Z0-9_-]{0,120}', lock['id']) or
+            set(lock['hashes']) != set(RESEARCH_PACKS) or
+            platform.python_version() != py['versions']['runtime'] or
+            digest(Path('/usr/bin/python3').read_bytes()) != py['hashes']['runtime']):
+        raise ValueError('invalid Linux runtime')
+    root = HERE.parents[1] / 'data' / 'research-packs' / lock['id']
+    for parent in (*reversed(root.parents), root):
+        if not stat.S_ISDIR(kit_mode(parent, None).st_mode):
+            raise ValueError('invalid package directory')
+    if stat.S_IMODE(root.lstat().st_mode) != 0o555 or set(os.listdir(root)) != set(RESEARCH_PACKS):
+        raise ValueError('unsealed package set')
+    for name in packs:
+        path = root / name
+        if not stat.S_ISDIR(path.lstat().st_mode) or kit_hash(path, None, programs=True) != lock['hashes'][name]:
+            raise ValueError('changed package')
+    use = [name for name in ('misc', 'scientific') if name in packs]
+    python = []
+    if use:
+        kit_root = HERE.parents[1] / 'data' / 'python-kits' / py['id']
+        _, _, python = verify_kits(dict(root=str(kit_root), use=use, hashes=py['hashes']))
+    return root, packs, python
+
+
+def research_command(root, script, argv, filters, work):
+    package, packs, python = verify_research(work['research'])
+    web = 'web' in packs
+    filters.write(seccomp(work=True, web=web, supervisor=True))
+    filters.seek(0)
+    child_filter = root / 'child.bpf'
+    child_filter.write_bytes(seccomp(work=True, web=web, stage=True))
+    lib = '/usr/lib/python%d.%d' % sys.version_info[:2]
+    cmd = [backend(), '--unshare-user', '--unshare-net', '--unshare-pid', '--unshare-ipc',
+           '--unshare-uts', '--unshare-cgroup-try', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
+           '--disable-userns', '--clearenv', '--hostname', 'offline',
+           '--ro-bind', '/usr/bin/python3', '/usr/bin/python3', '--ro-bind', lib, lib,
+           '--ro-bind', '/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu',
+           '--symlink', '/lib/x86_64-linux-gnu', '/lib64', '--symlink', '/research/linux/bin/sh', '/bin/sh',
+           '--dev-bind', '/dev/null', '/dev/null', '--size', str(SCRATCH), '--tmpfs', '/tmp',
+           '--ro-bind', str(RESEARCH), '/runner.py', '--ro-bind', str(child_filter), '/child.bpf',
+           '--ro-bind', str(script), '/job/main.sh', '--ro-bind', str(root / 'input'), '/job/input',
+           '--ro-bind', str(root / 'work'), '/job/work']
+    for i, file in enumerate(work['writes']):
+        directory = root / ('slot%d' % i)
+        directory.mkdir(mode=0o700)
+        cmd += ['--bind', str(directory / 'value'), '/job/' + file]
+    if 'development' in packs:
+        cmd += ['--symlink', '/research/development/include', '/usr/include',
+                '--symlink', '/research/development/lib', '/usr/lib/x86_64-linux-gnu']
+    paths = ['/research/' + name for name in packs]
+    for name, visible in zip(packs, paths, strict=True):
+        cmd += ['--ro-bind', str(package / name), visible]
+    modules = [path + '/python' for path in paths]
+    for path in python:
+        target = '/kits/' + Path(path).name
+        cmd += ['--ro-bind', path, target]
+        modules.append(target)
+    env = dict(KIT_ENV, HOME='/tmp', TMPDIR='/tmp', LC_ALL='C', PYTHONNOUSERSITE='1',
+               GCONV_PATH='/lib/x86_64-linux-gnu/gconv',
+               PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=':'.join(modules),
+               PATH=':'.join([p + '/bin' for p in paths] + ['/usr/bin', '/bin']),
+               LD_LIBRARY_PATH=':'.join(p + '/lib' for p in paths))
+    for key, value in env.items():
+        cmd += ['--setenv', key, value]
+    return cmd + ['--remount-ro', '/', '--chdir', '/job', '--seccomp', str(filters.fileno()),
+                  '/usr/bin/python3', '-IBS', '/runner.py', work.get('script', 'main.sh'), *argv]
+
+
 def program(root, spec, filters, work=None):
     name = spec['command']
     packaged = work is not None and 'kits' in work
-    if 'kits' in spec or packaged and name != 'python3':
+    research = work is not None and 'research' in work
+    if 'kits' in spec or 'research' in spec or packaged and name != 'python3':
         raise ValueError('kits require a Python work command')
     argv = spec.get('args', [])
-    if name not in COMMANDS or not isinstance(argv, list) or len(argv) > 64:
+    if (name != 'shell' if research else name not in COMMANDS) or not isinstance(argv, list) or len(argv) > 64:
         raise ValueError('unsupported command')
     if any(not isinstance(arg, str) or len(arg.encode()) > 4096 or '\x00' in arg for arg in argv):
         raise ValueError('invalid argv')
@@ -433,10 +628,12 @@ def program(root, spec, filters, work=None):
     existing = work.get('script') if work else None
     if existing is not None and (work_path(existing) not in work['files'] or existing in work['writes'] or code):
         raise ValueError('invalid script')
-    if not isinstance(code, str) or len(code.encode()) > CAP or bool(code or existing) != (name == 'python3'):
-        raise ValueError('expected a Python program only for python3')
+    if not isinstance(code, str) or len(code.encode()) > CAP or bool(code or existing) != (name in ('python3', 'shell')):
+        raise ValueError('expected a program for python3 or shell')
     script.write_bytes(code.encode())
     script.chmod(0o400)
+    if research:
+        return research_command(root, script, argv, filters, work)
     executable = '/usr/bin/' + name
     if name == 'python3':
         argv = ['-IBS', existing or 'main.py'] + argv
@@ -492,7 +689,7 @@ def program(root, spec, filters, work=None):
                   '--seccomp', str(filters.fileno()), executable, *argv]
 
 
-def stop_metered(child, info):
+def stop_metered(child, info, research=False):
     # Killing the monitor would orphan the job and lose its CPU usage. Only
     # signal the PID supplied by bwrap, pinned and confirmed as its child.
     # bwrap then waits for the job, so the kernel charges both just once.
@@ -513,13 +710,19 @@ def stop_metered(child, info):
             try:
                 direct = Path('/proc/%d/task/%d/children' % (child.pid, child.pid))
                 if str(pid) in direct.read_text().split():
-                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    # For a pipeline PID 1 must reap all its stages first.
+                    # A signal sent before it installs its handler is ignored.
+                    signal.pidfd_send_signal(fd, signal.SIGTERM if research else signal.SIGKILL)
             finally:
                 os.close(fd)
         except (FileNotFoundError, ProcessLookupError):
             # Natural termination may race the controller.
             pass
-        child.wait(timeout=max(0.01, end - time.monotonic()))
+        try:
+            child.wait(timeout=0.05 if research else max(0.01, end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= end:
+                raise RuntimeError('sandbox failed to reap stages')
 
 
 def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on_spawn=None):
@@ -527,9 +730,12 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
         raise ValueError('input limit')
     metered = work is not None and 'resources' in work
     packaged = work is not None and 'kits' in work
+    research = work is not None and 'research' in work
+    if research and (not metered or packaged or spec.get('command') != 'shell'):
+        raise ValueError('research requires metered shell work')
     if packaged and (not metered or spec.get('command') != 'python3'):
         raise ValueError('Python kits require metered Python work')
-    max_cpu, max_memory, wall = (8, 256 << 20, 12) if metered and packaged else (2, 64 << 20, 5)
+    max_cpu, max_memory, wall = (8, 256 << 20, 12) if metered and (packaged or research) else (2, 64 << 20, 5)
     seconds = wall if seconds is None else min(seconds, wall)
     cpu, memory = 2, 64 << 20
     if metered:
@@ -540,16 +746,26 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
         if type(cpu) is not int or type(memory) is not int or not 1 <= cpu <= max_cpu or not 1 <= memory <= max_memory:
             raise ValueError('invalid resource limit')
     report = tempfile.TemporaryFile() if metered and not DARWIN else nullcontext()
-    with report as info, tempfile.TemporaryDirectory(prefix='ctf-run-') as tmp, tempfile.TemporaryFile() as filters:
+    with report as info, tempfile.TemporaryDirectory(prefix='ctf-run-') as tmp, tempfile.TemporaryFile() as filters, ExitStack() as stack:
         root = Path(tmp).resolve()
         (root / 'input').write_bytes(data)
         (root / 'input').chmod(0o400)
         ids = stage(root, work) if work is not None else None
         cmd = program(root, spec, filters, work)
+        separate = research and bool(work['writes'])
+        if separate:
+            receiver, sender = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            stack.enter_context(receiver)
+            stack.enter_context(sender)
+
+        def prepare():
+            if separate:
+                private_outputs(root, work['writes'], sender)
+            apply_limits(cpu, memory, SCRATCH if research else CAP)
         fds = () if DARWIN else (filters.fileno(),)
         if info is not None:
-            # seccomp already prohibits spawning any descendants. An extra
-            # PID-1 reaper discards the actual job's wait accounting.
+            # Job stages cannot fork. Our optional PID 1 reaps them itself
+            # to preserve accounting through the backend's single wait.
             cmd[1:1] = ['--as-pid-1', '--info-fd', str(info.fileno())]
             fds += (info.fileno(),)
         # Each framed command gets a fresh supervisor. Its sole child is
@@ -563,7 +779,7 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               env=KIT_ENV if packaged else ENV, cwd=str(root) if DARWIN else '/', close_fds=True,
-                              preexec_fn=lambda: apply_limits(cpu, memory),
+                              preexec_fn=prepare,
                               pass_fds=fds) as child, selectors.DefaultSelector() as sel:
             sel.register(child.stdout, selectors.EVENT_READ)
             if control is not None:
@@ -572,6 +788,10 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
             output = bytearray()
             reason = None
             try:
+                if separate:
+                    sender.close()
+                    pinned = pinned_outputs(stack, receiver, work['writes'])
+                    receiver.close()
                 if on_spawn:
                     on_spawn()
                 while True:
@@ -605,7 +825,7 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
             finally:
                 try:
                     if info is not None:
-                        stop_metered(child, info)
+                        stop_metered(child, info, research)
                 finally:
                     # If the receipt cannot be validated, fail without a
                     # measurement and let --die-with-parent stop the job.
@@ -621,7 +841,11 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
                 result['compute'] = dict(cpuMicros=round(elapsed * 1000000),
                                          peakBytes=usage.ru_maxrss * (1 if DARWIN else 1024))
             if ids is not None and reason != 'cancelled':
-                result['files'] = collect(root, ids, work['writes'])
+                files = collect_outputs(pinned) if separate else collect(root, ids, work['writes'])
+                if files is None:
+                    result.update(files={}, publicationError='file_limit')
+                else:
+                    result['files'] = files
             return result
 
 
@@ -645,7 +869,7 @@ def compute_request(persistent=False, metered=False):
     work = spec.pop('work') if persistent else None
     if metered and 'resources' not in work:
         sys.exit(64)
-    if work is not None and 'kits' in work and not metered:
+    if work is not None and ('kits' in work or 'research' in work) and not metered:
         sys.exit(64)
     # Only this supervisor owns the framing channel. Child output is always
     # collected separately and encoded inside the final JSON receipt.
@@ -659,7 +883,7 @@ def proof():
                subprocess.check_output([path, '--version'], env=ENV, text=True).strip())
     return dict(platform=platform.system(), kernel=platform.release(), backend=path, version=version,
                 runtime=sys.version.split()[0], backendDigest=digest(Path(path).read_bytes()),
-                policy=digest(Path(__file__).read_bytes() + WORKER.read_bytes()),
+                policy=digest(Path(__file__).read_bytes() + WORKER.read_bytes() + RESEARCH.read_bytes()),
                 limits=dict(processes=1, bytes=CAP, cpuSeconds=2, memoryMiB=64, wallSeconds=5, diagnostics=4096))
 
 

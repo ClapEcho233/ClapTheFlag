@@ -77,7 +77,7 @@ export function selectKits(policy:KitPolicy,command:string,args:Record<string,un
   if (use.some(k=>!policy.initial.includes(k))) throw new Error('Unavailable library');
   return use;
 }
-export function kitResources(policy:KitPolicy,use:PythonKit[]):ComputePlan {
+export function kitResources(policy:Pick<KitPolicy,'compute'>,use:PythonKit[]):ComputePlan {
   if(use.length)return policy.compute;
   const cpu=workLimits.cpuSeconds,memory=workLimits.memoryMiB*MiB;
   return {cpuSeconds:cpu,maxCpuSeconds:cpu,memoryBytes:memory,maxMemoryBytes:memory,totalCpuSeconds:policy.compute.totalCpuSeconds};

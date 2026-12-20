@@ -1,3 +1,4 @@
+import {researchNames,researchPolicy,verifyResearch,type ResearchPack} from '../runtime/research.js';
 import {kitMemory,kitNames,kitPolicy,verifyKits,type PythonKit} from '../runtime/python-kits.js';
 import { compactionPolicy } from '../runtime/context.js';
 import { normalizeStudy, statusMessage, type SolverStatus, type Study } from './study.js';
@@ -26,13 +27,13 @@ export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={directSummary?:boolean;lowEffort?:boolean;maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;developmentOrder?:'AB'|'BA';finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:TurnSpace|false;organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;developmentOrder?:'AB'|'BA';finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:TurnSpace|false;organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];researchPacks?:ResearchPack[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records && Object.hasOwn(records,'developmentOrder') &&
       (!records.developmentOf || records.paired!==true || records.developmentOrder!=='AB' && records.developmentOrder!=='BA'))
     throw new Error('Invalid development order');
-  if (!records || !Object.hasOwn(records,'lowEffort') && !Object.hasOwn(records,'directSummary') && !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'lowEffort') && !Object.hasOwn(records,'directSummary') && !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'researchPacks') && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -69,6 +70,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   }
   if(Object.hasOwn(records,'turnSpace') && records.turnSpace!==false && !isTurnSpace(records.turnSpace))throw new Error('Invalid turnSpace');
   delete copy.privateWork;
+  delete copy.researchPacks;
   delete copy.pythonKits;
   delete copy.kitMemoryMiB;
   delete copy.compactReceipts;
@@ -86,6 +88,8 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
+  const packs=Object.hasOwn(records,'researchPacks')?researchNames(records.researchPacks):[];
+  if (packs.length) copy.researchPacks=packs;
   if (Object.hasOwn(records,'compactReceipts')) {
     if (typeof records.compactReceipts!=='boolean' || records.compactReceipts && !libs.length)
       throw new Error('Invalid compactReceipts');
@@ -95,7 +99,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
     const mib=kitMemory(records.kitMemoryMiB,libs.length>0);
     if(mib)copy.kitMemoryMiB=mib;
   }
-  if ((records.developmentOrder || records.showTime==='limits' || copy.organize || copy.semantic || copy.waitForAdvice || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
+  if ((records.developmentOrder || records.showTime==='limits' || copy.organize || copy.semantic || copy.waitForAdvice || libs.length || packs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if(records.turnSpace)copy.turnSpace=records.turnSpace;
   if(Object.hasOwn(records,'materialReplayPages')) {
@@ -113,15 +117,33 @@ function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
   throw new Error('Unexpected benchmark route');
 }
 export type ExperimentSlot=ExperimentLimits & {ordinal:number;network:boolean;template:string;repeat:number;arm:string};
-type PracticePython = {pythonKits?:readonly PythonKit[];kitMemoryMiB?:number};
-export type Practice = PracticePython & { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
+type PracticeEnvironment = {pythonKits?:readonly PythonKit[];kitMemoryMiB?:number;researchPacks?:readonly ResearchPack[]};
+export type Practice = PracticeEnvironment & { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
 
 // A standalone trial needs the same command workspace and metering as a
 // benchmark arm. Its grant is bound to the practice policy, before selection.
-export function practicePython(input?:PracticePython) {
+export function practiceEnvironment(input?:PracticeEnvironment):PracticeEnvironment|undefined {
   const pythonKits=input && Object.hasOwn(input,'pythonKits')?kitNames(input.pythonKits):[];
   const memory=input && Object.hasOwn(input,'kitMemoryMiB')?kitMemory(input.kitMemoryMiB,!!pythonKits.length):undefined;
-  return pythonKits.length?{pythonKits:Object.freeze(pythonKits),...(memory && {kitMemoryMiB:memory})}:undefined;
+  const research=input && Object.hasOwn(input,'researchPacks')?researchNames(input.researchPacks):[];
+  return pythonKits.length || research.length?{
+    ...(pythonKits.length && {pythonKits:Object.freeze(pythonKits)}),
+    ...(memory && {kitMemoryMiB:memory}),
+    ...(research.length && {researchPacks:Object.freeze(research)}),
+  }:undefined;
+}
+// Preserve the Python-only parser for existing callers.
+export function practicePython(input?:Pick<PracticeEnvironment,'pythonKits'|'kitMemoryMiB'>) {
+  const enabled=practiceEnvironment(input);
+  if(!enabled?.pythonKits)return;
+  return {pythonKits:enabled.pythonKits,...(enabled.kitMemoryMiB && {kitMemoryMiB:enabled.kitMemoryMiB})};
+}
+export function environmentOption(args:string[]) {
+  const python=pythonOption(args);
+  const i=args.findIndex(s=>s.startsWith('--research-packs='));
+  if(i<0)return python;
+  const raw=args.splice(i,1)[0]!.slice('--research-packs='.length);
+  return practiceEnvironment({...python,researchPacks:researchNames(raw.split(','))});
 }
 export function pythonOption(args:string[]) {
   const option=(prefix:string)=>{
@@ -143,10 +165,10 @@ export function providerTeam(value:ProviderTeam) {
   return checkedTeam(value,false);
 }
 function practiceTeam(value:ProviderTeam) {
-  return checkedTeam(value,!!practicePython(value.options));
+  return checkedTeam(value,!!practiceEnvironment(value.options));
 }
 export function lockedPractice(practice:Practice) {
-  return Object.freeze({...practice,...practicePython(practice),
+  return Object.freeze({...practice,...practiceEnvironment(practice),
     ...(practice.egress!==undefined && {egress:restrictions(practice.egress)}),
     ...(practice.study && {study:Object.freeze([...practice.study])}),
     ...(practice.team!==undefined && {team:practiceTeam(practice.team)})});
@@ -194,7 +216,7 @@ export const memoryInstructions = Object.freeze({
 });
 
 function policy(route: Route, material: boolean, structuredOutput: OutputExperiment = false, work = false, index = false,
-  personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false, python?:PracticePython) {
+  personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false, python?:PracticeEnvironment) {
   if (typeof allowCompaction!=='boolean' || experiment?.allowCompaction!==undefined && typeof experiment.allowCompaction!=='boolean')
     throw new Error('Invalid compression grant');
   if(experiment?.showTime!==undefined && (experiment.showTime!==true && experiment.showTime!=='limits' || route!=='raccoon' ||
@@ -229,13 +251,18 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (memory.length && !contestMemory && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
       memory.some(p=>limits?.deny?.includes(p)) || memory.includes('organize') && (!allowCompaction || limits?.deny?.includes('compression'))))
     throw new Error('Unsupported synthetic memory study');
-  const standalone=practicePython(python)??(!experiment?practicePython(collaboration?.options):undefined);
+  const standalone=practiceEnvironment(python)??(!experiment?practiceEnvironment(collaboration?.options):undefined);
   if(standalone && (experiment || !material || personalCapMicros!==undefined))
-    throw new Error('Unexpected practice Python environment');
+    throw new Error('Unexpected practice command environment');
   const privateWork=experiment?.privateWork===true || !!standalone;
   const requested=collaboration===undefined?undefined:checkedTeam(collaboration,privateWork);
   const selected=standalone??experiment;
   const pythonKits=selected?.pythonKits && kitPolicy(selected.pythonKits,selected.kitMemoryMiB);
+  const research=selected?.researchPacks && researchPolicy(selected.researchPacks);
+  if (!standalone && research && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
+        !benchmarkSource(experiment,route) || !maxSubmissions) ||
+      requested && digest(requested.options.researchPacks??[])!==digest(research?.initial??[]))
+    throw new Error('Research environment permission mismatch');
   if (!standalone && pythonKits && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
         !benchmarkSource(experiment,route) || !maxSubmissions) ||
       requested && (requested.options.kitMemoryMiB!==pythonKits?.kitMemoryMiB ||
@@ -345,7 +372,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     : { ...common, api: 'openai-completions', compat: { supportsStore: false, supportsDeveloperRole: false,
       supportsUsageInStreaming: true, maxTokensField: relay ? 'max_completion_tokens' : 'max_tokens' } };
   const never = async () => { throw new Error('Preview only'); };
-  const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts,undefined,pythonKits)
+  const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts,undefined,pythonKits,false,research)
     .filter(t => material && !promptOnly || t.name === 'ctf_submit');
   const team=requested && teamPolicy(requested.options,config,recipient,contestMemory?true:undefined);
   const declarations = team ? teamDeclarations(team.options,config,'main',true) : available.map(toToolDeclaration);
@@ -354,6 +381,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     instructions:Object.fromEntries(memory.map(p=>[p,memoryInstructions[p]]))} : undefined;
   return { memoryStudy, ...(team && {team}), ...(outputView && { outputView }),
     ...(pythonKits && {pythonKits}),
+    ...(research && {research}),
     ...(privateWork && {privateWork:workLimits,workIndex:true as const}),
     model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient };
 }
@@ -372,7 +400,7 @@ export function isolation(test: boolean) {
 
 export async function policySpec(route: Route, capMicros: number, test = false, structuredOutput: OutputExperiment = false,
   experiment: boolean | 'blackbox' = false, selected?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress,
-  records?:ExperimentLimits, allowCompaction=false, python?:PracticePython) {
+  records?:ExperimentLimits, allowCompaction=false, python?:PracticeEnvironment) {
   records=canonicalExperiment(records);
   if (allowCompaction && (records || experiment)) throw new Error('Unexpected compression grant');
   const study = normalizeStudy(selected);
@@ -394,7 +422,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   const {work:checks,...proof}=isolation(test);
   if ((trio || base.team?.work || base.privateWork) && test) {
     if (!checks || Object.keys(checks).length < 13 || Object.values(checks).some(v => v !== true) ||
-        (base.team?.options.compute || base.pythonKits) && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
+        (base.team?.options.compute || base.pythonKits || base.research) && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
       throw new Error('Missing work isolation');
   }
   const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,
@@ -416,10 +444,11 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   return JSON.parse(JSON.stringify(spec)) as typeof spec;
 }
 
-export async function freezePractice(root: string, route: Route, capMicros: number, structuredOutput: OutputExperiment = false, study?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress, allowCompaction=false, python?:PracticePython) {
+export async function freezePractice(root: string, route: Route, capMicros: number, structuredOutput: OutputExperiment = false, study?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress, allowCompaction=false, python?:PracticeEnvironment) {
   const spec = await policySpec(route, capMicros, true, structuredOutput, false, study, maxSubmissions, team,egress,undefined,allowCompaction,python);
   if(spec.pythonKits)verifyKits(spec.pythonKits);
-  return { ...freezePolicy(root, spec), ...(spec.pythonKits && {pythonKits:spec.pythonKits,privateWork:spec.privateWork,workIndex:true}), ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}), ...(spec.team && {team:spec.team,cleanRoomRetries:spec.config.cleanRoomRetries}), ...(maxSubmissions !== undefined && {maxSubmissions}), ...(spec.study && { study: spec.study }), model: spec.model.id, compaction:spec.compaction, tools: spec.declarations.map(t => t.name),
+  if(spec.research)verifyResearch(spec.research);
+  return { ...freezePolicy(root, spec), ...(spec.pythonKits && {pythonKits:spec.pythonKits}), ...(spec.research && {research:spec.research}), ...((spec.pythonKits || spec.research) && {privateWork:spec.privateWork,workIndex:true}), ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}), ...(spec.team && {team:spec.team,cleanRoomRetries:spec.config.cleanRoomRetries}), ...(maxSubmissions !== undefined && {maxSubmissions}), ...(spec.study && { study: spec.study }), model: spec.model.id, compaction:spec.compaction, tools: spec.declarations.map(t => t.name),
     memoryAgent: spec.config.memoryAgent, intentView: spec.config.intentView, capMicros, currency: spec.currency,
     recipient:spec.recipient,purposes:spec.purposes,egress:spec.egress,...(spec.constraint && {constraint:spec.constraint}),
     localTrace:spec.localTrace, installation: spec.installation.digest, revision:spec.revision, outputView: spec.outputView, responseLimits: spec.responseLimits, isolation: spec.isolation, selection: spec.selection, sent: 0 };
@@ -501,7 +530,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       practice.workIndex || practice.structuredOutput || practice.policyId)) throw new Error('Invalid trio profile');
   if (mode === true && (route !== 'sol' || !practice?.offlineWork || !practice.workIndex || practice.policyId))
     throw new Error('Invalid personal profile');
-  const { memoryStudy, team:collaboration, privateWork, pythonKits, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
+  const { memoryStudy, team:collaboration, privateWork, pythonKits, research, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
     policy(route, !!practice, practice?.structuredOutput, trio || practice?.offlineWork, trio || practice?.workIndex,
       personal || trio ? practice?.capMicros : undefined, practice?.maxSubmissions, study,practice?.team,constraint,records,practice?.allowCompaction,practice);
   if (practice?.workIndex && !practice.offlineWork) throw new Error("Work index requires offline work");
@@ -581,6 +610,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       material ? 'public-practice' : 'synthetic-only',
     ...(trio && { work: workLimits, workIndex: true }),
     ...(pythonKits && {pythonKits}),
+    ...(research && {research}),
     ...(privateWork && {privateWork,workIndex:true}),
     ...((relayTask || blackBox) && { longTask: true }),
     ...(practice?.offlineWork && { offlineWork: workLimits }),
@@ -604,5 +634,6 @@ export async function previewCheck(route: Route, practice?: Practice, root = 'da
   if (practice?.policyId) verifyPolicy(root, practice.policyId, await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction,practice));
   const plan=profile(route, practice);
   if(plan.preview.pythonKits)verifyKits(plan.preview.pythonKits);
+  if(plan.preview.research)verifyResearch(plan.preview.research);
   return freeze(plan);
 }

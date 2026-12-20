@@ -1,4 +1,5 @@
 import { assertKits, kitMemoryNote, mountKits, selectKits, type KitMount } from './python-kits.js';
+import {assertResearch,selectResearch,type ResearchMount} from './research.js';
 import {environment} from './environment.js';
 import type {ComputeRecord} from './compute.js';
 import { createHash } from 'node:crypto';
@@ -189,7 +190,8 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     changes.push({ kind: old ? 'modified' : 'added', ...describe(file) });
   }
   const scope=name==='list_files' || name==='run_command' ? book.state(binding.job).plan : undefined;
-  const team=scope?.team,python=scope?.pythonKits;
+  const team=scope?.team,python=scope?.pythonKits,research=scope?.research;
+  if (research) assertResearch(research);
   if (python) assertKits(python);
   if(team?.options.compute && (!team.environment ||
       environment().view.fingerprint!==team.environment.view.fingerprint))
@@ -200,6 +202,10 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
         ((offset || args.snapshot !== undefined) && args.snapshot !== state.head.base)) return denied('version_conflict');
     return reply({ files: [...files.values()].slice(offset).map(describe), offset, snapshot: state.head.base, limits, snapshots: state.count,
       remainingBytes: limits.historyBytes - state.used,environment:team?.environment?.view,
+      ...(research && {research:{command:research.command,packs:research.initial,versions:research.versions,tools:research.tools,
+        pythonVersions:research.pythonVersions,selection:research.selection,wallSeconds:research.wallSeconds,
+        maxProcesses:research.maxProcesses,maxStages:research.maxStages,temporaryBytes:research.temporaryBytes,network:false,
+        privateLoopback:research.privateLoopback,persistentServices:false}}),
       ...(python && {python:{backend:python.backend,commands:commandNames,libraries:python.initial,selection:python.selection,
         versions:{runtime:python.versions.runtime,...Object.fromEntries(python.initial.map(k=>[k,python.versions[k]]))},
         wallSeconds:python.wallSeconds,network:false,memoryNote:kitMemoryNote(python)}}),compute:book.computeUsage(binding.job) });
@@ -208,7 +214,11 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     const { script, version, goal: _goal, writes = [],resources, ...command } = args;
     // Progress stays bound to the action hash and out of the subprocess.
     if(team?.options.signalProgress==='command')delete command.progress;
-    const metered=python?.compute??team?.options.compute;
+    const metered=research?.compute??python?.compute??team?.options.compute;
+    let selected:ResearchMount|undefined;
+    try { selected=selectResearch(research,args); }
+    catch { return denied('invalid_command'); }
+    if (selected) delete command.packs;
     let kits:KitMount|undefined;
     if (python) {
       // Only the enumerated library names come from the model. Paths and
@@ -220,10 +230,10 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
       delete command.libraries;
     }
     if(!metered && resources!==undefined)return denied('invalid_command');
-    if (script !== undefined && (!validPath(script) || command.command !== 'python3' || command.code !== undefined ||
+    if (script !== undefined && (!validPath(script) || !selected && command.command !== 'python3' || command.code !== undefined ||
         !files.has(script) || files.get(script)?.version !== version)) return denied('script_version');
     if ((script === undefined && version !== undefined) ||
-        !validCommand(command as { command: string }, !!script)) return denied('invalid_command');
+        !validCommand(command as { command: string }, !!script, !!selected)) return denied('invalid_command');
     if (!Array.isArray(writes) || writes.length > limits.files) return denied('file_limit');
     const data = Object.fromEntries([...files.values()].map(f => [f.path, f.data]));
     const paths: string[] = [];
@@ -240,14 +250,20 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     if(reservation && hold?.stage==='rejected')return {...denied(hold.reason),compute:reservation};
     let record:ComputeRecord|undefined;
     const run = await workCommand(ws, command as { command: string }, { files: data, writes: paths,...(kits && {kits}),
+      ...(selected && {research:selected}),
       ...(typeof script === 'string' && { script }) }, signal,hold?.stage==='held'?{
         effective:hold.effective,started:()=>book.launchCompute(binding,action,true),
         notStarted:()=>book.launchCompute(binding,action,false),settle:reading=>{record=book.settleCompute(binding,action,reading);}
       }:undefined);
     signal.throwIfAborted();
     if (digest(book.workState(binding, inspectWorkspace(ws)).head) !== digest(state.head)) throw new Error('Work changed');
-    const { files: produced, ...status } = run;
-    result = { ...status,...(record && {compute:{record,budget:book.computeUsage(binding.job)}}), summary: { publication: 'unchanged' } };
+    const metering=record && {compute:{record,budget:book.computeUsage(binding.job)}};
+    if ('publicationError' in run) {
+      const {publicationError,...status}=run;
+      return {...status,...metering,summary:{publication:'not_committed',reason:publicationError}};
+    }
+    const {files:produced,...status}=run;
+    result = { ...status,...metering,summary: { publication: 'unchanged' } };
     for (const path of paths) {
       if (files.get(path)?.data !== produced[path]) put(path, Buffer.from(produced[path]!, 'base64'),
         run.exit !== 0 || run.reason !== null);

@@ -33,7 +33,8 @@ import { authorizeRelay, relayCap, type Lab, type RelayCase } from './relay.js';
 import { authorizeBlack, blackDir, blackCap, type BlackLab, type BlackCase } from './blackbox.js';
 import { authorizeStatusPair, pairDir, type PairCase, type Comparison } from './status-pair.js';
 import type { Exercise } from './synthetic-fixtures.js';
-import { freeze, policySpec, profile, installedTools, lockedPractice, practicePython, type Practice, type Route } from './plan.js';
+import { freeze, policySpec, profile, installedTools, lockedPractice, practiceEnvironment, type Practice, type Route } from './plan.js';
+import {verifyResearch} from '../runtime/research.js';
 import {verifyKits} from '../runtime/python-kits.js';
 
 // A queued auxiliary may yield its slot before the transport is invoked.
@@ -193,9 +194,11 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const tools=installedTools(preview.tools,team);
   if (approval !== preview.approval || signal.aborted) throw new Error('Approval mismatch');
   const benchmark=experiment && 'familyId' in experiment;
-  const standalone=practicePython(practice)??practicePython(practice?.team?.options);
+  const standalone=practiceEnvironment(practice)??practiceEnvironment(practice?.team?.options);
   const selected=standalone??preview.experiment;
   const privateWork=!!standalone || preview.experiment?.privateWork===true;
+  if(digest(selected?.researchPacks??[])!==digest(preview.research?.initial??[]) || preview.research && !privateWork)
+    throw new Error('Invalid research environment authorization');
   if(digest(selected?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
      selected?.kitMemoryMiB!==preview.pythonKits?.kitMemoryMiB ||
      preview.experiment?.compactReceipts!==undefined && (preview.experiment.compactReceipts!==true || !preview.pythonKits ||
@@ -208,6 +211,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         preview.experiment.arm!==experiment.row.arm))
     throw new Error('Invalid privateWork authorization');
   if (standalone && preview.pythonKits) verifyKits(preview.pythonKits);
+  if (standalone && preview.research) verifyResearch(preview.research);
   const work = privateWork || (experiment ? !!team?.options.inheritWork :
     relay ? relay.work : !!personal || !!practice?.offlineWork || !!team?.options.inheritWork);
   const records = pair ? pairDir(root,pair.comparison) : black ? blackDir(root) : trio ? trioDir(root) : root;
@@ -338,6 +342,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
       ...(preview.pythonKits && {pythonKits:preview.pythonKits}),
+      ...(preview.research && {research:preview.research}),
       ...(benchmark && preview.experiment?.compactReceipts && {compactReceipts:true}),
       ...((privateWork || (relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork)) && { workIndex: true }),
       taskHash: digest(task), judgeHash: digest(judge.identity), recipient, identity: identity.digest,

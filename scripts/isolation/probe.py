@@ -427,11 +427,242 @@ def probe():
     print(json.dumps(dict(**proof, commands=commands(), work=persistent(), checks=dict(**checks, allowed=True, cancelled=True, crash=True, cleanup=True))))
 
 
+def research_grant(packs):
+    return dict(packs=packs, manifest=g.digest(g.RESEARCH_LOCK.read_bytes()),
+                pythonManifest=g.digest(g.LINUX_LOCK.read_bytes()))
+
+
+def research(packs):
+    """One fast end-to-end check of the frozen mounts and isolation."""
+    import base64
+    grant = research_grant(packs)
+    code = """
+import os, resource, socket, subprocess, sys, time
+def deny(fn):
+    try: fn()
+    except OSError: return
+    raise AssertionError("unexpected access")
+assert sys.argv[1:]==["quoted * arg"]
+assert resource.getrlimit(resource.RLIMIT_CPU)==(8,8)
+assert resource.getrlimit(resource.RLIMIT_AS)==(256<<20,256<<20)
+assert os.getppid()==1
+assert sorted(os.listdir('/research'))==%r
+assert (sorted(os.listdir('/kits')) if os.path.exists('/kits') else [])==%r
+assert 'SENTINEL' not in os.environ and os.environ.get('OPENBLAS_NUM_THREADS')=='1'
+for path in ('/etc/passwd', '/proc/1/status', '/dev/sda', '/job/work/missing'):
+    deny(lambda: open(path,'rb'))
+for path in ('input', 'work/probe.py', 'work/missing', '/research/linux/bin/sh'):
+    deny(lambda: open(path,'ab'))
+deny(lambda: subprocess.run(['/usr/bin/python3','-V']))
+deny(lambda: socket.socket(socket.AF_UNIX))
+deny(lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+if %r:
+    with socket.socket() as srv, socket.socket() as client:
+        srv.settimeout(1)
+        client.settimeout(1)
+        srv.bind(('127.0.0.1',0))
+        srv.listen()
+        client.connect(srv.getsockname())
+        with srv.accept()[0] as conn:
+            client.sendall(b'ok')
+            assert conn.recv(2)==b'ok'
+else:
+    deny(socket.socket)
+with open('/tmp/scratch','wb') as f:
+    f.write(b'local')
+print('ready',flush=True)
+time.sleep(.05)
+""" % (packs, [k for k in ('misc', 'scientific') if k in packs], 'web' in packs)
+    work = dict(resources=dict(cpuSeconds=8, memoryBytes=256 << 20), research=grant,
+                files={'work/probe.py': base64.b64encode(code.encode()).decode(), 'work/out': ''},
+                writes=['work/out'])
+    shell = """python3 -IBS work/probe.py "$1" && printf 'b\\na\\n' | sort >work/out && cat <work/out"""
+    started = []
+    receipt = g.compute(b'fixture', dict(command='shell', code=shell, args=['quoted * arg']),
+                        work=work, on_start=lambda pid, root: started.append((pid, root)))
+    check(receipt['exit'] == 0 and receipt['reason'] is None and receipt['output'] == 'ready\na\nb\n',
+          (receipt['exit'], receipt['reason'], receipt['output'][:400]))
+    check(base64.b64decode(receipt['files']['work/out']) == b'a\nb\n', 'bad pipeline output')
+    check(receipt['compute']['cpuMicros'] > 0 and receipt['compute']['peakBytes'] > 0, 'unmetered shell')
+    check(started and not Path(started[0][1]).exists(), 'shell workspace leaked')
+    check(not Path('/proc/%d' % started[0][0]).exists(), 'shell process leaked')
+    checks = dict(shell=True, pipeline=True, limits=True, isolated=True, cleanup=True, loopback=True)
+    print(json.dumps(dict(**grant, checks=checks)))
+
+
+def research_limits():
+    """Slow acceptance checks on synthetic data, never run on job startup."""
+    import base64
+    import shlex
+    samples = {}
+
+    def python(code):
+        return 'python3 -IBS -c ' + shlex.quote(code)
+
+    def run(code, *, writes=(), packs=('linux',), limits=(8, 256), **options):
+        work = dict(files=dict.fromkeys(writes, ''), writes=list(writes), research=research_grant(list(packs)),
+                    resources=dict(cpuSeconds=limits[0], memoryBytes=limits[1] << 20))
+        result = g.compute(b'one,1\ntwo,2\n', dict(command='shell', code=code), work=work, **options)
+        check(result['compute']['cpuMicros'] > 0, 'missing CPU accounting')
+        return result
+
+    def ok(result, output):
+        check(result['exit'] == 0 and not result['reason'] and result['output'].strip() == output,
+              (output, result['exit'], result['reason'], result['output'][:300]))
+
+    def children(pid):
+        return [int(n) for n in Path('/proc/%d/task/%d/children' % (pid, pid)).read_text().split()]
+
+    saved = []
+
+    def started(pid, root):
+        init, = children(pid)
+        jobs = children(init)
+        check(len(jobs) == 2, ('unexpected active stages', len(jobs)))
+        saved.append(([pid, init, *jobs], Path(root)))
+
+    def cleaned():
+        pids, root = saved.pop()
+        check(not root.exists() and all(not Path('/proc/%d' % pid).exists() for pid in pids),
+              'abandoned command process or scratch')
+
+    for limits in ((9, 256), (8, 257)):
+        try:
+            run('true', limits=limits)
+            raise RuntimeError('bad limits admitted')
+        except ValueError:
+            pass
+    for names in ((), ('linux', 'pwn'), ('linux', 'unknown'), ('linux', 'linux'), ('web', 'linux')):
+        try:
+            g.verify_research(research_grant(list(names)))
+            raise RuntimeError('bad grant admitted')
+        except ValueError:
+            pass
+    for key in ('manifest', 'pythonManifest'):
+        grant = research_grant(['linux'])
+        grant[key] = '0' * 64
+        try:
+            g.verify_research(grant)
+            raise RuntimeError('bad manifest admitted')
+        except ValueError:
+            pass
+    check(run('printf x|cat|cat|cat|cat')['exit'] == 125, '5-way pipeline accepted')
+    check(run('sleep 4 & printf x|cat|cat|cat')['exit'] == 125, 'service plus four stages accepted')
+    check(run(';'.join(['true'] * 65))['exit'] == 125, '65 stages accepted')
+    each = python("""import sys,resource
+assert resource.getrlimit(resource.RLIMIT_CPU)==(2,2)
+assert resource.getrlimit(resource.RLIMIT_AS)==(64<<20,64<<20)
+print(sys.stdin.read().strip()+'x')""")
+    ok(run('|'.join([each] * 4)), 'xxxx')
+    samples['fourStages'] = '2s/64MiB each; fifth and 65 total denied'
+
+    receipt = run(python("""import resource
+a=bytearray(182<<20)
+print(len(a))
+try: b=bytearray(100<<20)
+except MemoryError: pass
+else: raise RuntimeError('memory overflow allowed')
+"""))
+    ok(receipt, str(182 << 20))
+    samples['memoryPeakBytes'] = receipt['compute']['peakBytes']
+    check(182 << 20 <= samples['memoryPeakBytes'] < 256 << 20, 'single stage memory ceiling')
+    writes = ('work/a', 'work/b')
+    receipt = run(python("""import os
+for path in ('work/a','work/b'):
+    with open(path,'wb',buffering=0) as f:
+        assert f.write(b'x'*65536)==65536
+        try: f.write(b'!')
+        except OSError: pass
+        else: raise RuntimeError('output overflow')
+with open('/tmp/large','wb',buffering=0) as f:
+    assert f.write(b'x'*(8<<20))==(8<<20)
+try: open('/tmp/full','wb',buffering=0).write(b'x')
+except OSError: pass
+else: raise RuntimeError('scratch overflow')
+print('full')
+"""), writes=writes)
+    ok(receipt, 'full')
+    check(all(base64.b64decode(receipt['files'][name]) == b'x' * g.CAP for name in writes),
+          'independent output quotas')
+    sparse = run(python("""open('work/a','wb').truncate(65537)
+open('work/b','wb').write(b'not-published')"""), writes=writes)
+    check(sparse['publicationError'] == 'file_limit' and sparse['files'] == {}, 'sparse file admitted')
+    samples['files'] = '8MiB scratch plus 2 x 65536; extra byte and logical 65537 denied'
+
+    # Use a listener belonging only to this probe, in an outer test netns.
+    with socket.socket() as server:
+        server.bind(('127.0.0.1', 0))
+        server.listen()
+        port = server.getsockname()[1]
+        code = """import socket
+with socket.socket() as s:
+    s.settimeout(1)
+    assert s.connect_ex(('127.0.0.1',%d)) != 0
+with socket.socket() as s:
+    s.bind(('127.0.0.1',%d))
+    s.listen()
+    print('separate')
+""" % (port, port)
+        ok(run(python(code), packs=('linux', 'web')), 'separate')
+        server.setblocking(False)
+        try:
+            server.accept()
+            raise RuntimeError('cross-namespace connection')
+        except BlockingIOError:
+            pass
+    samples['network'] = 'outside listener unreachable; same private port usable'
+
+    short = """import time
+end=time.process_time()+0.18
+while time.process_time()<end: pass
+"""
+    finished = run(python(short) + ' && ' + python(short + 'raise SystemExit(7)'))
+    check(finished['exit'] == 7 and 360000 <= finished['compute']['cpuMicros'] < 1500000,
+          'lost or duplicate sequential CPU')
+    samples['nonzeroCpuMicros'] = finished['compute']['cpuMicros']
+    read_fd, write_fd = os.pipe()
+    try:
+        def stop(pid, root):
+            started(pid, root)
+            os.write(write_fd, b'x')
+        body = short + """open('work/a','wb').write(b'pending')
+print('ready',flush=True)
+time.sleep(20)"""
+        result = run('sleep 20 & ' + python(body), writes=('work/a',), control=read_fd, on_start=stop)
+        check(result['reason'] == 'cancelled' and 'files' not in result and
+              result['compute']['cpuMicros'] >= 180000, 'bad cancellation settlement')
+        cleaned()
+        samples['cancelledCpuMicros'] = result['compute']['cpuMicros']
+    finally:
+        os.close(read_fd)
+        os.close(write_fd)
+    check(run('sleep 20 & ' + python("print('x'*70000)"))['reason'] == 'output_limit', 'stdout limit')
+    fire = python('while True: pass')
+    result = run(fire + ' | ' + fire)
+    micros = result['compute']['cpuMicros']
+    check(result['exit'] == 137 and not result['reason'] and 7700000 <= micros < 8500000,
+          ('pipeline CPU', result['exit'], result['reason'], micros))
+    samples['twoStagesCpuMicros'] = micros
+    start = time.monotonic()
+    result = run('sleep 20 & ' + python("import time;print('ready',flush=True);time.sleep(20)"),
+                 on_start=started)
+    elapsed = time.monotonic() - start
+    check(result['reason'] == 'timeout' and 11.9 <= elapsed <= 15, ('wall limit', elapsed))
+    cleaned()
+    samples['wallMillis'] = round(elapsed * 1000)
+    samples['cleanup'] = 'cancel and wall timeout reaped PID 1, two stages and monitor; workspace removed'
+    print(json.dumps(samples))
+
+
 if __name__ == '__main__':
     if len(sys.argv) == 1:
         probe()
     elif sys.argv[1:] == ['linux-kits']:
         linux_kits()
+    elif sys.argv[1] == 'research' and len(sys.argv) in (2, 3):
+        research(sys.argv[2].split(',') if len(sys.argv) == 3 else list(g.RESEARCH_PACKS))
+    elif sys.argv[1:] == ['research-limits']:
+        research_limits()
     elif sys.argv[1] == 'controller':
         subprocess.Popen([sys.executable, '-IBS', __file__, 'supervise', sys.argv[2]], stdin=subprocess.PIPE)
         time.sleep(12)
