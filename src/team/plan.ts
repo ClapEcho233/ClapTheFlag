@@ -18,7 +18,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 export type TeamOptions = {
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -99,6 +99,10 @@ export function teamTools(o:TeamOptions, role:Role,
     if (name==='arrange' && o.inheritWork) {
       description+=' 仅 start 可用 inherit={branch,snapshot,versions?} 独立复制已发布快照，省略 versions 复制全部当前文件。';
       parameters=obj({...arrangement,inherit:opt(inherit)});
+    } else if (o.privateWork && (name==='arrange' || name==='explore')) {
+      description+=' work/ 仅本分支可用，新分支从空目录开始，恢复原会话时保留原目录。';
+    } else if (o.privateWork && name==='share_fact') {
+      description+=' 只允许本题原始材料的引文，不能共享工作区记录。';
     } else if (name==='consult' && (!o.planning || !o.independent)) {
       description=o.planning?'就当前理解请求规划咨询。':'请求先独立阅读原始依据再对照的复核。';
       parameters=consultation([o.planning?'planning':'independent']);
@@ -129,19 +133,21 @@ export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessa
 
 const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
 export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
-  const main=role==='main'?buildTools(cfg,unused,provider,!!o.inheritWork,!!o.inheritWork,false,o.compute):[];
+  const work=!!(o.inheritWork || o.privateWork);
+  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute):[];
   return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
 }
 
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','shareFacts','showResumption','showAdvice'] as const;
+  const optional=['inheritWork','privateWork','shareFacts','showResumption','showAdvice'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('showAdvice')===false) fields.delete('showAdvice');
+  if (fields.get('privateWork')===false) fields.delete('privateWork');
   if (fields.has('compute')) {
     if (fields.get('inheritWork')!==true) throw new Error('Execution quotas require a command workspace');
     fields.set('compute',computePlan(fields.get('compute') as ComputePlan));
@@ -157,6 +163,7 @@ export function teamOptions(options:TeamOptions) {
   integer(o.handoffSec*1000);
   integer(o.reviewSec*1000);
   if (
+      o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
       o.requests<o.solvers) throw new Error('Unsupported collaboration plan');
@@ -168,6 +175,7 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string) 
   const o=teamOptions(options);
   if (!o.management) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
+  if (o.privateWork && !provider) throw new Error('Private work requires a provider plan');
   if (o.compute && !provider) throw new Error('Resource requests require the command adapter');
   if (!cfg.explicit.includes('cleanRoomRetries') || cfg.references || cfg.questions ||
       cfg.autoSwarm || cfg.organize || cfg.semantic || cfg.completionReview ||
@@ -185,9 +193,10 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string) 
     review:cfg.memoryAgent, independence:provider?'separate contexts, same recipient':'separate faux contexts only',
     share:provider?'authorized task and published records only':'published synthetic records only',
     ...(o.shareFacts && {sharedFacts:'explicit same-branch facts and authorized citation ranges only'}),
-    workspace:o.inheritWork?'independent work, copy committed snapshots':'immutable input, branch-local text revisions',
+    workspace:o.privateWork?'branch-private work, no publication or inheritance':
+      o.inheritWork?'independent work, copy committed snapshots':'immutable input, branch-local text revisions',
     ...(o.compute && {environment:environment()}),
-    ...(o.inheritWork && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
+    ...((o.inheritWork || o.privateWork) && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
     fallback:'open exploration, then oldest paused',
     subscriptions:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
     submissions:cfg.maxSubmissions??null, retry:false, reconciliation:'retain unknown usage' };

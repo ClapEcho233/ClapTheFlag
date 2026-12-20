@@ -19,6 +19,7 @@ import { LocalTrace, tracePolicy } from '../runtime/trace.js';
 import type { CandidateEvent } from '../runtime/drafts.js';
 import { categories, charge, composeFirstTurn, digest, firstTurnParts, roleFor, upperBound, type Purpose } from '../runtime/policy.js';
 import { inspectWorkspace, prepareWorkspace, releaseRegistered } from '../runtime/workspace.js';
+import { workLimits } from '../runtime/work-policy.js';
 import { diagnosticAdapter, type Observation } from './adapter.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
 import { features } from '../offline/contract.js';
@@ -179,7 +180,6 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   if (personal && (personal.mock !== !!transport || practice || route !== 'sol' || !key || /\s/.test(key)))
     throw new Error('Invalid experiment');
   if (practice) practice=lockedPractice(practice);
-  const work = experiment ? !!experiment.plan.preview.team?.options.inheritWork : relay ? relay.work : !!personal || !!practice?.offlineWork || !!practice?.team?.options.inheritWork;
   if (practice?.offlineWork && !transport) throw new Error('Offline work requires a mock');
   if (practice && !transport && !practice.policyId) throw new Error('Freeze policy before selecting a public task');
   const spec = practice?.policyId ? await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction) : undefined;
@@ -190,10 +190,19 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const { team, recipient, currency, price, maxOutputTokens, capMicros, seconds } = preview;
   const tools=installedTools(preview.tools,team);
   if (approval !== preview.approval || signal.aborted) throw new Error('Approval mismatch');
+  const benchmark=experiment && 'familyId' in experiment;
+  const privateWork=preview.experiment?.privateWork===true;
+  if (privateWork!==(preview.privateWork!==undefined) || privateWork &&
+      (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
+        experiment.row.setting!==(team?'collaboration':'baseline') || experiment.row.arm!==(team?'B':'A') ||
+        preview.experiment.arm!==experiment.row.arm || preview.workIndex!==true ||
+        digest(preview.privateWork)!==digest(workLimits)))
+    throw new Error('Invalid privateWork authorization');
+  const work = privateWork || (experiment ? !!team?.options.inheritWork :
+    relay ? relay.work : !!personal || !!practice?.offlineWork || !!team?.options.inheritWork);
   const records = pair ? pairDir(root,pair.comparison) : black ? blackDir(root) : trio ? trioDir(root) : root;
   if (spec || personal || experiment) maintainRetention(records);
   const observations: Observation[] = [];
-  const benchmark=experiment && 'familyId' in experiment;
   const fenced=benchmark?benchStopped:stopped;
   const latest: { verdict: Verdict } = { verdict:'unsubmitted' };
   using diagnostics = plan.study.includes('diagnostics') ? new SolverDiagnostics(key) : undefined;
@@ -296,8 +305,9 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
       ...(benchmark && preview.compaction.windowCut && {windowCut:true}),
+      ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
-      ...((relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork) && { workIndex: true }),
+      ...((privateWork || (relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork)) && { workIndex: true }),
       taskHash: digest(task), judgeHash: digest(judge.identity), recipient, identity: identity.digest,
       solveAt, judgeAt, totalAt, estimateCurrency: currency, price, flexibleOutput: !!material,
       limits: { job: quota, batch: quota, global: experiment?{micros:experiment.totalMicros,...(currency==='TOK' && {tokens:experiment.totalMicros})}:personal ? { micros: black ? blackCap : relay ? relayCap : trio ? trioMicros : pairMicros } : quota,

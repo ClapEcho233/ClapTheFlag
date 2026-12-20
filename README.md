@@ -82,11 +82,17 @@ npm run team -- rehearse clean
 
 可选的 `"windowCut":true` 仅用于本机 Flash 静态评测，依赖 `"allowCompaction":true`。仅在原有分页无法容纳、默认切点不能移出历史时，用 Pi 试选较短的保留后缀。配对两组共同冻结。新计划省略即可关闭，旧计划保持封存。
 
+同一计划可另开 `"summarySpace":true`，为实际摘要保留更多输入空间，代价是可能多移出一轮或多轮原文。两组同开，缺省关闭。报告的 `comparison` 只在配对揭晓后出现，同时列出完整配对差值和单独的缺测敏感性范围。
+
 `"showTime":true` 在本机 Flash 静态评测中把剩余求解秒数附到两组主请求的提交状态。`"showAdvice":true` 只在 `collaboration` 配对中向 B 组普通 Solver 请求附带可见且未读的顾问意见。两项相互独立，默认关闭。见[评测条件](DESIGN.md#公开赛事静态题与自主协作对照)。
+
+仅在本机 `Contest-CTF` 的 `collaboration` 配对中可加 `"privateWork":true`。两组均可在本分支 `work/` 写读文件、按版运行脚本和回查索引。整题共用 4 MiB 文件历史、64 个快照。禁止跨分支读取和继承。默认关闭。见[文件边界](DESIGN.md#84-持久化工作区与文件操作)。
 
 换机时可用[离线导入器](scripts/contest-snapshot.mjs)核对同一题集。`node scripts/contest-snapshot.mjs list` 打印期望的本地文件名和固定提交的官方原件地址。将所列 20 份原件保存在仅所有者可读写的独立目录，文件权限 0400 或 0600。赛事元数据含本地判题信息，禁止外发给模型。`node scripts/contest-snapshot.mjs verify <目录>` 只读校验。目标目录尚不存在时，`node scripts/contest-snapshot.mjs prepare <目录>` 在项目已有的 `benchmarks/` 下创建快照。两个命令都不联网、不覆盖现有快照，使用锁文件已包含的 YAML 解析器。
 
 补充题集用配方字段 `"contestRevision":"104671dcffc7596978e2c239014d8fa2050adaff807dfb73f6721686a628fb9f"` 选择，仍是 `Contest-CTF`。上述 3 条导入命令都在脚本名后、操作名前加 `--revision` 和同一完整摘要，输入 4 份原件，独立存放到 `benchmarks/contest-static-104671dcff/`，不会替换原清单或重置历史。
+
+UIUCTF 2021 静态操作序列使用完整摘要 `4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95`。同上选择和导入这一清单的 2 份原件，目标为 `benchmarks/contest-static-4bbb1de71d/`。只读公开数据，动态计分题不以起始分值标注难度。
 
 公开题要比较全套串行协作时，使用 `"route":"raccoon"`、`"paired":true` 并按题将 `settings` 全填为 `"collaboration"`。自动配对单 Solver，规划、独立顾问、页面、事实共享和分支只在 B 可用。两组均可显式启用 `"allowCompaction":true`。冻结并预览后按 `nextApproval` 逐项执行。具体限速、名额和测试口径见 [A.32](DESIGN.md#a32-公开赛事新题配对)。
 

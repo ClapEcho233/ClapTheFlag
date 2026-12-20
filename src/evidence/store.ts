@@ -1259,15 +1259,34 @@ export class EvidenceStore {
 
   // Only applicable facts whose every citation can still be re-checked are shared, and never from a
   // branch whose old context still awaits isolation.
-  share(trialId: string, entryId: string, by: string, proposal?:{reader:Reader;rev:number}) {
+  share(trialId: string, entryId: string, by: string, proposal?:{reader:Reader;rev:number;originalSources?:readonly string[]}) {
     if (!nonEmpty(by)) throw new Error('Invalid share');
     return this.#write(trialId, ctx => {
       const entry = this.#current(ctx, entryId);
       if (proposal) {
-        const {reader,rev}=proposal;
+        const {reader,rev,originalSources}=proposal;
+        const gate=this.#gate(ctx,reader,'query');
         if (entry.rev!==rev || reader.branchId!==entry.conditions.branchId ||
-            !admit(reader,'query',{type:'entry',entry},this.#gate(ctx,reader,'query')).ok) {
+            !admit(reader,'query',{type:'entry',entry},gate).ok) {
           throw new Error('Stale or unauthorized fact');
+        }
+        if (originalSources) {
+          // A review can narrow a mixed basis. A restore can replace the
+          // citations but retain the original assertion. Inspect pointers,
+          // never archived text, for every revision before widening access.
+          const pointers=this.#db.prepare(`SELECT e.rev, json_extract(c.value,'$.traceId') AS id,
+            json_extract(c.value,'$.version') AS version, json_extract(c.value,'$.field') AS field
+            FROM ev_entries e LEFT JOIN json_each(e.data,'$.citations') c
+            WHERE e.trial_id=? AND e.id=?`).all(trialId,entryId);
+          if (new Set(pointers.map(p=>p.rev)).size!==rev || entry.author==='memory:organize' ||
+              pointers.some(p=>{
+                const t=ctx.traces.get(traceKey(String(p.id),Number(p.version)));
+                const m=t?.material;
+                return p.field!=='result' || !t || !m || !t.fields.result.stored || restricted(t,'result') ||
+                  !admit(reader,'query',{type:'trace',trace:t},gate).ok || !originalSources.includes(m.version) ||
+                  !m.versions.every(v=>originalSources.includes(v)) ||
+                  (m.inline ? m.inline.delivery!=='submitted' || !!t.tool : t.tool!=='ctf_material' || t.exit!=='success');
+              })) throw new Error('Cannot publish private work evidence');
         }
       }
       if (!isFact(entry) || !this.#clean(ctx, entry) || this.#basis(ctx, entry) !== null ||
@@ -1868,16 +1887,20 @@ export class EvidenceStore {
         !trace.expired && !trace.withdrawn && admit(reader, 'query', { type: 'trace', trace }, gate).ok &&
         matchesMaterial(trace, filter)));
       const key = (c: BriefSource) => traceKey(c.traceId, c.version);
-      const entries = ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
+      const scoped = ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
         .map(e => this.#shown(ctx, reader, 'query', gate, e))
         .filter(e => (!filter.topic || e.topic === filter.topic || e.topic.startsWith(filter.topic + '/')) &&
           (!filter.id || e.id === filter.id || e.citations.some(c => c.traceId === filter.id)) &&
-          (!(filter.name || filter.version) || e.citations.some(c => selected.has(key(c)))) &&
-          (!query || fold([e.topic, e.assertion, ...e.citations.map(c => c.quote)].join(' ')).includes(query)));
+          (!(filter.name || filter.version) || e.citations.some(c => selected.has(key(c)))));
+      // Entries select sources before text matching. An authorized result
+      // may contain the literal outside its short observation or citation.
+      const entries = !query ? scoped : scoped.filter(e =>
+        fold([e.topic, e.assertion, ...e.citations.map(c => c.quote)].join(' ')).includes(query));
       const linked = new Set(entries.flatMap(e => e.citations.map(key)));
+      const sources = query && (filter.topic || filter.id) ? new Set(scoped.flatMap(e => e.citations.map(key))) : linked;
       const result: History = { entries, attempts: [], slices: [] };
       for (const [k, t] of selected) {
-        if ((filter.topic || filter.id && filter.id !== t.id) && !linked.has(k)) continue;
+        if ((filter.topic || filter.id && filter.id !== t.id) && !sources.has(k)) continue;
         const start = result.slices.length;
         for (const field of ['result', 'arguments'] as const) {
           const ref = { traceId: t.id, version: t.version, field };

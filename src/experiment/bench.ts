@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { registerFamily } from '../batch/families.js';
 import { readPlainObject } from '../material.js';
+import { fileTools, workLimits } from '../runtime/work-policy.js';
 import { digest, integer } from '../runtime/policy.js';
 import { benchmarkTask, benchCategories, dataset, eligibility } from '../provider/trio-source.js';
 import { contestSnapshot,contestTask,contests } from '../provider/contest-source.js';
@@ -23,13 +24,13 @@ type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
-  showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; contestRevision?:string;
+  privateWork?: boolean; showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; summarySpace?: boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','dataset','minIntervalMs','showTime','showAdvice','contestRevision'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','summarySpace','dataset','minIntervalMs','showTime','showAdvice','contestRevision','privateWork'].filter(k=>Object.hasOwn(input,k))]);
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
       [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
@@ -61,10 +62,21 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('windowCut requires local Flash and authorized compression');
     if (input.windowCut) r.windowCut=true;
   }
+  if (fields.has('summarySpace')) {
+    if (typeof input.summarySpace !== 'boolean' || input.summarySpace && !r.windowCut)
+      throw new Error('summarySpace requires windowCut');
+    if (input.summarySpace) r.summarySpace=true;
+  }
   if(fields.has('showAdvice')){
     if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
       throw new Error('showAdvice requires paired Flash collaboration');
     if(input.showAdvice)r.showAdvice=true;
+  }
+  if (fields.has('privateWork')) {
+    if (typeof input.privateWork!=='boolean' || input.privateWork && (r.dataset!==contests.dataset ||
+        r.route!=='raccoon' || !r.paired || !r.settings.every(s=>s==='collaboration')))
+      throw new Error('privateWork requires paired Flash contest collaboration');
+    if (input.privateWork) r.privateWork=true;
   }
   if(fields.has('showTime')){
     if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
@@ -91,7 +103,8 @@ function schedule(r: BenchRecipe) {
 // Integration fixtures are confined to an isolated ledger and a fake transport.
 function paths(lab?: string) {
   const root = lab === undefined ? publicRoot : resolve(lab);
-  if (realpathSync(root) !== root || lab !== undefined && root === publicRoot) throw new Error('Invalid benchmark root');
+  // A clean checkout may not have the private data directory yet.
+  if ((lab !== undefined && root === publicRoot) || realpathSync(root) !== root) throw new Error('Invalid benchmark root');
   const file = join(root, 'practice.sqlite');
   const stat = lstatSync(file, {bigint:true});
   if (!stat.isFile() || stat.nlink !== 1n || Number(stat.uid) !== process.getuid?.() || stat.mode & 0o077n)
@@ -115,14 +128,14 @@ function source(recipe:BenchRecipe) {
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
-  ...(r.showTime && {showTime:true as const})} as const);
+  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.privateWork && {privateWork:true}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -150,8 +163,18 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
       recipe.maxSubmissions,team(setting,recipe),grant(recipe),limits(recipe))})));
   const first=policies[0]!.spec;
   for(const {setting,spec} of policies) {
+    // Private work is paired. Neither participant may inherit files or
+    // authorize an advisor to operate on a Solver's workspace.
+    if (!isDeepStrictEqual(spec.privateWork,recipe.privateWork?workLimits:undefined) ||
+        spec.workIndex!==recipe.privateWork || recipe.privateWork && (
+          !fileTools.every(name=>spec.declarations.some(d=>d.name===name)) ||
+          spec.declarations.some(d=>d.name==='published_files') ||
+          spec.team?.roles.some(role=>role.tools.some(name=>name==='published_files' ||
+            role.purpose!=='main' && (name==='run_command' || fileTools.some(tool=>tool===name))))))
+      throw new Error('Incompatible private workspace policy');
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
+        spec.team.options.privateWork!==recipe.privateWork || !isDeepStrictEqual(spec.team.work,spec.privateWork) ||
         !isDeepStrictEqual(spec.config,first.config) || !isDeepStrictEqual(spec.compaction,first.compaction) ||
         !isDeepStrictEqual(spec.declarations.slice(0,first.declarations.length),first.declarations)))
       throw new Error('Incompatible collaboration baseline');
@@ -186,6 +209,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       revision:spec.revision,price:spec.price,tools:spec.declarations.map(t=>t.name),installation:spec.installation.digest,
       isolation:spec.isolation.policy,purposes:spec.purposes,maxDurationSec:spec.config.maxDurationSec,
       ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
+      ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...collaborationView(setting,spec.team),
       ...(spec.team?.options.management && {reviewSec:spec.team.options.reviewSec}),
       cleanRoomRetries:spec.config.cleanRoomRetries,reminders:spec.reminders,workspaceNetwork:spec.workspaceNetwork,
@@ -279,6 +303,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(plan.config,spec.config) || !isDeepStrictEqual(preview.revision,spec.revision) ||
       !isDeepStrictEqual(preview.compaction,spec.compaction) ||
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
+      !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
       !isDeepStrictEqual(preview.team?.environment,spec.team?.environment) || preview.workspaceNetwork ||
       preview.externalSubmission || preview.retries || !preview.simulatedJudge)
@@ -349,6 +374,7 @@ export async function previewBench(id:string,lab?:string) {
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries}=item.preview;
     const options=item.preview.team?.options;
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
+      ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),
       ...(options?.management && {reviewSec:options.reviewSec}),
@@ -400,6 +426,19 @@ export function stopBench(id:string,lab?:string) {
     catch {unresolved.push(row.approval);}
   }
   return {id,stopped:true,unresolved};
+}
+
+// Independent tasks, one predeclared attempt per arm. Unknown outcomes may
+// vary only in this diagnostic, never in the original score or denominator.
+function pairedSummary(pairs:{result:string}[],trials:{arm:string;valid?:boolean;completed?:boolean}[]) {
+  const count=(result:string)=>pairs.filter(p=>p.result===result).length;
+  const missingPairs=count('missing'),completePairs=pairs.length-missingPairs;
+  const gains=count('gain'),regressions=count('regression');
+  const a=trials.filter(t=>t.arm==='A'),b=trials.filter(t=>t.arm==='B');
+  const observed=b.filter(t=>t.completed).length-a.filter(t=>t.completed).length;
+  return {completePairs,missingPairs,gains,regressions,both:count('both'),neither:count('neither'),
+    pairedDelta:completePairs?gains-regressions:null,
+    missingBounds:{minDelta:observed-a.filter(t=>!t.valid).length,maxDelta:observed+b.filter(t=>!t.valid).length}};
 }
 
 // Expose only the health and spending fields while another arm can still run.
@@ -463,5 +502,6 @@ export function benchReport(id:string,lab?:string) {
     requests:trials.reduce((s,t)=>s+t.requests,0),knownMicros:trials.reduce((s,t)=>s+t.knownMicros,0),
     heldMicros:trials.reduce((s,t)=>s+t.heldMicros,0),pending:trials.reduce((s,t)=>s+t.pending,0),
     ...(reveal && {valid,missing:planned-valid,completed:trials.filter(t=>t.completed).length,
-      uniqueSolved:accepted.size,pairs,arms,knownTokens:arms.reduce((n,a)=>n+a.knownTokens,0)}),trials};
+      uniqueSolved:accepted.size,pairs,arms,...(p.recipe.paired && {comparison:pairedSummary(pairs,trials)}),
+      knownTokens:arms.reduce((n,a)=>n+a.knownTokens,0)}),trials};
 }

@@ -254,7 +254,7 @@ type Event = { id?: string; usage?: unknown; model?: string; error?: unknown; ty
 // one dispatch. It never authorizes a tool or produces a Pi message.
 function reception(observation: Observation, model: Profile['model']) {
   const chat = model.api === 'openai-completions';
-  let id: string | undefined, finished = false, conflict = false;
+  let id: string | undefined, finished = false, conflict = false, tentative = false;
   let usage: Usage | null = null;
   const toolIds = new Set<string>();
   const tools = new Map<number, { id: string; name: string; hasArgs: boolean }>();
@@ -272,12 +272,16 @@ function reception(observation: Observation, model: Profile['model']) {
       ...(event !== undefined && code !== 'invalid_utf8' && {event}),
       ...(outputIndex !== undefined && {outputIndex}) };
   }
-  function account(raw: unknown) {
+  function account(raw: unknown, cancelled = false) {
     if (raw == null) return;
     try {
       const parsed = counters(raw);
-      if (usage && digest(usage) !== digest(parsed)) conflict = true;
-      else usage = parsed;
+      // A cancelled Pi reply cannot corroborate a new zero-output invoice.
+      if ((cancelled && parsed.output === 0) || (usage && digest(usage) !== digest(parsed))) conflict = true;
+      else {
+        usage = parsed;
+        tentative ||= cancelled;
+      }
     } catch { conflict = true; }
   }
   // Pi assembles argument deltas by index. An index must never splice
@@ -301,20 +305,54 @@ function reception(observation: Observation, model: Profile['model']) {
       if (args?.trim()) tool.hasArgs = true;
     }
   }
-  function inspect(value: unknown, error: boolean, trailing: boolean) {
+  function emptyDelta(choice: NonNullable<Event['choices']>[number]) {
+    return choice.index === 0 && Object.keys(choice).length === 3 &&
+      choice.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta) &&
+      Object.keys(choice.delta).length === 0;
+  }
+  function inspect(value: unknown, error: boolean, trailing: boolean, cancelled: boolean) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return protocol('event_shape');
     const chunk = value as Event;
     const data = chat ? chunk : chunk.response;
+    const failed = error || chunk.error || data?.error || chunk.type === 'error' || chunk.type === 'response.failed' ||
+      (!chat && data?.status === 'failed');
+    const sameResponse = id !== undefined && data?.id === id &&
+      observation.responseModelMatches === true && data.model === model.id;
+    if (cancelled) {
+      // Audit only the terminal envelope of an already identified response.
+      // No tool assembly, output capture, confirmation or finish on this path.
+      const raw = data?.usage ?? chunk.usage;
+      if (usage && !tentative) {
+        if ((data?.id != null && data.id !== id) || (data?.model != null && data.model !== model.id)) conflict = true;
+        account(raw);
+        return;
+      }
+      // A failed transfer with no invoice stays missing. A trailing
+      // completion cannot supply it or invent a counter discrepancy.
+      if (observation.fault || conflict) return;
+      if (!sameResponse || trailing || failed) { conflict = true; return; }
+      if (chat) {
+        const choices = chunk.choices;
+        if (!Array.isArray(choices) || choices.length > 1) { conflict = true; return; }
+        const choice = choices[0];
+        if (choices.length && (!choice || !emptyDelta(choice))) { conflict = true; return; }
+        if (!finished) {
+          if (choice?.finish_reason !== 'stop' && choice?.finish_reason !== 'tool_calls') { conflict = true; return; }
+          finished = true;
+        } else if (choice && !(model.provider === 'raccoon' && choice.finish_reason === null && raw != null)) {
+          conflict = true; return;
+        }
+      } else if (finished || tentative || chunk.type !== 'response.completed' || data.status !== 'completed' ||
+          !Array.isArray(data.output)) { conflict = true; return; }
+      account(data.usage, true);
+      return;
+    }
     if (trailing || (!chat && finished)) {
       // A suffix cannot introduce a bill. Conflicting counters still
       // invalidate any previously received bill.
       if (usage) account(data?.usage ?? chunk.usage);
       return protocol(trailing ? 'after_sentinel' : 'after_terminal');
     }
-    const failed = error || chunk.error || data?.error || chunk.type === 'error' || chunk.type === 'response.failed' ||
-      (!chat && data?.status === 'failed');
-    const sameResponse = finished && id !== undefined && data?.id === id &&
-      observation.responseModelMatches === true && data.model === model.id;
     if (data?.id != null) {
       if (typeof data.id !== 'string' || !data.id || (id && id !== data.id)) {
         conflict = true;
@@ -354,10 +392,8 @@ function reception(observation: Observation, model: Profile['model']) {
       } else if (choice) {
         // This gateway puts a placeholder choice in the final usage chunk.
         // It cannot start or finish a turn, change a tool, or append text.
-        if (model.provider === 'raccoon' && sameResponse && chunk.usage != null &&
-            choice.index === 0 && choice.finish_reason === null && Object.keys(choice).length === 3 &&
-            choice.delta && typeof choice.delta === 'object' && !Array.isArray(choice.delta) &&
-            Object.keys(choice.delta).length === 0) return account(chunk.usage);
+        if (model.provider === 'raccoon' && finished && sameResponse && chunk.usage != null &&
+            choice.finish_reason === null && emptyDelta(choice)) return account(chunk.usage);
         if (finished || choice.index !== 0) protocol(finished ? 'chat_after_finish' : 'chat_choice_index');
         if (choice.delta?.tool_calls != null) checkTools(choice.delta.tool_calls);
         if (choice.finish_reason != null) {
@@ -393,6 +429,7 @@ function reception(observation: Observation, model: Profile['model']) {
   }
   return {
     inspect, account, protocol,
+    audited() { if (!observation.fault) tentative = false; },
     report(stop:string, piCalls:number) {
       if (observation.fault !== 'protocol' || !first) return;
       const piStop = stop === 'stop' || stop === 'toolUse' || stop === 'length' || stop === 'error' || stop === 'aborted'
@@ -422,7 +459,7 @@ function reception(observation: Observation, model: Profile['model']) {
     },
     usage(nonempty: boolean) {
       inspecting = false;
-      if (nonempty && usage?.output === 0) conflict = true;
+      if (tentative || (nonempty && usage?.output === 0)) conflict = true;
       if (conflict) observation.fault ??= 'usage_conflict';
       if (observation.streamError) observation.streamError.usage=conflict?'conflict':usage?'confirmed':'missing';
       return conflict ? null : usage;
@@ -715,7 +752,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
               (fault,code) => {
                 if (fault === 'protocol') received.protocol(code ?? 'event_decode');
                 else observation.fault ??= fault;
-              });
+              }, received.audited);
           } catch (error) {
             observation.fault ??= observation.status === undefined ? (signal.aborted ? 'aborted' : 'network') :
               receptionFault(error, signal);

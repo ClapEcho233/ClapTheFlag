@@ -7,7 +7,7 @@ import { Calls, Refusal, type Supplier, type DiagnosticAdapter, type Probe } fro
 import { executeBranch, type BranchParams, type Continuation, type Resumption, type SessionPort } from '../runtime/loop.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
 import { derived, digest, integer, planOutbound, upperBound } from '../runtime/policy.js';
-import { TeamFiles } from './work.js';
+import { TeamFiles, workReadable } from './work.js';
 import type { Inheritance } from '../runtime/work.js';
 import { inspectWorkspace, type Workspace } from '../runtime/workspace.js';
 import { sessionTrace, type TraceWriter } from '../runtime/trace.js';
@@ -86,6 +86,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   const scope=opened.plan;
   if (root.diagnostic!==!!p.provider || plan.simulated!==!!p.ask || !!p.provider===!!p.ask ||
       scope.team?.hash!==plan.hash || plan.task!==digest(task)) throw new Refusal('authorization');
+  if ((o.privateWork || scope.team.options.privateWork) && (digest(scope.team)!==digest(plan) || !p.provider ||
+      !plan.work || !scope.offlineWork || !scope.workIndex || options.work?.book!==book ||
+      digest(options.work.binding)!==digest(binding))) throw new Refusal('authorization');
   const {clean,manager}=opened.collaboration!;
   const reset=store.pendingTeamReset(trialId,clean?.revision);
   if (reset && !opened.parent || clean && !p.recovered && !reset) throw new Refusal('authorization');
@@ -97,9 +100,18 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     manager??agent('management',randomUUID()),now());
   if (s.hash!==plan.hash || s.root!==binding.branch || manager && digest(s.manager)!==digest(manager))
     throw new Refusal('authorization');
+  // Reject stale transfer capabilities before replaying a wake or exposing
+  // a checkpoint index, even if the stored object carries today's plan hash.
+  if (o.privateWork && (s.solvers.some(x=>x.inherit!==undefined || x.snapshot!==undefined) ||
+      s.checkpoints?.some(point=>Object.keys(point).some(k=>!['id','session','goal'].includes(k))) ||
+      s.pending?.inherit!==undefined || s.wake?.arranged?.decision.inherit!==undefined ||
+      s.inbox.events.some(e=>e.object?.startsWith('snapshot/')) ||
+      s.board.records.some(r=>r.id.startsWith('snapshot/') || r.kind==='attempt' && r.title!=='ctf_material')))
+    throw new Refusal('authorization');
   let revision=saved?.revision??0;
   const board=new Board(s.board), inbox=new Inbox(s.inbox);
-  const files=plan.work?new TeamFiles(root,memory,()=>s.solvers.map(x=>x.agent)):undefined;
+  const agents=()=>s.solvers.map(x=>x.agent);
+  const files=o.inheritWork?new TeamFiles(root,memory,agents):undefined;
   const active=new Set<Calls>();
   const pending=new Set<Promise<void>>();
   let cause:StopCause|undefined;
@@ -156,7 +168,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     return !root.signal.aborted && !p.planStop?.() && book.active(binding).ok && !!main && now()<main.expires &&
       plan.sources.every(v=>main.versions.includes(v)) && inspectWorkspace(p.workspace)===w.workspace &&
       !memory.isolated() && !s.solvers.some(x=>store.isolationPending(trialId,x.agent.branch)) &&
-      store.validTeam(trialId,revision) && !!corrections() && (!files || files.readable());
+      store.validTeam(trialId,revision) && !!corrections() && (!plan.work || workReadable(root,memory,agents()));
   };
   const available=()=>!cause && !switching && !receive() && permitted();
   const ongoing=()=>s.solvers.filter(x=>x.state==='running');
@@ -392,7 +404,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       case 'share_fact': {
         if (!o.shareFacts || !solver || a.role!=='main') throw new Error('Missing publication grant');
         const reader={trialId,id:'solver:'+a.branch,workerId:a.worker,branchId:a.branch};
-        const fact=store.share(trialId,readText(args.id),a.session,{reader,rev:integer(args.rev,1)});
+        const fact=store.share(trialId,readText(args.id),a.session,{reader,rev:integer(args.rev,1),
+          ...(o.privateWork && {originalSources:plan.sources})});
         projectFacts(a.session);
         return {...reference(fact),scope:fact.scope,object:'fact/'+fact.id};
       }
@@ -599,8 +612,15 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     const owner=readOwner(t), visible=visibleReads(owner,actual);
     const before=s.board.notices.length;
     const view=sessionView(t.agent,t.agent.role==='independent' && !t.consultation?.preliminary);
-    recordReads(board,owner,view,actual,t.reads.splice(0),visible,issued);
+    const staged=t.reads.splice(0);
+    recordReads(board,owner,view,actual,staged,visible,issued);
     if(s.board.notices.length!==before)notifyReaders();
+    if(o.showAdvice && t.solver) {
+      // Count a submitted request once per channel. The board also tracks
+      // revisions for corrections, which is not a record of explicit reads.
+      return {automatic:staged.some(r=>r.advice==='auto'),manual:visible.some(r=>r.advice==='read'),
+        index:visible.some(r=>r.advice==='index')};
+    }
   }
   function recordReads(target:Board,owner:ReadState,view:View,actual:Message[],reads:PresentedRef[],
       visible:PresentedRef[],issued:typeof s.board.notices) {
@@ -616,6 +636,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   function tools(t:ToolContext) {
     return teamTools(o,t.agent.role,async(name,id,args,signal)=>{
       if (!t.allowed() || t.done || signal?.aborted || !available()) return errorResult();
+      if (o.privateWork && (name==='arrange'||name==='explore') && Object.hasOwn(args,'inherit')) return errorResult();
       const action=digest([t.agent.session,t.action(),id]);
       if (book.beginEffect(binding,action,name,args,undefined,t.agent)!=='execute') return errorResult();
       let result;
@@ -846,9 +867,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   async function solve(x:Solver) {
     const a=x.agent;
     const primary=a.branch===binding.branch;
-    const workspace=primary || !files ? p.workspace : book.workProof(binding,a.branch,a.worker)?
+    const workspace=primary || !plan.work ? p.workspace : book.workProof(binding,a.branch,a.worker)?
       book.solverWorkspace(binding,a):p.createWorkspace();
-    book.enterSession(binding,a,files?inspectWorkspace(workspace):undefined);
+    book.enterSession(binding,a,plan.work?inspectWorkspace(workspace):undefined);
     const calls=newCalls(a);
     const {parent,...common}=options;
     const previous=clean?.by.worker===a.worker?clean.by.branch:a.worker===binding.worker?parent:undefined;
@@ -914,6 +935,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           checkpoint:history=>{x.history=history;x.checksum=digest(history);save();},...(x.checksum && {restored:x.checksum}),
           active:()=>x.state==='running' && !cause && !switching,
           ...(o.management && {attempted:(action,tool,trace,work)=>{
+            // Work receipts remain searchable from this branch's local
+            // evidence index. The board and its readers span branches.
+            if (o.privateWork && (work || tool!=='ctf_material')) return;
             // A committed tool reply can describe a failed process or a
             // denied operation. Never substitute the protocol success bit.
             board.record(view,'attempt',tool,JSON.stringify({action,...trace,
@@ -935,8 +959,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
               log('continued',{agent:a,requestId:id,handoff:s.gap.id});
               delete s.gap;
             }
-            recordSent(t,id,actual,issuedNotices);
-            trace?.write('team_delivery',{agent:a,requestId:id,action:round,tail:sent});
+            const advice=recordSent(t,id,actual,issuedNotices);
+            trace?.write('team_delivery',{agent:a,requestId:id,action:round,tail:sent,...(advice && {advice})});
             save();
           },
           boundary:async(id,history,results)=>{

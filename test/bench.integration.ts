@@ -68,6 +68,7 @@ test('NYU comparison rejects overspend, empty changes, spoofed labs and related 
   assert.throws(()=>benchRecipe({...recipe,settings:['baseline','baseline'],paired:false,totalMicros:500000,reviewSec:1}),/requires management/);
   for(const reviewSec of [0,-1,0.5,Number.MAX_SAFE_INTEGER,Infinity])assert.throws(()=>benchRecipe({...recipe,reviewSec}));
   await assert.rejects(freezeBench(recipe,publicRoot),/Invalid benchmark root/);
+  await assert.rejects(freezeBench(recipe,publicRoot+'/absent/..'),/Invalid benchmark root/);
   assert.equal(trioCatalog(fixture).length,1);
   const {id}=await freezeBench(recipe,root);
   await assert.rejects(selectBench(id,['sample-orbit','sample-orbit2'],root),/distinct/);
@@ -115,6 +116,39 @@ test('T31 windowCut is an explicit Flash benchmark option frozen equally for bot
   assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,enabled),/windowCut/);
   const {dataset:_,...nonBench}=enabled;
   assert.throws(()=>profile('raccoon',practice,false,nonBench),/windowCut/);
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...enabled,summarySpace:false})),changed);
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...records,summarySpace:false})),original);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,summarySpace:true}),/summarySpace/);
+  assert.throws(()=>profile('sol',practice,false,{...enabled,summarySpace:true}),/windowCut/);
+  assert.throws(()=>profile('raccoon',practice,false,{...nonBench,summarySpace:true}),/windowCut/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,
+    {...enabled,summarySpace:true}),/windowCut/);
+  const preferred=await freeze(profile('raccoon',practice,false,{...enabled,summarySpace:true}));
+  assert.notEqual(preferred.approval,changed.approval);
+  assert.equal(preferred.payload,changed.payload);
+});
+
+test('T31 summarySpace is a separate opt-in, frozen with windowCut in both Flash arms',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const base:BenchRecipe={...recipe,route:'raccoon',settings:['collaboration'],paired:true,
+    totalMicros:recipe.capMicros*2,allowCompaction:true,windowCut:true};
+  assert.deepEqual(benchRecipe({...base,summarySpace:false}),benchRecipe(base));
+  assert.throws(()=>benchRecipe({...base,windowCut:false,summarySpace:true}),/summarySpace/);
+  assert.throws(()=>benchRecipe({...base,allowCompaction:false,summarySpace:true}),/windowCut/);
+  for(const summarySpace of [1,null,'true'])
+    assert.throws(()=>benchRecipe({...base,summarySpace} as unknown as BenchRecipe),/summarySpace/);
+  const f=await freezeBench({...base,summarySpace:true},root);
+  await selectBench(f.id,[ids[0]!],root);
+  const preview=await previewBench(f.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials.length,2);
+  for (const trial of preview.trials) {
+    assert.deepEqual(trial.compaction,f.arms[0]!.compaction);
+    assert.deepEqual(trial.compaction.windowCut?.summarySpace,
+      {preferredBytes:'maxOutputTokens',fallback:'minimum-envelope'});
+    assert.equal(trial.compaction.maxRequests,2);
+    assert.equal(trial.maxOutputTokens,16384);
+  }
 });
 
 for(const mode of ['off','on','disabled','paged','single','oversize'] as const)
@@ -182,6 +216,77 @@ test('T07 T42 windowCut on a short public transcript at the real wire boundary /
   assert.ok(summaries[0]!.includes('ctf_material') && !summaries[0]!.includes('opaque-'));
   assert.ok(main[2]!.includes('Synthetic checkpoint') && main[2]!.includes('opaque-2-') && !main[2]!.includes('opaque-1-'));
   assert.equal(tools.length,1);
+});
+
+async function summaryTrial(t:TestContext,summaryLength:number,summarySpace:boolean,layout:'tight'|'ample'|'blocked'='tight') {
+  const {root,ids,recipe}=lab(t);
+  const f=await freezeBench({...recipe,route:'raccoon',settings:['baseline'],paired:false,
+    totalMicros:recipe.capMicros,allowCompaction:true,windowCut:true,summarySpace},root);
+  const {rows}=await selectBench(f.id,[ids[0]!],root);
+  const main:string[]=[],summaries:string[]=[];
+  const result=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_,init)=>{
+    const wire=String(init!.body), {model,tools,max_tokens:output}=JSON.parse(wire);
+    if(!tools){
+      summaries.push(wire);
+      const chunks=[
+        {choices:[{index:0,delta:{role:'assistant',content:'s'.repeat(summaryLength)},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+        {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+      return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+        {headers:{'Content-Type':'text/event-stream'}});
+    }
+    main.push(wire);
+    if(main.length>3)return stream(model,false,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},main.length);
+    const raw=await stream(model,false,{name:'ctf_material',args:{name:'record.bin'}},main.length).text();
+    const [head,...tail]=raw.split('\n');
+    const chunk=JSON.parse(head!.slice(6));
+    // Swapping the first synthetic frame for the third leaves roughly one
+    // quarter (or 1.5 times) the output allowance for a serialized summary.
+    const room=layout==='ample'?output*1.5:output/4;
+    const width=main.length===1?2*output:main.length===2?(layout==='blocked'?output/8:3*output):
+      2*output+128000-output-Buffer.byteLength(wire)-room;
+    chunk.choices[0].delta.reasoning_content=('frame-'+main.length+'-').padEnd(width,'x');
+    return new Response('data: '+JSON.stringify(chunk)+'\n'+tail.join('\n'),
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  for(const wire of [...main,...summaries])assert.ok(Buffer.byteLength(wire)+JSON.parse(wire).max_tokens<=128000);
+  assert.equal(result.requests,main.length+summaries.length);
+  assert.equal(result.knownMicros,95*result.requests);
+  assert.equal(result.heldMicros+result.pending,0);
+  assert.equal(result.rounds,main.length);
+  assert.equal(summaries.length,1);
+  assert.doesNotMatch(summaries[0]!,/frame-/);
+  const dropped=summaries[0]!.match(/ctf_material/g)?.length??0;
+  if (result.accepted) {
+    assert.equal(main.length,4);
+    const sent=JSON.parse(main[3]!).messages as {role:string;content:string;tool_call_id?:string;tool_calls?:{id:string}[]}[];
+    const retained=sent.flatMap(m=>m.tool_calls?.map(c=>c.id)??[]);
+    assert.equal(retained.length,3-dropped);
+    for (const i of [1,2,3]) assert.equal(main[3]!.includes('frame-'+i+'-'),i>dropped);
+    assert.deepEqual(sent.flatMap(m=>m.role==='tool'?[m.tool_call_id]:[]),retained);
+    const delivered=sent.filter(m=>m.role==='user').map(m=>m.content);
+    assert.ok(delivered.some(text=>text.includes('s'.repeat(summaryLength))));
+    assert.ok(delivered.every(text=>!text.includes('x'.repeat(1024))));
+  } else {
+    assert.equal(main.length,3);
+    assert.equal(result.reason,'window_exhausted');
+  }
+  return {accepted:result.accepted,dropped};
+}
+
+test('T07 T42 summarySpace can save a nonempty summary at the cost of one more complete turn',async t=>{
+  assert.deepEqual(await summaryTrial(t,8192,false),{accepted:false,dropped:1});
+  assert.deepEqual(await summaryTrial(t,8192,true),{accepted:true,dropped:2});
+  // Both work for a tiny reply. The preferred space still costs a turn.
+  assert.deepEqual(await summaryTrial(t,64,false),{accepted:true,dropped:1});
+  assert.deepEqual(await summaryTrial(t,64,true),{accepted:true,dropped:2});
+});
+
+test('T42 summarySpace keeps the first fit when already roomy or when no suffix offers full space',async t=>{
+  assert.deepEqual(await summaryTrial(t,8192,true,'ample'),{accepted:true,dropped:1});
+  assert.deepEqual(await summaryTrial(t,64,true,'blocked'),{accepted:true,dropped:1});
+  // The preferred byte budget cannot guarantee the actual serialized size.
+  assert.deepEqual(await summaryTrial(t,58000,true),{accepted:false,dropped:2});
 });
 
 test('T31 collaboration is an explicit raccoon-only paired setting',async t=>{
@@ -294,6 +399,10 @@ test('T07 T28 collaboration uses the same Solver inputs and meters only requeste
       [{index:expected.length,classification:'author_opinion',verify:'read again'}]:[]);
     assert.ok(result.accepted && result.independent && result.measured?.complete);
     assert.equal(result.measured.counts.consultations,expected.length?2:0);
+    const delivery=result.measured.adviceDelivery;
+    if (showAdvice && row.arm==='B') assert.deepEqual(delivery,
+      {automatic:opinions.length,manual:0,index:0});
+    else assert.equal('adviceDelivery' in result.measured,false);
     assert.equal(result.requests,roles.length);
     assert.equal(result.knownMicros,95*roles.length);
     assert.equal(result.pending+result.heldMicros,0);
@@ -351,7 +460,7 @@ test('NYU A/B reuses one family only within a predeclared comparison and withhol
     const before=benchReport(f.id,root);
     assert.equal(before.nextApproval,row.approval);
     assert.ok(before.trials.every(t=>!('outcome' in t)));
-    assert.ok(!('arms' in before));
+    assert.ok(!('arms' in before) && !('comparison' in before));
     const result=await simulateBench(root,f.id,row.approval,signal(),async (_url,opt)=>{
       assert.equal(++calls,i+1,'Unexpected extra model request');
       const body=JSON.parse(String(opt?.body));
@@ -380,6 +489,8 @@ test('NYU A/B reuses one family only within a predeclared comparison and withhol
   assert.equal(report.missing,0);
   assert.equal(report.nextApproval,null);
   assert.deepEqual(report.pairs?.map(p=>p.result),['gain','both']);
+  assert.deepEqual(report.comparison,{completePairs:2,missingPairs:0,
+    gains:1,regressions:0,both:1,neither:0,pairedDelta:1,missingBounds:{minDelta:1,maxDelta:1}});
   assert.deepEqual(report.arms?.map(x=>[x.setting,x.valid,x.completed]),[['baseline',2,1],['management',2,2]]);
   assert.equal(report.pending+report.heldMicros,0);
   using db=new DatabaseSync(file,{readOnly:true});
@@ -406,7 +517,7 @@ test('T31 benchmark scores stay hidden between the verdict and the end of cleanu
   for(const report of seen){
     assert.equal(report.trials[0]!.phase,'finished');
     assert.equal(report.nextApproval,null);
-    assert.ok(!('completed' in report) && !('arms' in report));
+    assert.ok(!('completed' in report) && !('arms' in report) && !('comparison' in report));
     assert.ok(report.trials.every(t=>!('outcome' in t) && !('valid' in t)));
   }
   const ready=benchReport(id,root);
@@ -437,6 +548,8 @@ test('T31 benchmark distinguishes a live claim from a terminal refusal before st
   assert.equal(report.blockedBy,rows[0]!.approval);
   assert.deepEqual([report.planned,report.missing,report.unclaimed,report.requests],[4,4,3,0]);
   assert.deepEqual(report.pairs?.map(pair=>pair.result),['missing','missing']);
+  assert.deepEqual(report.comparison,{completePairs:0,missingPairs:2,
+    gains:0,regressions:0,both:0,neither:0,pairedDelta:null,missingBounds:{minDelta:-2,maxDelta:2}});
 });
 
 test('T31 benchmark distinguishes a provisional family claim from permanent exposure',async t=>{
@@ -540,6 +653,7 @@ test('NYU serial management leaves a slot for the Solver and can use its earlier
   assert.equal(result.pending+result.heldMicros,0);
   assert.equal(result.responseFault,undefined);
   assert.equal(result.cleanup,'released');
+  assert.ok(!('comparison' in benchReport(f.id,root)));
   assert.equal(result.collaboration?.continued,1);
   const book=new Ledger(file,Date.now,true);
   const store=new Evaluation(file,{readOnly:true});
@@ -970,9 +1084,9 @@ for(const enabled of [false,true])test('T07 T28 frozen Solver countdown / '+enab
 });
 
 
-test('T31 contest release is pinned before selection and preserves cross-release exposure',async t=>{
+for(const revision of contestRevisions.slice(1))
+test('T31 contest release is pinned before selection and preserves cross-release exposure / '+revision.slice(0,10),async t=>{
   const {root,doc,options,fixture}=contestLab(t);
-  const revision=contestRevisions[1]!;
   assert.ok(revision && revision!==contests.revision);
   assert.deepEqual(benchRecipe({...options,contestRevision:contests.revision}),benchRecipe(options));
   for(const invalid of ['../storage',revision.slice(0,10),'b'.repeat(64),null,42,undefined])
@@ -995,4 +1109,261 @@ test('T31 contest release is pinned before selection and preserves cross-release
   using db=new DatabaseSync(join(root,'practice.sqlite'));
   db.prepare("INSERT INTO rt_family VALUES(?,?,?,'exposed')").run(selection.rows[0]!.family,extra.id,'synthetic-only');
   await assert.rejects(selectBench(original.id,[doc.id],root),/not fresh/);
+});
+
+for (const firstPassed of [true,false])
+test('T28 incomplete pair bounds preserve the observed side without a paired verdict / first='+firstPassed,async t=>{
+  const {root,recipe,ids}=lab(t);
+  const f=await freezeBench(recipe,root);
+  const {rows}=await selectBench(f.id,ids,root);
+  const one=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_url,init)=>{
+    const model=JSON.parse(String(init!.body)).model;
+    return firstPassed?stream(model,true,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},1):finishWithoutCandidate(model);
+  });
+  assert.equal(one.accepted,firstPassed);
+  const waiting=benchReport(f.id,root);
+  assert.ok(!('comparison' in waiting));
+  stopBench(f.id,root);
+  const report=benchReport(f.id,root);
+  assert.equal(report.valid,1);
+  assert.equal(report.missing,3);
+  assert.equal(report.completed,Number(firstPassed));
+  assert.deepEqual(report.pairs?.map(p=>p.result),['missing','missing']);
+  assert.deepEqual(report.comparison,{completePairs:0,missingPairs:2,gains:0,
+    regressions:0,both:0,neither:0,pairedDelta:null,missingBounds:firstPassed?
+      {minDelta:-2,maxDelta:1}:{minDelta:-1,maxDelta:2}});
+});
+
+for(const privateWork of [false,true])
+test('T07 T28 T49 static pair keeps the same Solver clock and delivery scope with all optional views / privateWork='+privateWork,async t=>{
+  const {doc,root,options}=contestLab(t);
+  const plan=await freezeBench({...options,windowCut:true,summarySpace:true,showTime:true,showAdvice:true,privateWork,
+    contestRevision:contestRevisions.at(-1)!,reviewSec:60},root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.revision,contestRevisions.at(-1));
+  assert.deepEqual(preview.trials.map(t=>t.team?.options.showAdvice),[undefined,true]);
+  assert.ok(preview.trials.every(t=>t.showTime && t.compaction.windowCut?.summarySpace));
+  const expected=[
+    ['signal',{kind:'end',reason:'fictional handoff'}],
+    ['consult',{mode:'planning',question:'choose an interpretation',evidence:[]}],
+    ['arrange',{op:'start',reason:'another approach'}],
+    ['advice',{finding:'plan A',verify:'count the labels'}],
+  ] as const;
+  const snapshots:string[]=[];
+  for(const row of rows){
+    const flow=row.arm==='B'?expected:[];
+    let index=0,opinion:string|undefined;
+    const review=privateWork && row.arm==='B';
+    const clocks:boolean[]=[],opinions:boolean[]=[];
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_url,init)=>{
+      const body=JSON.parse(String(init!.body));
+      const messages=body.messages.filter((m:{role:string})=>m.role==='user');
+      if(index===0)snapshots.push(messages[0].content);
+      const states=messages.flatMap((m:{content:string})=>{
+        try{return [JSON.parse(m.content)];}catch{return [];}
+      });
+      clocks.push(states.some((x:{solverStatus?:{secondsLeft:number}})=>Number.isInteger(x.solverStatus?.secondsLeft)));
+      opinions.push(states.some((x:{advice?:{verify:string}})=>x.advice?.verify==='count the labels'));
+      const step=flow[index++];
+      if(review && index===5) {
+        opinion=states.find((x:{advice?:unknown})=>x.advice)?.advice?.id;
+        return stream(body.model,false,{name:'board_read',args:{}},index);
+      }
+      if(review && index===6 && opinion) return stream(body.model,false,{name:'board_read',args:{id:opinion}},index);
+      return stream(body.model,false,step?{name:step[0],args:step[1]}:
+        {name:'ctf_submit',args:{candidate:'example{made-up}'}},index);
+    });
+    assert.ok(result.accepted && result.independent);
+    assert.equal(result.requests,1+flow.length+(review?2:0));
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.deepEqual(clocks,row.arm==='A'?[true]:[true,false,false,false,true,...(review?[true,true]:[])]);
+    assert.deepEqual(opinions,row.arm==='A'?[false]:[false,false,false,false,true,...(review?[false,false]:[])]);
+    assert.deepEqual(result.measured?.adviceDelivery,row.arm==='A'?undefined:
+      {automatic:1,index:review?1:0,manual:review?1:0});
+  }
+  assert.equal(snapshots[0],snapshots[1]);
+  assert.doesNotMatch(snapshots[0]!,/solverStatus|advice|counter|count the labels|signal/);
+  assert.equal(benchReport(plan.id,root).comparison?.both,1);
+});
+
+test('T25 T31 privateWork is opt-in and identical across both static comparison arms',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const {fileTools,workLimits}=await import('../src/runtime/work-policy.js');
+  const enabled={...options,privateWork:true};
+  const disabled={...options,privateWork:false};
+  assert.deepEqual(benchRecipe(disabled),benchRecipe(options));
+  for(const privateWork of [0,1,'true',null,undefined])
+    assert.throws(()=>benchRecipe({...options,privateWork} as unknown as BenchRecipe));
+  const {dataset,...other}=enabled;
+  assert.equal(dataset,'Contest-CTF');
+  assert.throws(()=>benchRecipe(other));
+  assert.throws(()=>benchRecipe({...enabled,dataset:'InterCode-CTF'}));
+  assert.throws(()=>benchRecipe({...enabled,route:'sol'}));
+  assert.throws(()=>benchRecipe({...enabled,paired:false,totalMicros:options.capMicros}));
+  assert.throws(()=>benchRecipe({...enabled,settings:['management']}));
+  assert.throws(()=>benchRecipe({...enabled,settings:['collaboration','management'],totalMicros:4*options.capMicros}));
+  const off=await freezeBench(disabled,root);
+  // The command nonce is intentionally unique. Compare the complete saved
+  // specification, including inactive tools, policy and absence of grants.
+  const {readPolicy,verifyPolicy}=await import('../src/provider/freeze.js');
+  const plain=await freezeBench(options,root);
+  assert.notEqual(off.id,plain.id);
+  assert.equal(verifyPolicy(root,off.id,readPolicy(root,plain.id)).id,off.id);
+  assert.ok(!('privateWork' in off.recipe));
+  assert.ok(off.arms.every(a=>!a.workIndex && !fileTools.some(name=>a.tools.includes(name))));
+  const plan=await freezeBench(enabled,root);
+  assert.throws(()=>verifyPolicy(root,off.id,readPolicy(root,plan.id)),/changed policy/);
+  assert.equal(plan.recipe.privateWork,true);
+  assert.equal(plan.recipe.totalMicros,2*options.capMicros);
+  assert.ok(plan.arms.every(a=>a.workIndex===true));
+  await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.sent,0);
+  assert.doesNotMatch(JSON.stringify([plan,preview]),/imaginary badges|Which label is missing|made-up/);
+  assert.ok(!JSON.stringify([plan,preview]).includes(doc.expected));
+  assert.deepEqual(preview.trials.map(r=>r.arm),['A','B']);
+  const a=preview.trials[0]!,b=preview.trials[1]!;
+  assert.equal(a.team,undefined);
+  assert.equal(b.team!.options.privateWork,true);
+  assert.ok(!b.team!.options.inheritWork && !b.team!.options.compute);
+  for(const row of preview.trials){
+    assert.deepEqual(row.privateWork,workLimits);
+    assert.equal(row.workIndex,true);
+    assert.ok(fileTools.every(name=>row.tools.includes(name)) && row.tools.includes('run_command'));
+    assert.ok(!row.tools.includes('published_files') && !row.workspaceNetwork && !row.externalSubmission);
+    for(const field of ['model','recipient','price','seconds','maxOutputTokens','compaction','memoryAgent',
+      'intentView','retries','cleanRoomRetries','task','family'] as const)assert.deepEqual(row[field],a[field]);
+  }
+  for(const role of b.team!.roles){
+    assert.ok(!role.tools.includes('published_files'));
+    if(role.purpose!=='main')assert.ok(![...fileTools,'run_command'].some(name=>role.tools.includes(name)));
+  }
+});
+
+for(const mode of ['files','script'] as const)
+test('T07 T25 T28 W08 privateWork isolates trials and preserves each Solver workspace / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const {fileTools,workLimits}=await import('../src/runtime/work-policy.js');
+  const recipe={...options,privateWork:true};
+  const plan=await freezeBench(recipe,root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const path='work/local.py';
+  const inputs:unknown[]=[],declarations:unknown[]=[];
+  let requests=0;
+  for(const row of rows){
+    const slot=await authorizeBench(plan.id,row.approval,root);
+    assert.ok(!slot.replay);
+    const {prompt,materials}=slot.plan.task;
+    assert.ok(prompt.startsWith(doc.title+'\n'+doc.description));
+    assert.doesNotMatch(prompt,/work\/|privateWork|workIndex|write_file|run_command|ctf_submit|collaboration/);
+    inputs.push({prompt,materials});
+    const marker='fictional-result-'+row.arm;
+    const text='print("'+marker+'")\n';
+    let n=0,version='',failure:unknown;
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_url,init)=>{
+      try{
+        const wire=String(init!.body),body=JSON.parse(wire);
+        const names=body.tools.map((t:{function:{name:string}})=>t.function.name);
+        assert.equal(body.model,localFlash.id);
+        assert.ok(names.includes('ctf_submit') && !names.includes('published_files'));
+        assert.ok(!wire.includes(doc.expected) && !wire.includes(doc.repo) && !wire.includes('made-up'));
+        if(row.arm==='B')assert.ok(!wire.includes('fictional-result-A'));
+        const send=(name:string,args:object)=>stream(body.model,false,{name,args},n);
+        const pass=()=>send('ctf_submit',{candidate:'example{made-up}'});
+        const put=()=>send('write_file',{path,text});
+        if(++n===1){
+          const main=body.tools.filter((t:{function:{name:string}})=>[...fileTools,'run_command'].includes(t.function.name));
+          assert.equal(main.length,fileTools.length+1);
+          const command=main.find((t:{function:{name:string}})=>t.function.name==='run_command').function.parameters.properties;
+          assert.ok(command.goal && command.script && command.version && !command.resources);
+          declarations.push(main);
+          return mode==='script'?put():send('list_files',{});
+        }
+        // A fork starts with its own transcript, without a tool reply from the suspended Solver.
+        if(mode==='files' && n===9){
+          assert.ok(!wire.includes(marker));
+          return send('list_files',{});
+        }
+        if(mode==='files' && n===14){
+          assert.ok(!wire.includes('fictional-child'));
+          return send('read_file',{path});
+        }
+        const last=body.messages.findLast((m:{role:string})=>m.role==='tool');
+        const prior=JSON.parse(last.content);
+        if(mode==='script'){
+          if(n===2){
+            version=prior.work.changes[0].version;
+            assert.ok(version);
+            return send('run_command',{command:'python3',script:path,version});
+          }
+          assert.equal(n,3);
+          assert.equal(prior.exit,0);
+          assert.equal(prior.compute,undefined);
+          assert.equal(prior.result.trim(),marker);
+          return pass();
+        }
+        switch(n){
+          case 2:case 10:{
+            const list=JSON.parse(prior.result);
+            assert.deepEqual(list.files,[]);
+            assert.deepEqual(list.limits,workLimits);
+            assert.equal(list.compute,undefined);
+            return send('read_file',{path});
+          }
+          case 3:case 11:
+            assert.equal(JSON.parse(prior.result).rejected,'missing');
+            return n===3?put():send('write_file',{path,text:'print("fictional-child")\n'});
+          case 4:
+            version=prior.work.changes[0].version;
+            assert.ok(version);
+            return send('read_file',{path,version});
+          case 5:
+            assert.equal(JSON.parse(prior.result).text,text);
+            return send('ask_memory',{id:version});
+          case 6:
+            assert.equal(prior.work[0].index.changes[0].version,version);
+            return send('list_files',{});
+          case 7:{
+            const files=JSON.parse(prior.result).files;
+            assert.equal(files.length,1);
+            assert.equal(files[0].path,path);
+            assert.equal(files[0].version,version);
+            return row.arm==='A'?pass():send('explore',{op:'checkpoint'});
+          }
+          case 8:
+            assert.ok(prior.id && !prior.inherit);
+            return send('explore',{op:'fork',checkpoint:prior.id});
+          case 12:
+            assert.notEqual(prior.work.changes[0].version,version);
+            return send('explore',{op:'list'});
+          case 13:
+            assert.equal(prior.paused.length,1);
+            return send('explore',{op:'return',session:prior.paused[0].session});
+          case 15:{
+            const restored=JSON.parse(prior.result);
+            assert.equal(restored.version,version);
+            assert.equal(restored.text,text);
+            return pass();
+          }
+          default:throw new Error('Unexpected private workspace request');
+        }
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.ok(result.accepted && result.independent,result.reason);
+    assert.equal(n,mode==='script'?3:row.arm==='A'?7:15);
+    assert.equal(result.requests,n);
+    assert.equal(result.knownMicros,95*n);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+    if(mode==='files' && row.arm==='B')assert.equal(result.collaboration?.resumes,1);
+    requests+=n;
+  }
+  assert.deepEqual(inputs[0],inputs[1]);
+  assert.deepEqual(declarations[0],declarations[1]);
+  const report=benchReport(plan.id,root);
+  assert.equal(report.comparison?.both,1);
+  assert.equal(report.knownTokens,95*requests);
 });

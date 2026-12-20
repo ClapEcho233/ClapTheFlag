@@ -177,3 +177,51 @@ test('T07 pacing is explicit, positive, serial, and shared by every comparison a
     assert.throws(()=>restrictions({mode:'task',minIntervalMs}));
   }
 });
+
+test('T25 T31 privateWork cannot be requested by an ordinary team or synthetic recipe',async()=>{
+  const {providerTeam,teamOption,lockedPractice}=await import('../src/provider/plan.js');
+  const team={options:{...base.base.options,management:true,requests:1,maxBranches:2},cleanRoomRetries:0};
+  const input={...base,route:'raccoon' as const,change:{option:'pages' as const,value:true}};
+  for(const enabled of [false,true]){
+    const option={...team,options:{...team.options,privateWork:enabled}};
+    const original=structuredClone(option);
+    const ways=[
+      ()=>providerTeam(option),
+      ()=>teamOption(['--team='+JSON.stringify(option)]),
+      ()=>lockedPractice({team:option,directory:'fixture',capMicros:123}).team,
+      ()=>recipe({...input,base:option}).recipe.base,
+    ];
+    for(const way of ways){
+      if(enabled)assert.throws(way,/privateWork/);
+      else assert.deepEqual(way(),team);
+    }
+    assert.deepEqual(option,original);
+  }
+});
+
+test('T28 advice delivery uses only the submitted main request and separates a manual body from its index',()=>{
+  const m=new Measurement(undefined,'');
+  m.observe({type:'start',team:{options:{showAdvice:true}}});
+  const main={purpose:'main',agent:{session:'a',role:'main'}};
+  const confirm=(id:string,advice:object)=>{
+    m.observe({type:'request',...main,requestId:id,body:{messages:[]}});
+    const sent={type:'team_delivery',...main,requestId:id,advice};
+    m.observe(sent);
+    m.observe(sent);
+  };
+  m.observe({type:'team_tool',name:'board_read',result:{isError:false}});
+  m.observe({type:'team_delivery',...main,requestId:'unsent',advice:{manual:true}});
+  confirm('one',{index:true,automatic:true});
+  confirm('two',{manual:true});
+  confirm('three',{manual:true,index:true});
+  const fresh=m.finish(emptyLedger,'job',[],true);
+  const delivery=(raw:unknown)=>measurements(raw)?.adviceDelivery;
+  assert.deepEqual(delivery(fresh),{automatic:1,manual:2,index:2});
+  for(const automatic of [-1,1.25,4,NaN,'1',true,null]){
+    assert.equal(delivery({...fresh,adviceDelivery:{automatic,manual:0,index:0}}),undefined);
+  }
+  const legacy=new Measurement(undefined,'');
+  legacy.observe({type:'request',requestId:'off',...main,body:{messages:[]}});
+  legacy.observe({type:'team_delivery',...main,requestId:'off',advice:{automatic:true}});
+  assert.equal(delivery(legacy.finish(emptyLedger,'job',[],true)),undefined);
+});

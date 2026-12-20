@@ -57,7 +57,8 @@ export function receptionFault(error: unknown, signal: AbortSignal): TransportFa
 
 // Keep at most one unfinished event. CR, LF and CRLF are line endings even
 // across reads. Decode UTF-8 only after the whole record has arrived.
-async function* records(response: Response, signal: AbortSignal, meter: Meter) {
+async function* records(response: Response, signal: AbortSignal, meter: Meter,
+  check: (text: string) => boolean, audited?: () => void) {
   const buffer = Buffer.allocUnsafe(responseLimits.eventBytes);
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   function decode(bytes:Uint8Array) {
@@ -65,7 +66,7 @@ async function* records(response: Response, signal: AbortSignal, meter: Meter) {
     catch { throw new ReceptionError('protocol','invalid_utf8'); }
   }
   let size = 0, lineStart = 0, cr = false, first = true;
-  for await (const chunk of chunks(response, signal, meter, true)) {
+  function* split(chunk: Uint8Array) {
     for (const byte of chunk) {
       if (cr && byte === 10) { cr = false; continue; }
       cr = byte === 13;
@@ -87,12 +88,32 @@ async function* records(response: Response, signal: AbortSignal, meter: Meter) {
       if (newline) lineStart = size;
     }
   }
+  for await (const chunk of chunks(response, signal, meter, true)) {
+    const pending = split(chunk);
+    // Keep transport backpressure. On cancellation audit only the complete
+    // records in the current bounded read, without resuming the reader.
+    try {
+      signal.throwIfAborted();
+      for (let next = pending.next(); !next.done; next = pending.next()) {
+        // No asynchronous gap between claiming a record and checking it.
+        if (check(next.value)) yield next.value;
+        signal.throwIfAborted();
+      }
+    } finally {
+      if (signal.aborted && meter.responseBytes! <= responseLimits.streamBytes) {
+        for (const text of pending) check(text);
+        // Closing an iterator can suppress a second exception. Confirm a
+        // recovered invoice only after the whole bounded suffix was checked.
+        if (!size) audited?.();
+      }
+    }
+  }
   // Preserve the SDK's EOF compatibility for an exact final sentinel,
   // never for a partial JSON object or an unterminated tool event.
   if (size) {
     const tail = decode(buffer.subarray(0, size));
     if (!/^data: ?\[DONE\]\n?$/.test(tail)) throw new ReceptionError('incomplete');
-    yield 'data: [DONE]\n';
+    check('data: [DONE]\n');
   }
 }
 
@@ -100,37 +121,41 @@ async function* records(response: Response, signal: AbortSignal, meter: Meter) {
 // SDK can swallow errors or stop at the first sentinel. Don't pass through
 // any data after a sentinel, even when the transport coalesces records.
 export function eventResponse(response: Response, signal: AbortSignal, meter: Meter,
-  inspect: (event: unknown, error: boolean, trailing: boolean) => void, finish: () => void,
-  fail: (fault: TransportFault, code?:ProtocolCode) => void) {
+  inspect: (event: unknown, error: boolean, trailing: boolean, cancelled: boolean) => void, finish: () => void,
+  fail: (fault: TransportFault, code?:ProtocolCode) => void, audited?: () => void) {
   meter.sseEvents = 0;
   async function* events() {
     let done = false;
+    function check(text: string) {
+      const data: string[] = [];
+      let type = '';
+      for (const line of text.split('\n')) {
+        if (line === 'data') data.push('');
+        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        else if (line.startsWith('event:')) type = line.slice(6).replace(/^ /, '');
+      }
+      if (!data.length) return false;
+      meter.sseEvents!++;
+      const value = data.join('\n');
+      if (value === '[DONE]') {
+        if (done) throw new ReceptionError('protocol','duplicate_sentinel');
+        done = true;
+        return false;
+      }
+      let event: unknown;
+      try { event = JSON.parse(value); }
+      catch { throw new ReceptionError('protocol','invalid_json'); }
+      inspect(event, type === 'error' || type === 'response.failed', done, signal.aborted);
+      if (done) throw new ReceptionError('protocol','after_sentinel');
+      return true;
+    }
     try {
-      for await (const text of records(response, signal, meter)) {
+      for await (const text of records(response, signal, meter, check, audited)) {
         signal.throwIfAborted();
-        const data: string[] = [];
-        let type = '';
-        for (const line of text.split('\n')) {
-          if (line === 'data') data.push('');
-          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-          else if (line.startsWith('event:')) type = line.slice(6).replace(/^ /, '');
-        }
-        if (!data.length) continue;
-        meter.sseEvents!++;
-        const value = data.join('\n');
-        if (value === '[DONE]') {
-          if (done) throw new ReceptionError('protocol','duplicate_sentinel');
-          done = true;
-          continue;
-        }
-        let event: unknown;
-        try { event = JSON.parse(value); }
-        catch { throw new ReceptionError('protocol','invalid_json'); }
-        inspect(event, type === 'error' || type === 'response.failed', done);
-        if (done) throw new ReceptionError('protocol','after_sentinel');
         yield Buffer.from(text + '\n');
       }
       if (done) {
+        signal.throwIfAborted();
         finish();
         yield Buffer.from('data: [DONE]\n\n');
       }

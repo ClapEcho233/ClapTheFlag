@@ -14,7 +14,9 @@ const counts=()=>({tools:0,commands:0,failedCommands:0,successfulAfterFailure:0,
   prefixPairs:0,sharedPrefixBytes:0,peakPublicBytes:0,clues:0,clueRequests:0,firstVisible:0,everVisible:0,cluePresentations:0});
 
 type Message={type?:string;role?:string;content?:string;output?:string;call_id?:string;tool_call_id?:string};
-type Event={type:string;accepted?:boolean;callId?:string;tool?:string;action?:string;name?:string;result?:unknown;error?:boolean;
+type AdviceDelivery={automatic:number;manual:number;index:number};
+type Event={type:string;requestId?:string;team?:{options?:{showAdvice?:boolean}};
+  advice?:{[K in keyof AdviceDelivery]?:boolean};accepted?:boolean;callId?:string;tool?:string;action?:string;name?:string;result?:unknown;error?:boolean;
   args?:Record<string,unknown>;agent?:{session:string};branchId?:string;epoch?:number;purpose?:string;
   body?:{messages?:Message[];input?:Message[]};focus?:{omitted?:string;id:string}[]};
 type Value={traceId?:string;version?:number;status?:string;result?:string;text?:string;start?:number;end?:number;
@@ -41,6 +43,8 @@ export class Measurement {
   #first=true;
   readonly #failures=new Set<string>();
   #complete=true;
+  #advice?:AdviceDelivery;
+  #awaitingAdvice:string|undefined;
   constructor(template:Template|undefined,attachment:string) {
     this.#clues=template==='C01'?attachment.split('\n').filter(r=>r.includes('\tKEEP\t')):[];
     this.#visibility=this.#clues.map(()=>({firstRequest:0,position:0,presentations:0}));
@@ -52,7 +56,21 @@ export class Measurement {
   #event(e:Event) {
     const v=this.#n;
     const session=e.agent?.session??e.branchId??'root';
+    if (e.type==='start' && e.team?.options?.showAdvice===true)
+      this.#advice??={automatic:0,manual:0,index:0};
+    if (this.#advice && e.requestId) {
+      // showAdvice is serial. Keep only the current request binding,
+      // never an opinion, its identifier, or a tool's proposed output.
+      if (e.type==='request' && e.purpose==='main' && e.body)
+        this.#awaitingAdvice=digest([session,e.requestId]);
+      if (e.type==='team_delivery' && this.#awaitingAdvice===digest([session,e.requestId])) {
+        this.#awaitingAdvice=undefined;
+        for(const key of ['automatic','manual','index'] as const)
+          if(e.advice?.[key]===true)this.#advice[key]++;
+      }
+    }
     if(e.type==='clean_room' && e.accepted) {
+      this.#awaitingAdvice=undefined;
       this.#sources.clear();this.#reads.clear();this.#previous.clear();this.#started.clear();
       this.#due.clear();this.#failures.clear();this.#invocations.clear();
     }
@@ -216,7 +234,8 @@ export class Measurement {
     });
     return {complete:complete && this.#complete,visibility:this.#visibility.map(row=>({...row})),
       counts:{...this.#n,everVisible:this.#visibility.filter(x=>x.presentations).length,
-      windowOmissions:this.#omitted.size},latency};
+      windowOmissions:this.#omitted.size},latency,
+      ...(this.#advice && {adviceDelivery:{...this.#advice}})};
   }
 }
 export type Measurements=ReturnType<Measurement['finish']> & {piMeasured?:false};
@@ -267,5 +286,10 @@ export function measurements(raw:unknown):Measurements|undefined {
   }
   if (n.successfulCompactions>n.compactions || n.successfulCompactions>n.summaryRequests ||
       n.summaryRequests>2*n.compactions || legacy && (n.summaryRequests || n.successfulCompactions || n.sessionRestores)) return;
-  return {complete:m.complete,counts:n,visibility,latency,...(legacy && {piMeasured:false as const})};
+  // A missing or malformed diagnostic is not a zero and cannot change
+  // the validity of an already adjudicated trial.
+  const d=m.adviceDelivery;
+  const shown=d && [d.automatic,d.manual,d.index].every(v=>Number.isSafeInteger(v) && v>=0 && v<=n.solverRequests);
+  return {complete:m.complete,counts:n,visibility,latency,...(legacy && {piMeasured:false as const}),
+    ...(shown && {adviceDelivery:{automatic:d.automatic,manual:d.manual,index:d.index}})};
 }

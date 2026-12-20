@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
 const original='2f231e74c0aa83c1b37713b2daacb7726e06f03bacda702d56ea3e6387c73b1e';
+const operations='4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95';
 const supplementary='104671dcffc7596978e2c239014d8fa2050adaff807dfb73f6721686a628fb9f';
 const events={
+  ui21: {"event":"UIUCTF","year":2021,"format":"uiuctf","repo":"sigpwny/UIUCTF-2021-Public","commit":"e792cf4a5dc4c6a4dbc5258d7a38cfd53bf22fde"},
   tj22: {"event":"TJCTF","year":2022,"format":"tjctf","repo":"TJCSec/tjctf-2022-challenges","commit":"1d1cb3001bb6180c362541d9f36392febfddc4c4"},
   bc6: {"event":"BCACTF","year":2025,"format":"bcactf","repo":"BCACTF/bcactf-6.0","commit":"6033c02c623bab4f5231d1bf11905bd98f5a5b53"},
   im25: {"event":"ImaginaryCTF","year":2025,"format":"ictf","repo":"ImaginaryCTF/ImaginaryCTF-2025-Challenges","commit":"38ac5e6f7017683f906bcb1d8eb811096ee95b95"},
@@ -17,6 +19,9 @@ const events={
 };
 // ID, official metadata path and blob, original attachment path and blob, size.
 const releases=new Map([
+  [operations,[
+    ["ui21-qrious-transmissions","misc/qrious_transmissions/challenge.yml","3ecd923d43113b9efac564fb0f857b55706cb3e5","misc/qrious_transmissions/info.txt","9be4e3891b22d0041a23e6ba1bcc33c9191aac2c",41036]
+  ]],
   [supplementary,[
     ["tj22-cool-school","forensics/cool-school/challenge.yml","d66ceca99cc535474eb6e5ece9f551cb7570c55a","forensics/cool-school/image.png","6afacaa5c35636ffc740987181959545504aa1a8",672954],
     ["tj22-spongebob","forensics/spongebob/challenge.yml","7efbec6b2d928728c7ccc7d801e5e973660aa42f","forensics/spongebob/image.png","52fe5242dc89d56934c3b16e8c329e1b9da0879c",265797]
@@ -61,13 +66,14 @@ function build(dir,files,revision) {
     const yaml=source(dir,local(id,metadata),1<<20,metadataGit);
     const raw=source(dir,local(id,path),bytes,assetGit);
     const record=parse(new TextDecoder('utf-8',{fatal:true}).decode(yaml),{maxAliasCount:0,logLevel:'silent'});
-    const {name:title,description,flag}=record;
-    const declared=record.provide??record.distribution??record.files?.map(f=>f.src);
+    const {name:title,description}=record;
+    const flag=record.flag??(record.flags?.length===1?record.flags[0]:undefined);
+    const declared=record.provide??record.distribution??record.files?.map(f=>typeof f==='string'?f:f.src);
     ensure(declared?.length===1&&path===posix.dirname(metadata)+'/'+(record.distribution?'dist/':'')+declared[0].replace(/^\.\//,''));
     ensure(raw.length===bytes&&typeof flag==='string'&&flag.startsWith(format+'{')&&flag.endsWith('}'));
     ensure(!raw.includes(flag)&&![title,description,posix.basename(path)].some(s=>s.includes(flag)));
     const category=record.categories?.[0]?.replace(/^foren$/,'forensics')??record.category?.toLowerCase()??path.split('/')[0];
-    rows.push({id,event,year,category,points:record.value??null,title,description,format,repo,commit,
+    rows.push({id,event,year,category,points:record.type==='dynamic'?null:record.value??null,title,description,format,repo,commit,
       metadata,metadataGit,path,assetGit,bytes,sha256:sha256(raw),expected:sha256(flag)});
     assets.set(id+'.asset',raw);
   }

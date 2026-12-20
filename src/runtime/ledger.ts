@@ -2,7 +2,7 @@ import type { Agent, TeamPlan } from '../team/plan.js';
 import {allocation,computePlan,computeSummary,finish,type ComputeRecord,type Reading} from './compute.js';
 import { loadWork } from './work.js';
 import { inspectWorkspace, type Workspace } from './workspace.js';
-import { workLimits } from './work-policy.js';
+import { fileTools, workLimits } from './work-policy.js';
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
@@ -23,6 +23,7 @@ export type Scope = {
   estimateCurrency?: 'CNY' | 'USD' | 'TOK';
   flexibleOutput?: boolean; offlineWork?: true; workIndex?: true;
   windowCut?: true;
+  summarySpace?: true;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
   identity: string; taskHash?: string; judgeHash?: string; recipient: string; limits: Limits; price?: Tariff; grants: Grant[];
@@ -98,8 +99,18 @@ function checkScope(p: Scope) {
   if (p.windowCut!==undefined && (p.windowCut!==true || p.estimateCurrency!=='TOK' ||
       !p.features?.allowCompaction || !p.grants.some(g=>g.purpose==='compression')))
     throw new Error('Invalid windowCut scope');
+  if (p.summarySpace!==undefined && (p.summarySpace!==true || !p.windowCut))
+    throw new Error('Invalid summarySpace scope');
   if (p.team) {
     const { hash, ...plan } = p.team;
+    const o=plan.options;
+    const work=!!(o.inheritWork || o.privateWork);
+    if (o.privateWork!==undefined && (o.privateWork!==true || o.inheritWork || o.compute || plan.simulated ||
+        o.management!==true || o.solvers!==1 || o.requests!==1 || !Number.isSafeInteger(o.maxBranches) || (o.maxBranches??0)<1 ||
+        p.offlineWork!==true || p.workIndex!==true || !plan.roles.some(r=>r.purpose==='management') ||
+        !plan.roles.some(r=>r.purpose==='main') || plan.roles.some(r=>r.tools.includes('published_files') ||
+          [...fileTools,'run_command'].some(name=>r.tools.includes(name)!==(r.purpose==='main')))))
+      throw new Error('Invalid private work scope');
     if(plan.options.compute) {
       computePlan(plan.options.compute);
       if(plan.simulated || !p.offlineWork)throw new Error('Invalid execution scope');
@@ -112,8 +123,8 @@ function checkScope(p: Scope) {
         !plan.simulated && !p.flexibleOutput || plan.roles.some(r=>r.recipient!==p.recipient) ||
         p.grants.some(g=>g.purpose==='review'?!plan.review:g.purpose==='compression'?!plan.config.allowCompaction:!plan.roles.some(r=>r.purpose===g.purpose)) ||
         p.taskHash !== plan.task || p.limits.cleanRoomRetries!==plan.config.cleanRoomRetries ||
-        !!p.offlineWork!==!!plan.options.inheritWork || !!p.workIndex!==!!plan.options.inheritWork ||
-        plan.options.inheritWork && digest(plan.work)!==digest(workLimits) ||
+        !!p.offlineWork!==work || !!p.workIndex!==work || !!plan.work!==work ||
+        work && digest(plan.work)!==digest(workLimits) ||
         p.limits.maxOutputTokens !== plan.limits.maxOutputTokens || p.limits.contextWindow !== plan.limits.contextWindow ||
         digest(p.price) !== digest(plan.price)) throw new Error('Collaboration scope drift');
   }
@@ -938,7 +949,17 @@ export class Ledger {
   solverWorkspace(binding:Binding,agent:Agent) {
     const proof=this.workProof(binding,agent.branch,agent.worker);
     if (!proof || agent.role!=='main' || !this.active(binding).ok) throw new Error('Unbound workspace');
-    return this.#registeredWork(this.state(binding.job),proof);
+    const w=this.state(binding.job);
+    if (w.plan.team?.options.privateWork) {
+      // Recovery selects an existing lease before entering its new epoch.
+      // A worker ID alone is shared by the serial branches.
+      const leases=w.collaboration!.leases.filter(l=>l.root===binding.branch && l.agent.role==='main');
+      const owner=leases.find(l=>l.workspace===proof && l.agent.session===agent.session &&
+        l.agent.branch===agent.branch && l.agent.worker===agent.worker);
+      if (!owner || owner.phase==='ended' || leases.some(l=>l!==owner && l.epoch===binding.epoch && l.phase==='running'))
+        throw new Error('Private workspace unavailable');
+    }
+    return this.#registeredWork(w,proof);
   }
   #canAct(w:RecordState,a:Agent|undefined,kind:string,work?:WorkBase) {
     const plan=w.plan.team;
@@ -950,7 +971,9 @@ export class Ledger {
         digest(lease.agent)!==digest(a) || !grant || grant.expires<=w.at ||
         !plan.sources.every(v=>grant.versions.includes(v))) return false;
     if (work && (a.role!=='main' || a.branch!==work.branch || lease.workspace!==work.workspace)) return false;
-    if (kind==='inherit_work') return !!plan.work && !!work && !work.base;
+    if (kind==='inherit_work') return !!plan.options.inheritWork && !!plan.work && !!work && !work.base;
+    if (plan.options.privateWork && (kind==='published_files' ||
+        Boolean(work)!==(kind==='run_command' || fileTools.some(name=>name===kind)))) return false;
     return !!plan.roles.find(r=>r.purpose===a.role)?.tools.includes(kind);
   }
   // Re-check the complete original source grant under the same writer lock
@@ -961,6 +984,9 @@ export class Ledger {
     const grant = w.grants.find(g => g.purpose === 'main');
     const branch=w.workspace===workspace?binding.branch:w.collaboration?.leases.find(l=>
       l.root===binding.branch && l.agent.role==='main' && l.workspace===workspace)?.agent.branch;
+    if (w.plan.team?.options.privateWork && !w.collaboration?.leases.some(l=>l.root===binding.branch &&
+        l.epoch===binding.epoch && l.phase==='running' && l.agent.role==='main' &&
+        l.workspace===workspace && l.agent.branch===branch)) throw new Error('Inactive private workspace');
     if (!w.plan.offlineWork || !this.active(binding).ok || !workspace || !branch ||
         !mainAuthorized(w, at) || !grant?.categories.includes('output')) throw new Error('Inactive work grant');
     return this.#workHistory({...binding,branch}, workspace, grant);
@@ -990,7 +1016,10 @@ export class Ledger {
       }
       // Cross-check the mutable effect rows against their append-only audit.
       // Older full images predate the completion digest and keep their original checks.
-      const effects = new Map(this.effects(w.plan.job).filter(e => e.work).map(e => [e.id, e]));
+      const all = this.effects(w.plan.job);
+      if (w.plan.team?.options.privateWork && all.some(e=>e.kind==='inherit_work' || e.kind==='published_files' ||
+          e.work?.settlement?.inherited!==undefined)) return false;
+      const effects = new Map(all.filter(e => e.work).map(e => [e.id, e]));
       const pending = new Set(effects.keys());
       const started = new Set<string>();
       for (const row of this.#db.prepare(`SELECT name,details FROM rt_audit
@@ -1011,8 +1040,11 @@ export class Ledger {
             record.workHash !== digest(e.work)) return false;
       }
       if (started.size !== effects.size || [...pending].some(id => effects.get(id)!.state === 'done')) return false;
-      for (const [proof,branch] of owners)
-        loadWork(this.#registeredWork(w,proof), this.#workHistory({...w.active,branch}, proof, grant));
+      for (const [proof,branch] of owners) {
+        const loaded=loadWork(this.#registeredWork(w,proof), this.#workHistory({...w.active,branch}, proof, grant));
+        if (w.plan.team?.options.privateWork && loaded.snapshots.some(s=>s.files.some(f=>f.copiedFrom!==undefined)))
+          return false;
+      }
       return true;
     } catch { return false; }
   }
@@ -1024,6 +1056,8 @@ export class Ledger {
   beginEffect(binding: Binding, id: string, kind: string, args: unknown, work?: WorkBase, agent?:Agent) {
     return this.#change(binding.job, w => {
       if (!id || !this.#gate(w, binding).ok || !this.#canAct(w,agent,kind,work)) throw new Error('Inactive effect');
+      if (w.plan.team?.options.privateWork && (kind==='arrange' || kind==='explore') &&
+          args && typeof args==='object' && Object.hasOwn(args,'inherit')) throw new Error('Inheritance disabled');
       const hash = digest(args);
       const prior = this.effects(binding.job).find(a => a.id === id);
       if (prior) {
@@ -1091,6 +1125,7 @@ export class Ledger {
     return this.#change(binding.job, w => {
       const entry = this.effects(binding.job).find(a => a.id === id);
       if (!entry || entry.epoch !== binding.epoch || !this.#gate(w, binding).ok) return false;
+      if (w.plan.team?.options.privateWork && settlement?.inherited!==undefined) return false;
       if (entry.state === 'done') return entry.result === resultRef;
       if (!this.#canAct(w,entry.agent,entry.kind,entry.work) || (change || settlement) && !entry.work) return false;
       if (entry.compute?.stage==='held' || entry.compute?.stage==='cancelled_before_start' ||

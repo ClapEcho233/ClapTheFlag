@@ -452,6 +452,53 @@ for (const padding of [10, 999]) {
   });
 }
 
+test('T46 T48 literal queries search authorized source text under topic and entry filters',async t=>{
+  let peer:SolverMemory;
+  t.after(()=>peer?.close());
+  const {session,l,calls}=fixture(t,{semantic:true});
+  l.store.saveTeam(TRIAL,0,JSON.stringify({root:'b1'}),5000,10000);
+  const ref=session.capture('early',{...read,tool:'run_command',result:'north delta stake\nrobin flint'});
+  session.capture('other',{...read,tool:'run_command',version:'v2',result:'other\nrobin flint elsewhere'});
+  const [entry]=l.store.history(session.reader,{id:ref.traceId}).entries;
+  assert.ok(entry);
+  assert.doesNotMatch(entry.assertion,/flint/);
+  peer=new SolverMemory(l.store,{...session.options,branchId:'peer',runId:'peer-run'});
+  let i=0;
+  const ask=async (who:SolverMemory,input:object)=>{
+    const action='literal-'+ ++i;
+    const result=body(await who.tool(action,'ask_memory',input));
+    await who.delivered(action,'delivered');
+    return result;
+  };
+  const query='ROBIN   flint';
+  assert.equal((await ask(session,{query})).slices.length,2);
+  const local=await ask(session,{id:entry.id,query,semantic:true});
+  assert.equal(calls.length,0);
+  assert.equal(local.slices[0].quote,'robin flint');
+  for(const scope of [{id:entry.id},{topic:entry.topic,version:read.version},{id:ref.traceId}]){
+    assert.match(JSON.stringify(await ask(session,scope)),/robin flint/);
+    const hit=await ask(session,{...scope,query});
+    assert.equal(hit.status,'found');
+    assert.deepEqual(hit.entries,[]);
+    assert.equal(hit.attempts.length,1);
+    assert.equal(hit.attempts[0].traceId,ref.traceId);
+    assert.equal(hit.slices.length,1);
+    assert.equal(hit.slices[0].quote,'robin flint');
+    assert.equal(body(await session.tool('read-'+i,'read_trace',hit.slices[0])).text,'robin flint');
+    assert.equal((await ask(session,{...scope,query:'north flint'})).status,'no_visible_match');
+    assert.equal((await ask(peer,{...scope,query})).status,'no_visible_match');
+  }
+  const shared=l.store.share(TRIAL,entry.id,'fixture');
+  const allowed=await ask(peer,{id:shared.id,query:'delta'});
+  assert.equal(allowed.slices[0].quote,'north delta stake');
+  for(const scope of [{id:shared.id},{topic:entry.topic},{id:ref.traceId},{}]){
+    const hidden=await ask(peer,{...scope,query});
+    assert.equal(hidden.status,'no_visible_match');
+    assert.equal(hidden.omitted,0);
+  }
+  assert.deepEqual(calls,[]);
+});
+
 test('T46 versioned attempts, never excerpted text, reverse lookup and no search leakage', async t => {
   const h = fixture(t);
   const { session, l } = h;

@@ -76,6 +76,71 @@ test('T42 windowCut tests only complete Pi suffixes, longest first, after the no
   }
 });
 
+test('T42 summarySpace prefers a fitting Pi suffix without changing a split request count',()=>{
+  const rows=[...start,...turn('first',10),...turn('middle',10,2),...turn('last',10,2)];
+  const baseline=cutHistory(rows,'s',128000,true,undefined,()=>true)!;
+  const fallback=cutHistory(rows,'s',128000,true,undefined,()=>'minimum')!;
+  assert.equal(fallback.action,baseline.action);
+  assert.deepEqual(fallback.preparation,baseline.preparation);
+  assert.deepEqual(fallback.kept,rows.slice(-6));
+  const smaller=cutHistory(rows,'s',128000,true,undefined,kept=>kept.length===3 || 'minimum')!;
+  assert.deepEqual(smaller.kept,rows.slice(-3));
+  assert.deepEqual(smaller.dropped,rows.slice(1,-3));
+  // A later user turn can turn a one-part cut into two Pi requests. Even
+  // when that later cut would have room, preserve the one-part baseline.
+  const next=[...start,...turn('first',10),user('later'),...turn('second',10),...turn('last',10)];
+  const normal=cutHistory(next,'s',128000,true,undefined,()=>true)!;
+  const result=cutHistory(next,'s',128000,true,undefined,kept=>kept[0]?.role==='user'?'minimum':true)!;
+  assert.equal(normal.kept[0]?.role,'user');
+  assert.equal(result.action,normal.action);
+  assert.equal(result.preparation.isSplitTurn,false);
+});
+
+test('P1 T42 summarySpace rechecks the byte boundary, handoff, grant and protected balance',async t=>{
+  const rows=[...start,...turn('first',10),...turn('middle',10),...turn('last',10)];
+  for (const mode of ['exact','one-over','changed-brief','withdrawn','budget'] as const) {
+    const plan=scope();
+    plan.estimateCurrency='TOK';
+    plan.features=resolveOptions({allowCompaction:true});
+    plan.summarySpace=plan.windowCut=true;
+    const {maxOutputTokens:output,contextWindow:window}=plan.limits;
+    if(mode==='budget')plan.limits.job.micros=output+500;
+    const {book,binding}=lab(t,plan);
+    let sends=0,commits=0,extra=0;
+    const calls=new Calls(book,binding,({request})=>{
+      assert.equal(request.purpose,'compression');
+      assert.equal(request.output,output);
+      sends++;
+      return {reply:fauxAssistantMessage('short'),usage:usage(7)};
+    });
+    const full=summaryText({summary:'x'.repeat(output),tokensBefore:contextTokens(rows)});
+    const run=()=>compactHistory({...options(calls,rows),windowCut:true,
+      size:messages=>{
+        if(messages===rows)return window;
+        const difference=Buffer.byteLength(String(messages[2]!.content))-Buffer.byteLength(full);
+        const change=messages.length===5?-output:mode==='one-over'?1:0;
+        return window-output+difference+change+extra;
+      },
+      before:async()=>{
+        if(mode==='changed-brief')extra=2*output;
+        if(mode==='withdrawn')book.revoke(binding.job,'compression');
+      },
+      commit:()=>{commits++;}});
+    const result=await run();
+    if(mode==='exact'||mode==='one-over') {
+      assert.deepEqual(result?.messages.slice(3),rows.slice(mode==='exact'?-4:-2));
+      assert.equal(commits,1);
+      assert.equal(await run(),undefined);
+    } else {
+      assert.equal(result,undefined);
+      assert.equal(commits,0);
+    }
+    assert.equal(sends,mode==='withdrawn'||mode==='budget'?0:1);
+    assert.equal(book.state(binding.job).rounds,0);
+    assert.equal(book.balance(binding.job).micros.available,plan.limits.job.micros!-7*sends);
+  }
+});
+
 test('P1 T42 split summary requests are sequential, separately charged and merged once',async t=>{
   const {book,reader,binding}=lab(t);
   const sent:Parameters<Supplier>[0][]=[];

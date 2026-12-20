@@ -23,14 +23,20 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;windowCut?:boolean;showTime?:true;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
+  allowCompaction?:boolean;windowCut?:boolean;summarySpace?:boolean;showTime?:true;privateWork?:true;
+  dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (records?.windowCut===undefined) return records;
-  // Preserve the old approval bytes when off, and give the opt-in field
+  if (records?.windowCut===undefined && records?.summarySpace===undefined && records?.privateWork===undefined) return records;
+  if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
+  // Preserve the old approval bytes when off, and give the opt-in fields
   // one position in both the policy and the per-trial approval.
   const copy={...records};
   delete copy.windowCut;
-  if (records.windowCut!==false) copy.windowCut=records.windowCut;
+  delete copy.summarySpace;
+  delete copy.privateWork;
+  if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
+  if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
+  if (records.privateWork) copy.privateWork=true;
   return copy;
 }
 function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
@@ -42,9 +48,14 @@ function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
 }
 export type ExperimentSlot=ExperimentLimits & {ordinal:number;network:boolean;template:string;repeat:number;arm:string};
 export type Practice = { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
-export function providerTeam(value:ProviderTeam) {
+function checkedTeam(value:ProviderTeam, privateWork:boolean) {
   readPlainObject(value,['options','cleanRoomRetries']);
-  return Object.freeze({options:teamOptions(value.options),cleanRoomRetries:integer(value.cleanRoomRetries)});
+  const options=teamOptions(value.options);
+  if (!!options.privateWork!==privateWork) throw new Error('privateWork requires a matching contest benchmark');
+  return Object.freeze({options,cleanRoomRetries:integer(value.cleanRoomRetries)});
+}
+export function providerTeam(value:ProviderTeam) {
+  return checkedTeam(value,false);
 }
 export function lockedPractice(practice:Practice) {
   return Object.freeze({...practice,
@@ -105,7 +116,11 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (memory.length && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
       memory.some(p=>limits?.deny?.includes(p)) || memory.includes('organize') && (!allowCompaction || limits?.deny?.includes('compression'))))
     throw new Error('Unsupported synthetic memory study');
-  const requested=collaboration===undefined?undefined:providerTeam(collaboration);
+  const privateWork=experiment?.privateWork===true;
+  const requested=collaboration===undefined?undefined:checkedTeam(collaboration,privateWork);
+  if (privateWork && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !material ||
+      limits?.mode!=='task' || work || index || requested?.options.inheritWork || requested?.options.compute))
+    throw new Error('privateWork requires a matching local Flash contest benchmark');
   if (limits?.minIntervalMs && requested && requested.options.requests!==1)
     throw new Error('Pacing requires a serial plan');
   if (requested && (!material || structuredOutput || drafts || work || index || personalCapMicros!==undefined))
@@ -121,6 +136,8 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.windowCut!==undefined && (experiment.windowCut!==true || route!=='raccoon' ||
       !benchmarkSource(experiment,route) || !experiment.allowCompaction || promptOnly || limits?.deny?.includes('compression')))
     throw new Error('windowCut requires a local Flash benchmark with authorized compression');
+  if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
+    throw new Error('summarySpace requires windowCut');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
     throw new Error('Prompt-only egress excludes additional tools');
   const config = resolveOptions({ maxOutputTokens,
@@ -157,13 +174,16 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     : { ...common, api: 'openai-completions', compat: { supportsStore: false, supportsDeveloperRole: false,
       supportsUsageInStreaming: true, maxTokensField: relay ? 'max_completion_tokens' : 'max_tokens' } };
   const never = async () => { throw new Error('Preview only'); };
-  const available = buildTools(config, never, material, work, index, drafts).filter(t => material && !promptOnly || t.name === 'ctf_submit');
+  const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts)
+    .filter(t => material && !promptOnly || t.name === 'ctf_submit');
   const team=requested && teamPolicy(requested.options,config,recipient);
   const declarations = team ? teamDeclarations(team.options,config,'main',true) : available.map(toToolDeclaration);
   const outputView = material ? { mode: mode(structuredOutput), readBytes: PAGE_BYTES } as const : undefined;
   const memoryStudy=memory.length ? {source:'synthetic' as const, purposes:memory,
     instructions:Object.fromEntries(memory.map(p=>[p,memoryInstructions[p]]))} : undefined;
-  return { memoryStudy, ...(team && {team}), ...(outputView && { outputView }), model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient };
+  return { memoryStudy, ...(team && {team}), ...(outputView && { outputView }),
+    ...(privateWork && {privateWork:workLimits,workIndex:true as const}),
+    model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient };
 }
 
 export function isolation(test: boolean) {
@@ -200,12 +220,13 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   // Probe outcomes are checked once. Only the reproducible platform proof
   // can be compared by a later preview, including read-only plans.
   const {work:checks,...proof}=isolation(test);
-  if ((trio || base.team?.work) && test) {
+  if ((trio || base.team?.work || base.privateWork) && test) {
     if (!checks || Object.keys(checks).length < 13 || Object.values(checks).some(v => v !== true) ||
         base.team?.options.compute && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
       throw new Error('Missing work isolation');
   }
-  const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,records?.windowCut), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
+  const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,
+    records?.windowCut,records?.summarySpace), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
     currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
@@ -232,8 +253,11 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  if (practice && Object.hasOwn(practice,'summarySpace')) throw new Error('summarySpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
+  if (practice && Object.hasOwn(practice,'privateWork')) throw new Error('privateWork is a benchmark option');
   records=canonicalExperiment(records);
+  if (records?.privateWork && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid privateWork arm');
   if ((mode || records) && practice?.allowCompaction) throw new Error('Unexpected compression grant');
   if (records && (mode || !practice?.policyId || practice.offlineWork || practice.workIndex || practice.structuredOutput ||
       !practice.maxSubmissions || !practice.egress?.expires || practice.egress.mode!=='task' || practice.study?.length ||
@@ -257,7 +281,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       practice.workIndex || practice.structuredOutput || practice.policyId)) throw new Error('Invalid trio profile');
   if (mode === true && (route !== 'sol' || !practice?.offlineWork || !practice.workIndex || practice.policyId))
     throw new Error('Invalid personal profile');
-  const { memoryStudy, team:collaboration, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
+  const { memoryStudy, team:collaboration, privateWork, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
     policy(route, !!practice, practice?.structuredOutput, trio || practice?.offlineWork, trio || practice?.workIndex,
       personal || trio ? practice?.capMicros : undefined, practice?.maxSubmissions, study,practice?.team,constraint,records,practice?.allowCompaction);
   if (practice?.workIndex && !practice.offlineWork) throw new Error("Work index requires offline work");
@@ -316,7 +340,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const team=collaboration && bindTeam(collaboration,config,task,price,
     {contextWindow:model.contextWindow,maxOutputTokens},measure(body),input,{currency,capMicros:cap,...(records && {totalMicros:integer(records.totalMicros,cap)})});
   const preview = {
-    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut),
+    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace),
     ...(team && {team}),...(records && {experiment:records}),...(memoryStudy && {memoryStudy}),
     localTrace:tracePolicy,
     ...(limit !== undefined && {maxSubmissions:limit}),
@@ -334,6 +358,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       blackBox ? 'public-blackbox' : trio ? 'personal-public-three' : personal ? 'personal-synthetic' :
       material ? 'public-practice' : 'synthetic-only',
     ...(trio && { work: workLimits, workIndex: true }),
+    ...(privateWork && {privateWork,workIndex:true}),
     ...((relayTask || blackBox) && { longTask: true }),
     ...(practice?.offlineWork && { offlineWork: workLimits }),
     ...(practice?.workIndex && { workIndex: true }),
