@@ -1689,7 +1689,8 @@ test('T28 handoffHints reports remaining branches and accepts an existing propos
     assert.equal(q.purpose,'management');
     if(++m===1)return tool('arrange',{op:'start',goal:'count the leaves',reason:'fixture'});
     if(m===2){
-      wrong=JSON.stringify(context.messages).includes('proposal/');
+      wrong=context.messages.some(v=>v.role==='toolResult' && v.toolName==='arrange' && v.isError &&
+        v.content[0]?.type==='text' && v.content[0].text.includes('proposal/'));
       return tool('goal',{question:'Count the leaves',basis:[]});
     }
     const msg=context.messages.findLast(v=>v.role==='toolResult') as {content:{text:string}[]};

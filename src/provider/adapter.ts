@@ -2,7 +2,7 @@ import { advisorMessages, advisorTask, declarations, type Agent } from '../team/
 import { DirectHistory } from './visibility.js';
 import type { SolverDiagnostics } from './diagnostics.js';
 import { statusMessage, type SolverStatus } from './study.js';
-import { historyArguments, linksGoal, unavailableWorkGoal } from '../runtime/tools.js';
+import { historyArguments, linksGoal, unavailableAssignment, unavailableWorkGoal } from '../runtime/tools.js';
 import { experiment } from './output-mode.js';
 import { fitFileOutputs, fitOutputs, type OutputPage, type OutputSlot } from './output.js';
 import { errorBody, eventResponse, receptionFault, type ClientEnd } from './sse.js';
@@ -124,7 +124,9 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
       const output = result.content[0].text;
       const goalError = output === unavailableWorkGoal && linksGoal(name) && Object.hasOwn(step.args,'goal') &&
         plan.config.intentView && (plan.preview.workIndex || plan.preview.team?.work);
-      if (result.isError ? !goalError && !['工具参数无效或动作未获准。','文件不存在','当前额度、轮数、窗口或重试次数不足'].includes(output) :
+      const assignmentError = output === unavailableAssignment && name==='arrange' && Object.hasOwn(step.args,'goal') &&
+        plan.preview.team?.options.handoffHints===true;
+      if (result.isError ? !goalError && !assignmentError && !['工具参数无效或动作未获准。','文件不存在','当前额度、轮数、窗口或重试次数不足'].includes(output) :
           digest(output) !== outputs.get(id)) return deny();
       const slot = toolSlot(plan, id, output);
       history.push(slot);

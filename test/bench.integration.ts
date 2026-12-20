@@ -2322,3 +2322,31 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
     assert.equal(r.cleanup,'released');
   }
 });
+
+test('T28 handoffHints transmits the safe goal rejection to the frozen manager',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const p=await freezeBench({...options,minIntervalMs:6100,handoffHints:true},root);
+  const {rows}=await selectBench(p.id,[doc.id],root);
+  const now=Date.now;
+  let elapsed=0,seen=false,m=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const [index,row] of rows.entries()){
+    let round=0;
+    const r=await simulateBench(root,p.id,row.approval,signal(),async(_,init)=>{
+      const {model,tools,messages}=JSON.parse(String(init!.body));
+      elapsed+=6100;
+      const send=(name:string,args:object)=>stream(model,false,{name,args},++round);
+      if(tools.some((v:{function:{name:string}})=>v.function.name==='arrange')){
+        if(++m===1)return send('arrange',{op:'start',goal:'ordinary text',reason:'investigate'});
+        const prev=messages.findLast((v:{role:string})=>v.role==='tool');
+        seen=prev?.content?.includes('proposal/') && !prev.content.includes('ordinary text');
+        return send('arrange',{op:'start',reason:'retry without a reference'});
+      }
+      if(index===1&&!round)return send('signal',{kind:'end',reason:'done'});
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(r.accepted&&r.independent,r.reason);
+  }
+  assert.equal(m,2);
+  assert.equal(seen,true);
+});

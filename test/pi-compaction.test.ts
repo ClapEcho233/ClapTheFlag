@@ -317,6 +317,7 @@ test('P1 T42 turnSpace prefers one extra output envelope and still checks actual
     const p=scope();
     p.features=resolveOptions({allowCompaction:true});
     p.estimateCurrency='TOK';
+    p.grants=p.grants.filter(g=>g.purpose==='main'||g.purpose==='compression');
     p.windowCut=p.summarySpace=p.pageFirst=p.turnSpace=true;
     p.family={id:'family',plan:p.global,freshOnly:true};
     const {book,binding}=lab(t,p);

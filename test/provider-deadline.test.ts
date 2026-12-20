@@ -41,7 +41,7 @@ function fixture(t:TestContext,last:'main'|'review'='main',enabled=true){
   p.trial=trialId;p.worker=store.worker(trialId).workerId;p.global=policy;
   p.recipient=recipient;
   Object.assign(p,store.timing(trialId));
-  p.grants=p.grants.map(g=>({...g,expires:p.solveAt,recipient:p.recipient,revision:approval}));
+  p.grants=p.grants.filter(g=>g.purpose==='main'||g.purpose==='review').map(g=>({...g,expires:p.solveAt,recipient:p.recipient,revision:approval}));
   p.family={id:'fictional',plan:p.global,freshOnly:true};
   p.estimateCurrency='TOK';
   p.limits.minIntervalMs=6000;

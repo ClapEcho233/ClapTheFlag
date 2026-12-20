@@ -4,6 +4,7 @@ import { SolverMemory } from '../evidence/session.js';
 import { readText } from '../material.js';
 import type { StopCause } from '../judging.js';
 import { Calls, Refusal, type Supplier, type DiagnosticAdapter, type Probe } from '../runtime/calls.js';
+import { unavailableAssignment } from '../runtime/tools.js';
 import { executeBranch, type BranchParams, type Continuation, type Resumption, type SessionPort } from '../runtime/loop.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
 import { derived, digest, integer, isMemoryPurpose, planOutbound, upperBound } from '../runtime/policy.js';
@@ -50,6 +51,7 @@ function visibleReads(owner:ReadState,messages:Message[]) {
 }
 const agent=(role:Role,worker:string,branch:string=randomUUID()):Agent=>({role,worker,branch,session:randomUUID()});
 const running=(a:Agent):Solver=>({agent:a,state:'running'});
+const unknownGoal=new Error('Unknown goal');
 const errorResult=(text='操作不可用，请核对当前授权、修订及角色。')=>({content:[{type:'text' as const,text}],details:{},isError:true});
 const teamResult=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}});
 
@@ -525,7 +527,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           files.prepare(d.inherit);
         }
         if (d.goal && (!['goal','proposal'].includes(board.get(v,d.goal)?.kind??'') ||
-            board.stale(v,[board.get(v,d.goal)!]))) throw new Error('Unknown goal');
+            board.stale(v,[board.get(v,d.goal)!]))) throw unknownGoal;
         if (d.op==='resume' && !s.solvers.some(x=>x.agent.session===d.session && x.state==='paused' && x.history))
           throw new Error('Not resumable');
         if ((d.op==='pause'||d.op==='end') && !ongoing().some(x=>x.agent.session===d.session))
@@ -660,8 +662,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         result=teamResult(value);
       } catch (e) {
         // Only describe public arguments, never the existence of a hidden object.
-        result=errorResult(o.handoffHints && name==='arrange' && e instanceof Error && e.message==='Unknown goal'
-          ? '请省略 goal，或传可见且有效的 goal/ 或 proposal/ 完整 id。可先用 goal 工具登记新目标。' : undefined);
+        result=errorResult(o.handoffHints && name==='arrange' && e===unknownGoal
+          ? unavailableAssignment : undefined);
       }
       try {
         save();
