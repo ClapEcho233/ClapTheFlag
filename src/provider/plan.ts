@@ -23,12 +23,12 @@ import { bindTeam, declarations as teamDeclarations, teamOptions, teamPolicy, ty
 export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
-export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
+export type ExperimentLimits={directSummary?:boolean;maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:TurnSpace|false;organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'directSummary') && !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -52,6 +52,11 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.turnSpace;
   delete copy.materialReplayPages;
   delete copy.semanticHints;
+  delete copy.directSummary;
+  if (Object.hasOwn(records,'directSummary')) {
+    if (typeof records.directSummary!=='boolean') throw new Error('Invalid directSummary');
+    if (records.directSummary) copy.directSummary=true;
+  }
   for(const purpose of ['organize','semantic'] as const){
     if(Object.hasOwn(records,purpose) && typeof records[purpose]!=='boolean')throw new Error('Invalid memory option');
     delete copy[purpose];
@@ -244,6 +249,9 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       requested && (requested.options.requests!==1 || requested.options.solvers!==1 ||
         !requested.options.maxBranches || !requested.options.independent || !requested.options.planning)))
     throw new Error('waitForCompression requires serial Flash contest collaboration with pageFirst');
+  if (experiment?.directSummary && (!experiment.pageFirst || !material || !maxSubmissions ||
+      limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || structuredOutput || study.length))
+    throw new Error('directSummary requires a serial Flash contest with pageFirst');
   if (experiment?.briefSummary!==undefined && (experiment.briefSummary!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
@@ -345,7 +353,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
       throw new Error('Missing work isolation');
   }
   const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,
-    records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
+    records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression,records?.directSummary), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
     currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
@@ -372,6 +380,7 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  if (practice && Object.hasOwn(practice,'directSummary')) throw new Error('directSummary is a benchmark option');
   if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
   if (practice && Object.hasOwn(practice,'passProposal') || records && Object.hasOwn(records,'passProposal'))
     throw new Error('passProposal is a team option');
@@ -495,7 +504,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const team=collaboration && bindTeam(collaboration,config,task,price,
     {contextWindow:model.contextWindow,maxOutputTokens},measure(body),input,{currency,capMicros:cap,...(records && {totalMicros:integer(records.totalMicros,cap)})});
   const preview = {
-    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression),
+    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression,records?.directSummary),
     ...(team && {team}),...(records && {experiment:records}),...(memoryStudy && {memoryStudy}),
     localTrace:tracePolicy,
     ...(limit !== undefined && {maxSubmissions:limit}),

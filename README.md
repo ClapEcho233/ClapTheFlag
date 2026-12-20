@@ -86,6 +86,8 @@ npm run team -- rehearse clean
 
 同一计划可另开 `"summarySpace":true`，为实际摘要保留更多输入空间，代价是可能多移出一轮或多轮原文。两组同开，缺省关闭。报告的 `sessions.solverCompaction` 在有相应测量时列出主 Solver 摘要提交后发出主请求的次数，以及只推进一轮就再次请求摘要的次数。报告的 `comparison` 只在配对揭晓后出现，同时列出完整配对差值和单独的缺测敏感性范围。
 
+本机 Flash 串行赛事配对或单题开发计划启用 `pageFirst` 后可选 `"directSummary":true`。核对两组或单侧开发预览中的 `compaction.thinking` 为 `disabled`。只给 Pi 摘要请求指定该模式，其他请求保持原样，详见[压缩策略](DESIGN.md#64-运行策略的边界)。
+
 新赛事协作配对或开发计划同时启用 `pageFirst` 和 `summarySpace` 后可选 `"turnSpace":true`。连同 Pi 原切点预留压缩后下一轮的字节余量，提交前仍校验实际字节和额度。默认关闭。
 
 也可在同一条件下选 `"turnSpace":"half"`。本机 Flash 先试留 55,808 字节给摘要和下一步探索，不合适则回到 `true` 的选择。不会改变实际的输出上限和预算。

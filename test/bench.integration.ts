@@ -2097,6 +2097,88 @@ test('T07 T28 finishPair admits only the unsent mate after a local in-stream dea
   assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
 });
 
+test('T25 T31 directSummary binds the same first request to a distinct grant and protects opt-out',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,minIntervalMs:6100,windowCut:true,pageFirst:true,directSummary:true};
+  const plan=await freezeBench(base,root);
+  await selectBench(plan.id,[doc.id],root);
+  const view=await previewBench(plan.id,root);
+  const {freeze,profile}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:base.capMicros,
+    maxSubmissions:base.maxSubmissions,egress:{mode:'task' as const,expires:base.expires,minIntervalMs:base.minIntervalMs}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:base.totalMicros,
+    allowCompaction:true,windowCut:true,pageFirst:true,paired:true as const,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const prior=await freeze(profile('raccoon',practice,false,records));
+  const on={...records,directSummary:true};
+  const next=await freeze(profile('raccoon',practice,false,on));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...records,directSummary:false})),prior);
+  assert.notEqual(next.approval,prior.approval);
+  assert.equal(next.payload,prior.payload);
+  assert.equal(next.approval,view.trials[0]!.approval);
+  assert.throws(()=>profile('raccoon',{...practice,...{directSummary:true}}),/directSummary/);
+  assert.throws(()=>profile('raccoon',practice,false,{...on,pageFirst:false}),/directSummary/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,minIntervalMs:5999}},false,on),/directSummary/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,on),/windowCut/);
+  const dev=await freezeBench({...base,developmentOf:'a'.repeat(64),paired:false,totalMicros:base.capMicros},root);
+  assert.equal(dev.arms[0]!.compaction.thinking,'disabled');
+});
+
+for(const direct of [false,true])
+test('T07 T25 T31 directSummary changes only the authorized Pi compression request in both arms / '+direct,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,capMicros:1000000,totalMicros:2000000,minIntervalMs:6100,privateWork:true,
+    windowCut:true,pageFirst:true,summarySpace:true,turnSpace:'latest' as const};
+  assert.deepEqual(benchRecipe({...base,directSummary:false}),benchRecipe(base));
+  for(const patch of [{directSummary:0},{directSummary:undefined},{minIntervalMs:5999},
+    {allowCompaction:false},{pageFirst:false,turnSpace:false},{dataset:'InterCode-CTF'}])
+    assert.throws(()=>benchRecipe({...base,directSummary:true,...patch} as BenchRecipe));
+  const plan=await freezeBench({...base,directSummary:direct},root);
+  assert.equal(plan.recipe.directSummary,direct || undefined);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.sent,0);
+  assert.deepEqual(preview.trials.map(t=>t.compaction),plan.arms.map(a=>a.compaction));
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  assert.equal(rows.length,2);
+  for(const [i,row] of rows.entries()){
+    assert.equal(preview.trials[i]!.compaction.thinking,direct?'disabled':undefined);
+    const main:string[]=[],summaries:string[]=[];
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),{model,tools}=JSON.parse(wire);
+      elapsed+=6100;
+      if(tools){
+        const n=main.push(wire);
+        return stream(model,false,n<=4?{name:'write_file',args:{path:'work/'+n,text:'x'.repeat(30000)}}:
+          {name:'ctf_submit',args:{candidate:'example{made-up}'}},n);
+      }
+      summaries.push(wire);
+      const chunks=[
+        {choices:[{index:0,delta:{role:'assistant',content:'Synthetic checkpoint'},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+        {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+      return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+        {headers:{'Content-Type':'text/event-stream'}});
+    });
+    assert.ok(result.accepted && result.independent,result.reason);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+    assert.equal(main.length,5);
+    assert.equal(summaries.length,1);
+    assert.equal(result.knownMicros,(main.length+summaries.length)*95);
+    assert.match(main.at(-1)!,/Synthetic checkpoint/);
+    assert.doesNotMatch(summaries[0]!,/reasoning_content|directSummary/);
+    for(const wire of [...main,...summaries]){
+      const body=JSON.parse(wire);
+      assert.equal(body.model,localFlash.id);
+      assert.deepEqual(body.thinking,{type:!body.tools && direct?'disabled':'enabled'});
+      assert.ok(Buffer.byteLength(wire)+body.max_tokens<=128000);
+      assert.equal(body.max_tokens,16384);
+    }
+  }
+});
+
 test('T42 briefSummary freezes only the optional Pi focus on both arms',async t=>{
   const {root,options}=contestLab(t);
   const base={...options,windowCut:true};

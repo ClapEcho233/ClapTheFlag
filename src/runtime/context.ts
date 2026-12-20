@@ -12,9 +12,10 @@ const settings = Object.freeze({ ...DEFAULT_COMPACTION_SETTINGS });
 // The local brief's 1,200-token target is advisory. Pi keeps its own
 // format, segment boundaries and output allowance.
 const focus='为接手的求解者写短摘要，尽量控制在 1200 token 内。保留关键观察的数值与来源标识、失败条件、未验证的假设和下一项能区分假设的检查。合并历史中的重复信息，省略逐轮复述、长输出和可回查的源码。';
-export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false, briefSummary=false,turnSpace:TurnSpace|false=false,waitForCompression=false) {
+export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false, briefSummary=false,turnSpace:TurnSpace|false=false,waitForCompression=false,directSummary=false) {
   return { pi: PI_VERSION, model, contextWindow, authorized, reserveTokens: settings.reserveTokens,
     keepRecentTokens: settings.keepRecentTokens, maxRequests: 2,
+    ...(directSummary && authorized && {thinking:'disabled' as const}),
     ...(windowCut && authorized && { windowCut:{purpose:'main',when:turnSpace?'overflow-after-paging':'no-cut-after-paging',target:turnSpace==='latest'?'shortest-half-fitting-pi-suffix':'longest-fitting-pi-suffix',
       ...(pageFirst && {pageFirst:true as const}),...(briefSummary && {focus}),
       ...(pageFirst && waitForCompression && {waitForCompression:true as const}),

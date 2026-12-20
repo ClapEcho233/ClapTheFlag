@@ -194,7 +194,12 @@ function compressionBody(plan: Profile, actual:TranscriptContext) {
       message.content[0]?.type!=='text') throw new Refusal('authorization');
   const user={role:'user',content:message.content[0].text};
   const {tools: _tools,...body}=plan.body;
-  return 'messages' in body ? {...body,messages:[{role:'system',content:system.content},user]} :
+  const direct=plan.preview.experiment?.directSummary;
+  if (plan.preview.compaction.thinking!==(direct?'disabled':undefined) ||
+      direct && (plan.preview.route!=='raccoon' || !('messages' in body) || !plan.preview.compaction.windowCut?.pageFirst))
+    throw new Refusal('authorization');
+  return 'messages' in body ? {...body,...(direct && {thinking:{type:'disabled'}}),
+    messages:[{role:'system',content:system.content},user]} :
     {...body,instructions:system.content,input:[user]};
 }
 

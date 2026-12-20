@@ -28,6 +28,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
+  directSummary?: boolean;
   waitForAdvice?: boolean|'measured';
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
@@ -42,7 +43,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','directSummary','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -85,6 +86,11 @@ export function benchRecipe(input: BenchRecipe) {
     if (typeof input.pageFirst !== 'boolean' || input.pageFirst && (!r.windowCut || !r.paired && !dev || r.dataset!==contests.dataset))
       throw new Error('pageFirst requires paired Flash contest trials with windowCut');
     if (input.pageFirst) r.pageFirst=true;
+  }
+  if (fields.has('directSummary')) {
+    if (typeof input.directSummary!=='boolean' || input.directSummary && (!r.pageFirst || (r.minIntervalMs??0)<6000))
+      throw new Error('directSummary requires a serial Flash contest with pageFirst');
+    if (input.directSummary) r.directSummary=true;
   }
   if (fields.has('waitForCompression')) {
     if (typeof input.waitForCompression!=='boolean' || input.waitForCompression &&
@@ -269,6 +275,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:r.wordHits}),
   ...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),
   ...(r.waitForCompression && {waitForCompression:true}),
+  ...(r.directSummary && {directSummary:true}),
   ...(r.compactReceipts && {compactReceipts:true}),
   ...(r.materialReplayPages && {materialReplayPages:true}),
   ...(r.semanticHints && {semanticHints:true}),
@@ -330,6 +337,9 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
        !!spec.compaction.windowCut?.turnSpace?.preferLatest!==(recipe.turnSpace==='latest'))
       throw new Error('Incompatible turnSpace');
     if(spec.experiment?.waitForAdvice!==recipe.waitForAdvice) throw new Error('Incompatible waitForAdvice');
+    if(spec.experiment?.directSummary!==recipe.directSummary ||
+        spec.compaction.thinking!==(recipe.directSummary?'disabled':undefined))
+      throw new Error('Incompatible directSummary');
     if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||
        spec.compaction.windowCut?.waitForCompression!==recipe.waitForCompression)
       throw new Error('Incompatible waitForCompression');
@@ -507,6 +517,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(preview.memoryStudy,spec.memoryStudy) ||
       preview.experiment?.compactReceipts!==spec.experiment?.compactReceipts ||
       preview.experiment?.materialReplayPages!==spec.experiment?.materialReplayPages ||
+      preview.experiment?.directSummary!==spec.experiment?.directSummary || spec.experiment?.directSummary!==r.directSummary ||
       preview.experiment?.semanticHints!==spec.experiment?.semanticHints ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
