@@ -198,6 +198,9 @@ function compressionBody(plan: Profile, actual:TranscriptContext) {
   if (plan.preview.compaction.thinking!==(direct?'disabled':undefined) ||
       direct && (plan.preview.route!=='raccoon' || !('messages' in body) || !plan.preview.compaction.windowCut?.pageFirst))
     throw new Refusal('authorization');
+  // The summary envelope is a new object. Avoid sending effort when thinking
+  // is disabled, and never mutate the following tool turn's base template.
+  if (direct && 'reasoning_effort' in body) delete body.reasoning_effort;
   return 'messages' in body ? {...body,...(direct && {thinking:{type:'disabled'}}),
     messages:[{role:'system',content:system.content},user]} :
     {...body,instructions:system.content,input:[user]};

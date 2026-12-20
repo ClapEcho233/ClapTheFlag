@@ -991,8 +991,9 @@ function contestLab(t:TestContext,raw=Buffer.from('Two imaginary badges\n')) {
   return {root,fixture,doc,put,raw,options};
 }
 
-for(const limits of [false,true])
+for(const limits of [false,true,'lowEffort'] as const)
 test('T25 T31 sourcePages reaches every role through an authorized board_read and keeps the original Solver input / limits '+limits,async t=>{
+  const low=limits==='lowEffort';
   const {root,doc,options,raw}=contestLab(t,Buffer.from('head\n'+('blue\tgreen\n'.repeat(3000))+'far-tail'));
   const base={...options,minIntervalMs:6100,capMicros:1000000,totalMicros:2000000};
   assert.deepEqual(benchRecipe({...base,sourcePages:false}),benchRecipe(base));
@@ -1000,7 +1001,8 @@ test('T25 T31 sourcePages reaches every role through an authorized board_read an
   assert.throws(()=>benchRecipe({...base,sourcePages:true,dataset:'InterCode-CTF'}));
   assert.throws(()=>benchRecipe({...base,sourcePages:true,minIntervalMs:5999}));
   assert.throws(()=>benchRecipe({...base,sourcePages:null} as unknown as BenchRecipe));
-  const frozen=await freezeBench({...base,sourcePages:true,...(limits && {showTime:'limits' as const})},root);
+  const frozen=await freezeBench({...base,sourcePages:true,...(limits && {showTime:'limits' as const}),
+    ...(low && {lowEffort:true,pageFirst:true,windowCut:true})},root);
   assert.equal(frozen.recipe.sourcePages,true);
   const {rows}=await selectBench(frozen.id,[doc.id],root);
   const preview=await previewBench(frozen.id,root);
@@ -1029,7 +1031,8 @@ test('T25 T31 sourcePages reaches every role through an authorized board_read an
     let turn=0,failure:unknown,lastRole='',lastTime=Infinity;
     const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
       try{
-        const {model,tools,messages}=JSON.parse(String(init!.body));
+        const {model,tools,messages,reasoning_effort}=JSON.parse(String(init!.body));
+        assert.equal(reasoning_effort,low?'low':undefined);
         const clock=(role:string)=>{
           const wire=JSON.stringify(messages);
           if(!limits){assert.doesNotMatch(wire,/outputTokenCeiling|callLimits|truncatedReply/);return;}
@@ -2115,6 +2118,13 @@ test('T25 T31 directSummary binds the same first request to a distinct grant and
   assert.notEqual(next.approval,prior.approval);
   assert.equal(next.payload,prior.payload);
   assert.equal(next.approval,view.trials[0]!.approval);
+  const low=await freeze(profile('raccoon',practice,false,{...records,lowEffort:true}));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...records,lowEffort:false})),prior);
+  assert.notEqual(low.approval,prior.approval);
+  assert.notEqual(low.payload,prior.payload);
+  assert.equal(low.firstInputCeiling,prior.firstInputCeiling+Buffer.byteLength(',"reasoning_effort":"low"'));
+  assert.throws(()=>profile('raccoon',{...practice,...{lowEffort:true}}),/lowEffort/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,lowEffort:true,pageFirst:false}),/lowEffort/);
   assert.throws(()=>profile('raccoon',{...practice,...{directSummary:true}}),/directSummary/);
   assert.throws(()=>profile('raccoon',practice,false,{...on,pageFirst:false}),/directSummary/);
   assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,minIntervalMs:5999}},false,on),/directSummary/);
@@ -2123,8 +2133,8 @@ test('T25 T31 directSummary binds the same first request to a distinct grant and
   assert.equal(dev.arms[0]!.compaction.thinking,'disabled');
 });
 
-for(const direct of [false,true])
-test('T07 T25 T31 directSummary changes only the authorized Pi compression request in both arms / '+direct,async t=>{
+for(const lowEffort of [false,true])for(const direct of [false,true])
+test('T07 T25 T31 directSummary changes only the authorized Pi compression request in both arms / '+direct+' lowEffort '+lowEffort,async t=>{
   const {root,doc,options}=contestLab(t);
   const base={...options,capMicros:1000000,totalMicros:2000000,minIntervalMs:6100,privateWork:true,
     windowCut:true,pageFirst:true,summarySpace:true,turnSpace:'latest' as const};
@@ -2132,7 +2142,11 @@ test('T07 T25 T31 directSummary changes only the authorized Pi compression reque
   for(const patch of [{directSummary:0},{directSummary:undefined},{minIntervalMs:5999},
     {allowCompaction:false},{pageFirst:false,turnSpace:false},{dataset:'InterCode-CTF'}])
     assert.throws(()=>benchRecipe({...base,directSummary:true,...patch} as BenchRecipe));
-  const plan=await freezeBench({...base,directSummary:direct},root);
+  assert.deepEqual(benchRecipe({...base,lowEffort:false}),benchRecipe(base));
+  for(const patch of [{lowEffort:null},{lowEffort:'low'},{minIntervalMs:5999},{pageFirst:false,turnSpace:false}])
+    assert.throws(()=>benchRecipe({...base,lowEffort:true,...patch} as BenchRecipe));
+  const plan=await freezeBench({...base,directSummary:direct,lowEffort},root);
+  assert.equal(plan.recipe.lowEffort,lowEffort || undefined);
   assert.equal(plan.recipe.directSummary,direct || undefined);
   const {rows}=await selectBench(plan.id,[doc.id],root);
   const preview=await previewBench(plan.id,root);
@@ -2144,6 +2158,8 @@ test('T07 T25 T31 directSummary changes only the authorized Pi compression reque
   assert.equal(rows.length,2);
   for(const [i,row] of rows.entries()){
     assert.equal(preview.trials[i]!.compaction.thinking,direct?'disabled':undefined);
+    assert.equal(plan.arms[i]!.reasoningEffort,lowEffort?'low':undefined);
+    assert.equal(preview.trials[i]!.reasoningEffort,plan.arms[i]!.reasoningEffort);
     const main:string[]=[],summaries:string[]=[];
     const result=await simulateBench(root,plan.id,row.approval,signal(),async(_,init)=>{
       const wire=String(init!.body),{model,tools}=JSON.parse(wire);
@@ -2173,6 +2189,7 @@ test('T07 T25 T31 directSummary changes only the authorized Pi compression reque
       const body=JSON.parse(wire);
       assert.equal(body.model,localFlash.id);
       assert.deepEqual(body.thinking,{type:!body.tools && direct?'disabled':'enabled'});
+      assert.equal(body.reasoning_effort,lowEffort && (body.tools || !direct)?'low':undefined);
       assert.ok(Buffer.byteLength(wire)+body.max_tokens<=128000);
       assert.equal(body.max_tokens,16384);
     }
@@ -2688,14 +2705,15 @@ test('T25 T46 T48 semanticHints returns only local source pointers to both arms 
   }
 });
 
-for(const mode of ['semantic','organize','combined','scoped'] as const)
-test('T47 T48 T50 paired contest memory sends only the selected snapshot under both grants / '+mode,async t=>{
+for(const variant of ['semantic','organize','combined','scoped','lowEffort'] as const)
+test('T47 T48 T50 paired contest memory sends only the selected snapshot under both grants / '+variant,async t=>{
+  const mode=variant==='lowEffort'?'combined':variant;
   const feature=mode==='combined'||mode==='scoped'?'semantic':mode;
   const {root,doc,options}=contestLab(t);
   const recipe:BenchRecipe={...options,capMicros:3000000,totalMicros:6000000,minIntervalMs:6100,reviewSec:300,
     [feature]:true,...((mode==='combined'||mode==='scoped')&&{privateWork:true,sharePublished:true,handoffHints:true,showTime:true,showAdvice:true,
       pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'half',waitForCompression:true,wordHits:mode==='scoped'?'scoped':true,
-      briefSummary:true,organize:mode==='combined',semantic:true,finishPair:true,
+      briefSummary:true,organize:mode==='combined',semantic:true,finishPair:true,...(variant==='lowEffort' && {lowEffort:true}),
       ...(mode==='scoped' && process.env.CTF_TEST_PYTHON_KITS==='1' && {compactReceipts:true}),
       ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific'],kitMemoryMiB:256})})};
   const p=await freezeBench(recipe,root);
@@ -2713,6 +2731,7 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
     const r=await simulateBench(root,p.id,row.approval,signal(),async(_,init)=>{
       try{
         const wire=String(init!.body),{model,tools,response_format,messages}=JSON.parse(wire);
+        assert.equal(JSON.parse(wire).reasoning_effort,variant==='lowEffort'?'low':undefined);
         dispatch.push(Date.now());
         elapsed+=6100;
         assert.ok(!wire.includes(doc.expected)&&!wire.includes(doc.repo)&&!wire.includes('example{made-up}'));

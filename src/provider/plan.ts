@@ -23,12 +23,12 @@ import { bindTeam, declarations as teamDeclarations, teamOptions, teamPolicy, ty
 export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
-export type ExperimentLimits={directSummary?:boolean;maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
+export type ExperimentLimits={directSummary?:boolean;lowEffort?:boolean;maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:TurnSpace|false;organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'directSummary') && !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'lowEffort') && !Object.hasOwn(records,'directSummary') && !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -52,10 +52,11 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.turnSpace;
   delete copy.materialReplayPages;
   delete copy.semanticHints;
-  delete copy.directSummary;
-  if (Object.hasOwn(records,'directSummary')) {
-    if (typeof records.directSummary!=='boolean') throw new Error('Invalid directSummary');
-    if (records.directSummary) copy.directSummary=true;
+  for (const key of ['directSummary','lowEffort'] as const) {
+    delete copy[key];
+    if (!Object.hasOwn(records,key)) continue;
+    if (typeof records[key]!=='boolean') throw new Error('Invalid '+key);
+    if (records[key]) copy[key]=true;
   }
   for(const purpose of ['organize','semantic'] as const){
     if(Object.hasOwn(records,purpose) && typeof records[purpose]!=='boolean')throw new Error('Invalid memory option');
@@ -249,9 +250,9 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       requested && (requested.options.requests!==1 || requested.options.solvers!==1 ||
         !requested.options.maxBranches || !requested.options.independent || !requested.options.planning)))
     throw new Error('waitForCompression requires serial Flash contest collaboration with pageFirst');
-  if (experiment?.directSummary && (!experiment.pageFirst || !material || !maxSubmissions ||
+  if ((experiment?.directSummary || experiment?.lowEffort) && (!experiment.pageFirst || !material || !maxSubmissions ||
       limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || structuredOutput || study.length))
-    throw new Error('directSummary requires a serial Flash contest with pageFirst');
+    throw new Error('directSummary and lowEffort require a serial Flash contest with pageFirst');
   if (experiment?.briefSummary!==undefined && (experiment.briefSummary!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
@@ -380,6 +381,7 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  if (practice && Object.hasOwn(practice,'lowEffort')) throw new Error('lowEffort is a benchmark option');
   if (practice && Object.hasOwn(practice,'directSummary')) throw new Error('directSummary is a benchmark option');
   if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
   if (practice && Object.hasOwn(practice,'passProposal') || records && Object.hasOwn(records,'passProposal'))
@@ -478,7 +480,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     model: id, messages: [system, user].map(({ role, content }) => ({ role, content })),
     stream: true, stream_options: { include_usage: true },
     ...(relay ? { max_completion_tokens: maxOutputTokens, reasoning_effort: 'none', store: false } :
-      { max_tokens: maxOutputTokens, thinking: { type: material ? 'enabled' : 'disabled' } }),
+      { max_tokens: maxOutputTokens, thinking: { type: material ? 'enabled' : 'disabled' },
+        ...(records?.lowEffort && {reasoning_effort:'low' as const}) }),
     tools: declarations.map(fn => ({ type: 'function', function: fn })),
   };
   const currency = route==='raccoon' ? 'TOK' as const : relay ? 'USD' as const : 'CNY' as const;
