@@ -2,6 +2,7 @@ import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {digest} from './policy.js';
 import {commandNames} from './work-policy.js';
+import {guardianPaths} from './workspace.js';
 
 // Only explicitly metered work plans collect this identity. Use the same
 // interpreter and platform choice as the existing guardian. No host paths,
@@ -21,7 +22,7 @@ print(json.dumps(dict(proof=p,commands=commands)))`;
 export function environment() {
   const data=JSON.parse(execFileSync('/usr/bin/python3',['-IBS','-c',snapshot],{
     cwd:fileURLToPath(new URL('../../../scripts/isolation/',import.meta.url)),
-    encoding:'utf8',timeout:5000,env:{PATH:'/usr/bin:/bin'},
+    encoding:'utf8',timeout:5000,env:{PATH:'/usr/bin:/bin',...guardianPaths()},
   })) as {proof:{platform:string;kernel:string;runtime:string;policy:string;backendDigest:string};commands:Record<string,string>};
   if (digest(Object.keys(data.commands))!==digest(commandNames) ||
       ![data.proof.backendDigest,data.proof.policy,...Object.values(data.commands)].every(s=>/^[0-9a-f]{64}$/.test(s)))

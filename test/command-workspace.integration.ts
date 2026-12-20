@@ -143,6 +143,31 @@ test('T06 guarded Python can read only the supplied synthetic file, with bounded
   });
 });
 
+if (process.platform === 'linux') test('T06 private Linux backend paths reach only the guardian and fail closed', async t => {
+  await fixture(t, ['synthetic'], async ws => {
+    const backend = process.env.CTF_BWRAP ?? '/usr/bin/bwrap';
+    const original = { CTF_BWRAP: process.env.CTF_BWRAP, TMPDIR: process.env.TMPDIR };
+    try {
+      process.env.CTF_BWRAP = backend;
+      delete process.env.TMPDIR;
+      await assert.rejects(isolatedCommand(ws, count, signal), /Missing private isolation paths/);
+      process.env.TMPDIR = ws.root;
+      process.env.CTF_BWRAP = join(ws.root, 'generation');
+      await assert.rejects(isolatedCommand(ws, count, signal), /Isolation or output verification failed/);
+      assert.deepEqual(await isolatedRead(ws, 0, signal, backend), { text: 'synthetic' });
+      process.env.CTF_BWRAP = backend;
+      const code = 'import os\nprint("CTF_BWRAP" in os.environ, os.environ.get("TMPDIR"))';
+      const result = await isolatedCommand(ws, { command: 'python3', code }, signal);
+      assert.deepEqual(result, { exit: 0, reason: null, output: 'False /nonexistent\n' });
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+});
+
 test('T06 guarded output is bounded even when JSON expands control bytes', async t => {
   await fixture(t, [], async ws => {
     const result = await isolatedCommand(ws, { command: 'python3', code: 'print(chr(0) * 70000)' }, signal);

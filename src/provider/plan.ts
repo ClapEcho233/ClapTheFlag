@@ -2,6 +2,7 @@ import {kitMemory,kitNames,kitPolicy,type PythonKit} from '../runtime/python-kit
 import { compactionPolicy } from '../runtime/context.js';
 import { normalizeStudy, statusMessage, type SolverStatus, type Study } from './study.js';
 import { workLimits } from '../runtime/work-policy.js';
+import { guardianPaths } from '../runtime/workspace.js';
 import { mode, type OutputExperiment } from './output-mode.js';
 import { tracePolicy } from '../runtime/trace.js';
 import { PAGE_BYTES } from '../evidence/traces.js';
@@ -336,7 +337,7 @@ export function isolation(test: boolean) {
   const args = test ? ['probe.py'] : ['-c',
     'import sys,json;sys.path.insert(0,".");import guardian;print(json.dumps(guardian.proof()))'];
   const data = JSON.parse(execFileSync('/usr/bin/python3', ['-IBS', ...args], {
-    cwd, timeout: 60000, env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' }));
+    cwd, timeout: 60000, env: { PATH: '/usr/bin:/bin', ...guardianPaths() }, encoding: 'utf8' }));
   const { checks, commands, ...proof } = data;
   if (test && (Object.keys(checks).length < 28 || Object.keys(commands).length < 15 ||
       [...Object.values(checks), ...Object.values(commands)].some(v => v !== true))) throw new Error('Isolation failed');

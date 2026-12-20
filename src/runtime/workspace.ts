@@ -178,13 +178,29 @@ export function workspaceSources(ws: Workspace, task: PublicTask, taskHash: stri
   return readable.map(m => digest([m.name, m.text]));
 }
 
+// Use the same private backend at preflight, identity capture and execution.
+// The guardian still validates the executable and clears the environment
+// before starting the workspace process.
+export function guardianPaths(bwrap?: string): NodeJS.ProcessEnv {
+  const paths: NodeJS.ProcessEnv = {};
+  if (bwrap) paths.CTF_BWRAP = bwrap;
+  if (process.platform === 'linux' && process.env.CTF_BWRAP !== undefined) {
+    const tmp = process.env.TMPDIR;
+    if (!tmp || !process.env.CTF_BWRAP) throw new Error('Missing private isolation paths');
+    identify(tmp);
+    paths.TMPDIR = tmp;
+    paths.CTF_BWRAP ??= process.env.CTF_BWRAP;
+  }
+  return paths;
+}
+
 // Only this fixed, trusted supervisor is spawned on the host. Keep the
 // control pipe open after the complete frame. EOF requests cancellation.
 function requestGuardian(mode: 'read' | 'compute' | 'work', frame: Buffer, maxOutput: number, signal: AbortSignal, bwrap?: string, started?:()=>void, watchdogMs=7000) {
   signal.throwIfAborted();
   return new Promise<Buffer>((resolve, reject) => {
     const child = spawn('/usr/bin/python3', ['-IBS', guardian, ...(mode === 'read' ? [] : [started?'metered':mode])], {
-      env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', ...(bwrap ? { CTF_BWRAP: bwrap } : {}) },
+      env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent', ...guardianPaths(bwrap) },
       cwd: '/', stdio: ['pipe', 'pipe', 'ignore'],
     });
     let cancelled = false;
