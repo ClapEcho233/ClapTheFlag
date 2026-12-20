@@ -116,6 +116,8 @@ npm run team -- rehearse clean
 
 一步转达还可配合 `"signalProgress":"reply"`。只有管理者明确转达问题时，Solver 才可能随问题收到一条简短的可选回复说明。它不会自动分享进度。
 
+串行 Flash 赛事也可选 `"turnSpace":"latest"`。在满足半窗余量的 Pi 切点中，优先只保留最近的完整交换，可与旧材料短页一起用。较早的细节可能需要回查。
+
 在相同串行配置下，`"turnSpace":"half"` 可搭配 `"materialReplayPages":true`，两组对已读长文本采用[首尾短页](DESIGN.md#64-运行策略的边界)。协作组可用 `"waitForAdvice":"measured"` 依据本次已完成回复的用时检查剩余时间。开启 `pageFirst` 与 `showAdvice` 且提交上限为一位数时，还可用 `"advicePages":true` 缩短已分页的旧内容以便交付完整意见。这些选项仅在新计划显式选择时生效。
 
 macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits":["misc","scientific"]`。需要 Apple 命令行工具和 uv 已安装的 `cpython-3.13.12-macos-aarch64-none`。在受信工作区显式运行 `/usr/bin/python3 -IBS scripts/prepare-python-kits.py`，首次准备仅从锁定来源下载指定 wheel。加 `--verify` 离线复核。用 `npm run build && CTF_TEST_PYTHON_KITS=1 node --test --test-name-pattern='native Python environments' dist/test/bench.integration.js` 验证双臂实际运行。库版本与计算限额见[研究环境](DESIGN.md#35-研究环境的预览与冻结)。

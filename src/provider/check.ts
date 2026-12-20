@@ -327,7 +327,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(benchmark && preview.compaction.windowCut?.pageFirst && {pageFirst:true}),
       ...(benchmark && preview.compaction.windowCut?.waitForCompression && {waitForCompression:true}),
       ...(benchmark && preview.compaction.windowCut?.turnSpace && {
-        turnSpace:preview.compaction.windowCut.turnSpace.preferHalfInput?'half':true}),
+        turnSpace:preview.compaction.windowCut.turnSpace.preferLatest?'latest':
+          preview.compaction.windowCut.turnSpace.preferHalfInput?'half':true}),
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
       ...(preview.pythonKits && {pythonKits:preview.pythonKits}),

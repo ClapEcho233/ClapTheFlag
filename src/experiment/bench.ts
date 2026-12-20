@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { registerFamily } from '../batch/families.js';
 import { readPlainObject } from '../material.js';
 import { fileTools, workLimits } from '../runtime/work-policy.js';
-import { digest, integer } from '../runtime/policy.js';
+import { digest, integer, isTurnSpace, type TurnSpace } from '../runtime/policy.js';
 import { benchmarkTask, benchCategories, dataset, eligibility } from '../provider/trio-source.js';
 import { contestSnapshot,contestTask,contests } from '../provider/contest-source.js';
 import { intercode,intercodeTask } from '../provider/intercode-source.js';
@@ -35,7 +35,7 @@ export type BenchRecipe = {
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
-  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean|'limits'; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
+  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean|'limits'; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:TurnSpace|false; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
@@ -103,15 +103,16 @@ export function benchRecipe(input: BenchRecipe) {
     if (input.summarySpace) r.summarySpace=true;
   }
   if(fields.has('turnSpace')){
-    if(typeof input.turnSpace!=='boolean' && input.turnSpace!=='half' || input.turnSpace &&
+    if(input.turnSpace!==false && !isTurnSpace(input.turnSpace) || input.turnSpace &&
        (!r.summarySpace || !r.pageFirst || !r.settings.every(s=>s==='collaboration')))
       throw new Error('turnSpace requires Flash collaboration, summarySpace and pageFirst');
+    if(input.turnSpace==='latest' && (r.minIntervalMs??0)<6000)throw new Error('Latest turnSpace requires a serial contest');
     if(input.turnSpace)r.turnSpace=input.turnSpace;
   }
   if(fields.has('materialReplayPages')){
     if(typeof input.materialReplayPages!=='boolean' || input.materialReplayPages &&
-       (r.turnSpace!=='half' || (r.minIntervalMs??0)<6000))
-      throw new Error('materialReplayPages requires a serial Flash contest with half turnSpace');
+       (r.turnSpace!=='half' && r.turnSpace!=='latest' || (r.minIntervalMs??0)<6000))
+      throw new Error('materialReplayPages requires a serial Flash contest with half or latest turnSpace');
     if(input.materialReplayPages)r.materialReplayPages=true;
   }
   if(fields.has('waitForAdvice')){
@@ -322,7 +323,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     if(spec.experiment?.semanticHints!==recipe.semanticHints)throw new Error('Incompatible semanticHints');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
-       !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half'))
+       !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half' || recipe.turnSpace==='latest') ||
+       !!spec.compaction.windowCut?.turnSpace?.preferLatest!==(recipe.turnSpace==='latest'))
       throw new Error('Incompatible turnSpace');
     if(spec.experiment?.waitForAdvice!==recipe.waitForAdvice) throw new Error('Incompatible waitForAdvice');
     if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||

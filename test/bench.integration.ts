@@ -2315,6 +2315,18 @@ test('T42 turnSpace pins extra byte room on both arms without changing prompts o
   const on=await freezeBench({...base,turnSpace:true},root);
   const half=await freezeBench({...base,turnSpace:'half'},root);
   assert.notEqual(on.id,half.id);
+  assert.throws(()=>benchRecipe({...base,turnSpace:'latest',minIntervalMs:5999}));
+  const latest=await freezeBench({...base,turnSpace:'latest',materialReplayPages:true,minIntervalMs:6100},root);
+  assert.notEqual(half.id,latest.id);
+  await selectBench(latest.id,[doc.id],root);
+  for(const [i,row] of (await previewBench(latest.id,root)).trials.entries()){
+    assert.equal(row.compaction.windowCut?.turnSpace?.preferHalfInput,true);
+    assert.equal(row.compaction.windowCut?.turnSpace?.preferLatest,true);
+    assert.equal(row.compaction.maxRequests,2);
+    assert.equal(row.materialReplayPages,true);
+    assert.deepEqual(latest.arms[i]!.compaction,row.compaction);
+    assert.deepEqual(latest.arms[i]!.tools,off.arms[i]!.tools);
+  }
   await selectBench(half.id,[doc.id],root);
   for(const row of (await previewBench(half.id,root)).trials){
     assert.equal(row.compaction.windowCut?.turnSpace?.preferHalfInput,true);

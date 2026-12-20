@@ -311,6 +311,65 @@ test('T42 turnSpace checks even a useful Pi boundary and leaves the old switch u
   assert.deepEqual(original.kept,preferred.kept);
 });
 
+test('T42 latest keeps the shortest fitting complete Pi suffix without dropping the final exchange',()=>{
+  const rows=[...start,...turn('old',39000),...turn('middle',25000),...turn('tail',19000,2)];
+  const cut=(mode:'half'|'latest',fits:(kept:typeof rows)=>boolean|'standard'|'minimum')=>
+    cutHistory(rows,'s',128000,true,undefined,fits,undefined,mode)!;
+  const half=cut('half',()=>true);
+  const latest=cut('latest',()=>true);
+  assert.ok(half.kept.length>latest.kept.length);
+  assert.deepEqual(latest.kept,rows.slice(-3));
+  assert.deepEqual(latest.dropped,rows.slice(1,-3));
+  assert.equal(latest.preparation.isSplitTurn,half.preparation.isSplitTurn);
+  for(const fallback of [false,'minimum','standard'] as const){
+    const trial=cut('latest',kept=>kept.length===3?fallback:true);
+    assert.equal(trial.action,half.action);
+  }
+  assert.equal(cut('latest',()=>'standard').action,cut('half',()=>'standard').action);
+  assert.equal(cut('latest',()=>false),undefined);
+  const extra=[...rows,user('x'.repeat(85000))];
+  assert.equal(cutHistory(extra,'s',128000,true,undefined,()=>true,undefined,'half')?.kept[0]?.role,'user');
+  assert.equal(cutHistory(extra,'s',128000,true,undefined,()=>true,undefined,'latest'),undefined);
+  const later=[...start,...turn('old',39000),user('next'),...turn('middle',25000),...turn('tail',38000)];
+  const old=cutHistory(later,'s',128000,true,undefined,()=>true,undefined,'half')!;
+  const same=cutHistory(later,'s',128000,true,undefined,()=>true,undefined,'latest')!;
+  assert.equal(old.action,same.action);
+});
+
+test('P1 T42 latest fits another synthetic exchange with one Pi summary and the same output allowance',async t=>{
+  const rows=[...start,...turn('older',36000),...turn('prior',36000),...turn('middle',16000),...turn('tail',16000)];
+  for(const mode of ['half','latest'] as const){
+    const p=scope();
+    p.features=resolveOptions({allowCompaction:true});
+    p.estimateCurrency='TOK';
+    p.grants=p.grants.filter(g=>g.purpose==='main'||g.purpose==='compression');
+    Object.assign(p.limits,{contextWindow:128000,maxOutputTokens:16384});
+    p.windowCut=p.summarySpace=p.pageFirst=true;
+    p.turnSpace=mode;
+    p.family={id:'family',plan:p.global,freshOnly:true};
+    const {book,binding}=lab(t,p);
+    let sends=0;
+    const calls=new Calls(book,binding,({request})=>{
+      assert.equal(request.purpose,'compression');
+      assert.equal(request.output,16384);
+      assert.ok(request.output+request.input<=128000);
+      sends++;
+      return {reply:fauxAssistantMessage('s'.repeat(4000)),usage:usage(5)};
+    });
+    const bytes=(messages:typeof rows)=>size(messages)+12000;
+    const fits=(messages:typeof rows)=>bytes(messages)+16384<=128000;
+    assert.ok(!fits(rows));
+    const result=await compactHistory({...options(calls,rows),windowCut:true,size:bytes});
+    assert.ok(result);
+    assert.equal(sends,1);
+    assert.deepEqual(result.messages.slice(3),rows.slice(mode==='latest'?-2:-4));
+    assert.ok(fits(result.messages));
+    assert.equal(fits([...result.messages,...turn('next',68000)]),mode==='latest');
+    assert.equal(book.state(binding.job).rounds,0);
+    assert.equal(book.attempts(binding.job)[0]!.stage,'settled');
+  }
+});
+
 test('P1 T42 turnSpace prefers one extra output envelope and still checks actual bytes after handoff',async t=>{
   const rows=[...start,...turn('old',39000),...turn('wide',25000),...turn('tail',38000)];
   for(const mode of ['exact','over','late','all-tight'] as const){

@@ -6,20 +6,21 @@ import { PI_VERSION } from '../identity.js';
 import type { Agent } from '../team/plan.js';
 import type { Ref } from '../team/board.js';
 import { Calls, Refusal, resultStream } from './calls.js';
-import { digest, planOutbound, type Item } from './policy.js';
+import { digest, planOutbound, type TurnSpace, type Item } from './policy.js';
 
 const settings = Object.freeze({ ...DEFAULT_COMPACTION_SETTINGS });
 // The local brief's 1,200-token target is advisory. Pi keeps its own
 // format, segment boundaries and output allowance.
 const focus='为接手的求解者写短摘要，尽量控制在 1200 token 内。保留关键观察的数值与来源标识、失败条件、未验证的假设和下一项能区分假设的检查。合并历史中的重复信息，省略逐轮复述、长输出和可回查的源码。';
-export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false, briefSummary=false,turnSpace:boolean|'half'=false,waitForCompression=false) {
+export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false, briefSummary=false,turnSpace:TurnSpace|false=false,waitForCompression=false) {
   return { pi: PI_VERSION, model, contextWindow, authorized, reserveTokens: settings.reserveTokens,
     keepRecentTokens: settings.keepRecentTokens, maxRequests: 2,
-    ...(windowCut && authorized && { windowCut:{purpose:'main',when:turnSpace?'overflow-after-paging':'no-cut-after-paging',target:'longest-fitting-pi-suffix',
+    ...(windowCut && authorized && { windowCut:{purpose:'main',when:turnSpace?'overflow-after-paging':'no-cut-after-paging',target:turnSpace==='latest'?'shortest-half-fitting-pi-suffix':'longest-fitting-pi-suffix',
       ...(pageFirst && {pageFirst:true as const}),...(briefSummary && {focus}),
       ...(pageFirst && waitForCompression && {waitForCompression:true as const}),
       ...(turnSpace && {turnSpace:{additionalBytes:'maxOutputTokens',normalCut:true,
-        ...(turnSpace==='half' && {preferHalfInput:true as const})}}),
+        ...(turnSpace!==true && {preferHalfInput:true as const}),
+        ...(turnSpace==='latest' && {preferLatest:true as const})}}),
       ...(summarySpace && {summarySpace:{preferredBytes:'maxOutputTokens',fallback:'minimum-envelope'}})} }),
     ...(contextWindow <= settings.reserveTokens + settings.keepRecentTokens &&
       { warning: 'Pi 触发余量与近期消息目标合计不小于窗口，可能没有可移出的完整历史。' }) };
@@ -61,7 +62,7 @@ export function contextTokens(messages: Message[]) {
 
 type SuffixFit=boolean|'minimum'|'standard';
 export function cutHistory(messages: Message[], session: string, window: number, overflow: boolean, previous?: Checkpoint,
-  fitsSuffix?: (kept: Message[],tokensBefore: number)=>SuffixFit, onFit?:()=>void, turnSpace=false) {
+  fitsSuffix?: (kept: Message[],tokensBefore: number)=>SuffixFit, onFit?:()=>void, turnSpace:TurnSpace|false=false) {
   if (previous && (previous.session!==session || messages[2]?.content!==summaryText(previous)))
     throw new Refusal('authorization');
   const tokensBefore = contextTokens(messages);
@@ -75,7 +76,9 @@ export function cutHistory(messages: Message[], session: string, window: number,
   if (previous && rows[0]?.id!==previous.firstKeptEntryId) throw new Refusal('authorization');
   if (!rows.length) return;
   const earliest=rows.findIndex(e=>e.message.role==='assistant');
-  const useful=(i:number)=>earliest>=0 && i>earliest && !!rows[i] && rows[i]!.message.role!=='toolResult';
+  const latest=turnSpace==='latest' && overflow && !!fitsSuffix;
+  const last=latest?rows.findLastIndex(e=>e.message.role==='assistant'):rows.length-1;
+  const useful=(i:number)=>earliest>=0 && i>earliest && i<=last && rows[i]!.message.role!=='toolResult';
   let point=findCutPoint(rows,0,rows.length,settings.keepRecentTokens);
   let target:number|undefined;
   const normal=useful(point.firstKeptEntryIndex);
@@ -84,7 +87,7 @@ export function cutHistory(messages: Message[], session: string, window: number,
     fitNormal=fitsSuffix(messages.slice(start+point.firstKeptEntryIndex),tokensBefore);
   }
   let best=fitNormal;
-  if (overflow && fitsSuffix && (!normal || turnSpace && fitNormal!==true) && earliest>=0) {
+  if (overflow && fitsSuffix && (!normal || latest || turnSpace && fitNormal!==true) && earliest>=0) {
     // Try the public Pi suffix estimates from longest to shortest. Only Pi
     // chooses the boundary. No monotonicity assumption about wire paging.
     const costs=rows.map(e=>estimateTokens(e.message));
@@ -106,14 +109,15 @@ export function cutHistory(messages: Message[], session: string, window: number,
       if ((normal || target!==undefined) && twoParts(point)!==twoParts(candidate)) continue;
       const fit=fitsSuffix(messages.slice(start+index),tokensBefore);
       if (!fit) continue;
-      // Preserve the longest valid suffix at each fallback level. A request
-      // for more space cannot displace an already viable standard fit.
+      // Only shorten a half-fitting cut when the last complete exchange
+      // stays in the suffix. All fallback levels keep the old longest fit.
+      if (latest && fit===true && best===true && index<=point.firstKeptEntryIndex) continue;
       if (!best || fit===true || best==='minimum' && fit==='standard') {
         point=candidate;
         target=recent;
         best=fit;
       }
-      if (fit===true) break;
+      if (fit===true && !latest) break;
     }
     if (normal && !fitNormal && target===undefined) return;
   }
@@ -173,7 +177,7 @@ export async function compactHistory(p:Input) {
   const standardBytes=limits.maxOutputTokens*(turnSpace?2:1);
   // A long tool exchange can consume more than the allowed model output.
   // Split the conservative input allowance between context and new work.
-  const preferredBytes=turnSpace==='half'?
+  const preferredBytes=turnSpace==='half' || turnSpace==='latest'?
     Math.max(standardBytes,Math.floor((limits.contextWindow-limits.maxOutputTokens)/2)):standardBytes;
   let preferred:string|undefined,standard:string|undefined;
   const cut=cutHistory(messages,session,limits.contextWindow,p.overflow,previous,canCut ? (kept,tokensBefore)=>{
@@ -193,7 +197,7 @@ export async function compactHistory(p:Input) {
     if (fits(preferred)) return true;
     if (preferredBytes>standardBytes && fits(standard??='x'.repeat(standardBytes))) return 'standard';
     return 'minimum';
-  } : undefined,onFit,!!turnSpace);
+  } : undefined,onFit,turnSpace);
   if (!cut) return;
   for (const r of p.board?.select(cut.dropped)??[]) refs.set(digest(r),r);
   if (!current()) return;

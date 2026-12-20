@@ -10,7 +10,7 @@ import { lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { StopCause } from '../judging.js';
 import { contestMemoryRecipient, isMemoryPurpose, memoryPurposes, teamPurposes, charge, digest, integer, parseEgressGrant, planOutbound, provisional, upperBound, usageFields, type UsageUpdate,
-  type Amount, type Grant, type Item, type Purpose, type Quota, type Tariff, type Usage } from './policy.js';
+  isTurnSpace, type TurnSpace, type Amount, type Grant, type Item, type Purpose, type Quota, type Tariff, type Usage } from './policy.js';
 
 export type Limits = {
   job: Quota; batch: Quota; global: Quota; maxRounds?: number; maxOutputTokens: number;
@@ -28,7 +28,7 @@ export type Scope = {
   pageFirst?: true;
   waitForCompression?: true;
   summarySpace?: true;
-  turnSpace?:true|'half';
+  turnSpace?:TurnSpace;
   briefSummary?: true;
   pythonKits?: KitPolicy;
   compactReceipts?: true;
@@ -170,7 +170,7 @@ function checkScope(p: Scope) {
   } else if (p.team?.options.pythonKits || p.team?.options.kitMemoryMiB!==undefined) throw new Error('Missing Python environment');
   if (p.briefSummary!==undefined && (p.briefSummary!==true || !p.windowCut))
     throw new Error('Invalid briefSummary scope');
-  if (p.turnSpace!==undefined && (p.turnSpace!==true && p.turnSpace!=='half' || !p.pageFirst || !p.summarySpace))
+  if (p.turnSpace!==undefined && (!isTurnSpace(p.turnSpace) || !p.pageFirst || !p.summarySpace))
     throw new Error('Invalid turnSpace scope');
   if (p.summarySpace!==undefined && (p.summarySpace!==true || !p.windowCut))
     throw new Error('Invalid summarySpace scope');

@@ -7,6 +7,9 @@ export const allPurposes = [...purposes, ...teamPurposes] as const;
 export type Purpose = typeof allPurposes[number];
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export const contestMemoryRecipient = localFlash.baseUrl + '/chat/completions#' + localFlash.id;
+export type TurnSpace = true|'half'|'latest';
+export const isTurnSpace=(v:unknown):v is TurnSpace=>v===true || v==='half' || v==='latest';
+
 export const memoryPurposes = ['organize','semantic'] as const;
 export const isMemoryPurpose = (p: Purpose) => p === 'organize' || p === 'semantic';
 export const categories = ['prompt', 'attachment', 'output', 'brief', 'metadata', 'history', 'reference'] as const;

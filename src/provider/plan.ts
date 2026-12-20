@@ -10,7 +10,7 @@ import { normalizeContext, toToolDeclaration, type Model } from '@earendil-works
 import { buildIdentity } from '../identity.js';
 import { resolveOptions } from '../preview.js';
 import { initialMaterials, initialMessages } from '../runtime/initial.js';
-import { digest, firstTurnParts, integer, upperBound, localFlash, outputStatus, type Tariff } from '../runtime/policy.js';
+import { digest, firstTurnParts, integer, upperBound, localFlash, outputStatus, isTurnSpace, type TurnSpace, type Tariff } from '../runtime/policy.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { freezePolicy, verifyPolicy } from './freeze.js';
@@ -25,7 +25,7 @@ export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:TurnSpace|false;organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (!records || !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
@@ -57,7 +57,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
     delete copy[purpose];
     if(records[purpose])copy[purpose]=true;
   }
-  if(Object.hasOwn(records,'turnSpace') && typeof records.turnSpace!=='boolean' && records.turnSpace!=='half')throw new Error('Invalid turnSpace');
+  if(Object.hasOwn(records,'turnSpace') && records.turnSpace!==false && !isTurnSpace(records.turnSpace))throw new Error('Invalid turnSpace');
   delete copy.privateWork;
   delete copy.pythonKits;
   delete copy.kitMemoryMiB;
@@ -247,11 +247,13 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.briefSummary!==undefined && (experiment.briefSummary!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
-  if (experiment?.turnSpace!==undefined && (experiment.turnSpace!==true && experiment.turnSpace!=='half' || !experiment.summarySpace || !experiment.pageFirst))
+  if (experiment?.turnSpace!==undefined && (!isTurnSpace(experiment.turnSpace) || !experiment.summarySpace || !experiment.pageFirst))
     throw new Error('turnSpace requires summarySpace and pageFirst');
-  if (experiment?.materialReplayPages && (experiment.turnSpace!=='half' || !material || !maxSubmissions ||
+  if (experiment?.turnSpace==='latest' && (limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
+    throw new Error('Latest turnSpace requires a serial contest');
+  if (experiment?.materialReplayPages && (experiment.turnSpace!=='half' && experiment.turnSpace!=='latest' || !material || !maxSubmissions ||
       limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || structuredOutput))
-    throw new Error('materialReplayPages requires a serial local Flash contest with half turnSpace');
+    throw new Error('materialReplayPages requires a serial local Flash contest with half or latest turnSpace');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
