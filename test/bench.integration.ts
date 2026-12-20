@@ -925,6 +925,154 @@ function contestLab(t:TestContext) {
   return {root,fixture,doc,put,raw,options};
 }
 
+test('T31 pageFirst is a paired contest opt-in with identical permissions and wire payloads',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const {freeze,profile}=await import('../src/provider/plan.js');
+  const base={...options,windowCut:true};
+  const enabled={...base,pageFirst:true};
+  assert.deepEqual(benchRecipe({...base,pageFirst:false}),benchRecipe(base));
+  for(const pageFirst of [1,'true',null,undefined])
+    assert.throws(()=>benchRecipe({...base,pageFirst} as unknown as BenchRecipe),/pageFirst/);
+  assert.throws(()=>benchRecipe({...enabled,windowCut:false}),/pageFirst/);
+  assert.throws(()=>benchRecipe({...enabled,allowCompaction:false}),/windowCut/);
+  assert.throws(()=>benchRecipe({...enabled,dataset:'InterCode-CTF'}),/pageFirst/);
+  assert.throws(()=>benchRecipe({...enabled,route:'sol',settings:['management']}));
+  assert.throws(()=>benchRecipe({...enabled,paired:false,settings:['baseline'],totalMicros:base.capMicros}),/pageFirst/);
+  const old=await freezeBench(base,root);
+  const plan=await freezeBench(enabled,root);
+  assert.equal(plan.recipe.pageFirst,true);
+  assert.equal(plan.arms.length,2);
+  for(const [index,arm] of plan.arms.entries()){
+    assert.equal(arm.compaction.windowCut?.pageFirst,true);
+    const copy=structuredClone(arm);
+    delete copy.compaction.windowCut!.pageFirst;
+    assert.deepEqual(copy,old.arms[index]);
+  }
+  for(const item of [old,plan]){
+    await selectBench(item.id,[doc.id],root);
+    const preview=await previewBench(item.id,root);
+    assert.equal(preview.sent,0);
+    assert.deepEqual(preview.trials.map(r=>r.compaction),item.arms.map(r=>r.compaction));
+  }
+  // A fresh freeze has a nonce. Compare approvals on the same material and policy ID.
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:base.capMicros,
+    maxSubmissions:1,egress:{mode:'task' as const,expires:base.expires}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:base.totalMicros,
+    allowCompaction:true,windowCut:true,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const paired={...records,pageFirst:true,paired:true as const};
+  const original=await freeze(profile('raccoon',practice,false,records));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...paired,pageFirst:false})),original);
+  const changed=await freeze(profile('raccoon',practice,false,paired));
+  assert.notEqual(changed.approval,original.approval);
+  assert.equal(changed.approval,(await previewBench(plan.id,root)).trials[0]!.approval);
+  assert.equal(changed.payload,original.payload);
+  assert.throws(()=>profile('raccoon',{...practice,...{pageFirst:true}}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,pageFirst:true}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',practice,false,{...paired,arm:'single'}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',practice,false,{...paired,dataset:'InterCode-CTF'}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,paired),/windowCut/);
+});
+
+for(const mode of ['off','on','team','fits','unpageable','blocked','threshold'] as const)
+test('T07 T42 pageFirst keeps legal tool pages unless the Pi threshold or wire still demands compaction / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const plan=await freezeBench({...options,capMicros:700000,totalMicros:1400000,privateWork:true,
+    windowCut:true,...(mode!=='off' && {pageFirst:true})},root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  if(mode==='team'){
+    const first=await simulateBench(root,plan.id,rows[0]!.approval,signal(),async(_,init)=>
+      stream(JSON.parse(String(init!.body)).model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1));
+    assert.equal(first.accepted,true);
+  }
+  const {LocalTrace}=await import('../src/runtime/trace.js');
+  const write=LocalTrace.prototype.write;
+  const events:{type:string;data:object}[]=[];
+  t.mock.method(LocalTrace.prototype,'write',function(this:InstanceType<typeof LocalTrace>,type:string,data:object={}){
+    if(type==='paging_before_compaction' || type==='compaction')events.push({type,data});
+    return write.call(this,type,data);
+  });
+  const main:string[]=[],summaries:string[]=[];
+  const result=await simulateBench(root,plan.id,rows[mode==='team'?1:0]!.approval,signal(),async(_,init)=>{
+    const wire=String(init!.body),{model,tools,max_tokens:output,messages}=JSON.parse(wire);
+    if(!tools){
+      summaries.push(wire);
+      const chunks=[
+        {choices:[{index:0,delta:{role:'assistant',content:'Synthetic checkpoint'},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+        {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+      return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+        {headers:{'Content-Type':'text/event-stream'}});
+    }
+    const n=main.push(wire);
+    const send=(name:string,args:object)=>stream(model,false,{name,args},n);
+    // Large synthetic, compressible public arguments create a native Pi cut.
+    if(n<=3)return send('write_file',{path:'work/'+n,text:'x'.repeat(n===1?5000:41000)});
+    if(n>=6)return send('ctf_submit',{candidate:'example{made-up}'});
+    const read=send('read_file',{path:'work/1',start:0,end:2000});
+    if(n===4)return read;
+    const [head,...tail]=(await read.text()).split('\n');
+    const chunk=JSON.parse(head!.slice(6));
+    const brief=messages.find((m:{role:string;content:string})=>m.role==='user' && m.content.includes('证据简报'));
+    const frame=Buffer.byteLength(wire)-Buffer.byteLength(main[3]!)-(brief?Buffer.byteLength(JSON.stringify(brief))+1:0);
+    // The two legal pages can remove fewer than 4,000 bytes in total.
+    const excess=mode==='blocked'?12000:mode==='unpageable'?7000:mode==='fits'?-1000:1000;
+    const bytes=128000-output-Buffer.byteLength(wire)-frame+excess;
+    chunk.choices[0].delta.reasoning_content='y'.repeat(bytes);
+    if(mode==='threshold'){
+      const index=tail.findIndex(line=>line.includes('"usage"'));
+      const chunk=JSON.parse(tail[index]!.slice(6));
+      Object.assign(chunk.usage,{prompt_tokens:Buffer.byteLength(wire),completion_tokens:output,total_tokens:Buffer.byteLength(wire)+output});
+      tail[index]='data: '+JSON.stringify(chunk);
+    }
+    return new Response('data: '+JSON.stringify(chunk)+'\n'+tail.join('\n'),
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  const hit=mode==='on'||mode==='team';
+  for(const wire of [...main,...summaries]){
+    assert.ok(Buffer.byteLength(wire)+JSON.parse(wire).max_tokens<=128000);
+    assert.doesNotMatch(wire,/pageFirst|paging_before_compaction/);
+  }
+  assert.equal(result.requests,main.length+summaries.length);
+  assert.equal(result.knownMicros,result.requests*95+(mode==='threshold'?Buffer.byteLength(main[4]!)+16384-95:0));
+  assert.equal(result.heldMicros+result.pending,0);
+  assert.equal(result.rounds,main.length);
+  if(mode==='blocked'){
+    assert.equal(result.reason,'window_exhausted');
+    assert.equal(main.length,5);
+  } else {
+    assert.equal(result.accepted,true,result.reason??'');
+    assert.equal(main.length,6);
+  }
+  assert.equal(summaries.length,hit||mode==='fits'?0:1);
+  if(mode==='fits')return assert.deepEqual(events,[]);
+  assert.equal(events.length,1);
+  const {type,data}=events[0]!;
+  if(!hit){
+    assert.equal(type,'compaction');
+    assert.equal((data as {reason:string}).reason,mode==='threshold'?'threshold':'window');
+    return;
+  }
+  assert.equal(type,'paging_before_compaction');
+  const meta=data as {session:string;agent?:{role:string;session:string};unpagedBytes:number;pagedBytes:number};
+  assert.ok(meta.session);
+  if(mode==='team'){
+    assert.equal(meta.agent?.role,'main');
+    assert.equal(meta.agent?.session,meta.session);
+  } else assert.deepEqual(Object.keys(meta).sort(),['pagedBytes','session','unpagedBytes']);
+  assert.equal(meta.pagedBytes,Buffer.byteLength(main[5]!));
+  assert.equal(meta.pagedBytes+16384,128000);
+  assert.equal(meta.unpagedBytes-meta.pagedBytes,1000);
+  const sent=JSON.parse(main[5]!).messages as {role:string;content:string;tool_call_id?:string;tool_calls?:{id:string}[]}[];
+  const tools=sent.filter(m=>m.role==='tool');
+  assert.equal(tools.length,5);
+  assert.deepEqual(tools.map(m=>m.tool_call_id),sent.flatMap(m=>m.tool_calls?.map(c=>c.id)??[]));
+  const [prior,last]=tools.slice(-2).map(m=>JSON.parse(JSON.parse(m.content).result));
+  assert.ok(prior.partial && prior.read==='read_file' && prior.version===last.version);
+  assert.equal(last.end,2000);
+  assert.ok(prior.end>0 && prior.end<last.end);
+  assert.equal(prior.text,last.text.slice(0,prior.end));
+});
+
 for(const field of ['title','description']) {
   test('T25 contest rejects a literal judge match in the '+field,t=>{
     const {doc,put,fixture}=contestLab(t);

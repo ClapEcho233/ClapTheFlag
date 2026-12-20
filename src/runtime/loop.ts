@@ -439,13 +439,19 @@ export async function executeBranch(params: BranchParams) {
       }
     }
     const priorBrief=brief;
-    const overflow=calls.inputSize(context,false)+limits.maxOutputTokens>limits.contextWindow;
+    const unpagedBytes=calls.inputSize(context,false);
     if (!invalid && !firstSubmission && config.allowCompaction) {
+      const over=unpagedBytes+limits.maxOutputTokens>limits.contextWindow;
+      // Measure the real page envelope. Minimum pages are only a brief-sizing probe.
+      const pagedBytes=over && w.plan.windowCut ? calls.inputSize(context) : undefined;
+      const pageFits=pagedBytes!==undefined && pagedBytes+limits.maxOutputTokens<=limits.contextWindow;
+      const overflow=over && !(w.plan.pageFirst && pageFits);
       const manifest=[...items,derived('history',[...inherited]),derived('output',[...inherited]),derived('brief',[...inherited])];
       const compacted=await compactHistory({calls,messages,previous:checkpoint,manifest,overflow,enabled:config.allowCompaction,
-        ...(w.plan.windowCut && overflow && !fits(context,calls) && { windowCut:true }),
+        ...(w.plan.pageFirst && pageFits && {paging:{unpagedBytes,pagedBytes}}),
+        ...(w.plan.windowCut && overflow && !pageFits && { windowCut:true }),
         ...(session && {agent:session.agent,board:session.board}),signal:calls.signal,valid:ready,
-        protectInput:overflow ? (calls.firstInput??calls.inputSize(normalizeContext({messages:messages.slice(0,2)}))) : calls.inputSize(context),
+        protectInput:over ? (calls.firstInput??calls.inputSize(normalizeContext({messages:messages.slice(0,2)}))) : calls.inputSize(context),
         before:async cut=>{
           const ids=cut.dropped.flatMap(m=>m.role==='toolResult' && traces.has(m.toolCallId)?[traces.get(m.toolCallId)!]:[]);
           brief=await memory.handoff(cut.action,'compaction',ids,calls.signal);

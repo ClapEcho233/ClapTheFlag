@@ -23,18 +23,26 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;windowCut?:boolean;summarySpace?:boolean;showTime?:true;privateWork?:true;
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;summarySpace?:boolean;showTime?:true;privateWork?:true;
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (records?.windowCut===undefined && records?.summarySpace===undefined && records?.privateWork===undefined) return records;
+  if (!records || records.windowCut===undefined && records.summarySpace===undefined && records.privateWork===undefined &&
+      !Object.hasOwn(records,'pageFirst') && records.paired===undefined) return records;
+  if (Object.hasOwn(records,'pageFirst') && typeof records.pageFirst!=='boolean') throw new Error('Invalid pageFirst');
   if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
   // Preserve the old approval bytes when off, and give the opt-in fields
   // one position in both the policy and the per-trial approval.
   const copy={...records};
   delete copy.windowCut;
+  delete copy.pageFirst;
+  delete copy.paired;
   delete copy.summarySpace;
   delete copy.privateWork;
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
+  if (records.pageFirst) {
+    copy.pageFirst=true;
+    if (records.paired===true) copy.paired=true;
+  }
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if (records.privateWork) copy.privateWork=true;
   return copy;
@@ -136,6 +144,9 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.windowCut!==undefined && (experiment.windowCut!==true || route!=='raccoon' ||
       !benchmarkSource(experiment,route) || !experiment.allowCompaction || promptOnly || limits?.deny?.includes('compression')))
     throw new Error('windowCut requires a local Flash benchmark with authorized compression');
+  if (experiment?.pageFirst!==undefined && (experiment.pageFirst!==true || !experiment.windowCut ||
+      experiment.dataset!=='Contest-CTF' || experiment.paired!==true))
+    throw new Error('pageFirst requires paired Flash contest trials with windowCut');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
@@ -226,7 +237,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
       throw new Error('Missing work isolation');
   }
   const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,
-    records?.windowCut,records?.summarySpace), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
+    records?.windowCut,records?.summarySpace,records?.pageFirst), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
     currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
@@ -253,10 +264,12 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
   if (practice && Object.hasOwn(practice,'summarySpace')) throw new Error('summarySpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
   if (practice && Object.hasOwn(practice,'privateWork')) throw new Error('privateWork is a benchmark option');
   records=canonicalExperiment(records);
+  if (records?.pageFirst && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid pageFirst arm');
   if (records?.privateWork && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid privateWork arm');
   if ((mode || records) && practice?.allowCompaction) throw new Error('Unexpected compression grant');
   if (records && (mode || !practice?.policyId || practice.offlineWork || practice.workIndex || practice.structuredOutput ||
@@ -340,7 +353,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const team=collaboration && bindTeam(collaboration,config,task,price,
     {contextWindow:model.contextWindow,maxOutputTokens},measure(body),input,{currency,capMicros:cap,...(records && {totalMicros:integer(records.totalMicros,cap)})});
   const preview = {
-    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace),
+    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace,records?.pageFirst),
     ...(team && {team}),...(records && {experiment:records}),...(memoryStudy && {memoryStudy}),
     localTrace:tracePolicy,
     ...(limit !== undefined && {maxSubmissions:limit}),

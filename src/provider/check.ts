@@ -305,6 +305,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
       ...(benchmark && preview.compaction.windowCut && {windowCut:true}),
+      ...(benchmark && preview.compaction.windowCut?.pageFirst && {pageFirst:true}),
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
       ...((privateWork || (relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork)) && { workIndex: true }),

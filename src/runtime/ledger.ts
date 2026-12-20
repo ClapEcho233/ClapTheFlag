@@ -23,6 +23,7 @@ export type Scope = {
   estimateCurrency?: 'CNY' | 'USD' | 'TOK';
   flexibleOutput?: boolean; offlineWork?: true; workIndex?: true;
   windowCut?: true;
+  pageFirst?: true;
   summarySpace?: true;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
@@ -99,6 +100,8 @@ function checkScope(p: Scope) {
   if (p.windowCut!==undefined && (p.windowCut!==true || p.estimateCurrency!=='TOK' ||
       !p.features?.allowCompaction || !p.grants.some(g=>g.purpose==='compression')))
     throw new Error('Invalid windowCut scope');
+  if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family?.freshOnly || p.family.plan!==p.global))
+    throw new Error('Invalid pageFirst scope');
   if (p.summarySpace!==undefined && (p.summarySpace!==true || !p.windowCut))
     throw new Error('Invalid summarySpace scope');
   if (p.team) {

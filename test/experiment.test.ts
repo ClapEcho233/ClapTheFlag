@@ -225,3 +225,63 @@ test('T28 advice delivery uses only the submitted main request and separates a m
   legacy.observe({type:'team_delivery',...main,requestId:'off',advice:{automatic:true}});
   assert.equal(delivery(legacy.finish(emptyLedger,'job',[],true)),undefined);
 });
+
+import {fitOutputs} from '../src/provider/output.js';
+
+test('T28 T42 a paged result retains its identifier and an absent version remains omitted',()=>{
+  for(const responses of [false,true])for(const folded of [false,true]){
+    const m=new Measurement(undefined,'');
+    const full={traceId:'active',version:2,field:'result',result:'sequence\n'.repeat(700)};
+    for(const [i,item] of [full,{...full,version:1},{...full,traceId:'dropped'}].entries()){
+      m.observe({type:'tool_result',tool:'run_command',action:'run'+i,callId:'call'+i,result:JSON.stringify(item)});
+    }
+    const slot={content:JSON.stringify(full)};
+    assert.ok(fitOutputs([slot],2000,folded).length);
+    const {partial,lossless}=JSON.parse(slot.content);
+    assert.equal(partial,true);
+    assert.equal(!!lossless,folded);
+    const body=responses?{input:[{type:'function_call_output',output:slot.content,call_id:'call0'}]}:
+      {messages:[{role:'tool',content:slot.content,tool_call_id:'call0'}]};
+    m.observe({type:'request',purpose:'management',body});
+    m.observe({type:'request',purpose:'main',body});
+    m.observe({type:'request',purpose:'main',body});
+    const out=m.finish(emptyLedger,'job',[],true);
+    assert.equal(out.complete,true);
+    assert.equal(out.counts.resultsDue,3);
+    assert.equal(out.counts.resultsOmitted,2);
+    assert.equal(out.counts.deliveredRanges,0);
+    assert.ok(!JSON.stringify(out).includes('sequence'));
+  }
+});
+
+test('T28 T46 exact quote receipts count only after delivery and bind their actual requested version',()=>{
+  const m=new Measurement(undefined,'');
+  const ref={traceId:'source',version:3,field:'result'};
+  const source={...ref,result:'左兰右'};
+  m.observe({type:'tool_result',tool:'run_command',action:'r',callId:'r',result:JSON.stringify(source)});
+  const read=(id:string,version:number,text:string,echo:boolean)=>{
+    const base={action:id,callId:id,tool:'read_trace'};
+    m.observe({...base,type:'tool_start',args:{...ref,version,start:3,end:6,quote:'兰'}});
+    const result=JSON.stringify({status:'ok',text,before:'左',after:'右'});
+    m.observe({...base,type:'tool_result',result});
+    if(!echo)return;
+    const row={role:'tool',content:result,tool_call_id:id};
+    for(const agent of [{session:'other'},undefined,undefined])
+      m.observe({type:'request',purpose:'main',body:{messages:[row]},agent});
+  };
+  read('1',3,'兰',false);
+  read('2',3,'兰',true);
+  read('3',1,'兰',true);
+  read('4',3,'蓝',true);
+  m.observe({type:'clean_room',accepted:true});
+  read('5',3,'兰',true);
+  const out=m.finish(emptyLedger,'job',[],true);
+  assert.equal(out.complete,true);
+  assert.equal(out.counts.traceReads,5);
+  assert.equal(out.counts.deliveredRanges,4);
+  assert.equal(out.counts.verifiedRanges,2);
+  assert.equal(out.counts.matchingRanges,1);
+  assert.equal(out.counts.rangeBytes,12);
+  assert.equal(out.counts.resultsOmitted,1);
+  assert.ok(!JSON.stringify(out).includes('兰'));
+});

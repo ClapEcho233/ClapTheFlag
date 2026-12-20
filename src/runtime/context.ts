@@ -9,10 +9,11 @@ import { Calls, Refusal, resultStream } from './calls.js';
 import { digest, planOutbound, type Item } from './policy.js';
 
 const settings = Object.freeze({ ...DEFAULT_COMPACTION_SETTINGS });
-export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false) {
+export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false) {
   return { pi: PI_VERSION, model, contextWindow, authorized, reserveTokens: settings.reserveTokens,
     keepRecentTokens: settings.keepRecentTokens, maxRequests: 2,
     ...(windowCut && authorized && { windowCut:{purpose:'main',when:'no-cut-after-paging',target:'longest-fitting-pi-suffix',
+      ...(pageFirst && {pageFirst:true as const}),
       ...(summarySpace && {summarySpace:{preferredBytes:'maxOutputTokens',fallback:'minimum-envelope'}})} }),
     ...(contextWindow <= settings.reserveTokens + settings.keepRecentTokens &&
       { warning: 'Pi 触发余量与近期消息目标合计不小于窗口，可能没有可移出的完整历史。' }) };
@@ -53,11 +54,14 @@ export function contextTokens(messages: Message[]) {
 }
 
 export function cutHistory(messages: Message[], session: string, window: number, overflow: boolean, previous?: Checkpoint,
-  fitsSuffix?: (kept: Message[],tokensBefore: number)=>boolean|'minimum') {
+  fitsSuffix?: (kept: Message[],tokensBefore: number)=>boolean|'minimum', onFit?:()=>void) {
   if (previous && (previous.session!==session || messages[2]?.content!==summaryText(previous)))
     throw new Refusal('authorization');
   const tokensBefore = contextTokens(messages);
-  if (!overflow && !shouldCompact(tokensBefore,window,settings)) return;
+  if (!overflow && !shouldCompact(tokensBefore,window,settings)) {
+    onFit?.();
+    return;
+  }
   const start = previous ? 3 : 1;
   const offset = previous?.offset ?? 0;
   const rows = entries(messages.slice(start), session, offset);
@@ -115,6 +119,7 @@ type Cut = NonNullable<ReturnType<typeof cutHistory>>;
 type Input = {
   calls:Calls; messages:Message[]; previous?:Checkpoint | undefined; agent?:Agent;
   board?:BoardScope; windowCut?:true;
+  paging?:{unpagedBytes:number;pagedBytes:number};
   manifest:Item[]; overflow:boolean; enabled:boolean; signal:AbortSignal; protectInput:number;
   valid:()=>boolean; before?:(cut:Cut)=>Promise<void>;
   size:(messages:Message[])=>number;
@@ -122,11 +127,11 @@ type Input = {
 };
 
 export async function compactHistory(p:Input) {
-  const {calls,agent,previous,messages,signal,manifest}=p;
+  const {calls,agent,previous,messages,signal,manifest,paging}=p;
   const {book,binding}=calls;
   const session=agent?.session??binding.branch;
   const scope=()=>book.state(binding.job);
-  const {limits,summarySpace}=scope().plan;
+  const {limits,summarySpace,windowCut,pageFirst}=scope().plan;
   const refs=new Map((previous?.board??[]).map(r=>[digest(r),r]));
   const current=()=>!refs.size || !!p.board?.current([...refs.values()]);
   const permitted=()=>{
@@ -139,7 +144,10 @@ export async function compactHistory(p:Input) {
   };
   calls.summary(previous && summaryText(previous));
   if (!p.enabled || !permitted() || !messages.some(m=>m.role==='assistant')) return;
-  const canCut=p.windowCut && scope().plan.windowCut && (!agent || agent.role==='main');
+  const main=!agent || agent.role==='main';
+  const canCut=p.windowCut && windowCut && main;
+  const onFit=pageFirst && main && paging ? ()=>calls.trace?.write('paging_before_compaction',
+    {session,unpagedBytes:paging.unpagedBytes,pagedBytes:paging.pagedBytes}) : undefined;
   let preferred:string|undefined;
   const cut=cutHistory(messages,session,limits.contextWindow,p.overflow,previous,canCut ? (kept,tokensBefore)=>{
     const fits=(summary:string)=>{
@@ -156,7 +164,7 @@ export async function compactHistory(p:Input) {
     if (!summarySpace) return true;
     preferred??='x'.repeat(limits.maxOutputTokens);
     return fits(preferred) || 'minimum';
-  } : undefined);
+  } : undefined,onFit);
   if (!cut) return;
   for (const r of p.board?.select(cut.dropped)??[]) refs.set(digest(r),r);
   if (!current()) return;

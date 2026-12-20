@@ -82,6 +82,8 @@ npm run team -- rehearse clean
 
 可选的 `"windowCut":true` 仅用于本机 Flash 静态评测，依赖 `"allowCompaction":true`。仅在原有分页无法容纳、默认切点不能移出历史时，用 Pi 试选较短的保留后缀。配对两组共同冻结。新计划省略即可关闭，旧计划保持封存。
 
+`Contest-CTF` 的本机 Flash 双臂评测中，允许压缩且开了 `windowCut` 时可另开 `"pageFirst":true`。两组先按已授权的工具分页核对实际窗口压力，Pi 自身阈值继续生效。此项默认关闭。
+
 同一计划可另开 `"summarySpace":true`，为实际摘要保留更多输入空间，代价是可能多移出一轮或多轮原文。两组同开，缺省关闭。报告的 `comparison` 只在配对揭晓后出现，同时列出完整配对差值和单独的缺测敏感性范围。
 
 `"showTime":true` 在本机 Flash 静态评测中把剩余求解秒数附到两组主请求的提交状态。`"showAdvice":true` 只在 `collaboration` 配对中向 B 组普通 Solver 请求附带可见且未读的顾问意见。两项相互独立，默认关闭。见[评测条件](DESIGN.md#公开赛事静态题与自主协作对照)。

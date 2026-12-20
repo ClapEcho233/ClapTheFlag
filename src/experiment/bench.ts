@@ -24,13 +24,13 @@ type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
-  privateWork?: boolean; showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; summarySpace?: boolean; contestRevision?:string;
+  privateWork?: boolean; showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','summarySpace','dataset','minIntervalMs','showTime','showAdvice','contestRevision','privateWork'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','summarySpace','dataset','minIntervalMs','showTime','showAdvice','contestRevision','privateWork'].filter(k=>Object.hasOwn(input,k))]);
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
       [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
@@ -61,6 +61,11 @@ export function benchRecipe(input: BenchRecipe) {
     if (typeof input.windowCut !== 'boolean' || input.windowCut && (r.route!=='raccoon' || !r.allowCompaction))
       throw new Error('windowCut requires local Flash and authorized compression');
     if (input.windowCut) r.windowCut=true;
+  }
+  if (fields.has('pageFirst')) {
+    if (typeof input.pageFirst !== 'boolean' || input.pageFirst && (!r.windowCut || !r.paired || r.dataset!==contests.dataset))
+      throw new Error('pageFirst requires paired Flash contest trials with windowCut');
+    if (input.pageFirst) r.pageFirst=true;
   }
   if (fields.has('summarySpace')) {
     if (typeof input.summarySpace !== 'boolean' || input.summarySpace && !r.windowCut)
@@ -128,6 +133,7 @@ function source(recipe:BenchRecipe) {
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
+  ...(r.pageFirst && {pageFirst:true,paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;

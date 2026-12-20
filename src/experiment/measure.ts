@@ -20,7 +20,7 @@ type Event={type:string;requestId?:string;team?:{options?:{showAdvice?:boolean}}
   args?:Record<string,unknown>;agent?:{session:string};branchId?:string;epoch?:number;purpose?:string;
   body?:{messages?:Message[];input?:Message[]};focus?:{omitted?:string;id:string}[]};
 type Value={traceId?:string;version?:number;status?:string;result?:string;text?:string;start?:number;end?:number;
-  exit?:number;reason?:string|null;work?:unknown;intents?:unknown};
+  exit?:number;reason?:string|null;work?:unknown;intents?:unknown;partial?:boolean;field?:string;read?:string};
 const decode=(s:string|undefined):Value|undefined=>{
   if(!s?.startsWith('{'))return;
   try{return JSON.parse(s);}catch{return;}
@@ -110,8 +110,12 @@ export class Measurement {
     }
     if(e.type==='tool_start' && e.action && e.args) {
       // Retain only the attributes required for linking the next receipt.
-      const {version,field,traceId,script,find,text}=e.args;
-      this.#started.set(e.action,{version,field,traceId,script:!!script,hash:digest([session,e.args]),
+      const {version,field,traceId,script,find,text,start,end,quote}=e.args;
+      // Quoted read receipts carry the text and context only. Retain the
+      // requested byte interval until the receipt, never the quoted text.
+      const quoted=e.tool==='read_trace' && typeof quote==='string' && typeof start==='number' &&
+        typeof end==='number' && Number.isSafeInteger(start) && Number.isSafeInteger(end);
+      this.#started.set(e.action,{version,field,traceId,...(quoted && {start,end}),script:!!script,hash:digest([session,e.args]),
         removed:typeof find==='string'?Buffer.byteLength(find):0,inserted:typeof text==='string'?Buffer.byteLength(text):0});
     }
     if(e.type==='tool_result' && e.action) {
@@ -150,12 +154,15 @@ export class Measurement {
       }
       if ((e.tool==='run_command' || e.tool==='ctf_material') && x.traceId && x.version && typeof x.result==='string')
         this.#sources.set(digest([x.traceId,x.version]),Buffer.from(x.result));
-      if(e.tool==='read_trace' && x.status==='ok' && x.traceId && x.version && typeof x.text==='string' &&
-        x.start!==undefined && x.end!==undefined) {
+      if(e.tool==='read_trace' && x.status==='ok' && typeof x.text==='string') {
+        const implicit=x.traceId===undefined && x.version===undefined && x.start===undefined && x.end===undefined;
+        const ref=implicit?a:x;
+        if(!ref?.traceId || !ref.version || typeof ref.start!=='number' || typeof ref.end!=='number' ||
+            !Number.isSafeInteger(ref.start) || !Number.isSafeInteger(ref.end))return;
         const source=this.#sources.get(digest([a?.traceId,a?.version]));
-        const checked=!!source && a?.field==='result' && x.start>=0 && x.end>x.start && x.end<=source.length;
-        const matches=checked && x.traceId===a?.traceId && x.version===a?.version &&
-          source!.subarray(x.start,x.end).equals(Buffer.from(x.text));
+        const checked=!!source && a?.field==='result' && ref.start>=0 && ref.end>ref.start && ref.end<=source.length;
+        const matches=checked && ref.traceId===a?.traceId && ref.version===a?.version &&
+          source!.subarray(ref.start,ref.end).equals(Buffer.from(x.text));
         const key=digest([session,e.callId,e.result]),arr=this.#reads.get(key)??[];
         arr.push({checked,matches,bytes:Buffer.byteLength(x.text),sent:false});
         this.#reads.set(key,arr);
@@ -184,7 +191,10 @@ export class Measurement {
       const text=m.output??m.content;
       const x=decode(text);
       if(!x || !text)continue;
-      if(x.traceId && x.version && typeof x.result==='string')due.delete(digest([x.traceId,x.version]));
+      // Head/tail and structured views replace result, but preserve its
+      // receipt. A read_trace reply never substitutes for that receipt.
+      const paged=x.partial===true && x.field==='result' && x.read==='read_trace';
+      if(x.traceId && x.version && (typeof x.result==='string' || paged))due.delete(digest([x.traceId,x.version]));
       const read=this.#reads.get(digest([session,m.call_id??m.tool_call_id,text]))?.find(r=>!r.sent);
       if(read){
         read.sent=true;
