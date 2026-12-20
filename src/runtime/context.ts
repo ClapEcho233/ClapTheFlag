@@ -143,7 +143,7 @@ type Input = {
   board?:BoardScope; windowCut?:true;
   paging?:{unpagedBytes:number;pagedBytes:number};
   manifest:Item[]; overflow:boolean; enabled:boolean; signal:AbortSignal; protectInput:number;
-  valid:()=>boolean; before?:(cut:Cut)=>Promise<void>;
+  valid:(expired?:()=>void)=>boolean; finishPair?:true; before?:(cut:Cut)=>Promise<void>;
   size:(messages:Message[])=>number;
   commit?:(messages:Message[],checkpoint:Checkpoint)=>void;
 };
@@ -156,9 +156,16 @@ export async function compactHistory(p:Input) {
   const {limits,summarySpace,windowCut,pageFirst,briefSummary,turnSpace,waitForCompression}=scope().plan;
   const refs=new Map((previous?.board??[]).map(r=>[digest(r),r]));
   const current=()=>!refs.size || !!p.board?.current([...refs.values()]);
-  const permitted=()=>{
+  const permitted=(expired?:()=>void)=>{
     const w=scope();
-    return !signal.aborted && p.valid() && current() && book.active(binding).ok && w.rounds < (limits.maxRounds??Infinity) &&
+    const clock=p.finishPair?expired:undefined;
+    if(signal.aborted || !p.valid(clock) || !current())return false;
+    const gate=book.active(binding);
+    if(!gate.ok){
+      if(gate.reason==='deadline')clock?.();
+      return false;
+    }
+    return w.rounds < (limits.maxRounds??Infinity) &&
       [agent?.role??'main','compression'].every(purpose=> {
         const grant=w.grants.find(g=>g.purpose===purpose);
         return grant && planOutbound(manifest,grant,w.plan.recipient,grant.purpose,w.at).ok;

@@ -210,7 +210,15 @@ export async function executeBranch(params: BranchParams) {
     }
     return validHistory(inFlight, dependencies, previousBrief || undefined);
   };
-  const ready = () => (!session || session.active()) && !closed && !stop && !room && !calls.signal.aborted && book.active(binding).ok && verified();
+  const ready = (expired?:()=>void) => {
+    if(session && !session.active() || closed || stop || room || calls.signal.aborted)return false;
+    const gate=book.active(binding);
+    if(!gate.ok){
+      if(gate.reason==='deadline')expired?.();
+      return false;
+    }
+    return verified(expired);
+  };
   const roomAvailable = () => {
     if (!ready() || session && !session.canSwitch()) return false;
     const state = current();
@@ -477,7 +485,7 @@ export async function executeBranch(params: BranchParams) {
       const compacted=await compactHistory({calls,messages,previous:checkpoint,manifest,overflow,enabled:config.allowCompaction,
         ...(w.plan.pageFirst && pageFits && {paging:{unpagedBytes,pagedBytes}}),
         ...(w.plan.windowCut && overflow && !pageFits && { windowCut:true }),
-        ...(session && {agent:session.agent,board:session.board}),signal:calls.signal,valid:ready,
+        ...(session && {agent:session.agent,board:session.board}),signal:calls.signal,valid:ready,...(params.finishPair && {finishPair:true}),
         protectInput:over ? (calls.firstInput??calls.inputSize(normalizeContext({messages:messages.slice(0,2)}))) : calls.inputSize(context),
         before:async cut=>{
           const ids=cut.dropped.flatMap(m=>m.role==='toolResult' && traces.has(m.toolCallId)?[traces.get(m.toolCallId)!]:[]);

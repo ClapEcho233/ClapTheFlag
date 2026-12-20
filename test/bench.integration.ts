@@ -2174,6 +2174,74 @@ test('T07 T28 finishPair admits only the unsent mate after a local in-stream dea
   assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
 });
 
+for(const scenario of ['direct','inside','before-work','denied','revoked','team'] as const)
+test('T07 T25 T28 finishPair binds the interrupted summary to the same local deadline / '+scenario,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,privateWork:true,finishPair:true,windowCut:true,pageFirst:true,
+    minIntervalMs:6100,reviewSec:900,expires:Date.now()+3600000,capMicros:4000000,totalMicros:8000000,
+    waitForCompression:true,summarySpace:true,turnSpace:'latest' as const,briefSummary:true,directSummary:true};
+  const original=await freezeBench(base,root);
+  let id=original.id;
+  let {rows}=await selectBench(id,[doc.id],root);
+  if(scenario==='team'){
+    const first=await simulateBench(root,id,rows[0]!.approval,signal(),async(_,init)=>
+      stream(JSON.parse(String(init!.body)).model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1));
+    assert.ok(first.accepted);
+    stopBench(id,root);
+    id=(await freezeBench({...base,developmentOf:id,developmentOrder:'BA'},root)).id;
+    rows=(await selectBench(id,[doc.id],root)).rows;
+    assert.equal(rows[0]!.arm,'B');
+  }
+  const now=Date.now;
+  let elapsed=0,mains=0,reads=0,cancels=0,armed=false,crossed=false,inner=false;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const active=Ledger.prototype.active;
+  t.mock.method(Ledger.prototype,'active',function(this:Ledger,...args:Parameters<typeof active>){
+    const result=active.apply(this,args);
+    if(armed && !crossed && result.ok && (inner || args[1]?.purpose==='compression')){
+      // Cross after the outer request gate, or after checking the nested
+      // Solver binding. An explicit denial must still take precedence.
+      if((scenario==='before-work' || scenario==='denied') && !inner)inner=true;
+      else {
+        crossed=true;
+        elapsed+=900000;
+        if(scenario==='revoked')this.revoke(args[0].job,'compression');
+        if(scenario==='denied')return {ok:false,reason:'authorization'} as const;
+      }
+    }
+    return result;
+  });
+  const result=await simulateBench(root,id,rows[0]!.approval,signal(),async(_,init)=>{
+    const {model,tools}=JSON.parse(String(init!.body));
+    if(tools){
+      elapsed+=6100;
+      if(++mains>4)throw new Error('Unexpected retry');
+      return stream(model,false,{name:'write_file',args:{path:'work/'+mains,text:'x'.repeat(mains===1?5000:41000)}},mains);
+    }
+    const frame={id:'synthetic',model,choices:[{index:0,delta:{role:'assistant',content:'partial summary'},finish_reason:null}]};
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(source){
+        if(++reads===1)source.enqueue(Buffer.from('data: '+JSON.stringify(frame)+'\n\n'));
+        else if(reads===2){
+          if(scenario==='direct')elapsed+=900000;
+          else armed=true;
+        }
+      },
+      cancel(){cancels++;},
+    },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.ok(mains>=3 && mains<=4);
+  assert.deepEqual([reads,cancels],[2,1]);
+  assert.equal(crossed,scenario!=='direct');
+  assert.equal(result.cleanup,'released');
+  assert.equal(result.pending,1);
+  assert.ok(result.heldMicros>0);
+  assert.equal(result.measured?.localComplete,true);
+  const eligible=scenario!=='denied' && scenario!=='revoked';
+  assert.equal(!!result.pairDeadline,eligible);
+  assert.equal(benchReport(id,root).nextApproval,eligible?rows[1]!.approval:null);
+});
+
 for(const mode of ['direct','nested','other-fault','revoked'] as const)
 test('T07 T25 T28 finishPair separates a private workspace deadline from denied access / '+mode,async t=>{
   const {root,doc,options}=contestLab(t);

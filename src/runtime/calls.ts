@@ -103,12 +103,14 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal) {
   finally { signal.removeEventListener('abort', end); }
 }
 
+type RequestCheck = (expired?:()=>void) => boolean;
+
 // Only the separate diagnostic entry point can supply the restricted
 // Pi transport. Offline suppliers cannot acquire a network target.
 export class Calls {
   readonly #abort = new AbortController();
   readonly #active = new Set<Promise<unknown>>();
-  readonly #checks = new Set<(expired?:()=>void) => boolean>();
+  readonly #checks = new Set<RequestCheck>();
   readonly #origins = new Map<string, Item['category']>();
   lastFailure: Refusal | undefined;
   constructor(readonly book: Ledger, readonly binding: Binding, private supplier: Supplier | DiagnosticAdapter,
@@ -145,27 +147,30 @@ export class Calls {
   source(version: string, category: 'prompt' | 'attachment' | 'reference') {
     remember(this.#origins, version, category);
   }
-  require(check: (expired?:()=>void) => boolean) {
+  require(check: RequestCheck) {
     this.#checks.add(check);
     return () => { this.#checks.delete(check); };
   }
-  #denial(authorized?: () => boolean, watching=false) {
+  #denial(authorized?: RequestCheck, watching=false, summary=false) {
     try {
-      if (authorized && !authorized()) return 'authorization';
-      for(const check of this.#checks){
+      // A live summary also rechecks the source Solver's binding and files.
+      // Carry its explicit deadline through the same path as the other guards.
+      const nested=watching && summary && authorized;
+      if (authorized && !nested && !authorized()) return 'authorization';
+      for(const check of nested?[nested,...this.#checks]:this.#checks){
         let expired=false;
         const ok=check(watching?()=>{expired=true;}:undefined);
         if(!ok || expired)return expired?'deadline':'authorization';
       }
     } catch { return 'authorization'; }
   }
-  #valid(authorized?:()=>boolean) {
+  #valid(authorized?:RequestCheck) {
     return !this.#denial(authorized);
   }
-  #blocked(req?: Request, authorized?: () => boolean, watching=false) {
+  #blocked(req?: Request, authorized?: RequestCheck, watching=false) {
     const gate = this.book.active(this.binding, req);
     if (!gate.ok) return new Refusal(gate.reason === 'inactive' ? 'aborted' : gate.reason);
-    const denied=this.#denial(authorized,watching);
+    const denied=this.#denial(authorized,watching,req?.purpose==='compression');
     // Only an explicit nested deadline can request a fresh ledger check.
     // Never infer the cause of a failed check from the clock afterwards.
     if(denied==='deadline'){
@@ -174,7 +179,7 @@ export class Calls {
     }
     if(denied)return new Refusal('authorization');
   }
-  #guard(controller: AbortController, req?: Request, authorized?: () => boolean) {
+  #guard(controller: AbortController, req?: Request, authorized?: RequestCheck) {
     const timer = setInterval(() => {
       try {
         const refusal = this.#blocked(req, authorized, true);
@@ -206,7 +211,7 @@ export class Calls {
     return task;
   }
 
-  call(packet: Packet, external?: AbortSignal, authorized?: () => boolean) {
+  call(packet: Packet, external?: AbortSignal, authorized?: RequestCheck) {
     return this.track(this.#send(packet, external, authorized));
   }
 
@@ -301,7 +306,7 @@ export class Calls {
     if (this.signal.aborted || !gate.ok) throw new Refusal(gate.ok ? 'aborted' : gate.reason);
   }
 
-  async #send(packet: Packet, external?: AbortSignal, authorized?: () => boolean): Promise<AssistantMessage> {
+  async #send(packet: Packet, external?: AbortSignal, authorized?: RequestCheck): Promise<AssistantMessage> {
     const { book, binding } = this;
     const { context, req, requote, paced } = this.#assemble(packet, this.#origins);
     const expiry = new AbortController();
