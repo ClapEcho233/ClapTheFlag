@@ -1679,3 +1679,30 @@ test('E1 showAdvice fits the dispatch checkpoint before sending the optional opi
   assert.ok(!skipped.some(s=>s.automatic));
   assert.ok(skipped.some(s=>s.bytes+(first.bytes-tight)>boundary));
 });
+
+for(const handoffHints of [false,true])
+test('T28 handoffHints reports remaining branches and accepts an existing proposal / '+handoffHints,async t=>{
+  let main=0,m=0,wrong=false;
+  const options={...team,requests:1,maxBranches:2,handoffHints};
+  const {r,contexts,requests,events}=await run(t,({request:q,context})=>{
+    if(q.purpose==='main')return ++main===1?answer('done'):pass();
+    assert.equal(q.purpose,'management');
+    if(++m===1)return tool('arrange',{op:'start',goal:'count the leaves',reason:'fixture'});
+    if(m===2){
+      wrong=JSON.stringify(context.messages).includes('proposal/');
+      return tool('goal',{question:'Count the leaves',basis:[]});
+    }
+    const msg=context.messages.findLast(v=>v.role==='toolResult') as {content:{text:string}[]};
+    const ref=JSON.parse(msg.content[0]!.text);
+    return tool('arrange',{op:'start',goal:ref.id,reason:'fixture'});
+  },{team:options});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(main,2);
+  assert.equal(m,3);
+  assert.equal(wrong,handoffHints);
+  const first=contexts[requests.findIndex(q=>q.purpose==='management')]!;
+  assert.equal(texts(first).includes('branchSlots'),handoffHints);
+  if(handoffHints)assert.ok(JSON.stringify(first.messages).replaceAll('\\','').includes('"branchSlots":1'));
+  assert.equal(events.filter(e=>e.type==='team_tool'&&e.name==='arrange'&&e.result?.isError).length,1);
+  assert.equal(events.filter(e=>e.type==='team_tool'&&e.name==='arrange'&&!e.result?.isError).length,1);
+});

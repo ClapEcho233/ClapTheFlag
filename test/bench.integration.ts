@@ -1734,7 +1734,7 @@ test('T28 T31 developmentOf requires a stopped exposed original, keeps its score
   await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
   change.run('exposed',original.id);
   for(const i of [1,2]){
-    const id=i===1?dev.id:(await freezeBench({...variant,organize:true,semantic:true,waitForCompression:true,
+    const id=i===1?dev.id:(await freezeBench({...variant,organize:true,semantic:true,handoffHints:true,waitForCompression:true,
       turnSpace:true,sharePublished:true,expires:variant.expires+1},root)).id;
     const {rows:[row]}=await selectBench(id,[doc.id],root);
     assert.equal(row!.family,rows[0]!.family);
@@ -1743,6 +1743,7 @@ test('T28 T31 developmentOf requires a stopped exposed original, keeps its score
     assert.equal(pr.trials[0]!.arm,'B');
     assert.match(pr.trials[0]!.compaction.windowCut?.focus??'',/失败条件/);
     assert.equal(pr.recipe.developmentOf,original.id);
+    assert.equal(pr.trials[0]!.team!.options.handoffHints,i===2?true:undefined);
     assert.equal(pr.trials[0]!.team!.options.requests,1);
     change.run('unknown',original.id);
     assert.equal(benchReport(id,root).nextApproval,null);
@@ -2246,7 +2247,7 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
   const feature=mode==='combined'?'semantic':mode;
   const {root,doc,options}=contestLab(t);
   const recipe:BenchRecipe={...options,capMicros:3000000,totalMicros:6000000,minIntervalMs:6100,reviewSec:300,
-    [feature]:true,...(mode==='combined'&&{privateWork:true,sharePublished:true,showTime:true,showAdvice:true,
+    [feature]:true,...(mode==='combined'&&{privateWork:true,sharePublished:true,handoffHints:true,showTime:true,showAdvice:true,
       pageFirst:true,windowCut:true,summarySpace:true,turnSpace:true,waitForCompression:true,wordHits:true,
       briefSummary:true,organize:true,semantic:true,finishPair:true,
       ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific']})})};

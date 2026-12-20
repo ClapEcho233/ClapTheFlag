@@ -102,6 +102,8 @@ npm run team -- rehearse clean
 
 新计划在 `privateWork` 下可另选 `"sharePublished":true`。仅协作组 Solver 能用 `publish_file` 明确发布当前单个文件版本。`published_files` 按版本读或向尚未写入的分支独立复制一个版本。默认关闭，无自动继承。见[工作区约束](DESIGN.md#84-持久化工作区与文件操作)。
 
+本机 Flash 赛事协作配对和开发计划可选 `"handoffHints":true`，管理者可见剩余分支名额和可恢复状态，工具说明标明目标编号、恢复和原文访问范围。只影响协作组，默认关闭。见[串行探索](DESIGN.md#67-串行探索独立实验默认关闭)。
+
 macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits":["misc","scientific"]`。需要 Apple 命令行工具和 uv 已安装的 `cpython-3.13.12-macos-aarch64-none`。在受信工作区显式运行 `/usr/bin/python3 -IBS scripts/prepare-python-kits.py`，首次准备仅从锁定来源下载指定 wheel。加 `--verify` 离线复核。用 `npm run build && CTF_TEST_PYTHON_KITS=1 node --test --test-name-pattern='native Python environments' dist/test/bench.integration.js` 验证双臂实际运行。库版本与计算限额见[研究环境](DESIGN.md#35-研究环境的预览与冻结)。
 
 换机时可用[离线导入器](scripts/contest-snapshot.mjs)核对同一题集。`node scripts/contest-snapshot.mjs list` 打印期望的本地文件名和固定提交的官方原件地址。将所列 20 份原件保存在仅所有者可读写的独立目录，文件权限 0400 或 0600。赛事元数据含本地判题信息，禁止外发给模型。`node scripts/contest-snapshot.mjs verify <目录>` 只读校验。目标目录尚不存在时，`node scripts/contest-snapshot.mjs prepare <目录>` 在项目已有的 `benchmarks/` 下创建快照。两个命令都不联网、不覆盖现有快照，使用锁文件已包含的 YAML 解析器。

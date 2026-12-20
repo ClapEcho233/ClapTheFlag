@@ -280,3 +280,21 @@ test('E0 a revision between preparing a read and delivering it still notifies th
   assert.deepEqual(b.notices('resumed',[page],view),[]);
   assert.deepEqual(b.notices('late',[],view),[{session:'late',item:page,cause:current}]);
 });
+
+test('T28 handoffHints exposes only operations and preserves disabled previews',()=>{
+  const base={...plan,shareFacts:true,requests:1,maxBranches:3},settings={cleanRoomRetries:0};
+  const off={...base,handoffHints:false},on={...base,handoffHints:true};
+  assert.deepEqual(previewTeam(off,settings,note),previewTeam(base,settings,note));
+  assert.notEqual(previewTeam(on,settings,note).hash,previewTeam(base,settings,note).hash);
+  assert.throws(()=>previewTeam({...on,requests:2},settings,note));
+  const opts={...plan,requests:1,handoffHints:true};
+  assert.throws(()=>previewTeam(opts,settings,note));
+  const message=(options:typeof base,name:string,role:'management'|'main'='management')=>
+    teamTools(options,role,async()=>{throw new Error('schema only');}).find(t=>t.name===name)!.description;
+  assert.doesNotMatch(message(base,'arrange'),/proposal\//);
+  assert.match(message(on,'arrange'),/goal\/.*proposal\//);
+  assert.match(message(on,'arrange'),/paused/);
+  assert.match(message(on,'board_read','main'),/read_trace/);
+  assert.match(message(on,'signal','main'),/handoff/);
+  assert.doesNotMatch(message(on,'board_read','main'),/published_files/);
+});

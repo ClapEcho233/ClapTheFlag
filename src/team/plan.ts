@@ -19,7 +19,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 export type TeamOptions = {
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -119,6 +119,16 @@ export function teamTools(o:TeamOptions, role:Role,
       description='针对修订登记异议和可核对的反证。';
     }
     if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
+    if (o.handoffHints) {
+      if (name==='arrange') description+=' 可省略 goal。若指定，仅填当前黑板 goal/ 或 proposal/ 的完整 id。'+
+        '新目标先用 goal 工具登记，说明写 reason。branchSlots 是剩余新建名额。start 需空闲且有名额。'+
+        'resume 指定 paused 且 resumable 的 session，不消耗新名额。pause 可保留会话，end 不可恢复。';
+      if (name==='signal') description+=' help 保持运行，handoff 暂停供恢复，end 结束本分支且不可恢复。';
+      if (name==='board_read' && role==='main') description+=' read_trace 分页仅限本分支。'+
+        (o.shareFacts?'共享事实可用 evidence_read 按引文核对。':'')+
+        (o.sharePublished?'同伴明确发布的文件请用 published_files。':'');
+      if (name==='consult' && o.independent) description+=' independent 先独立检查再对照。evidence 传可见黑板的 id 与 rev。';
+    }
     return {name,label:name,description,parameters,executionMode:'sequential',
       execute:(id,args,signal)=>run(name,id,args as Record<string,unknown>,signal)};
   });
@@ -150,11 +160,12 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
+  if (fields.get('handoffHints')===false) fields.delete('handoffHints');
   if (fields.get('showAdvice')===false) fields.delete('showAdvice');
   if (fields.get('privateWork')===false) fields.delete('privateWork');
   if (fields.get('sharePublished')===false) fields.delete('sharePublished');
@@ -182,6 +193,7 @@ export function teamOptions(options:TeamOptions) {
       o.sharePublished && !o.privateWork ||
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
+      o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
       o.requests<o.solvers) throw new Error('Unsupported collaboration plan');
   return o;

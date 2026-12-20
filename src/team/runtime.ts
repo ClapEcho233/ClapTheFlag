@@ -50,7 +50,7 @@ function visibleReads(owner:ReadState,messages:Message[]) {
 }
 const agent=(role:Role,worker:string,branch:string=randomUUID()):Agent=>({role,worker,branch,session:randomUUID()});
 const running=(a:Agent):Solver=>({agent:a,state:'running'});
-const errorResult=()=>({content:[{type:'text' as const,text:'操作不可用，请核对当前授权、修订及角色。'}],details:{},isError:true});
+const errorResult=(text='操作不可用，请核对当前授权、修订及角色。')=>({content:[{type:'text' as const,text}],details:{},isError:true});
 const teamResult=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}});
 
 export type BranchOutcome=Awaited<ReturnType<typeof executeBranch>> & {teamRoom?:TeamRoom|undefined};
@@ -658,7 +658,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         if (publishing) publication=book.publishable(binding,t.agent,input);
         const value=publication??operate(t,name,args,action,id);
         result=teamResult(value);
-      } catch {result=errorResult();}
+      } catch (e) {
+        // Only describe public arguments, never the existence of a hidden object.
+        result=errorResult(o.handoffHints && name==='arrange' && e instanceof Error && e.message==='Unknown goal'
+          ? '请省略 goal，或传可见且有效的 goal/ 或 proposal/ 完整 id。可先用 goal 工具登记新目标。' : undefined);
+      }
       try {
         save();
         if (!book.endEffect(binding,action,digest(result),undefined,undefined,publication)) throw new Error('Unsettled effect');
@@ -736,7 +740,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     log('wake',{agent:a,ids,deadline});
     save();
     try {
-      const failure=await advisor(t,{changes,index,...(files && {published:files.index()}),solvers:s.solvers.map(x=>({session:x.agent.session,state:x.state,goal:x.goal})),
+      const failure=await advisor(t,{changes,index,...(files && {published:files.index()}),
+        ...(o.handoffHints && {branchSlots:Math.max(0,branchSlots())}),
+        solvers:s.solvers.map(x=>({session:x.agent.session,state:x.state,goal:x.goal,
+          ...(o.handoffHints && {resumable:x.state==='paused' && !!x.history})})),
         consultations:s.consultations,resources:{remaining:book.balance(job),solveAt:scope.solveAt,submissions:p.remaining()}},
         deadline,s.history);
       const d=t.decision;
