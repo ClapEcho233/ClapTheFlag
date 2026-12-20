@@ -209,11 +209,16 @@ export class SolverMemory {
     this.#schedule();
   }
 
-  isolated() {
+  isolated(expired?:()=>void) {
     if (this.#deadline !== null && this.#clock() >= this.#deadline) this.#cleanup();
     const w = this.options.work;
-    return (!!w && !this.store.workReadable(this.reader, w.book, w.binding)) ||
-      this.store.isolationPending(this.options.trialId, this.options.branchId);
+    let deadline=false;
+    if(w && !this.store.workReadable(this.reader,w.book,w.binding,expired && (()=>{deadline=true;}))){
+      // Still inaccessible. A genuine isolation has priority over the clock.
+      if(deadline && !this.store.isolationPending(this.options.trialId,this.options.branchId))expired?.();
+      return true;
+    }
+    return this.store.isolationPending(this.options.trialId, this.options.branchId);
   }
 
   isolationReasons() {

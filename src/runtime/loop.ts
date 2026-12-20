@@ -26,7 +26,7 @@ import type { References } from './reference.js';
 type Brief = { id: string; text: string; versions: string[] };
 type Delivery = 'submitted' | 'unknown' | 'unsent';
 export interface MemoryPort {
-  isolated(): boolean;
+  isolated(expired?:()=>void): boolean;
   workGoal?(input: unknown, currentBoardGoal?: (ref: Ref) => boolean): (Ref & { boardGoal?: true }) | undefined;
   reconcileWork?(action?: string): void;
   validHistory?(outputs: readonly string[], briefs: readonly string[], pending?: string): boolean;
@@ -65,6 +65,7 @@ export type SessionPort = {
   switchRoom:(action:string,manual:boolean)=>void;
 };
 export type BranchParams = {
+  finishPair?:true;
   session?:SessionPort;
   stageHistory?:(history:Continuation)=>void;
   planStop?:()=> 'permission_error'|'metering_error'|'provider_error'|undefined;
@@ -193,16 +194,18 @@ export async function executeBranch(params: BranchParams) {
   let required: { id: string; rev: number }[] = [];
   let confirmed: { action: string; tool: string; result: string }[] = [];
   let closed = false;
-  const verified = () => {
+  const verified = (expired?:()=>void) => {
     const reason = params.planStop?.();
     if (reason) {
       stop = reason;
       return false;
     }
-    if ((work && !book.verifyWork(binding)) || memory.isolated() || !matchesTask(workspace, task, w.plan.taskHash ?? digest(task)) ||
+    let deadline=false;
+    const clock=params.finishPair && expired?()=>{deadline=true;expired();}:undefined;
+    if ((work && !book.verifyWork(binding,clock)) || memory.isolated(clock) || !matchesTask(workspace, task, w.plan.taskHash ?? digest(task)) ||
         inspectWorkspace(workspace) !== (work && session ?
           book.workProof(binding,session.agent.branch,session.agent.worker) : current().workspace)) {
-      stop = 'safety_stop';
+      if(!deadline)stop = 'safety_stop';
       return false;
     }
     return validHistory(inFlight, dependencies, previousBrief || undefined);
@@ -621,7 +624,11 @@ export async function executeBranch(params: BranchParams) {
       ], { messages: [], tools }, engine, () => {}, calls.signal, calls.stream(prepare));
     }
     const after = current();
-    const cause = stop ?? (memory.isolated() ? 'safety_stop' : after.phase === 'cancelled' ? 'cancelled' :
+    // A private workspace closes at solveAt. A confirmed request deadline
+    // and a blocked read for that same reason do not constitute isolation.
+    let expired=false;
+    const clock=params.finishPair && calls.lastFailure?.reason==='deadline'?()=>{expired=true;}:undefined;
+    const cause = stop ?? (memory.isolated(clock) && !expired ? 'safety_stop' : after.phase === 'cancelled' ? 'cancelled' :
       ['pausing','paused','recovering'].includes(after.phase) ? 'interrupted' : stopReason(calls.lastFailure, after.rounds, calls, round));
     if (!session && !room && !after.checkpoint.concluded && after.phase === 'running') book.conclude(binding, cause);
     return { cause, room, manualRoom, required, versions: [...inherited], continuation };

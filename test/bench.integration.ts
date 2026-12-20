@@ -2174,10 +2174,64 @@ test('T07 T28 finishPair admits only the unsent mate after a local in-stream dea
   assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
 });
 
-for(const developmentOrder of ['AB','BA'] as const)
-test('T07 T28 T31 finishPair requires confirmed exposure and an intact deadline on the first development arm / '+developmentOrder,async t=>{
+for(const mode of ['direct','nested','other-fault','revoked'] as const)
+test('T07 T25 T28 finishPair separates a private workspace deadline from denied access / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,privateWork:true,finishPair:true,windowCut:true,pageFirst:true,
+    minIntervalMs:6100,reviewSec:900,expires:Date.now()+3600000};
+  const {id}=await freezeBench(base,root);
+  const {rows}=await selectBench(id,[doc.id],root);
+  const now=Date.now;
+  let elapsed=0,sends=0,reads=0,cancels=0,cross=false,crossed=false;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const active=Ledger.prototype.active;
+  t.mock.method(Ledger.prototype,'active',function(this:Ledger,...args:Parameters<typeof active>){
+    const result=active.apply(this,args);
+    // Enter an actual request guard just before expiry. The next internal
+    // workspace lookup will see the same Job just after its deadline.
+    if(cross && !crossed && result.ok){
+      crossed=true;
+      elapsed+=900000;
+      if(mode==='other-fault')return {ok:false,reason:'authorization'} as const;
+      if(mode==='revoked')this.revoke(args[0].job,'main');
+    }
+    return result;
+  });
+  const result=await simulateBench(root,id,rows[0]!.approval,signal(),async(_,init)=>{
+    const {model}=JSON.parse(String(init!.body));
+    if(++sends===1){
+      elapsed+=6100;
+      return stream(model,false,{name:'write_file',args:{path:'work/probe.txt',text:'fixture'}},1);
+    }
+    if(sends!==2)throw new Error('Unexpected retry');
+    const frame={id:'synthetic',model,choices:[{index:0,delta:{role:'assistant',content:'interrupted'},finish_reason:null}]};
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(source){
+        if(++reads===1)source.enqueue(Buffer.from('data: '+JSON.stringify(frame)+'\n\n'));
+        else if(reads===2){
+          if(mode==='direct')elapsed+=900000;
+          else cross=true;
+        }
+      },
+      cancel(){cancels++;},
+    },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.deepEqual([sends,reads,cancels],[2,2,1]);
+  assert.equal(crossed,mode!=='direct');
+  assert.equal(result.cleanup,'released');
+  assert.equal(result.pending,1);
+  assert.ok(result.heldMicros>0);
+  assert.equal(result.measured?.localComplete,true);
+  const eligible=mode==='direct'||mode==='nested';
+  assert.equal(!!result.pairDeadline,eligible);
+  assert.equal(benchReport(id,root).nextApproval,eligible?rows[1]!.approval:null);
+});
+
+for(const privateWork of [false,true])for(const developmentOrder of ['AB','BA'] as const)
+test('T07 T28 T31 finishPair requires confirmed exposure and an intact deadline on the first development arm / '+
+    developmentOrder+' privateWork='+privateWork,async t=>{
   const {root,options,doc}=contestLab(t);
-  const base={...options,minIntervalMs:6100,reviewSec:900,expires:Date.now()+3_600_000};
+  const base={...options,privateWork,minIntervalMs:6100,reviewSec:900,expires:Date.now()+3_600_000};
   const first=await freezeBench(base,root);
   const {rows}=await selectBench(first.id,[doc.id],root);
   const answer:typeof fetch=async(_,init)=>stream(JSON.parse(String(init!.body)).model,false,

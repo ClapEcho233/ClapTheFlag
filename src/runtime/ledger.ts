@@ -1277,10 +1277,15 @@ export class Ledger {
       return true;
     } catch { return false; }
   }
-  verifyWork(binding: Binding) {
+  verifyWork(binding: Binding, expired?:()=>void) {
     const w = this.state(binding.job);
     w.at = integer(this.#now(), w.at);
-    return same(binding, w.active) && this.#verifyWork(w);
+    if(!same(binding,w.active))return false;
+    if(expired && w.phase==='running' && w.at>=w.plan.solveAt){
+      expired();
+      return false;
+    }
+    return this.#verifyWork(w);
   }
   beginEffect(binding: Binding, id: string, kind: string, args: unknown, work?: WorkBase, agent?:Agent) {
     return this.#change(binding.job, w => {

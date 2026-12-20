@@ -108,7 +108,7 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal) {
 export class Calls {
   readonly #abort = new AbortController();
   readonly #active = new Set<Promise<unknown>>();
-  readonly #checks = new Set<() => boolean>();
+  readonly #checks = new Set<(expired?:()=>void) => boolean>();
   readonly #origins = new Map<string, Item['category']>();
   lastFailure: Refusal | undefined;
   constructor(readonly book: Ledger, readonly binding: Binding, private supplier: Supplier | DiagnosticAdapter,
@@ -145,27 +145,39 @@ export class Calls {
   source(version: string, category: 'prompt' | 'attachment' | 'reference') {
     remember(this.#origins, version, category);
   }
-  require(check: () => boolean) {
+  require(check: (expired?:()=>void) => boolean) {
     this.#checks.add(check);
     return () => { this.#checks.delete(check); };
   }
-  #valid(authorized?: () => boolean) {
+  #denial(authorized?: () => boolean, watching=false) {
     try {
-      if (authorized && !authorized()) return false;
-      for (const check of this.#checks) if (!check()) return false;
-    }
-    catch { return false; }
-    return true;
+      if (authorized && !authorized()) return 'authorization';
+      for(const check of this.#checks){
+        let expired=false;
+        const ok=check(watching?()=>{expired=true;}:undefined);
+        if(!ok || expired)return expired?'deadline':'authorization';
+      }
+    } catch { return 'authorization'; }
   }
-  #blocked(req?: Request, authorized?: () => boolean) {
+  #valid(authorized?:()=>boolean) {
+    return !this.#denial(authorized);
+  }
+  #blocked(req?: Request, authorized?: () => boolean, watching=false) {
     const gate = this.book.active(this.binding, req);
     if (!gate.ok) return new Refusal(gate.reason === 'inactive' ? 'aborted' : gate.reason);
-    if (!this.#valid(authorized)) return new Refusal('authorization');
+    const denied=this.#denial(authorized,watching);
+    // Only an explicit nested deadline can request a fresh ledger check.
+    // Never infer the cause of a failed check from the clock afterwards.
+    if(denied==='deadline'){
+      const current=this.book.active(this.binding,req);
+      if(!current.ok && current.reason==='deadline')return new Refusal('deadline');
+    }
+    if(denied)return new Refusal('authorization');
   }
   #guard(controller: AbortController, req?: Request, authorized?: () => boolean) {
     const timer = setInterval(() => {
       try {
-        const refusal = this.#blocked(req, authorized);
+        const refusal = this.#blocked(req, authorized, true);
         if (refusal) controller.abort(refusal);
       } catch { controller.abort(); }
     }, 20);

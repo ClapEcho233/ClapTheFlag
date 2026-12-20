@@ -953,9 +953,14 @@ export class EvidenceStore {
     return row ? JSON.parse(String(row.details)) as WorkSettlement & { action: string; snapshot?: string } : undefined;
   }
 
-  workReadable(reader: Reader, book: Ledger, binding: Binding) {
+  workReadable(reader: Reader, book: Ledger, binding: Binding, expired?:()=>void) {
     const branch=reader.branchId;
-    if (!branch || !reader.workerId || !book.active(binding).ok) return false;
+    if (!branch || !reader.workerId) return false;
+    const gate=book.active(binding);
+    if(!gate.ok){
+      if(gate.reason==='deadline' && expired && book.workProof(binding,branch,reader.workerId))expired();
+      return false;
+    }
     const proof=book.workProof(binding,branch,reader.workerId);
     if (!proof) return false;
     const committed = book.effects(binding.job).filter(e => e.state === 'done' && e.work?.commit &&

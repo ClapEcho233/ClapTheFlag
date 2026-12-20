@@ -399,11 +399,12 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         if(benchmark && (stopFault ??= observations.find(o=>o.fault)))
           return book.attempts(job).some(a=>a.stage==='pending_reconciliation')?'metering_error':'provider_error';
       });
-      const check = calls.require(() => !planStop?.() && !memory.isolated() && inspectWorkspace(workspace) === book.state(job).workspace);
+      const check = calls.require(expired => !planStop?.() && !memory.isolated(finishPair?expired:undefined) &&
+        inspectWorkspace(workspace) === book.state(job).workspace);
       let pending: ReturnType<typeof judge.decide> | undefined;
       try {
         const params:BranchParams = {
-          ...(planStop && {planStop}),
+          ...(planStop && {planStop}), ...(finishPair && {finishPair:true}),
           calls, config, task, memory, workspace, ...(parent && { initialBrief: memory.brief('cleanroom') }),
           ...(plan.study.includes('drafts') && {drafts:true}),
           ...(pair?.comparison==='drafts' && { observeCandidate(event:CandidateEvent) {

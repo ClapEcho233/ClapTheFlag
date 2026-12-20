@@ -175,13 +175,19 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     }
     return edits;
   };
-  const permitted=()=>{
+  const permitted=(expired?:()=>void)=>{
     const w=state();
     const main=w.grants.find(g=>g.purpose==='main');
-    return !root.signal.aborted && !p.planStop?.() && book.active(binding).ok && !!main && now()<main.expires &&
-      plan.sources.every(v=>main.versions.includes(v)) && inspectWorkspace(p.workspace)===w.workspace &&
-      !memory.isolated() && !s.solvers.some(x=>store.isolationPending(trialId,x.agent.branch)) &&
-      store.validTeam(trialId,revision) && !!corrections() && (!plan.work || workReadable(root,memory,agents()));
+    if(root.signal.aborted || p.planStop?.())return false;
+    const gate=book.active(binding);
+    if(!gate.ok){
+      if(gate.reason==='deadline')expired?.();
+      return false;
+    }
+    return !!main && now()<main.expires && plan.sources.every(v=>main.versions.includes(v)) &&
+      inspectWorkspace(p.workspace)===w.workspace && !memory.isolated(expired) &&
+      !s.solvers.some(x=>store.isolationPending(trialId,x.agent.branch)) &&
+      store.validTeam(trialId,revision) && !!corrections() && (!plan.work || workReadable(root,memory,agents(),expired));
   };
   const available=()=>!cause && !switching && !receive() && permitted();
   const ongoing=()=>s.solvers.filter(x=>x.state==='running');
@@ -207,7 +213,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     }
     const c=new Calls(book,binding,session.adapter??p.ask!,now,p.probe,session.writer);
     active.add(c);
-    c.require(()=>!cause && (!switching || switching.by.session===a.session) && permitted());
+    c.require(expired=>!cause && (!switching || switching.by.session===a.session) && permitted(p.finishPair?expired:undefined));
     return c;
   };
   const close=async(c:Calls)=>{await c.retire();active.delete(c);};
@@ -1027,7 +1033,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           JSON.stringify({index,goal:goal?{...reference(goal),question:goal.title}:undefined,
             ...(directory?.length && {published_files:directory}),...(published?.length && {published}),...(x.snapshot && {inheritedSnapshot:x.snapshot})}):''};
     };
-    const unwatch=calls.require(()=>x.state==='running' && !local.isolated());
+    const unwatch=calls.require(expired=>x.state==='running' && !local.isolated(p.finishPair?expired:undefined));
     try {
       if (x.inherit) {
         x.snapshot=files!.inherit(x.inherit,a,workspace,local);
