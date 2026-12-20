@@ -27,13 +27,14 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
+  compactReceipts?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','privateWork','sharePublished','handoffHints','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -138,6 +139,11 @@ export function benchRecipe(input: BenchRecipe) {
       r.pythonKits=enabled;
     }
   }
+  if (fields.has('compactReceipts')) {
+    if (typeof input.compactReceipts!=='boolean' || input.compactReceipts && !r.pythonKits)
+      throw new Error('compactReceipts requires a Flash contest with Python environments');
+    if (input.compactReceipts) r.compactReceipts=true;
+  }
   if(fields.has('kitMemoryMiB')) {
     const mib=kitMemory(fields.get('kitMemoryMiB'),!!r.pythonKits);
     if(mib)r.kitMemoryMiB=mib;
@@ -208,6 +214,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:r.wordHits}),
   ...(r.waitForCompression && {waitForCompression:true}),
+  ...(r.compactReceipts && {compactReceipts:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
@@ -265,7 +272,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     // File sharing is always explicit and restricted to the collaboration Solver.
     const share=!!recipe.sharePublished && setting==='collaboration';
     const sharing=['published_files','publish_file'];
-    if (!isDeepStrictEqual(spec.pythonKits?.initial,recipe.pythonKits) ||
+    if (spec.experiment?.compactReceipts!==recipe.compactReceipts ||
+        !isDeepStrictEqual(spec.pythonKits?.initial,recipe.pythonKits) ||
         spec.pythonKits?.kitMemoryMiB!==recipe.kitMemoryMiB || spec.experiment?.kitMemoryMiB!==recipe.kitMemoryMiB ||
         !isDeepStrictEqual(spec.pythonKits,first.pythonKits) ||
         spec.team && !isDeepStrictEqual(spec.team.options.pythonKits,recipe.pythonKits))
@@ -321,6 +329,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
       ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}),
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
+      ...(spec.experiment?.compactReceipts && {compactReceipts:true}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...(spec.experiment?.wordHits && {wordHits:spec.experiment?.wordHits}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
@@ -420,6 +429,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(preview.compaction,spec.compaction) ||
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
       !isDeepStrictEqual(preview.memoryStudy,spec.memoryStudy) ||
+      preview.experiment?.compactReceipts!==spec.experiment?.compactReceipts ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
@@ -512,6 +522,7 @@ export async function previewBench(id:string,lab?:string) {
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
       ...(item.preview.memoryStudy && {memoryStudy:item.preview.memoryStudy}),
       ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
+      ...(item.preview.experiment?.compactReceipts && {compactReceipts:true}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),

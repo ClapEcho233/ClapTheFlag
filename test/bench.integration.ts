@@ -2361,14 +2361,15 @@ test('T49 paired contest memory requires explicit grants and pins identical purp
   assert.equal(preview.sent,0);
 });
 
-for(const mode of ['semantic','organize','combined'] as const)
+for(const mode of ['semantic','organize','combined','scoped'] as const)
 test('T47 T48 T50 paired contest memory sends only the selected snapshot under both grants / '+mode,async t=>{
-  const feature=mode==='combined'?'semantic':mode;
+  const feature=mode==='combined'||mode==='scoped'?'semantic':mode;
   const {root,doc,options}=contestLab(t);
   const recipe:BenchRecipe={...options,capMicros:3000000,totalMicros:6000000,minIntervalMs:6100,reviewSec:300,
-    [feature]:true,...(mode==='combined'&&{privateWork:true,sharePublished:true,handoffHints:true,showTime:true,showAdvice:true,
-      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'half',waitForCompression:true,wordHits:true,
-      briefSummary:true,organize:true,semantic:true,finishPair:true,
+    [feature]:true,...((mode==='combined'||mode==='scoped')&&{privateWork:true,sharePublished:true,handoffHints:true,showTime:true,showAdvice:true,
+      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'half',waitForCompression:true,wordHits:mode==='scoped'?'scoped':true,
+      briefSummary:true,organize:mode==='combined',semantic:true,finishPair:true,
+      ...(mode==='scoped' && process.env.CTF_TEST_PYTHON_KITS==='1' && {compactReceipts:true}),
       ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific'],kitMemoryMiB:256})})};
   const p=await freezeBench(recipe,root);
   const {rows}=await selectBench(p.id,[doc.id],root);
@@ -2426,7 +2427,10 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
           return send('run_command',{command:'python3',code:'print("ochre\\nviolet") # private-source-label'});
         }
         if(feature==='semantic'){
-          if(round===2 && recipe.kitMemoryMiB)assert.equal(last().compute.record.effective.memoryBytes,256<<20);
+          if(round===2 && recipe.kitMemoryMiB){
+            assert.equal(last().compute.record.effective.memoryBytes,256<<20);
+            assert.equal(!!last().compute.budget.plan,!recipe.compactReceipts);
+          }
           if(round===2)return send('ask_memory',{query:'the last pigment',id:last().traceId,semantic:true});
           assert.equal(round,3);
           const answer=last().answers[0];
@@ -2520,4 +2524,93 @@ test('T25 T28 handoffHints permits explicit text transfer and hides unshared wor
   }
   assert.ok(managerReads>0);
   assert.equal(solverReads,1);
+});
+
+test('T25 T31 compactReceipts is limited to a frozen pair or development with Python kits',t=>{
+  const {options}=contestLab(t);
+  const full={...options,privateWork:true,pythonKits:['misc'] as ['misc']};
+  const on={...full,compactReceipts:true};
+  assert.deepEqual(benchRecipe(on),{...benchRecipe(full),compactReceipts:true});
+  const off={...full,compactReceipts:false};
+  assert.deepEqual(benchRecipe(off),benchRecipe(full));
+  const dev={...on,paired:false,developmentOf:'f'.repeat(64),minIntervalMs:6000,totalMicros:on.capMicros};
+  const devOff={...dev,compactReceipts:false};
+  assert.deepEqual(benchRecipe(dev),{...benchRecipe(devOff),compactReceipts:true});
+  for(const change of [{pythonKits:[]},{privateWork:false},{dataset:'InterCode-CTF'},{settings:['management']},
+    {route:'sol'},{paired:false,totalMicros:on.capMicros},{compactReceipts:1},{compactReceipts:'yes'},{compactReceipts:null},
+    {compactReceipts:undefined}])assert.throws(()=>benchRecipe({...on,...change} as BenchRecipe));
+});
+
+if(process.env.CTF_TEST_PYTHON_KITS==='1')
+test('T07 T25 T31 compactReceipts freezes both arms and shortens only the successful Solver copy',async t=>{
+  const {options,root,doc}=contestLab(t);
+  const base:BenchRecipe={...options,privateWork:true,pythonKits:['misc']};
+  const off=await freezeBench(base,root);
+  const on=await freezeBench({...base,compactReceipts:true},root);
+  assert.notEqual(off.id,on.id);
+  assert.equal(on.recipe.compactReceipts,true);
+  const {rows}=await selectBench(on.id,[doc.id],root);
+  const preview=await previewBench(on.id,root);
+  assert.equal(rows.length,2);
+  const {freeze,profile}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+on.id),directory:'0',policyId:on.id,capMicros:base.capMicros,
+    maxSubmissions:base.maxSubmissions,egress:{mode:'task' as const,expires:base.expires}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:base.totalMicros,
+    allowCompaction:true,privateWork:true as const,pythonKits:base.pythonKits!,paired:true as const,
+    ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const disabled=await freeze(profile('raccoon',practice,false,records));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...records,compactReceipts:false})),disabled);
+  const enabled=await freeze(profile('raccoon',practice,false,{...records,compactReceipts:true}));
+  assert.equal(enabled.approval,rows[0]!.approval);
+  assert.notEqual(enabled.approval,disabled.approval);
+  assert.equal(enabled.payload,disabled.payload);
+  assert.throws(()=>profile('raccoon',{...practice,...{compactReceipts:true}}),/compactReceipts/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,compactReceipts:true,pythonKits:[]}),/compactReceipts/);
+  for(const [i,row] of rows.entries()){
+    const {compactReceipts,...rest}=on.arms[i]!;
+    assert.equal(compactReceipts,true);
+    assert.deepEqual(rest,off.arms[i]);
+    assert.equal(preview.trials[i]!.compactReceipts,true);
+    let n=0,failure:unknown;
+    const run=await simulateBench(root,on.id,row.approval,signal(),async(_,init)=>{
+      try {
+        const body=JSON.parse(String(init!.body));
+        const send=(name:string,args:object)=>stream(body.model,false,{name,args},n);
+        if(++n===1)return send('run_command',{command:'python3',code:'print(17)'});
+        const reply=JSON.parse(body.messages.findLast((m:{role:string})=>m.role==='tool').content);
+        if(n===2){
+          assert.equal(reply.result.trim(),'17');
+          const {record,budget}=reply.compute;
+          assert.deepEqual(Object.keys(record).sort(),['effective','reading','stage']);
+          assert.deepEqual(Object.keys(budget).sort(),['availableCpuSeconds','availableMemoryBytes','remainingCpuMicros']);
+          assert.equal(record.stage,'settled');
+          assert.equal(record.reading.exit,0);
+          assert.equal(budget.remainingCpuMicros,900e6-record.reading.cpuMicros);
+          return send('run_command',{command:'python3',code:'raise ValueError()'});
+        }
+        if(n===3){
+          assert.equal(reply.compute.record.reading.exit,1);
+          assert.deepEqual(reply.compute.budget.plan,rest.pythonKits!.compute);
+          assert.equal(reply.compute.budget.settled,2);
+          return send('list_files',{});
+        }
+        assert.equal(n,4);
+        assert.equal(JSON.parse(reply.result).compute.settled,2);
+        return send('ctf_submit',{candidate:'example{made-up}'});
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.ok(run.accepted && run.independent);
+    assert.equal(run.requests,4);
+    assert.equal(run.cleanup,'released');
+    assert.equal(run.compute?.settled,2);
+    const file=join(root,'practice.sqlite');
+    const book=new Ledger(file,Date.now,true),store=new Evaluation(file,{readOnly:true});
+    try{
+      const job=store.worker(run.trialId).jobId;
+      assert.equal(book.state(job).plan.compactReceipts,true);
+      const saved=book.effects(job).find(e=>e.compute?.stage==='settled' && e.compute.reading.exit===0)?.compute;
+      assert.ok(saved?.stage==='settled' && saved.finished>=saved.at && saved.requested);
+    }finally{book.close();store.close();}
+  }
 });

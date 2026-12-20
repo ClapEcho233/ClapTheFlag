@@ -4,7 +4,7 @@ import type { Agent } from '../team/plan.js';
 import type { Ref } from '../team/board.js';
 import { fileTools, type FileTool } from './work-policy.js';
 import { Drafts, candidateEvent, type CandidateEvent } from './drafts.js';
-import { performWork, stageCommand, type WorkReceipt } from './work.js';
+import { performWork, presentedCompute, stageCommand, type WorkReceipt } from './work.js';
 import type { WorkChange, WorkSettlement } from './ledger.js';
 import { randomUUID } from 'node:crypto';
 import { runAgentLoop, runAgentLoopContinue, type AgentLoopConfig, type AgentToolResult } from '@earendil-works/pi-agent-core';
@@ -285,7 +285,8 @@ export async function executeBranch(params: BranchParams) {
           } }),
           ...(output.summary?.reason && { publicationReason: output.summary.reason }) };
         text = JSON.stringify({ ...trace, field: 'result', exit, reason: output.reason, result: publicResult(output.output, name),
-          ...(output.compute && {compute:output.compute}),...(work && { work: { ...output.summary, publication } }) });
+          ...(output.compute && {compute:presentedCompute(output,w.plan.compactReceipts===true)}),
+          ...(work && { work: { ...output.summary, publication } }) });
         if (name === 'run_command') book.notice(binding, 'command', { command, action, round, exit, reason: output.reason,
           // This event attests only to execution. It may outlive a cancelled endEffect.
           ...(work && { publication: 'unknown' }),

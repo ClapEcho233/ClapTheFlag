@@ -24,11 +24,11 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForCompression?:boolean;kitMemoryMiB?:number;
+  waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -57,6 +57,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.privateWork;
   delete copy.pythonKits;
   delete copy.kitMemoryMiB;
+  delete copy.compactReceipts;
   const libs=Object.hasOwn(records,'pythonKits')?kitNames(records.pythonKits):[];
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
   if (records.pageFirst) copy.pageFirst=true;
@@ -65,6 +66,11 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
+  if (Object.hasOwn(records,'compactReceipts')) {
+    if (typeof records.compactReceipts!=='boolean' || records.compactReceipts && !libs.length)
+      throw new Error('Invalid compactReceipts');
+    if (records.compactReceipts) copy.compactReceipts=true;
+  }
   if (Object.hasOwn(records,'kitMemoryMiB')) {
     const mib=kitMemory(records.kitMemoryMiB,libs.length>0);
     if(mib)copy.kitMemoryMiB=mib;
@@ -339,6 +345,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'wordHits')) throw new Error('wordHits is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
   if (practice && Object.hasOwn(practice,'pythonKits')) throw new Error('pythonKits is a benchmark option');
+  if (practice && Object.hasOwn(practice,'compactReceipts')) throw new Error('compactReceipts is a benchmark option');
   if (practice && Object.hasOwn(practice,'kitMemoryMiB')) throw new Error('kitMemoryMiB is a benchmark option');
   if (practice && Object.hasOwn(practice,'sharePublished') || records && Object.hasOwn(records,'sharePublished'))
     throw new Error('sharePublished is a team option');

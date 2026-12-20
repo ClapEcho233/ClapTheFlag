@@ -195,6 +195,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const privateWork=preview.experiment?.privateWork===true;
   if(digest(preview.experiment?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
      preview.experiment?.kitMemoryMiB!==preview.pythonKits?.kitMemoryMiB ||
+     preview.experiment?.compactReceipts!==undefined && (preview.experiment.compactReceipts!==true || !preview.pythonKits ||
+       preview.experiment.paired!==true && !preview.experiment.developmentOf) ||
      preview.pythonKits && !privateWork) throw new Error('Invalid Python environment authorization');
   if (privateWork!==(preview.privateWork!==undefined) || privateWork &&
       (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
@@ -327,6 +329,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
       ...(preview.pythonKits && {pythonKits:preview.pythonKits}),
+      ...(benchmark && preview.experiment?.compactReceipts && {compactReceipts:true}),
       ...((privateWork || (relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork)) && { workIndex: true }),
       taskHash: digest(task), judgeHash: digest(judge.identity), recipient, identity: identity.digest,
       solveAt, judgeAt, totalAt, estimateCurrency: currency, price, flexibleOutput: !!material,

@@ -14,6 +14,21 @@ type File = { path: string; version: string; sha256: string; action: string; inc
 type Snapshot = { format?: 'delta'; deleted?: string[]; exit: number; reason: string | null; branch: string; workspace: string; base: string; action: string; sources: string[]; files: File[] };
 export type WorkReceipt = { compute?:{record:ComputeRecord;budget:ReturnType<Ledger['computeUsage']>}; output: string; exit: number | null; reason: string | null; change?: WorkChange; delta?:Pick<Snapshot,'deleted'|'files'>; summary?: { publication?: 'not_executed' | 'unchanged' | 'not_committed' | 'staged';
   historical?: boolean; reason?: string; changes?: FileChange[]; snapshot?: string } };
+// Only the Solver's copy is shortened. The resource ledger still holds the
+// full record and list_files reports the full trial budget, including the plan.
+export function presentedCompute(receipt: WorkReceipt, enabled: boolean) {
+  const {compute, exit, reason, summary} = receipt;
+  if (!enabled || !compute || exit!==0 || reason!==null || summary?.reason!==undefined ||
+      summary?.publication!=='unchanged' && summary?.publication!=='staged') return compute;
+  const {record, budget} = compute;
+  if (record.stage!=='settled' || !budget || budget.active) return compute;
+  const {stage, effective, reading} = record;
+  if (reading.exit!==0 || reading.reason!==null || reading.peakBytes>effective.memoryBytes ||
+      reading.cpuMicros>effective.cpuSeconds*1e6) return compute;
+  const {remainingCpuMicros, availableCpuSeconds, availableMemoryBytes} = budget;
+  return {record:{stage,effective,reading}, budget:{remainingCpuMicros,availableCpuSeconds,availableMemoryBytes}};
+}
+
 type FileChange = { kind: string; path: string; version: string; incomplete?: boolean; derivedFrom?: string };
 type Args = Record<string, unknown>;
 const sha = (b: Buffer) => createHash('sha256').update(b).digest('hex');

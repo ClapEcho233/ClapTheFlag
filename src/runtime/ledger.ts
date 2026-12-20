@@ -31,6 +31,7 @@ export type Scope = {
   turnSpace?:true|'half';
   briefSummary?: true;
   pythonKits?: KitPolicy;
+  compactReceipts?: true;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
   identity: string; taskHash?: string; judgeHash?: string; recipient: string; limits: Limits; price?: Tariff; grants: Grant[];
@@ -138,6 +139,9 @@ function checkScope(p: Scope) {
       (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.maxBranches ||
        !p.team.options.independent || !p.team.options.planning)))
     throw new Error('Invalid waitForCompression scope');
+  if (p.compactReceipts!==undefined && (p.compactReceipts!==true || !p.pythonKits ||
+      p.recipient!==contestMemoryRecipient || !p.taskHash || team && (team.options.solvers!==1 || team.options.requests!==1)))
+    throw new Error('Invalid compactReceipts scope');
   if (p.pythonKits) {
     assertKits(p.pythonKits);
     if(!p.offlineWork || !p.workIndex || p.estimateCurrency!=='TOK' || p.team?.options.compute ||
