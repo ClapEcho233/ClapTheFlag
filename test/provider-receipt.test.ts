@@ -57,7 +57,7 @@ async function deadlineRun(mode:string,wire=partial,coalesced=false) {
       },
     },{highWaterMark:0});
     return new Response(body,{status:mode==='other-status'?201:200,headers:{'Content-Type':'text/event-stream'}});
-  });
+  },undefined,undefined,undefined,undefined,mode==='prior-failure'?()=>observations[0]:undefined);
   const quote=adapter.authorize(route.context,route.preview.capMicros,'main');
   const now=Date.now();
   const invoice=await adapter.send(route.context,{...quote,id:'local-request',purpose:'main',
@@ -80,6 +80,15 @@ test('T44 finishPair identifies a local solve deadline only after client termina
   assert.equal(observation.localEnd?.requestId,'local-request');
   assert.equal(observation.localEnd?.kind,'deadline');
   assert.ok(observation.localEnd!.at>=now);
+});
+
+for(const mode of ['manual','ok','prior-failure'])
+test('T44 an unrelated abort after a length frame cannot seal the pair / '+mode,async()=>{
+  const truncated=data({choices:[{index:0,delta:{},finish_reason:'length'}]});
+  const {observation,invoice}=await deadlineRun(mode,tool+truncated+bill);
+  assert.equal(observation.localEnd,undefined);
+  assert.deepEqual(invoice.usage,expected);
+  assert.deepEqual(invoice.reply.content,[]);
 });
 
 for(const mode of ['off','manual','external','untrusted','early','network','eof','other-status',

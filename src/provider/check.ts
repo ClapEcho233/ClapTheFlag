@@ -209,6 +209,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const records = pair ? pairDir(root,pair.comparison) : black ? blackDir(root) : trio ? trioDir(root) : root;
   if (spec || personal || experiment) maintainRetention(records);
   const observations: Observation[] = [];
+  let stopFault: Observation | undefined;
   const fenced=benchmark?benchStopped:stopped;
   const latest: { verdict: Verdict } = { verdict:'unsubmitted' };
   using diagnostics = plan.study.includes('diagnostics') ? new SolverDiagnostics(key) : undefined;
@@ -367,7 +368,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     while (store.acceptsRequests(trialId)) {
       const current = bound, workspace = ws;
       const provider = diagnosticAdapter(plan, key, observations, transport,
-        plan.study.includes('status') ? snapshot : plan.initialStatus ? () => budget()! : undefined, diagnostics,trace);
+        plan.study.includes('status') ? snapshot : plan.initialStatus ? () => budget()! : undefined, diagnostics,trace,
+        undefined, () => stopFault);
       const calls = new Calls(book, current, provider,Date.now,undefined,trace);
       active = calls;
       const memory = new SolverMemory(evidence, { trialId, jobId: job, workerId, branchId: current.branch,
@@ -389,7 +391,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       // next send immediately and keep the cause distinct from a revocation.
       const planStop:BranchParams['planStop']=experiment && (()=>{
         if(Date.now()>=experiment.expires || fenced(root,experiment.id))return 'permission_error';
-        if(benchmark && observations.some(o=>o.fault))
+        if(benchmark && (stopFault ??= observations.find(o=>o.fault)))
           return book.attempts(job).some(a=>a.stage==='pending_reconciliation')?'metering_error':'provider_error';
       });
       const check = calls.require(() => !planStop?.() && !memory.isolated() && inspectWorkspace(workspace) === book.state(job).workspace);
@@ -455,7 +457,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         const result:BranchOutcome = team ? await executeTeam({...params,memory,plan:team,now:Date.now,createWorkspace,recovered:false,
           remaining:()=>budget()?.submissions.remaining??Infinity,
           provider:(agent,writer)=>diagnosticAdapter(plan,key,observations,transport,
-            plan.initialStatus?()=>budget()!:undefined,diagnostics,writer,agent),
+            plan.initialStatus?()=>budget()!:undefined,diagnostics,writer,agent,()=>stopFault),
         }) : await executeBranch(params);
         const reason=planStop?.();
         if(reason){

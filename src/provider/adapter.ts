@@ -573,7 +573,8 @@ function advisorFrame(plan:Profile,agent:Agent,value:string):Profile {
 
 export function diagnosticAdapter(plan: Profile, credential: string, observations: Observation[],
   transport: typeof fetch = globalThis.fetch, snapshot?: () => SolverStatus,
-  diagnostics?: SolverDiagnostics, trace?: TraceWriter, agent?:Agent): DiagnosticAdapter & { queryRoom(brief: string): number; direct: DirectHistory | undefined } {
+  diagnostics?: SolverDiagnostics, trace?: TraceWriter, agent?:Agent,
+  stoppedOn?: () => Observation | undefined): DiagnosticAdapter & { queryRoom(brief: string): number; direct: DirectHistory | undefined } {
   const { preview, model, material } = plan;
   const role=preview.team?.roles.find(r=>r.purpose===agent?.role);
   if (agent && (!role || role.recipient!==preview.recipient)) throw new Refusal('authorization');
@@ -797,7 +798,9 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
       observation.elapsedMs = Math.ceil(performance.now() - start);
       if (refused) throw refused;
       const prior=observation.fault;
-      if (signal.aborted) observation.fault = 'aborted';
+      // Stopping on this very response may abort its still-open stream.
+      // Keep the fault that triggered the stop, never a sibling's fault.
+      if (signal.aborted && (!prior || stoppedOn?.() !== observation)) observation.fault = 'aborted';
       const usage = received.usage(reply.content.some(b => b.type === 'toolCall' || (b.type === 'text' && b.text.length > 0)));
       if (end?.closed && end.unlocked && end.boundary && !end.invalid &&
           signal.aborted && signal.reason instanceof Refusal && signal.reason.reason==='deadline' &&
