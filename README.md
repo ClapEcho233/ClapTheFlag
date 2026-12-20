@@ -104,6 +104,8 @@ npm run team -- rehearse clean
 
 [赛事调试与验收](DESIGN.md#106-专项能力评测)分开计分。`developmentOf` 绑定已结束且实际暴露的原配对计划，可单跑 B。要做同版本开发对照，需同时指定 `paired=true` 和 `developmentOrder="AB"` 或 `"BA"`，每次只选一个已曝光题族，与独立验收分开统计。开发题和新题配对可选 `briefSummary` 来缩短 Pi 摘要。两类新冻结的配对都可选 `finishPair`，在本地到期、最后一笔全额冻结并确认安全结束后，允许同题另一侧首次尝试，随后停批。这些选项都默认关闭。
 
+[跨环境开发配对](DESIGN.md#106-专项能力评测)仅适用于获准迁移的已曝光单张 PNG。受信控制端通过 `scripts/development-export.mjs` 只读核对来源，独立 Linux 环境用 `scripts/development-transfer.mjs` 接收。`developmentProof` 绑定一次新冻结，判据须受保护，结果与原环境分列。普通配对无需这项配置。
+
 启用 `pageFirst` 的本机 Flash 串行赛事计划可选 `"lowEffort":true`。两组预览的 `reasoningEffort` 都应为 `low`，单侧开发只查 B。与 `directSummary` 同开时，关闭思考的摘要不传强度。默认沿用供应商设置。
 
 串行赛事协作配对和开发题可用 `"showTime":"limits"` 查看两组主请求的剩余秒数、输出上限及截断处理，管理与咨询请求同时收到各自的剩余秒数和输出限制。不会放宽额度或期限。

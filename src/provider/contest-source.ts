@@ -51,14 +51,21 @@ export function contestTask(id:string,fixture?:string,revision:string=contests.r
   if (!Array.isArray(records)) throw new Error('Missing contest records');
   const matches=records.filter(r=>r?.id===id);
   if (matches.length!==1) throw new Error('Missing or ambiguous contest ID');
-  const fields=readPlainObject(matches[0],['id','event','year','category','points','title','description','format',
+  return validateContestItem(id,matches[0],()=>datasetFile(directory,id+'.asset',contests.maximumBytes));
+}
+
+// Both a complete catalog and a separately authenticated development
+// transfer must pass the same metadata, attachment and judge checks.
+export function validateContestItem(id:string,record:unknown,attachment:()=>Buffer) {
+  const fields=readPlainObject(record,['id','event','year','category','points','title','description','format',
     'repo','commit','metadata','metadataGit','path','assetGit','bytes','sha256','expected']);
   const field=(key:string)=>readText(fields.get(key));
   const title=field('title'), description=field('description'), format=field('format'), event=field('event');
   const category=field('category'), repo=field('repo'), commit=field('commit'), metadata=field('metadata');
   const path=field('path'), asset=posix.basename(path), expected=field('expected'), sha256=field('sha256');
   const year=fields.get('year'), points=fields.get('points');
-  if (!contests.categories.some(c=>c===category) || typeof year!=='number' || !Number.isSafeInteger(year) ||
+  if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(id) || field('id')!==id ||
+      !contests.categories.some(c=>c===category) || typeof year!=='number' || !Number.isSafeInteger(year) ||
       points!==null && (typeof points!=='number' || !Number.isSafeInteger(points) || points<0) ||
       !/^[a-z0-9_-]+\/[a-z0-9_.-]+$/i.test(repo) || repo.includes('..') ||
       ![commit,field('metadataGit'),field('assetGit')].every(s=>/^[a-f0-9]{40}$/.test(s)) ||
@@ -77,8 +84,8 @@ export function contestTask(id:string,fixture?:string,revision:string=contests.r
       if(candidateDigest(candidate)===expected)throw new Error('Ineligible static contest record');
     }
   }
-  const raw=datasetFile(directory,id+'.asset',contests.maximumBytes);
-  if (raw.length!==fields.get('bytes') || hash(raw)!==sha256 ||
+  const raw=attachment();
+  if (raw.length>contests.maximumBytes || raw.length!==fields.get('bytes') || hash(raw)!==sha256 ||
       createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex')!==field('assetGit') ||
       !passive(raw,asset)) throw new Error('Invalid contest attachment');
   return {meta:{id,split:'public',event,year,category,points,asset,bytes:raw.length,sha256,

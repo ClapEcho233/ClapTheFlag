@@ -20,6 +20,7 @@ import { commandStatus, revokeCommand } from '../provider/command.js';
 import { clearToContinue, validResult } from './plan.js';
 import { sha } from './cases.js';
 import { sessionStats } from './measure.js';
+import { developmentItem, freezeDevelopment, verifiedDevelopment } from './delegation.js';
 
 // Each contrast belongs to one distinct task. A single observation and an A/B pair
 // have different denominators. No policy here can authorize an open-ended batch.
@@ -29,6 +30,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   developmentOrder?: 'AB'|'BA';
+  developmentProof?: string;
   perspective?: boolean;
   solverRotation?: boolean;
   waitForCompression?: boolean;
@@ -49,6 +51,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
+    ...(Object.hasOwn(input,'developmentProof')?['developmentProof']:[]),
     ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder','perspective','solverRotation'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   const devPair=fields.has('developmentOrder');
@@ -72,6 +75,11 @@ export function benchRecipe(input: BenchRecipe) {
     totalMicros:input.totalMicros, expires:integer(input.expires,1), maxSubmissions:integer(input.maxSubmissions,1)};
   if (dev) r.developmentOf=input.developmentOf!;
   if (devPair) r.developmentOrder=input.developmentOrder!;
+  if (fields.has('developmentProof')) {
+    if (!devPair || typeof input.developmentProof!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentProof))
+      throw new Error('A transfer requires an exposed development pair');
+    r.developmentProof=input.developmentProof;
+  }
   if (fields.has('minIntervalMs')) r.minIntervalMs=integer(input.minIntervalMs,1);
   if (fields.has('dataset')) {
     if((input.dataset!==intercode.dataset && input.dataset!==contests.dataset) || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
@@ -356,6 +364,12 @@ export function benchStopped(root:string,id:string) {
 
 async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
   const recipe=benchRecipe(input);
+  if(recipe.developmentProof) {
+    if(!local.network)throw new Error('No delegated fixture');
+    verifiedDevelopment(local.root,recipe);
+  } else if(local.network && lstatSync(join(local.root,'development-source.json'),{throwIfNoEntry:false})) {
+    throw new Error('A delegated ledger cannot serve other benchmark plans');
+  }
   const settings=[...new Set(schedule(recipe).map(s=>s.setting))];
   const policies=await Promise.all(settings.map(async (setting,i)=>({setting,
     spec:await policySpec(recipe.route,recipe.capMicros,probe && local.network && !i,false,false,[],
@@ -469,7 +483,8 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
   const p=await policy(input,local,true);
   const kits=p.policies[0]!.spec.pythonKits;
   if(kits)verifyKits(kits);
-  const {id,at}=freezePolicy(local.root,p);
+  const {id,at}=p.recipe.developmentProof?
+    freezeDevelopment(local.root,p.recipe,()=>freezePolicy(local.root,p)):freezePolicy(local.root,p);
   return {id,at,recipe:p.recipe,selection:p.selection,network:p.network,order:p.order,metric:p.metric,stop:p.stop,
     arms:p.policies.map(({setting,spec})=>({setting,compaction:spec.compaction,model:spec.model.id,recipient:spec.recipient,
       revision:spec.revision,price:spec.price,tools:spec.declarations.map(t=>t.name),installation:spec.installation.digest,
@@ -546,7 +561,8 @@ function checkHistory(local:Paths,ids:string[],recipe:BenchRecipe) {
 type Slot=ReturnType<typeof schedule>[number];
 async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,create:boolean) {
   const {dataset,revision}=source(p.recipe);
-  const data=catalog(p.recipe).load(taskId,local.fixture);
+  const data=p.recipe.developmentProof?developmentItem(local.root,p.recipe,id,taskId):
+    catalog(p.recipe).load(taskId,local.fixture);
   const {meta,raw,expected}=data;
   const {prompt,...publicMeta}=meta;
   const manifest={source:dataset,id:meta.id,origin:revision,index:meta.split,category:meta.category,
@@ -608,9 +624,12 @@ export async function selectBench(id:string,ids:string[],lab?:string) {
   verifyPolicy(local.root,id,await policy(p.recipe,local,false));
   if (!Array.isArray(ids) || ids.length!==p.recipe.settings.length || !ids.every(t=>typeof t==='string') ||
       new Set(p.recipe.dataset?ids:ids.map(series)).size!==ids.length) throw new Error('Expected distinct benchmark tasks');
-  checkHistory(local,ids,p.recipe);
+  const delegated=p.recipe.developmentProof?verifiedDevelopment(local.root,p.recipe,id):undefined;
+  if (delegated) {
+    if (ids.length!==1 || ids[0]!==delegated.id) throw new Error('Wrong delegated task');
+  } else checkHistory(local,ids,p.recipe);
   const origin=p.recipe.developmentOf;
-  if (origin) {
+  if (origin && !delegated) {
     const previous=benchReport(origin,lab);
     if (!previous.recipe.paired || previous.recipe.developmentOf || previous.recipe.route!=='raccoon' ||
         previous.dataset!==contests.dataset || previous.revision!==source(p.recipe).revision ||
@@ -632,8 +651,9 @@ export async function selectBench(id:string,ids:string[],lab?:string) {
   const rows:Row[]=items.map(({row,material})=>{
     const {id:family}=registerFamily(db,material.task,material.provenance.family,material.raw);
     if (origin) {
-      const prior=roster(local,origin).rows.find(t=>t.id===row.id && t.family===family);
-      if (!prior || prior.sha256!==row.sha256 || prior.task!==row.task || !confirmedOrigin(db,origin,family))
+      const prior=delegated??roster(local,origin).rows.find(t=>t.id===row.id && t.family===family);
+      if (!prior || prior.id!==row.id || prior.family!==family || prior.sha256!==row.sha256 ||
+          prior.task!==row.task || !confirmedOrigin(db,origin,family))
         throw new Error('Development task differs from its confirmed origin');
     } else if(exposed(db,family))throw new Error('Task family is not fresh');
     return {...row,family};
@@ -742,7 +762,12 @@ export async function authorizeBench(id:string,approval:string,lab?:string) {
       throw new Error('Prior trial incomplete');
   }
   verifyPolicy(local.root,id,await policy(p.recipe,local,false));
-  checkHistory(local,[row.id],p.recipe);
+  if (!p.recipe.developmentProof) checkHistory(local,[row.id],p.recipe);
+  else {
+    const source=verifiedDevelopment(local.root,p.recipe,id);
+    if (source.id!==row.id || source.family!==row.family || source.task!==row.task || source.sha256!==row.sha256)
+      throw new Error('Changed development origin');
+  }
   const slot=schedule(p.recipe)[ordinal]!;
   const item=await materialize(local,id,p,row.id,slot,false);
   if(!isDeepStrictEqual({...item.row,family:row.family},row))throw new Error('Changed trial');
