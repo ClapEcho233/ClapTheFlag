@@ -99,9 +99,9 @@ export function buildTools(config: Resolved, run: Run, commands = false, work = 
     const name = tool as ToolName;
     const label = work && name === 'run_command' ?
       '独立离线进程。' + commandInput + 'python3 用 code 或已有 work/ 脚本 script 和当前 version。写入前用 writes 指定目标列表，每项含 path 和已有文件的 version；新文件预建为空。其余只读。没有 shell、网络、子进程。' +
-      (python?'预装 Python '+python.versions.runtime+'，默认可直接 import '+
+      (python?'预装 Python '+python.versions.runtime+'，可导入 '+
         python.initial.map(k=>k==='misc'?'PIL（Pillow '+python.versions.misc+'，misc）':'numpy（'+python.versions.scientific+'，scientific）').join(' 和 ')+
-        '。可用 libraries 选择本次加载的库名列表，空列表使用基础环境。启用预装库时默认 4 CPU 秒、'+python.compute.memoryBytes/(1<<20)+' MiB，resources={cpuSeconds,memoryBytes} 上限 8 秒、256 MiB，墙钟 12 秒。'+
+        '。省略 libraries 启用全部获准库，显式列表仅启用所列库，[] 使用基础环境。各命令不继承上次选择。启用预装库时默认 4 CPU 秒、'+python.compute.memoryBytes/(1<<20)+' MiB，resources={cpuSeconds,memoryBytes} 上限 8 秒、256 MiB，墙钟 12 秒。'+
         '基础环境及非 Python 命令上限 2 CPU 秒、64 MiB、墙钟 5 秒。共享 900 CPU 秒，list_files 可查余量。':
        compute?'可选 resources={cpuSeconds,memoryBytes}。默认 '+compute.cpuSeconds+' 秒、'+compute.memoryBytes+
         ' 字节。上限 '+compute.maxCpuSeconds+' 秒、'+compute.maxMemoryBytes+' 字节。全题共享 '+compute.totalCpuSeconds+

@@ -1984,7 +1984,8 @@ test('T07 T25 T31 native Python environments run isolated code under both grants
           const tool=body.tools.find((t:{function:{name:string}})=>t.function.name==='run_command').function;
           tools.push(tool);
           assert.ok(tool.parameters.properties.resources && tool.parameters.properties.libraries);
-          assert.match(tool.description,/Pillow.*numpy/);
+          assert.match(tool.description,/Pillow.*misc.*numpy.*scientific/);
+          assert.match(tool.description,/省略 libraries.*全部.*仅.*\[\].*基础环境.*不继承/);
           return py('from PIL import Image\nimport numpy as np\nprint(np.asarray(Image.new("L",(10,10),3)).sum())');
         }
         const reply=JSON.parse(body.messages.findLast((m:{role:string})=>m.role==='tool').content);
@@ -2172,6 +2173,11 @@ test('T25 locked libraries require metering and exact resources, versions and li
   assert.throws(()=>kitPolicy(['misc'],257));
   assert.throws(()=>assertKits({...single,compute:raised.compute}));
   assert.throws(()=>assertKits({...raised,kitMemoryMiB:256}));
+  const both=kitPolicy(['misc','scientific']);
+  for(const libraries of [['misc'],['scientific'],[]]){
+    assert.deepEqual(selectKits(both,'python3',{libraries}),libraries);
+    assert.deepEqual(selectKits(both,'python3',{}),['misc','scientific']);
+  }
   assert.deepEqual(selectKits(single,'python3',{}),['misc']);
   assert.throws(()=>selectKits(single,'wc',{libraries:[]}));
   assert.throws(()=>selectKits(single,'python3',{libraries:['scientific']}));
