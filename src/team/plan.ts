@@ -122,7 +122,7 @@ export function teamTools(o:TeamOptions, role:Role,
     if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
     if (o.handoffHints) {
       if (name==='arrange') description+=' 可省略 goal。若指定，仅填当前黑板 goal/ 或 proposal/ 的完整 id。'+
-        '新目标先用 goal 工具登记，说明写 reason。branchSlots 是剩余新建名额。start 需空闲且有名额。'+
+        '新目标先用 goal 登记，说明写 reason。solverSlots 是空闲 Solver 数，start、resume 均需空位。start 还需剩余新建名额 branchSlots。'+
         'resume 指定 paused 且 resumable 的 session，不消耗新名额。pause 可保留会话，end 不可恢复。';
       if (name==='signal') description+=' help 保持运行，handoff 暂停供恢复，end 结束本分支且不可恢复。';
       if (name==='board_read') description+=' query 按连续文本匹配，不展开正文。传 id 才返回段落。'+

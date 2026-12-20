@@ -19,7 +19,7 @@ import { compactHistory, summaryText, type BoardScope, type Checkpoint } from '.
 import { initialInputSize, initialMaterials, initialMessages } from './initial.js';
 import { Calls, Refusal, type Packet } from './calls.js';
 import { composeFirstTurn, derived, digest, upperBound, type Item } from './policy.js';
-import { buildTools, historyArguments, linksGoal, unavailableAssignment, unavailableWorkGoal, type ToolName } from './tools.js';
+import { buildTools, historyArguments, linksGoal, occupiedSolver, unavailableAssignment, unavailableWorkGoal, type ToolName } from './tools.js';
 import { inspectWorkspace, isolatedCommand, isolatedRead, matchesTask, validCommand, workspaceSources, type Workspace } from './workspace.js';
 import type { References } from './reference.js';
 
@@ -124,7 +124,8 @@ export function sanitize(messages: Message[]) {
         ? missingFile : message.toolName === 'request_clean_room' && first?.type === 'text' && first.text === unavailableRoom
         ? unavailableRoom : linksGoal(message.toolName) && first?.type === 'text' && first.text === unavailableWorkGoal
         ? unavailableWorkGoal : message.toolName==='arrange' && first?.type==='text' && first.text===unavailableAssignment
-        ? unavailableAssignment : '工具参数无效或动作未获准。';
+        ? unavailableAssignment : message.toolName==='arrange' && first?.type==='text' && first.text===occupiedSolver
+        ? occupiedSolver : '工具参数无效或动作未获准。';
       return { ...message, content: [{ type: 'text', text }], details: {} };
     }
     if (message.role === 'toolResult') return { ...message, details: {} };

@@ -9,6 +9,7 @@ import { arr, bool, int, lit, obj, oneOf, opt, str, union } from '@earendil-work
 import { KINDS } from '../evidence/ledger.js';
 import { toolsFor, type Resolved } from '../preview.js';
 
+export const occupiedSolver = '未登记，Solver 名额已满。start、resume 都需要空位。可 wait 保持当前探索，或 pause 指定运行中的 session 后再交接。';
 export const unavailableAssignment = '请省略 goal，或传可见且有效的 goal/ 或 proposal/ 完整 id。可先用 goal 工具登记新目标。';
 export const unavailableWorkGoal = 'goal 引用无效或不可用，未执行。可省略 goal。';
 export const linksGoal = (name: string) => ['write_file','edit_file','run_command'].includes(name);

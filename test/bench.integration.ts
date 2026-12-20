@@ -2615,9 +2615,10 @@ test('T07 T25 T31 compactReceipts freezes both arms and shortens only the succes
   }
 });
 
-test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requested check',async t=>{
+for(const busyStart of [false,true])
+test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requested check / busyStart='+busyStart,async t=>{
   const {root,doc,options}=contestLab(t);
-  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,showAdvice:true};
+  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,showAdvice:true,handoffHints:busyStart};
   assert.deepEqual(benchRecipe({...base,waitForAdvice:false}),benchRecipe(base));
   for(const change of [{waitForAdvice:1},{waitForAdvice:null},{minIntervalMs:5999},
       {settings:['management']},{dataset:'InterCode-CTF'}])
@@ -2631,7 +2632,7 @@ test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requ
   const now=Date.now,orig=Ledger.prototype.reserve,starts:number[]=[];
   const mainWaiting=Promise.withResolvers<void>(),managerWaiting=Promise.withResolvers<void>();
   const queued=new Set<string>(),admitted=new Set<string>();
-  let elapsed=0,main=0,manager=0,planning=0,seen=false;
+  let elapsed=0,main=0,manager=0,planning=0,seen=false,rejected=false;
   t.mock.method(Date,'now',()=>now()+elapsed);
   t.mock.method(Ledger.prototype,'reserve',function(this:Ledger,...args:Parameters<typeof orig>){
     const result=orig.apply(this,args);
@@ -2659,9 +2660,13 @@ test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requ
         if(has('arrange')){
           if(++manager===1){
             await Promise.race([mainWaiting.promise,new Promise(r=>setTimeout(r,2500).unref())]);
-            return send('board_read',{});
+            return busyStart?send('arrange',{op:'start',reason:'busy'}):send('board_read',{});
           }
-          if(manager===2)return send('consult',{mode:'planning',question:'suggest a check',evidence:[]});
+          if(manager===2){
+            const reply=JSON.parse(wire).messages.findLast((m:{role:string})=>m.role==='tool');
+            rejected=!!reply?.content?.includes('未登记，Solver 名额已满');
+            return send('consult',{mode:'planning',question:'suggest a check',evidence:[]});
+          }
           return send('arrange',{op:'start',reason:'another direction'});
         }
         if(has('advice')){
@@ -2684,5 +2689,6 @@ test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requ
   assert.equal(queued.size,1);
   assert.deepEqual(queued,admitted);
   assert.ok(starts.every((n,i)=>i===0||n-starts[i-1]!>=6100));
+  assert.equal(rejected,busyStart);
   assert.deepEqual({manager,planning,seen},{manager:3,planning:1,seen:true});
 });

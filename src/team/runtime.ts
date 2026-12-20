@@ -4,7 +4,7 @@ import { SolverMemory } from '../evidence/session.js';
 import { readText } from '../material.js';
 import type { StopCause } from '../judging.js';
 import { Calls, Refusal, type Supplier, type DiagnosticAdapter, type Probe } from '../runtime/calls.js';
-import { unavailableAssignment } from '../runtime/tools.js';
+import { occupiedSolver, unavailableAssignment } from '../runtime/tools.js';
 import { executeBranch, type BranchParams, type Continuation, type Resumption, type SessionPort } from '../runtime/loop.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
 import { derived, digest, integer, isMemoryPurpose, planOutbound, upperBound } from '../runtime/policy.js';
@@ -52,6 +52,7 @@ function visibleReads(owner:ReadState,messages:Message[]) {
 const agent=(role:Role,worker:string,branch:string=randomUUID()):Agent=>({role,worker,branch,session:randomUUID()});
 const running=(a:Agent):Solver=>({agent:a,state:'running'});
 const unknownGoal=new Error('Unknown goal');
+const busySolver=new Error('No active Solver slot');
 const errorResult=(text='操作不可用，请核对当前授权、修订及角色。')=>({content:[{type:'text' as const,text}],details:{},isError:true});
 const teamResult=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}});
 
@@ -183,6 +184,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   };
   const available=()=>!cause && !switching && !receive() && permitted();
   const ongoing=()=>s.solvers.filter(x=>x.state==='running');
+  const solverSlots=()=>Math.max(0,o.solvers-ongoing().length);
   const branchSlots=()=>o.maxBranches===undefined?Infinity:o.maxBranches-
     state().collaboration!.leases.filter(l=>l.agent.role==='main').length;
   const paused=()=>s.solvers.filter(x=>x.state==='paused' && x.history)
@@ -523,6 +525,12 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       case 'arrange': {
         const d=args as Decision;
         if (!s.wake || s.wake.action!==t.action()) throw new Error('No active wake');
+        if (d.op==='start' || d.op==='resume') {
+          // A new branch allowance does not provide a concurrent Solver slot.
+          // Reject before checkpointing an assignment that apply() would drop.
+          if (!solverSlots()) throw busySolver;
+          if (s.pending?.direct || p.remaining()<=0) throw new Error('Unavailable assignment');
+        }
         if (d.op==='start' && branchSlots()<=0) throw new Error('Branch limit');
         readText(d.reason);
         d.subscribe?.forEach(readText);
@@ -668,8 +676,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         result=teamResult(value);
       } catch (e) {
         // Only describe public arguments, never the existence of a hidden object.
-        result=errorResult(o.handoffHints && name==='arrange' && e===unknownGoal
-          ? unavailableAssignment : undefined);
+        result=errorResult(o.handoffHints && name==='arrange' ?
+          e===unknownGoal ? unavailableAssignment : e===busySolver ? occupiedSolver : undefined : undefined);
       }
       try {
         save();
@@ -749,7 +757,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     save();
     try {
       const failure=await advisor(t,{changes,index,...(files && {published:files.index()}),
-        ...(o.handoffHints && {branchSlots:Math.max(0,branchSlots())}),
+        ...(o.handoffHints && {branchSlots:Math.max(0,branchSlots()),solverSlots:solverSlots()}),
         solvers:s.solvers.map(x=>({session:x.agent.session,state:x.state,goal:x.goal,
           ...(o.handoffHints && {resumable:x.state==='paused' && !!x.history})})),
         // The question already names the disputed revision. The structured
@@ -781,7 +789,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     if (d.op==='pause'||d.op==='end') {
       if (x?.state==='running') x.switch=d.op;
     } else if (d.op==='resume' || d.op==='start') {
-      if (ongoing().length<o.solvers && p.remaining()>0) {
+      if (solverSlots()>0 && p.remaining()>0) {
         s.pending=d;
       }
     }

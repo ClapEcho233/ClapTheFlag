@@ -1757,3 +1757,35 @@ test('T28 handoffHints reports remaining branches and accepts an existing propos
   assert.equal(events.filter(e=>e.type==='team_tool'&&e.name==='arrange'&&e.result?.isError).length,1);
   assert.equal(events.filter(e=>e.type==='team_tool'&&e.name==='arrange'&&!e.result?.isError).length,1);
 });
+
+for (const op of ['start','resume'] as const) for (const handoffHints of [false,true])
+test('T28 a busy Solver slot cannot acknowledge a lost arrangement / '+op+'/'+handoffHints,async t=>{
+  let main=0,first='',m=0;
+  const returning=op==='resume';
+  const {r,events,contexts,requests}=await run(t,({request:q})=>{
+    if(q.purpose==='main'){
+      first||=q.agent!.session;
+      if(++main===1 && returning)return tool('signal',{kind:'handoff',reason:'save a checkpoint'});
+      if(main===(returning?2:1))return tool('signal',{kind:'help',reason:'check a reading'});
+      return pass();
+    }
+    if(++m===1 && returning)return command('start');
+    if(m===(returning?2:1))
+      return tool('arrange',{op,...(returning && {session:first}),reason:'try occupied slot'});
+    return command('wait');
+  },{team:{...team,requests:1,maxBranches:3,handoffHints},now:()=>100});
+  assert.equal(r.outcome,'solved',r.reason);
+  const arranged=events.filter(e=>e.type==='team_tool' && e.name==='arrange');
+  if(returning)assert.equal(arranged[0].result.isError,undefined);
+  const rejected=arranged[returning?1:0];
+  assert.equal(rejected.args.op,op);
+  assert.equal(rejected.result.isError,true);
+  assert.equal(rejected.result.content[0].text.includes('未登记'),handoffHints);
+  assert.ok(!events.some(e=>e.name==='wake_end' && e.decision?.reason==='try occupied slot'));
+  const solvers=requests.filter(q=>q.purpose==='main').map(q=>q.agent!.session);
+  assert.equal(new Set(solvers).size,returning?2:1);
+  assert.equal(solvers.at(-1),solvers.at(-2));
+  const inputs=contexts.filter((_,i)=>requests[i]!.purpose==='management');
+  assert.equal(texts(inputs[returning?1:0]!).replaceAll('\\','').includes('"solverSlots":0'),handoffHints);
+  if(returning)assert.equal(texts(inputs[0]!).replaceAll('\\','').includes('"solverSlots":1'),handoffHints);
+});
