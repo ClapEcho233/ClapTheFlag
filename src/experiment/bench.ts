@@ -28,6 +28,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   developmentOrder?: 'AB'|'BA';
+  perspective?: boolean;
   waitForCompression?: boolean;
   directSummary?: boolean;
   lowEffort?: boolean;
@@ -46,7 +47,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder','perspective'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   const devPair=fields.has('developmentOrder');
   if (devPair && (!dev || input.developmentOrder!=='AB' && input.developmentOrder!=='BA'))
@@ -237,6 +238,14 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('teamStatus requires command progress and response limits');
     if(input.teamStatus)r.teamStatus=true;
   }
+  if(fields.has('perspective')){
+    if(typeof input.perspective!=='boolean' || input.perspective && (r.route!=='raccoon' ||
+       r.dataset!==contests.dataset || !r.privateWork || !r.showAdvice || !r.pageFirst ||
+       (r.minIntervalMs??0)<6000 || fields.has('reviewSec') || r.sharePublished || r.waitForAdvice ||
+       r.handoffHints || r.sourcePages || r.advicePages || r.passProposal || r.signalProgress || r.teamStatus))
+      throw new Error('perspective requires serial Flash contest collaboration without management');
+    if(input.perspective)r.perspective=true;
+  }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
     r.reviewSec=integer(fields.get('reviewSec'),1);
@@ -298,6 +307,10 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:r.showTime})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
+  if (setting==='collaboration' && r.perspective) return {options:{
+    perspective:true,management:false,pages:false,planning:false,independent:true,solvers:1,requests:1,
+    handoffSec:180,reviewSec:300,reviewMicros:r.capMicros,storageBytes:2000000,
+    ...kitOptions(r),privateWork:true,showAdvice:true},cleanRoomRetries:0};
   const full=setting==='collaboration';
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
@@ -378,10 +391,20 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
           spec.team?.roles.some(role=>sharing.some(name=>role.tools.includes(name)!==(share && role.purpose==='main')) ||
             role.purpose!=='main' && role.tools.some(name=>name==='run_command' || fileTools.some(tool=>tool===name)))))
       throw new Error('Incompatible private workspace policy');
+    // B-only development has no A policy. Reconstruct its base purposes
+    // directly so the independent role is counted exactly once.
+    const mainPurposes=first.team ? ['main',...(first.config.allowCompaction?['compression']:[]),
+      ...(first.config.memoryAgent?['review']:[]),...memory] : first.purposes;
     // The sole permitted change to an existing tool is the opted-in progress field.
     const expected=recipe.signalProgress==='command' && !first.team && setting==='collaboration'?
       first.declarations.map(withCommandProgress):first.declarations;
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
+        spec.team.options.perspective!==recipe.perspective ||
+        recipe.perspective && (spec.team.options.management || spec.team.options.planning ||
+          spec.team.roles.length!==2 || spec.team.roles[1]?.purpose!=='independent' ||
+          !isDeepStrictEqual(spec.team.roles[1]?.tools,['advice']) ||
+          !isDeepStrictEqual(spec.purposes,[...mainPurposes,'independent']) ||
+          !isDeepStrictEqual(spec.declarations,expected)) ||
         spec.team.options.sourcePages!==recipe.sourcePages ||
         spec.team.options.advicePages!==recipe.advicePages ||
         spec.team.options.signalProgress!==recipe.signalProgress ||
@@ -415,6 +438,7 @@ function collaborationView(setting:Setting, team:Plan['policies'][number]['spec'
   if(setting!=='collaboration')return {};
   if(!team)throw new Error('Missing collaboration policy');
   return {team:{options:team.options,workspace:team.workspace,
+    ...(team.perspective && {perspective:team.perspective}),
     roles:team.roles.map(({purpose,role,tools})=>({purpose,role,tools}))}};
 }
 
@@ -545,6 +569,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
+      !isDeepStrictEqual(preview.team?.perspective,spec.team?.perspective) ||
       !isDeepStrictEqual(preview.team?.environment,spec.team?.environment) || preview.workspaceNetwork ||
       preview.externalSubmission || preview.retries || !preview.simulatedJudge)
     throw new Error('Frozen benchmark policy changed');

@@ -2,17 +2,68 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { Board, emptyBoard, emptyInbox, Inbox, presented, type View } from '../src/team/board.js';
-import { initialTeam, previewTeam, teamTools } from '../src/team/plan.js';
+import { bindTeam, initialTeam, perspectiveMaterials, previewTeam, teamPolicy, teamTools } from '../src/team/plan.js';
 import { PAGE_BYTES } from '../src/evidence/traces.js';
 import { note } from '../src/offline/fixtures.js';
+import { effectiveLimits, features, price } from '../src/offline/contract.js';
+import { resolveOptions } from '../src/preview.js';
 import { EvidenceStore } from '../src/evidence/store.js';
 import { lab, scope } from './runtime-lab.js';
 import { Ledger } from '../src/runtime/ledger.js';
-import { categories, roleFor } from '../src/runtime/policy.js';
+import { categories, contestMemoryRecipient, roleFor } from '../src/runtime/policy.js';
 
 const view:View={agent:{branch:'b',session:'m',worker:'w',role:'management'},versions:['v']};
 const plan={management:true,pages:true,planning:true,independent:true,solvers:1,requests:2,
   storageBytes:1_000_000,reviewSec:5,reviewMicros:10,handoffSec:1};
+
+test('E0 perspective keeps the disabled plan intact and bounds the complete public text allowance',()=>{
+  const settings={cleanRoomRetries:0};
+  assert.deepEqual(previewTeam({...plan,perspective:false},settings,note),previewTeam(plan,settings,note));
+  const choice={...plan,perspective:true,management:false,planning:false,pages:false,showAdvice:true,requests:1};
+  const preview=previewTeam(choice,settings,note);
+  assert.equal(preview.perspective?.publicTextBytes,PAGE_BYTES);
+  for(const invalid of [{management:true},{planning:true},{pages:true},{requests:2},{sharePublished:true},
+    {independent:false},{showAdvice:false},{sourcePages:true},{signalProgress:true},{maxBranches:2}])
+    assert.throws(()=>previewTeam({...choice,...invalid} as typeof choice,settings,note));
+  const task={...note,materials:[{name:'first',text:'a'.repeat(PAGE_BYTES-1)+'字'},
+    {name:'next',text:'bcd'},{name:'last',text:'unseen'}]};
+  const pages=perspectiveMaterials(task,false);
+  assert.ok('end' in pages[0]! && 'text' in pages[1]!);
+  assert.equal(pages[0]!.end,PAGE_BYTES-1);
+  assert.equal(pages[1]!.text,'b');
+  assert.deepEqual(pages[2],{name:'last',viewed:false});
+  assert.deepEqual(perspectiveMaterials(task,true),task.materials.map(({name})=>({name,viewed:false})));
+  assert.deepEqual(perspectiveMaterials({...note,materials:[{name:'item',text:'opaque\u0000data'}]},false),
+    [{name:'item',viewed:false}]);
+});
+
+test('E0 perspective retains private work, semantic lookups and required compression only in the serial scope',t=>{
+  const cfg=resolveOptions({cleanRoomRetries:0,maxOutputTokens:512,contextWindow:100000,
+    memoryAgent:true,allowCompaction:true,semantic:true});
+  const options={...plan,management:false,pages:false,planning:false,requests:1,perspective:true,
+    privateWork:true,showAdvice:true};
+  assert.throws(()=>teamPolicy(options,cfg,'other',true));
+  const policy=teamPolicy(options,cfg,contestMemoryRecipient,true);
+  assert.deepEqual(policy.roles[1]!.tools,['advice']);
+  assert.ok(policy.roles[0]!.tools.includes('run_command'));
+  const limits=effectiveLimits(cfg),account={currency:'TOK' as const,capMicros:700000};
+  assert.throws(()=>bindTeam(policy,cfg,note,price,limits,1000,1200,account));
+  const team=bindTeam(policy,cfg,{...note,source:'Contest-CTF'},price,limits,1000,1200,account);
+  const base=scope(),quota={micros:account.capMicros};
+  const p={...base,recipient:contestMemoryRecipient,team,taskHash:team.task,features:features(cfg),estimateCurrency:account.currency,
+    flexibleOutput:true as const,price,windowCut:true as const,pageFirst:true as const,waitForCompression:true as const,
+    offlineWork:true as const,workIndex:true as const,contestMemory:true as const,
+    family:{plan:base.global,id:'fixture',freshOnly:true},limits:{...limits,cleanRoomRetries:0,
+      job:quota,batch:quota,global:quota,minIntervalMs:6000},
+    grants:(['main','independent','compression','review','semantic'] as const).map(purpose=>({purpose,
+      recipient:contestMemoryRecipient,role:roleFor[purpose],categories:[...categories],versions:team.sources,
+      revision:'fixture',expires:base.solveAt}))};
+  const {book}=lab(t,p);
+  assert.equal(book.state(p.job).plan.waitForCompression,true);
+  assert.throws(()=>book.open({...p,limits:{...p.limits,minIntervalMs:5999}},'second'),/scope/);
+  const {pageFirst,...noPages}=p;
+  assert.throws(()=>book.open(noPages,'second'),/waitForCompression/);
+});
 
 test('T25 sourcePages limits large attachment expansion without changing the prompt or shorter material',()=>{
   const text='x'.repeat(PAGE_BYTES-1)+'字'+('Z\nZ\tQXYQ'.repeat(4100))+'tail';

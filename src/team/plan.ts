@@ -13,11 +13,12 @@ import { environment } from '../runtime/environment.js';
 import { workLimits } from '../runtime/work-policy.js';
 import { buildTools } from '../runtime/tools.js';
 import { effectiveLimits, price } from '../offline/contract.js';
-import { publicResult } from '../evidence/capture.js';
-import { PAGE_BYTES } from '../evidence/traces.js';
+import { MAX_FIELD_BYTES, publicResult } from '../evidence/capture.js';
+import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import { Board, emptyBoard, emptyInbox } from './board.js';
 
 export type TeamOptions = {
+  perspective?:boolean;
   sourcePages?:boolean;
   advicePages?:boolean;
   signalProgress?:boolean|'reply'|'command';
@@ -81,6 +82,7 @@ const descriptions:Record<TeamTool,string> = {
   publish:'在本分支发布不可变文本成果，previous 为前版修订，新建为 0。from 可引用已发布版本独立复制。',
 };
 export function names(o:TeamOptions, role:Role):TeamTool[] {
+  if (o.perspective) return role==='independent'?['advice']:[];
   const list:TeamTool[] = [];
   if (!o.management) return list;
   list.push('board_read','goal');
@@ -124,6 +126,10 @@ export function teamTools(o:TeamOptions, role:Role,
       parameters=consultation([o.planning?'planning':'independent']);
     } else if (name==='dispute' && !o.independent) {
       description='针对修订登记异议和可核对的反证。';
+    }
+    if(o.perspective && name==='advice'){
+      parameters=obj({finding:text,basis:text,verify:text});
+      description='提交一个可证伪的独立视角。finding 写假设，basis 写可见依据和信息局限，verify 写如何验证或排除。';
     }
     if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
     if (o.sourcePages && name==='board_read') {
@@ -173,7 +179,9 @@ export function teamTools(o:TeamOptions, role:Role,
   });
 }
 
-export const advisorInstructions = (role:Role) => role==='management' ?
+export const advisorInstructions = (role:Role,perspective=false) => perspective && role==='independent' ?
+  '独立只读咨询，仅一次回复，用 advice 提交建议。仅依据题面和展示的公开文本。未展示的附件内容未查看，不得虚构。仅有题面也可提出可证伪的假设。' :
+  role==='management' ?
   '维护全局目标和依据。仅通过获准工具安排会话，不能代替 Solver 提交或判定。' :
   '只读咨询。区分观察、假设与验证建议。'+(role==='independent'?'独立复核先提交初判，再对照已有解释。':'');
 
@@ -184,8 +192,23 @@ export function advisorTask(task:PublicTask) {
   return {source,id,prompt,materials:materials.map(({name,text})=>({name,version:digest([name,text])}))};
 }
 
-export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessage] {
-  return [{role:'system',timestamp:0,content:advisorInstructions(role)},
+// Share one page across all public text attachments. Raw workspaces carry
+// metadata in task.materials and must never be read to populate this frame.
+export function perspectiveMaterials(task:PublicTask,raw:boolean) {
+  let left=PAGE_BYTES;
+  return task.materials.map(({name,text})=>{
+    if(raw || !left || Buffer.byteLength(text)>MAX_FIELD_BYTES || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text))
+      return {name,viewed:false};
+    const bytes=Buffer.from(publicResult(text));
+    const page=byteSpan(bytes,0,Math.min(bytes.length,left));
+    if(!page.end)return {name,viewed:false};
+    left-=page.end;
+    return {name,viewed:true,encoding:'utf-8',bytes:bytes.length,...page};
+  });
+}
+
+export function advisorMessages(role:Role,value:string,perspective=false):[SystemMessage,UserMessage] {
+  return [{role:'system',timestamp:0,content:advisorInstructions(role,perspective)},
     {role:'user',timestamp:0,content:value}];
 }
 
@@ -200,10 +223,11 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','perspective'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
+  if (fields.get('perspective')===false) fields.delete('perspective');
   if (fields.get('sourcePages')===false) fields.delete('sourcePages');
   if (fields.get('teamStatus')===false) fields.delete('teamStatus');
   if (fields.get('signalProgress')===false) fields.delete('signalProgress');
@@ -235,10 +259,16 @@ export function teamOptions(options:TeamOptions) {
   for (const k of numbers) integer(o[k],1);
   if (fields.has('maxBranches')) {
     integer(o.maxBranches,1);
-    if (!o.management || o.solvers!==1) throw new Error('Serial exploration requires one active Solver');
+    if (!o.management && !o.perspective || o.solvers!==1) throw new Error('Serial exploration requires one active Solver');
   }
   integer(o.handoffSec*1000);
   integer(o.reviewSec*1000);
+  if(o.perspective){
+    if(o.management || o.pages || o.planning || !o.independent || !o.showAdvice || o.solvers!==1 || o.requests!==1 ||
+        o.maxBranches!==undefined && o.maxBranches!==1 || optional.some(k=>k!=='perspective' && k!=='showAdvice' &&
+        k!=='privateWork' && o[k]))throw new Error('Invalid independent perspective');
+    return o;
+  }
   if (
       o.sharePublished && !o.privateWork ||
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
@@ -262,8 +292,10 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
   if ((o.signalProgress==='reply' || o.signalProgress==='command') && recipient!==contestMemoryRecipient) throw new Error('Unsupported reply recipient');
   if (o.advicePages && (recipient!==contestMemoryRecipient || !cfg.allowCompaction ||
       !cfg.maxSubmissions || String(cfg.maxSubmissions).length!==1)) throw new Error('Unsupported advicePages plan');
-  if (!o.management) throw new Error("Disabled collaboration");
+  if (!o.management && !o.perspective) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
+  if(o.perspective && provider && (recipient!==contestMemoryRecipient || !o.privateWork))
+    throw new Error('Unsupported perspective recipient');
   if (o.passProposal && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported proposal recipient');
   if (o.sourcePages && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported source page recipient');
   if (o.privateWork && !provider) throw new Error('Private work requires a provider plan');
@@ -286,18 +318,20 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
     roles:roles.map(purpose=>{
       const tools=declarations(o,cfg,purpose,provider);
       return {purpose,role:roleFor[purpose],recipient,tools:tools.map(t=>t.name),schema:digest(tools),
-        ...(provider && purpose!=='main' && {instructions:advisorInstructions(purpose)})};
+        ...(provider && purpose!=='main' && {instructions:advisorInstructions(purpose,o.perspective)})};
     }),
     review:cfg.memoryAgent, independence:provider?'separate contexts, same recipient':'separate faux contexts only',
-    share:provider?'authorized task and published records only':'published synthetic records only',
+    share:o.perspective?'original prompt and one authorized public UTF-8 page only':
+      provider?'authorized task and published records only':'published synthetic records only',
     ...(o.shareFacts && {sharedFacts:'explicit same-branch facts and authorized citation ranges only'}),
     workspace:o.sharePublished?'branch-private work, Solver-only explicit publication and copy by version':
       o.privateWork?'branch-private work, no publication or inheritance':
       o.inheritWork?'independent work, copy committed snapshots':'immutable input, branch-local text revisions',
     ...(o.compute && {environment:environment()}),
     ...((o.inheritWork || o.privateWork) && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
-    fallback:'open exploration, then oldest paused',
-    subscriptions:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
+    ...(o.perspective && {perspective:{after:'first continuing Solver turn',requests:1,publicTextBytes:PAGE_BYTES}}),
+    fallback:o.perspective?'continue current Solver':'open exploration, then oldest paused',
+    subscriptions:o.perspective?[]:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
     submissions:cfg.maxSubmissions??null, retry:false, reconciliation:'retain unknown usage' };
 }
 
@@ -318,6 +352,8 @@ export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, 
     account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
   if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
   if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
+  if(policy.options.perspective && (policy.simulated?task.source!=='synthetic':
+      task.source!=='Contest-CTF' || account?.currency!=='TOK'))throw new Error('Invalid perspective binding');
   if ((policy.options.signalProgress==='reply' || policy.options.signalProgress==='command') && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))
     throw new Error('Invalid reply binding');
   if (policy.options.advicePages && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))

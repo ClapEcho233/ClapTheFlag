@@ -162,8 +162,8 @@ function checkScope(p: Scope) {
       !team.options.management || !team.options.independent || !team.options.planning))
     throw new Error('Invalid waitForAdvice scope');
   if (p.waitForCompression!==undefined && (p.waitForCompression!==true || !p.pageFirst || p.team &&
-      (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.maxBranches ||
-       !p.team.options.independent || !p.team.options.planning)))
+      (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.independent ||
+       !p.team.options.perspective && (!p.team.options.maxBranches || !p.team.options.planning))))
     throw new Error('Invalid waitForCompression scope');
   if (p.compactReceipts!==undefined && (p.compactReceipts!==true || !p.pythonKits ||
       p.recipient!==contestMemoryRecipient || !p.taskHash || team && (team.options.solvers!==1 || team.options.requests!==1)))
@@ -186,10 +186,19 @@ function checkScope(p: Scope) {
     const { hash, ...plan } = p.team;
     const o=plan.options;
     const work=!!(o.inheritWork || o.privateWork);
+    if(o.perspective!==undefined && (o.perspective!==true || o.management!==false || o.pages!==false ||
+        o.planning!==false || !o.independent || !o.showAdvice || o.requests!==1 || o.solvers!==1 ||
+        o.inheritWork || o.sharePublished || o.maxBranches!==undefined && o.maxBranches!==1 ||
+        plan.roles.length!==2 || plan.roles[0]?.purpose!=='main' || plan.roles[1]?.purpose!=='independent' ||
+        plan.roles[1].tools.length!==1 || plan.roles[1].tools[0]!=='advice' || plan.perspective?.requests!==1 ||
+        !plan.simulated && (!benchmark || !p.family || !p.family.freshOnly && !dev || !o.privateWork ||
+          p.estimateCurrency!=='TOK' || p.recipient!==contestMemoryRecipient || (p.limits.minIntervalMs??0)<6000)))
+      throw new Error('Invalid independent perspective scope');
     if (o.sharePublished!==undefined && (o.sharePublished!==true || !o.privateWork)) throw new Error('Invalid sharing grant');
     if (o.privateWork!==undefined && (o.privateWork!==true || o.inheritWork || o.compute || plan.simulated ||
-        o.management!==true || o.solvers!==1 || o.requests!==1 || !Number.isSafeInteger(o.maxBranches) || (o.maxBranches??0)<1 ||
-        p.offlineWork!==true || p.workIndex!==true || !plan.roles.some(r=>r.purpose==='management') ||
+        o.solvers!==1 || o.requests!==1 || !o.perspective && (o.management!==true || !Number.isSafeInteger(o.maxBranches) ||
+          (o.maxBranches??0)<1 || !plan.roles.some(r=>r.purpose==='management')) ||
+        p.offlineWork!==true || p.workIndex!==true ||
         !plan.roles.some(r=>r.purpose==='main') || plan.roles.some(r=>
           ['publish_file','published_files'].some(name=>r.tools.includes(name)!==(!!o.sharePublished && r.purpose==='main')) ||
           [...fileTools,'run_command'].some(name=>r.tools.includes(name)!==(r.purpose==='main')))))
@@ -467,6 +476,8 @@ export class Ledger {
         throw new Error('Inactive team');
       const {leases,handoffs}=runtime;
       const prior=leases.find(x=>x.agent.session===agent.session);
+      if(plan.options.perspective && agent.role==='independent' && leases.some(l=>l.agent.role==='independent'))
+        throw new Error('Perspective already attempted');
       if (!prior && agent.role==='main' && plan.options.maxBranches!==undefined &&
           leases.filter(x=>x.agent.role==='main').length>=plan.options.maxBranches)
         throw new Error('Frozen branch limit');
@@ -561,6 +572,11 @@ export class Ledger {
               w.plan.recipient,'main',w.at).ok) return { ok:false, reason:'authorization' };
       }
       const memory=w.plan.contestMemory && isMemoryPurpose(req.purpose);
+      if(team?.options.perspective && req.agent?.role==='independent' &&
+          (req.purpose!=='independent' || req.protectInput===undefined ||
+           req.manifest.some(item=>!['metadata','prompt','attachment'].includes(item.category)) ||
+           !planOutbound(req.manifest.map(item=>({...item,required:true})),w.grants.find(g=>g.purpose==='main'),
+             w.plan.recipient,'main',w.at).ok))return {ok:false,reason:'authorization'};
       if (team && req.purpose !== 'review') {
         const a = req.agent;
         const lease=w.collaboration?.leases.find(l=>l.agent.session===a?.session);
@@ -672,6 +688,10 @@ export class Ledger {
           prior.branch !== binding.branch))) return { ok: false, reason: 'conflict' };
       const gate = this.#gate(w, binding, req);
       if (!gate.ok) return same(w.active, binding) ? deny(gate.reason) : gate;
+      if(plan.team?.options.perspective && req.purpose==='independent' &&
+          (attempts.some(a=>a.purpose==='independent' && a!==prior) ||
+           !attempts.some(a=>a.purpose==='main' && a.stage==='settled' && a.delivered && a.branch===binding.branch)))
+        return deny('replay');
       if (!plan.price) return deny('price');
       if (integer(req.output, 1) > plan.limits.maxOutputTokens ||
           integer(req.input) + req.output > plan.limits.contextWindow) return deny('window');

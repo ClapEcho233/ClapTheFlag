@@ -22,7 +22,10 @@ type Params={
 // The controller cannot transform a prose reply into a lifecycle command.
 export async function advise(p:Params) {
   const {calls,agent,tools,history}=p;
-  if (agent.role==='main') throw new Refusal('authorization');
+  const {limits,team}=calls.book.state(calls.binding.job).plan;
+  const perspective=team?.options.perspective;
+  if (agent.role==='main' || perspective && (agent.role!=='independent' || history.length || p.manager))
+    throw new Refusal('authorization');
   const parts=firstTurnParts(p.task);
   const versions=parts.flatMap(x=>x.versions!);
   const deadline=new AbortController();
@@ -30,12 +33,11 @@ export async function advise(p:Params) {
   const signal=AbortSignal.any([calls.signal,deadline.signal]);
   const valid=()=>!signal.aborted && p.now()<p.deadline && p.valid();
   const release=calls.require(valid);
-  const {limits,team}=calls.book.state(calls.binding.job).plan;
   // Only this wake / consultation. A new one starts without a prior.
   const adviceWindow=team?.options.waitForAdvice==='measured'?{deadline:p.deadline,longestMs:0}:undefined;
   // Only refresh the clock. Keep the authorized task and board snapshot
   // fixed throughout a wake, including across multiple Pi decisions.
-  const capture=()=>JSON.stringify({task:calls.diagnostic?advisorTask(p.task):p.task,...p.input});
+  const capture=()=>JSON.stringify({task:calls.diagnostic || perspective?advisorTask(p.task):p.task,...p.input});
   let snapshot:string|undefined;
   const frame=(refresh=false)=>{
     if(refresh || snapshot===undefined)snapshot=capture();
@@ -47,7 +49,7 @@ export async function advise(p:Params) {
         secondsLeft:Math.max(0,Math.floor(left/1000)),...outputStatus(limits.maxOutputTokens)}});
     }
     calls.advisorInput(agent,value);
-    return advisorMessages(agent.role,value);
+    return advisorMessages(agent.role,value,perspective);
   };
   let action='',prepared:Message[]=[],checkpoint=p.manager?.checkpoint;
   const currentSummary=()=>!checkpoint?.board?.length || p.board.current(checkpoint.board);
@@ -65,7 +67,7 @@ export async function advise(p:Params) {
         const exchange=sanitize([turn.message,...turn.toolResults]);
         history.splice(0,history.length,...prepared.slice(2),...(!calls.diagnostic || turn.toolResults.length?exchange:[]));
         p.save();
-        if (p.stop()) return {action:'end'};
+        if (perspective || p.stop()) return {action:'end'};
         return undefined;
       },
     },()=>{},signal,calls.stream(async context=>{
@@ -96,7 +98,7 @@ export async function advise(p:Params) {
       const outgoingFor=(m:Message[])=>normalizeContext({messages:[...m,...extra()]});
       const size=(m:Message[])=>calls.inputSize(outgoingFor(m));
       const manifest=[...parts.map(({category,versions})=>({category,versions})),
-        derived('history',versions),derived('brief',versions),derived('output',versions)];
+        ...(!perspective?[derived('history',versions),derived('brief',versions),derived('output',versions)]:[])];
       const enabled=!!calls.book.state(calls.binding.job).plan.features?.allowCompaction;
       calls.summary(checkpoint && summaryText(checkpoint));
       const compacted=enabled && prepared.length>2 && await compactHistory({calls,agent,board:p.board,messages:prepared,previous:checkpoint,enabled,

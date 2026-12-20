@@ -46,6 +46,71 @@ async function run(t:TestContext,supplier:Supplier,options:NoteOptions={},baseli
 }
 const adviceTeam=(showAdvice?:boolean)=>({...team,requests:1,maxBranches:3,
   ...(showAdvice!==undefined && {showAdvice})});
+const perspectiveTeam={...team,perspective:true,management:false,pages:false,planning:false,requests:1,showAdvice:true};
+test('E1 perspective sends the original task once and only the Solver sees both its own notes and the opinion',async t=>{
+  const preview=previewTeam(perspectiveTeam,config,note);
+  assert.deepEqual(preview.roles.map(r=>r.purpose),['main','independent']);
+  assert.deepEqual(preview.roles[1]!.tools,['advice']);
+  assert.equal(preview.roles[0]!.tools.includes('signal'),false);
+  let turn=0;
+  const detail={finding:'Independent alternative',basis:'public note wording',verify:'test the later entry'};
+  const {r,requests,contexts,events,state}=await run(t,({request})=>request.purpose==='independent'?
+    tool('advice',detail):++turn<3?tool('ask_memory',{query:'unpublished deliberation'}):pass(),
+    {now:()=>100,team:perspectiveTeam});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.deepEqual(requests.map(q=>q.purpose),['main','independent','main','main']);
+  assert.equal(state.collaboration!.wakeups,0);
+  assert.equal(events.filter(e=>e.name==='wake').length,0);
+  assert.equal(contexts[1]!.messages.length,2);
+  assert.deepEqual(requests[1]!.manifest.map(i=>i.category),['prompt','attachment','metadata']);
+  assert.ok(requests[1]!.protectInput!>=preview.first);
+  const consultation=texts(contexts[1]!);
+  assert.ok(consultation.includes(note.prompt) && consultation.includes('确认改用'));
+  assert.doesNotMatch(consultation,/unpublished deliberation|toolResult|board_read|compare|published_files/);
+  assert.ok(texts(contexts[2]!).includes('unpublished deliberation'));
+  for(const term of [...Object.values(detail),'author_opinion'])
+    assert.deepEqual(contexts.flatMap((c,i)=>texts(c).includes(term)?[i]:[]),[2]);
+});
+test('E1 perspective fences a second request and rechecks independent authorization before dispatch',async t=>{
+  for(const revoke of [false,true]){
+    let turn=0;
+    let calls!:Parameters<NonNullable<NoteOptions['onBind']>>[0]['calls'];
+    let checked=false;
+    const {requests,r}=await run(t,({request})=>request.purpose==='independent'?
+      tool('advice',{finding:'idea',basis:'quoted entry',verify:'compare'}):
+      ++turn===1?tool('ask_memory',{query:'private'}):pass(),{
+      team:perspectiveTeam,now:()=>100,onBind:x=>{calls=x.calls;},probe:(phase,q)=>{
+        if(q.purpose!=='independent')return;
+        const {book,binding}=calls;
+        if(revoke && phase==='reserved'){
+          book.revoke(binding.job,'independent');
+          checked=true;
+        }else if(!revoke && phase==='settled'){
+          const next=book.reserve(binding,{...q,action:'another consultation'});
+          assert.ok(!next.ok && next.reason==='replay');
+          assert.throws(()=>book.enterSession(binding,{...q.agent!,worker:'other',session:'other',branch:'other'}));
+          checked=true;
+        }
+      }});
+    assert.ok(checked);
+    assert.equal(r.outcome,'solved',r.reason);
+    assert.equal(r.usage.pending,0);
+    assert.deepEqual(requests.map(q=>q.purpose),revoke?['main','main']:['main','independent','main']);
+  }
+});
+test('E1 perspective never polls or retries on direct success, denied permissions, invalid replies or an exhausted round limit',async t=>{
+  for(const mode of ['direct','denied','malformed','limited'] as const){
+    let turn=0;
+    const {requests,r}=await run(t,({request})=>request.purpose==='independent'?
+      tool('advice',{finding:'missing required basis',verify:'check'}):
+      mode==='direct' || ++turn>1?pass():tool('ask_memory',{query:'local'}),
+      {team:perspectiveTeam,now:()=>100,...(mode==='denied' && {denied:['independent']}),
+        ...(mode==='limited' && {config:{...config,maxRounds:1}})});
+    assert.deepEqual(requests.map(q=>q.purpose),mode==='limited'||mode==='direct'?['main']:
+      mode==='malformed'?['main','independent','main']:['main','main'],mode);
+    if(mode!=='limited')assert.equal(r.outcome,'solved',mode);
+  }
+});
 const adviceReply=()=>tool('advice',{finding:'advisory-finding',verify:'advisory-check'});
 function adviceRun(t:TestContext,showAdvice?:boolean,options:NoteOptions={},reply=adviceReply) {
   let m=0,n=0;

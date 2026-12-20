@@ -1880,6 +1880,124 @@ test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a
   }
 });
 
+for(const combined of [false,true])
+test('T25 T28 T31 perspective admits one fresh Pi opinion, never opens management and returns the verification step / '+combined,async t=>{
+  // A small mono WAV exercises the raw attachment path without relying on a real contest file.
+  const wav=Buffer.alloc(46);
+  wav.write('RIFF'); wav.writeUInt32LE(38,4); wav.write('WAVEfmt ',8); wav.writeUInt32LE(16,16);
+  wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22); wav.writeUInt32LE(8000,24); wav.writeUInt32LE(8000,28);
+  wav.writeUInt16LE(1,32); wav.writeUInt16LE(8,34); wav.write('data',36); wav.writeUInt32LE(2,40);
+  wav.fill(128,44);
+  const {root,doc,options,put,raw}=contestLab(t,combined?wav:undefined);
+  if(combined)put({...doc,path:'badges/sample.wav'});
+  const base:BenchRecipe={...options,minIntervalMs:6100,capMicros:4000000,totalMicros:8000000,showAdvice:true,
+    pageFirst:true,privateWork:true,windowCut:true};
+  const variant:BenchRecipe={...base,perspective:true,...(combined && {
+    showTime:'limits',briefSummary:true,summarySpace:true,turnSpace:'latest',semantic:true,semanticHints:true,
+    wordHits:'scoped',materialReplayPages:true,waitForCompression:true,finishPair:true,lowEffort:true,directSummary:true,
+    ...(process.env.CTF_TEST_PYTHON_KITS==='1' && {pythonKits:['misc','scientific'],kitMemoryMiB:256,compactReceipts:true})
+  })};
+  assert.deepEqual(benchRecipe({...base,perspective:false}),benchRecipe(base));
+  for(const bad of [{perspective:'yes'},{perspective:null},{minIntervalMs:5999},{privateWork:false},{reviewSec:30},
+    {sourcePages:true},{sharePublished:true},{showAdvice:false},{pageFirst:false},{handoffHints:true},{settings:['management']}])
+    assert.throws(()=>benchRecipe({...variant,...bad} as BenchRecipe));
+  const f=await freezeBench(variant,root);
+  assert.deepEqual(f.arms[1]!.purposes,[...f.arms[0]!.purposes,'independent']);
+  assert.deepEqual(f.arms[1]!.tools,f.arms[0]!.tools);
+  const {rows}=await selectBench(f.id,[doc.id],root);
+  const pr=await previewBench(f.id,root);
+  assert.equal(pr.recipe.perspective,true);
+  assert.equal(pr.trials[1]!.team!.options.perspective,true);
+  assert.deepEqual(pr.trials[1]!.team!.perspective,{after:'first continuing Solver turn',requests:1,publicTextBytes:2000});
+  assert.deepEqual(f.arms[1]!.team!.perspective,pr.trials[1]!.team!.perspective);
+  assert.equal(pr.trials[0]!.team,undefined);
+  assert.deepEqual(pr.trials[1]!.team!.roles.map(x=>x.purpose),['main','independent']);
+  assert.deepEqual(pr.trials[1]!.team!.roles[1]!.tools,['advice']);
+  assert.equal(pr.trials[1]!.reviewSec,undefined);
+  const now=Date.now;
+  let elapsed=0,first:unknown;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    let count=0,error:unknown;
+    const solved=await simulateBench(root,f.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const {model,tools,messages}=JSON.parse(String(init!.body));
+        const names=tools.map((x:{function:{name:string}})=>x.function.name);
+        const wire=JSON.stringify(messages);
+        elapsed+=6100;
+        count++;
+        if(count===1){
+          const prefix=combined?messages.slice(0,-1):messages;
+          if(row.arm==='A')first=prefix;
+          else assert.deepEqual(prefix,first);
+          return stream(model,false,{name:'ask_memory',args:{query:'PRIVATE-SOLVER-QUERY'}},count);
+        }
+        if(row.arm==='B' && count===2){
+          assert.deepEqual(names,['advice']);
+          assert.equal(messages.length,2);
+          const frame=JSON.parse(messages[1].content);
+          assert.equal(frame.task.id,doc.id);
+          assert.deepEqual(frame.index,[]);
+          assert.equal(!!frame.callLimits,combined);
+          if(combined){
+            assert.deepEqual(frame.publicText,[{name:'sample.wav',viewed:false}]);
+            assert.ok(frame.callLimits.secondsLeft<=180);
+            assert.equal(frame.callLimits.outputTokenCeiling,16384);
+          } else {
+            assert.equal(frame.publicText[0].viewed,true);
+            assert.equal(frame.publicText[0].text,raw.toString());
+          }
+          assert.doesNotMatch(wire,/PRIVATE-SOLVER-QUERY/);
+          return stream(model,false,{name:'advice',args:{finding:'TESTABLE-GUESS',basis:'PUBLIC-BASIS',verify:'CHECK-THIS-CLAIM'}},count);
+        }
+        assert.ok(names.includes('ctf_submit'));
+        if(row.arm==='B'){
+          for(const value of ['TESTABLE-GUESS','PUBLIC-BASIS','CHECK-THIS-CLAIM'])assert.ok(wire.includes(value),value);
+        } else assert.doesNotMatch(wire,/TESTABLE-GUESS|PUBLIC-BASIS|CHECK-THIS-CLAIM/);
+        return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},count);
+      }catch(e){error=e;throw e;}
+    });
+    if(error)throw error;
+    assert.equal(solved.accepted,true,JSON.stringify({count,reason:solved.reason}));
+    assert.equal(count,row.arm==='B'?3:2);
+    assert.equal(solved.cleanup,'released');
+    assert.equal(solved.pending,0);
+  }
+  assert.equal(benchReport(f.id,root).comparison?.both,1);
+  if (combined) {
+    const solo=await freezeBench({...variant,developmentOf:f.id,paired:false,finishPair:false,totalMicros:variant.capMicros},root);
+    assert.equal(solo.arms.length,1);
+    assert.deepEqual(solo.arms[0]!.purposes,f.arms[1]!.purposes);
+    assert.deepEqual(solo.arms[0]!.tools,f.arms[0]!.tools);
+    const dev=await freezeBench({...variant,developmentOf:f.id,developmentOrder:'BA'},root);
+    const {rows:reverse}=await selectBench(dev.id,[doc.id],root);
+    assert.deepEqual(reverse.map(x=>x.arm),['B','A']);
+    for(const ticket of reverse){
+      let first=true,opinions=0;
+      const result=await simulateBench(root,dev.id,ticket.approval,signal(),async(_,init)=>{
+        const {model,tools}=JSON.parse(String(init!.body));
+        elapsed+=6100;
+        if(first){
+          first=false;
+          return stream(model,false,{name:'ask_memory',args:{query:'unanswered sample'}},1);
+        }
+        if(tools.some((v:{function:{name:string}})=>v.function.name==='advice')){
+          opinions++;
+          return stream(model,false,{name:'advice',args:{finding:'one possibility',basis:'no audio access',verify:'check first'}},2);
+        }
+        return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},3);
+      });
+      assert.equal(opinions,ticket.arm==='B'?1:0);
+      assert.equal(result.accepted,true);
+      assert.equal(result.cleanup,'released');
+    }
+    const devReport=benchReport(dev.id,root);
+    assert.equal(devReport.comparison?.both,1);
+    assert.equal(devReport.developmentOf,f.id);
+    assert.equal(devReport.requests,5);
+  }
+});
+
 for(const developmentOrder of ['AB','BA'] as const)
 test('T28 T31 T42 developmentOrder binds one exposed pair, masks both results and keeps the original immutable / '+developmentOrder,async t=>{
   const {root,options,doc}=contestLab(t);
@@ -1952,6 +2070,47 @@ test('T28 T31 T42 developmentOrder binds one exposed pair, masks both results an
   await assert.rejects(selectBench(nested.id,[doc.id],root),/development/i);
   const fresh=await freezeBench({...options,expires:options.expires+300},root);
   await assert.rejects(selectBench(fresh.id,[doc.id],root),/not fresh/);
+});
+
+test('T25 T31 perspective rejects private appendices even after a valid original snapshot',async t=>{
+  const {diagnosticAdapter}=await import('../src/provider/adapter.js');
+  const {profile}=await import('../src/provider/plan.js');
+  const {normalizeContext}=await import('@earendil-works/pi-ai');
+  const {advisorTask,advisorMessages,declarations,perspectiveMaterials}=await import('../src/team/plan.js');
+  const {root,doc,options}=contestLab(t);
+  const f=await freezeBench({...options,windowCut:true,pageFirst:true,privateWork:true,
+    minIntervalMs:6100,showAdvice:true,perspective:true},root);
+  await selectBench(f.id,[doc.id],root);
+  const team=f.arms[1]!.team!;
+  const practice={root:join(root,'suite-'+f.id),directory:'0',policyId:f.id,capMicros:options.capMicros,
+    maxSubmissions:options.maxSubmissions,egress:{mode:'task' as const,expires:options.expires,minIntervalMs:6100},
+    team:{cleanRoomRetries:0,options:team.options}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:options.totalMicros,
+    allowCompaction:true,windowCut:true,pageFirst:true,privateWork:true as const,paired:true as const,
+    ordinal:1,network:false,template:doc.id,repeat:0,arm:'B'};
+  assert.throws(()=>profile('raccoon',practice,false,{...records,arm:'A'}));
+  const plan=profile('raccoon',practice,false,records);
+  const agent={branch:'synthetic',session:'opinion',worker:'advisor',role:'independent' as const};
+  const d=diagnosticAdapter(plan,'synthetic-only',[],async()=>assert.fail(),undefined,undefined,undefined,agent);
+  const snapshot={task:advisorTask(plan.task),index:[],publicText:perspectiveMaterials(plan.task,!!plan.material?.raw)};
+  const value=JSON.stringify(snapshot);
+  const build=d.team!.advisorInput!;
+  for(const change of [{index:['private']},{publicText:[{text:'private'}]},{extra:'private'},{callLimits:{secondsLeft:1}}])
+    assert.throws(()=>build(JSON.stringify({...snapshot,...change})));
+  build(value);
+  const [system,message]=advisorMessages(agent.role,value,true);
+  const messages=[{...system,toolsAdded:declarations(team.options,plan.config,agent.role,true)},message];
+  const exact=normalizeContext({messages});
+  assert.ok(d.authorize(exact,options.capMicros,'independent').input>0);
+  const extra={role:'user' as const,timestamp:0,content:'private-appendix'};
+  const extended=normalizeContext({messages:[...messages,extra]});
+  d.brief('',[extra.content]);
+  assert.throws(()=>d.authorize(extended,options.capMicros,'independent'));
+  assert.throws(()=>d.inputSize(extended));
+  d.brief('');
+  assert.ok(d.inputSize(exact)>0);
+  assert.throws(()=>build(JSON.stringify({...snapshot,extra:'private'})));
+  assert.throws(()=>d.authorize(exact,options.capMicros,'independent'));
 });
 
 test('T28 T31 developmentOf requires a stopped exposed original, keeps its score and never restores fresh eligibility',async t=>{

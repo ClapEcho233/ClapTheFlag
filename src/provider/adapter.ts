@@ -1,4 +1,4 @@
-import { advisorMessages, advisorTask, declarations, type Agent } from '../team/plan.js';
+import { advisorMessages, advisorTask, perspectiveMaterials, declarations, type Agent } from '../team/plan.js';
 import { DirectHistory } from './visibility.js';
 import type { SolverDiagnostics } from './diagnostics.js';
 import { statusMessage, type SolverStatus } from './study.js';
@@ -12,7 +12,7 @@ import { streamSimple as responses } from '@earendil-works/pi-ai/api/openai-resp
 import { normalizeContext, type SimpleStreamOptions, type TranscriptContext } from '@earendil-works/pi-ai';
 import { Refusal, type DiagnosticAdapter } from '../runtime/calls.js';
 import { publicBlocks, type TraceWriter } from '../runtime/trace.js';
-import { digest, integer, type Purpose, type Usage } from '../runtime/policy.js';
+import { digest, integer, outputStatus, type Purpose, type Usage } from '../runtime/policy.js';
 import type { TraceCitation } from '../evidence/traces.js';
 import { parseCitation } from '../evidence/ledger.js';
 import { measure, outputAllowance, memoryInstructions, reviewInstructions, withOutput, type Profile } from './plan.js';
@@ -588,7 +588,18 @@ function advisorFrame(plan:Profile,agent:Agent,value:string):Profile {
       digest(JSON.parse(value).task)!==digest(advisorTask(plan.task)))
     throw new Refusal('authorization');
   const tools=declarations(team.options,plan.config,agent.role,true);
-  const [system,prompt]=advisorMessages(agent.role,value);
+  if (team.options.perspective) {
+    // Rebuild the entire independent frame. Even an extra field could reveal a Solver hypothesis.
+    const show=plan.preview.experiment?.showTime==='limits';
+    const secondsLeft=show?JSON.parse(value).callLimits?.secondsLeft:undefined;
+    if (agent.role!=='independent' || show && (!Number.isSafeInteger(secondsLeft) ||
+        secondsLeft<0 || secondsLeft>plan.preview.seconds) ||
+        value!==JSON.stringify({task:advisorTask(plan.task),index:[],
+          publicText:perspectiveMaterials(plan.task,!!plan.material?.raw),
+          ...(show && {callLimits:{secondsLeft,...outputStatus(plan.preview.maxOutputTokens)}})}))
+      throw new Refusal('authorization');
+  }
+  const [system,prompt]=advisorMessages(agent.role,value,team.options.perspective);
   const instructions=system.content;
   if (digest(tools)!==role.schema || instructions!==role.instructions) throw new Refusal('authorization');
   const user={role:'user' as const,content:value};
@@ -628,7 +639,15 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     }
     return appended;
   };
+  // In this mode the complete validated snapshot is the only allowed user input.
+  const independentFrame = (actual: TranscriptContext) => {
+    if (advisor && preview.team?.options.perspective && (frame===plan || actual.messages.length!==2 ||
+        turns.length || summary || brief || extra.length)) throw new Refusal('authorization');
+  };
   const assemble = (actual: TranscriptContext, purpose: Purpose, visible?: DirectHistory) => {
+    independentFrame(actual);
+    if (advisor && preview.team?.options.perspective && purpose!=='independent')
+      throw new Refusal('authorization');
     if (purpose==='compression') {
       const template=compressionBody(plan,actual);
       return {template,pages:[],input:measure(template)};
@@ -649,12 +668,16 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     ...(preview.memoryStudy?.source==='Contest-CTF' && {contestMemory:true as const}),
     ...(preview.team && {team:{hash:preview.team.hash,...(agent && {agent}),
       ...(advisor && preview.experiment?.showTime==='limits' && {showAdvisorLimits:true as const}),
-      ...(advisor && {advisorInput(value:string){frame=advisorFrame(plan,agent,value);}})}}),
+      ...(advisor && {advisorInput(value:string){
+        if (preview.team?.options.perspective) frame=plan;
+        frame=advisorFrame(plan,agent,value);
+      }})}}),
     model, recipient: preview.recipient, maxRounds: plan.config.maxRounds, solver: !!material,
     ...('constraint' in preview && preview.constraint?.mode==='prompt-only' && {submitOnly:true}),
     firstInput: preview.firstInputCeiling, direct,
     summary(text) {summary=text;},
     inputSize(actual, paginate: boolean|'minimum'=true) {
+      independentFrame(actual);
       return measure(transcript(frame, actual, turns, outputs, tails(actual), undefined, advisor?undefined:plan.initialStatus,
         undefined,summary,paginate!==false,paginate==='minimum',materialReplayPages));
     },

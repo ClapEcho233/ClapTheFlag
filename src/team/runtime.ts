@@ -15,7 +15,7 @@ import { inspectWorkspace, type Workspace } from '../runtime/workspace.js';
 import { sessionTrace, type TraceWriter } from '../runtime/trace.js';
 import { Board, Inbox, emptyBoard, emptyInbox, reference, presented, type PresentedRef, type Ref, type Paragraph, type Change, type View } from './board.js';
 import type { BoardScope, Checkpoint } from '../runtime/context.js';
-import { initialTeam, teamTools, type Agent, type Role, type TeamPlan, type TeamTool } from './plan.js';
+import { initialTeam, perspectiveMaterials, teamTools, type Agent, type Role, type TeamPlan, type TeamTool } from './plan.js';
 import { advise } from './advisor.js';
 
 // Keep references, never a duplicate of the returned text, with the owning
@@ -23,7 +23,7 @@ import { advise } from './advisor.js';
 type ReadState={pendingReads?:[string,PresentedRef[]][]; retainedReads?:[string,Ref[]][]};
 type Solver=ReadState & { proposal?:Ref; inherit?:Inheritance; snapshot?:string; agent:Agent; state:'running'|'paused'|'ended'; goal?:string; switch?:'pause'|'end';
   history?:Continuation; checksum?:string; started?:string; last?:string; pausedAt?:number };
-type Consultation={id:string; mode:'planning'|'independent'; question:string; evidence:Ref[]; contested?:Ref;
+type Consultation={id:string; mode:'planning'|'independent'; question:string; evidence:Ref[]; contested?:Ref; basis?:string;
   status:'queued'|'running'|'answered'|'unavailable'; preliminary?:string; answer?:Ref; reason?:string; author:string};
 type Decision={inherit?:Inheritance;direct?:string;op:'start'|'pause'|'resume'|'end'|'wait'|'no_direction';session?:string;goal?:string;
   reason:string;subscribe?:string[];defer?:number[];afterSec?:number;afterMicros?:number};
@@ -241,6 +241,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     return adapter?adapter.inputSize(actual):Buffer.byteLength(JSON.stringify(actual.messages));
   }
   function protectedInput() {
+    if(o.perspective && s.solvers[0]?.history)return Math.max(floor(),resumeInput(s.solvers[0]));
     const candidate=branchSlots()<=0 && paused()[0];
     // When no fresh branch can be created the open-task prefix alone
     // underestimates the mandatory cost of resuming a paused transcript.
@@ -520,7 +521,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         return {question:c.question,evidence:c.evidence,interpretations,explanations};
       }
       case 'advice': {
-        if (!c || c.mode==='independent' && (!c.preliminary || t.compared===t.action())) throw new Error('Compare first');
+        if (!c || c.mode==='independent' && !o.perspective && (!c.preliminary || t.compared===t.action()))
+          throw new Error('Compare first');
+        if(o.perspective)c.basis=readText(args.basis);
         // A review applies to the exact disputed revision. Keep that dependency
         // separate from the counterevidence until the blind comparison is over.
         const target=c.contested;
@@ -651,11 +654,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       if(!planOutbound([...manifest,...items,{category:'metadata',versions:[]}],grant,scope.recipient,'main',now()).ok)return;
       const pending=visibleReads(t.solver!,base.messages);
       const candidates=s.consultations.flatMap(c=>c.status==='answered' && c.answer && o[c.mode] ?
-        [{ref:c.answer,proposal:false}]:[]);
+        [{ref:c.answer,proposal:false,...(o.perspective && c.basis && {basis:c.basis})}]:[]);
       // Existing consultant replies keep priority. The title is the full
       // question, including when it was already delivered in a board index.
       if(o.passProposal && t.solver?.proposal)candidates.push({ref:t.solver.proposal,proposal:true});
-      for(const {ref,proposal} of candidates) {
+      for(const {ref,proposal,basis} of candidates) {
         if(pending.some(r=>(proposal || r.advice==='read') && r.id===ref.id && r.rev===ref.rev) ||
             s.board.consumed.some(x=>x.session===session && (proposal || x.advice) &&
               x.item.id===ref.id && x.item.rev===ref.rev))continue;
@@ -667,7 +670,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         const message=proposal?{proposal:{...reference(item),classification:'author_opinion',
           author:'management',question:item.title,basis:item.paragraphs[0].basis}}:
           {advice:{...reference(item),classification:'author_opinion',
-          finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}};
+          finding:item.title,verify:item.paragraphs[0].text,basis:basis??item.paragraphs[0].basis}};
         // Keep the complete proposal if the optional reply hint does not fit.
         // Recovery may only replay the exact variant previously reserved.
         let selected;
@@ -752,6 +755,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     t.action=()=>action;
     let issued:typeof s.board.notices=[];
     const notices=(messages:Message[])=>{
+      if(o.perspective)return '';
       syncFacts();
       const view=sessionView(t.agent,t.agent.role==='independent' && !t.consultation?.preliminary);
       issued=board.notices(t.agent.session,visibleReads(readOwner(t),messages),view);
@@ -786,13 +790,14 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     const v=sessionView(a,c.mode==='independent');
     book.enterSession(binding,a);
     const calls=newCalls(a);
-    const index=board.read(v);
+    const index=o.perspective?[]:board.read(v);
     const t:ToolContext={agent:a,calls,consultation:c,action:()=>'',reads:index.map(presented),
       allowed:()=>now()<deadline};
     c.status='running';
     save();
     try {
-      const failure=await advisor(t,{index,...(files && {published:files.index()}),
+      const failure=await advisor(t,o.perspective?{index,publicText:perspectiveMaterials(task,!!p.workspace.raw)}:
+        {index,...(files && {published:files.index()}),
         ...(c.mode==='planning' && {question:c.question,evidence:c.evidence})},deadline,[]);
       if (!c.answer) { c.status='unavailable'; c.reason=failure??'no_advice'; }
       log('consulted',{agent:a,...c});
@@ -1090,6 +1095,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
             save();
           },
           boundary:async(id,history,results)=>{
+            const perspective=o.perspective && !x.last && !clean && !saved && !s.consultations.length;
             if (o.management && !x.last) event({key:'start/'+a.session,session:a.session,kind:'state',detail:'running'});
             x.last=id;
             if (history) { x.history=history;x.checksum=digest(history); }
@@ -1102,7 +1108,14 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
               }
             }
             save();
-            if (history && !x.switch) dispatchManager();
+            if (history && !x.switch && perspective && available() && p.remaining()>0 && !openBlock(protectedInput())) {
+              // Use this existing Pi boundary. The consultation cannot overlap
+              // or replace the next Solver decision, or run again on recovery.
+              const spacing=scope.limits.minIntervalMs??0;
+              const deadline=Math.min(scope.solveAt-spacing,now()+o.handoffSec*1000);
+              if(now()+spacing<deadline)
+                await consult(queue(a.session,'independent','独立视角',[]),deadline);
+            } else if (history && !x.switch) dispatchManager();
             return !!x.switch || !available();
           },
         }});
