@@ -9,11 +9,16 @@ import { Calls, Refusal, resultStream } from './calls.js';
 import { digest, planOutbound, type Item } from './policy.js';
 
 const settings = Object.freeze({ ...DEFAULT_COMPACTION_SETTINGS });
-export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false) {
+// The local brief's 1,200-token target is advisory. Pi keeps its own
+// format, segment boundaries and output allowance.
+const focus='为接手的求解者写短摘要，尽量控制在 1200 token 内。保留关键观察的数值与来源标识、失败条件、未验证的假设和下一项能区分假设的检查。合并历史中的重复信息，省略逐轮复述、长输出和可回查的源码。';
+export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false, summarySpace=false, pageFirst=false, briefSummary=false,turnSpace=false,waitForCompression=false) {
   return { pi: PI_VERSION, model, contextWindow, authorized, reserveTokens: settings.reserveTokens,
     keepRecentTokens: settings.keepRecentTokens, maxRequests: 2,
-    ...(windowCut && authorized && { windowCut:{purpose:'main',when:'no-cut-after-paging',target:'longest-fitting-pi-suffix',
-      ...(pageFirst && {pageFirst:true as const}),
+    ...(windowCut && authorized && { windowCut:{purpose:'main',when:turnSpace?'overflow-after-paging':'no-cut-after-paging',target:'longest-fitting-pi-suffix',
+      ...(pageFirst && {pageFirst:true as const}),...(briefSummary && {focus}),
+      ...(pageFirst && waitForCompression && {waitForCompression:true as const}),
+      ...(turnSpace && {turnSpace:{additionalBytes:'maxOutputTokens',normalCut:true}}),
       ...(summarySpace && {summarySpace:{preferredBytes:'maxOutputTokens',fallback:'minimum-envelope'}})} }),
     ...(contextWindow <= settings.reserveTokens + settings.keepRecentTokens &&
       { warning: 'Pi 触发余量与近期消息目标合计不小于窗口，可能没有可移出的完整历史。' }) };
@@ -54,7 +59,7 @@ export function contextTokens(messages: Message[]) {
 }
 
 export function cutHistory(messages: Message[], session: string, window: number, overflow: boolean, previous?: Checkpoint,
-  fitsSuffix?: (kept: Message[],tokensBefore: number)=>boolean|'minimum', onFit?:()=>void) {
+  fitsSuffix?: (kept: Message[],tokensBefore: number)=>boolean|'minimum', onFit?:()=>void, turnSpace=false) {
   if (previous && (previous.session!==session || messages[2]?.content!==summaryText(previous)))
     throw new Refusal('authorization');
   const tokensBefore = contextTokens(messages);
@@ -72,7 +77,13 @@ export function cutHistory(messages: Message[], session: string, window: number,
   let point=findCutPoint(rows,0,rows.length,settings.keepRecentTokens);
   let target:number|undefined;
   let minimum=false;
-  if (overflow && fitsSuffix && !useful(point.firstKeptEntryIndex) && earliest>=0) {
+  const normal=useful(point.firstKeptEntryIndex);
+  let fitNormal:boolean|'minimum'|undefined;
+  if (turnSpace && overflow && fitsSuffix && normal) {
+    fitNormal=fitsSuffix(messages.slice(start+point.firstKeptEntryIndex),tokensBefore);
+    minimum=fitNormal==='minimum';
+  }
+  if (overflow && fitsSuffix && (!normal || turnSpace && fitNormal!==true) && earliest>=0) {
     // Try the public Pi suffix estimates from longest to shortest. Only Pi
     // chooses the boundary. No monotonicity assumption about wire paging.
     const costs=rows.map(e=>estimateTokens(e.message));
@@ -81,24 +92,28 @@ export function cutHistory(messages: Message[], session: string, window: number,
     // A split with preceding history makes Pi request a second summary.
     // Never change the number of requests of the first feasible boundary.
     const twoParts=(p:typeof point)=>p.isSplitTurn && p.turnStartIndex>0;
+    // A valid default cut stays the fallback if it fits. Examine shorter
+    // tails only, with the same Pi summary shape and at least one full turn.
+    const boundary=normal?point.firstKeptEntryIndex:0;
     for (let i=1;i<rows.length;i++) {
       recent-=costs[i-1]!;
-      if (!useful(i) || recent<1 || recent>=settings.keepRecentTokens) continue;
+      if (i<=boundary || !useful(i) || recent<1 || recent>=settings.keepRecentTokens) continue;
       const candidate=findCutPoint(rows,0,rows.length,recent);
       const index=candidate.firstKeptEntryIndex;
-      if (!useful(index) || seen.has(index)) continue;
+      if (index<=boundary || !useful(index) || seen.has(index)) continue;
       seen.add(index);
-      if (target!==undefined && twoParts(point)!==twoParts(candidate)) continue;
+      if ((normal || target!==undefined) && twoParts(point)!==twoParts(candidate)) continue;
       const fit=fitsSuffix(messages.slice(start+index),tokensBefore);
       if (!fit) continue;
       // Keep the longest minimum fit as a fallback until a preferred fit.
-      if (target===undefined || fit===true) {
+      if (target===undefined && !minimum || fit===true) {
         point=candidate;
         target=recent;
         minimum=fit==='minimum';
       }
       if (fit===true) break;
     }
+    if (normal && !fitNormal && target===undefined) return;
   }
   const {firstKeptEntryIndex:cut,turnStartIndex,isSplitTurn}=point;
   const first = rows[cut];
@@ -131,7 +146,7 @@ export async function compactHistory(p:Input) {
   const {book,binding}=calls;
   const session=agent?.session??binding.branch;
   const scope=()=>book.state(binding.job);
-  const {limits,summarySpace,windowCut,pageFirst}=scope().plan;
+  const {limits,summarySpace,windowCut,pageFirst,briefSummary,turnSpace,waitForCompression}=scope().plan;
   const refs=new Map((previous?.board??[]).map(r=>[digest(r),r]));
   const current=()=>!refs.size || !!p.board?.current([...refs.values()]);
   const permitted=()=>{
@@ -146,8 +161,14 @@ export async function compactHistory(p:Input) {
   if (!p.enabled || !permitted() || !messages.some(m=>m.role==='assistant')) return;
   const main=!agent || agent.role==='main';
   const canCut=p.windowCut && windowCut && main;
+  // The Solver supplies windowCut only after legal pages and the trimmed
+  // brief still exceed the real window. Threshold-only summaries stay optional.
+  const requiredCompression=waitForCompression && pageFirst && canCut && p.overflow && agent?.role==='main';
   const onFit=pageFirst && main && paging ? ()=>calls.trace?.write('paging_before_compaction',
     {session,unpagedBytes:paging.unpagedBytes,pagedBytes:paging.pagedBytes}) : undefined;
+  // An additional output-sized ASCII placeholder tests the space for
+  // another exchange under the same wire bound. This is not a token estimate.
+  const preferredBytes=limits.maxOutputTokens*(turnSpace?2:1);
   let preferred:string|undefined;
   const cut=cutHistory(messages,session,limits.contextWindow,p.overflow,previous,canCut ? (kept,tokensBefore)=>{
     const fits=(summary:string)=>{
@@ -162,17 +183,19 @@ export async function compactHistory(p:Input) {
     // Neither probe is sent. The actual summary and brief must fit below.
     if (!fits('x')) return false;
     if (!summarySpace) return true;
-    preferred??='x'.repeat(limits.maxOutputTokens);
+    preferred??='x'.repeat(preferredBytes);
     return fits(preferred) || 'minimum';
-  } : undefined,onFit);
+  } : undefined,onFit,!!turnSpace);
   if (!cut) return;
   for (const r of p.board?.select(cut.dropped)??[]) refs.set(digest(r),r);
   if (!current()) return;
   const prefix='compression/'+cut.action+'/';
   if (book.attempts(binding.job).some(a=>a.action.startsWith(prefix))) return;
   const meta={session,action:cut.action,firstKeptEntryId:cut.preparation.firstKeptEntryId,
+    ...(turnSpace && canCut && {turnSpace:true,preferredSummaryBytes:preferredBytes,
+      summarySpace:cut.minimum?'minimum':'preferred'}),
     ...(cut.target!==undefined && {windowCut:true,keepRecentTokens:cut.target,
-      ...(summarySpace && {preferredSummaryBytes:limits.maxOutputTokens,summarySpace:cut.minimum?'minimum':'preferred'})}),
+      ...(summarySpace && !turnSpace && {preferredSummaryBytes:limits.maxOutputTokens,summarySpace:cut.minimum?'minimum':'preferred'})}),
     tokensBefore:cut.preparation.tokensBefore,removed:cut.offset-(previous?.offset??0),
     reason:p.overflow?'window':'threshold'};
   calls.trace?.write('compaction',meta);
@@ -182,7 +205,7 @@ export async function compactHistory(p:Input) {
   const streamFn:StreamFn=async (_model,context)=>{
     if (!permitted() || ++parts>2) throw new Refusal('authorization');
     const reply=await calls.call({action:prefix+parts,purpose:'compression',context,manifest,
-      ...(agent && {agent}),protectInput:p.protectInput},signal,permitted);
+      ...(agent && {agent}),...(requiredCompression && {requiredCompression:true}),protectInput:p.protectInput},signal,permitted);
     if (reply.stopReason!=='stop' || !reply.content.length ||
         reply.content.some(b=>b.type!=='text') || !reply.content.some(b=>b.type==='text' && b.text.trim()))
       throw new Refusal('provider');
@@ -190,7 +213,8 @@ export async function compactHistory(p:Input) {
   };
   let committed=false, committing=false;
   try {
-    const result=await compact(cut.preparation,calls.piModel,undefined,undefined,undefined,signal,undefined,
+    const result=await compact(cut.preparation,calls.piModel,undefined,undefined,
+      briefSummary && main ? focus : undefined,signal,undefined,
       streamFn,{}, {enabled:false,maxRetries:0,baseDelayMs:0});
     if (!permitted() || !result.summary.trim() || !result.summary.isWellFormed() ||
         result.firstKeptEntryId!==meta.firstKeptEntryId) throw new Refusal('authorization');

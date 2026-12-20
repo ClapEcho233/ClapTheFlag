@@ -1,6 +1,7 @@
+import {kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
 import { toToolDeclaration, normalizeContext, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
-import { arr, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { arr, bool, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
 import { PI_VERSION } from '../identity.js';
 import { readPlainObject, type PublicTask } from '../material.js';
 import { resolveOptions, type Resolved, type RuntimeOptions } from '../preview.js';
@@ -18,7 +19,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 export type TeamOptions = {
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -45,6 +46,7 @@ const schema = {
   signal: obj({ kind:oneOf(['help','handoff','end']), reason:text }),
   dispute: obj({ target:ref, reason:text, evidence:arr(ref,{minItems:1}) }),
   arrange: obj(arrangement),
+  publish_file: obj({path:text,version:text}),
   published_files: obj({branch:opt(text), snapshot:opt(text), version:opt(text), start:opt(natural), end:opt(positive)}),
   consult: consultation(['planning','independent']),
   compare: obj({ preliminary:text }),
@@ -63,6 +65,7 @@ const descriptions:Record<TeamTool,string> = {
   signal:'向长期记忆请求帮助、暂停交接或结束自己的探索。',
   dispute:'针对修订登记异议和可核对的反证，独立复核无需管理者批准。',
   arrange:'安排新探索、暂停、恢复或结束指定会话，也可等待或表示无方向。可订阅 goal、artifact、fact、state 或具体对象 ID。可另设新增秒数或用量（TOK 按整数 token，其余按货币单位的百万分之一），按事件序号推迟。',
+  publish_file:'将本分支 work/ 文件的当前版本显式发布给本题同隔离组的 Solver。必须指定 path 和 version。新分支可在首次简报看到有效版本的目录。覆盖或删除后该版本不再可取，其他文件仍私有。',
   published_files:'只读列出获准分支和已提交快照。传 branch、snapshot 查看当时的文件版本，另传 version 和可选字节范围精读文本，单次最多 2000 字节。生成状态不代表内容正确。',
   consult:'就当前理解请求规划咨询，或请求先独立阅读原始依据再对照的复核。',
   compare:'记录独立初判后查看原解释和待复核的问题。',
@@ -79,6 +82,7 @@ export function names(o:TeamOptions, role:Role):TeamTool[] {
     list.push('evidence_read');
   }
   if (o.inheritWork) list.push('published_files');
+  if (o.sharePublished && role==='main') list.push('publish_file','published_files');
   if (role==='main' && o.maxBranches!==undefined) list.push('explore');
   if (role==='main') list.push('signal','dispute','publish');
   else if (role==='management') {
@@ -96,7 +100,12 @@ export function teamTools(o:TeamOptions, role:Role,
   return names(o,role).map(name=>{
     let description=descriptions[name];
     let parameters:AgentTool['parameters']=schema[name];
-    if (name==='arrange' && o.inheritWork) {
+    if (name==='published_files' && o.sharePublished) {
+      description='列出同隔离组 Solver 显式发布且有效的文件，可按 branch、snapshot 筛选。传 branch、snapshot、version 读取最多 2000 字节，start/end 可选。另传 inherit=true 将指定的单个版本复制到尚未写入的本分支 work/，产生独立版本。';
+      parameters=obj({branch:opt(text),snapshot:opt(text),version:opt(text),start:opt(natural),end:opt(positive),inherit:opt(bool())});
+    } else if (name==='explore' && o.sharePublished) {
+      description='串行探索。list 查看检查点、暂停会话和剩余额度。checkpoint 登记检查点，fork 传 checkpoint 派生空白分支，return 传 session 恢复原分支及其目录。切换在本轮结束后生效，文件不自动共享或合并。';
+    } else if (name==='arrange' && o.inheritWork) {
       description+=' 仅 start 可用 inherit={branch,snapshot,versions?} 独立复制已发布快照，省略 versions 复制全部当前文件。';
       parameters=obj({...arrangement,inherit:opt(inherit)});
     } else if (o.privateWork && (name==='arrange' || name==='explore')) {
@@ -134,20 +143,27 @@ export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessa
 const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
 export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
   const work=!!(o.inheritWork || o.privateWork);
-  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute):[];
+  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,o.pythonKits && kitPolicy(o.pythonKits)):[];
   return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
 }
 
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','shareFacts','showResumption','showAdvice'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
-    ...['maxBranches','compute'].filter(k=>Object.hasOwn(options,k))]);
+    ...['maxBranches','compute','pythonKits'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('showAdvice')===false) fields.delete('showAdvice');
   if (fields.get('privateWork')===false) fields.delete('privateWork');
+  if (fields.get('sharePublished')===false) fields.delete('sharePublished');
+  if (fields.has('pythonKits')) {
+    const kits=kitNames(fields.get('pythonKits'));
+    if(!kits.length)fields.delete('pythonKits');
+    else if (!fields.get('privateWork') || fields.has('compute')) throw new Error('Python kits need an isolated private workspace');
+    else fields.set('pythonKits',kits);
+  }
   if (fields.has('compute')) {
     if (fields.get('inheritWork')!==true) throw new Error('Execution quotas require a command workspace');
     fields.set('compute',computePlan(fields.get('compute') as ComputePlan));
@@ -163,6 +179,7 @@ export function teamOptions(options:TeamOptions) {
   integer(o.handoffSec*1000);
   integer(o.reviewSec*1000);
   if (
+      o.sharePublished && !o.privateWork ||
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
@@ -193,7 +210,8 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string) 
     review:cfg.memoryAgent, independence:provider?'separate contexts, same recipient':'separate faux contexts only',
     share:provider?'authorized task and published records only':'published synthetic records only',
     ...(o.shareFacts && {sharedFacts:'explicit same-branch facts and authorized citation ranges only'}),
-    workspace:o.privateWork?'branch-private work, no publication or inheritance':
+    workspace:o.sharePublished?'branch-private work, Solver-only explicit publication and copy by version':
+      o.privateWork?'branch-private work, no publication or inheritance':
       o.inheritWork?'independent work, copy committed snapshots':'immutable input, branch-local text revisions',
     ...(o.compute && {environment:environment()}),
     ...((o.inheritWork || o.privateWork) && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),

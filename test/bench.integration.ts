@@ -925,6 +925,123 @@ function contestLab(t:TestContext) {
   return {root,fixture,doc,put,raw,options};
 }
 
+test('T31 waitForCompression freezes only the collaboration slot policy, identically in A and B',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,windowCut:true,pageFirst:true};
+  const enabled={...base,waitForCompression:true};
+  assert.deepEqual(benchRecipe({...base,waitForCompression:false}),benchRecipe(base));
+  for(const patch of [{waitForCompression:null},{waitForCompression:1},{waitForCompression:undefined},
+      {pageFirst:false},{windowCut:false},{dataset:'InterCode-CTF'},{settings:['management']},
+      {paired:false,settings:['baseline'],totalMicros:base.capMicros}]) {
+    assert.throws(()=>benchRecipe({...enabled,...patch} as BenchRecipe));
+  }
+  const old=await freezeBench(base,root);
+  const plan=await freezeBench(enabled,root);
+  assert.equal(plan.recipe.waitForCompression,true);
+  for(const [i,arm] of plan.arms.entries()){
+    const copy=structuredClone(arm);
+    assert.equal(copy.compaction.windowCut?.waitForCompression,true);
+    delete copy.compaction.windowCut!.waitForCompression;
+    assert.deepEqual(copy,old.arms[i]);
+  }
+  await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.sent,0);
+  assert.deepEqual(preview.trials.map(r=>r.compaction),plan.arms.map(r=>r.compaction));
+  const dev={...enabled,developmentOf:'a'.repeat(64),paired:false,totalMicros:base.capMicros,minIntervalMs:6000};
+  const replay=await freezeBench(dev,root);
+  assert.equal(replay.arms[0]!.compaction.windowCut?.waitForCompression,true);
+  const {profile,freeze}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:base.capMicros,
+    maxSubmissions:1,egress:{mode:'task' as const,expires:base.expires}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:base.totalMicros,
+    allowCompaction:true,windowCut:true,pageFirst:true,paired:true as const,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const prior=await freeze(profile('raccoon',practice,false,records));
+  const on={...records,waitForCompression:true};
+  const next=await freeze(profile('raccoon',practice,false,on));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...on,waitForCompression:false})),prior);
+  assert.notEqual(next.approval,prior.approval);
+  assert.equal(next.approval,preview.trials[0]!.approval);
+  assert.equal(next.payload,prior.payload);
+  assert.throws(()=>profile('raccoon',{...practice,...{waitForCompression:true}}),/waitForCompression/);
+  assert.throws(()=>profile('raccoon',practice,false,{...on,pageFirst:false}),/waitForCompression/);
+  assert.throws(()=>profile('raccoon',practice,false,{...on,dataset:'InterCode-CTF'}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',practice,false,{...on,arm:'single'}),/pageFirst/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,on),/windowCut/);
+});
+
+for(const mode of ['off','on','threshold'] as const)
+test('T07 T42 single-slot management overlaps a Solver cut / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const recipe={...options,capMicros:700000,totalMicros:1400000,privateWork:true,
+    windowCut:true,pageFirst:true,...(mode!=='off' && {waitForCompression:true})};
+  const plan=await freezeBench(recipe,root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const first=await simulateBench(root,plan.id,rows[0]!.approval,signal(),async(_,init)=>
+    stream(JSON.parse(String(init!.body)).model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1));
+  assert.equal(first.accepted,true);
+  // Keep the manager in flight until the Solver tries its first summary.
+  const held=Promise.withResolvers<void>();
+  const original=Ledger.prototype.reserve;
+  let overlap=false;
+  const sessions:string[]=[],admitted:string[]=[],waited=new Set<string>(),denials:string[]=[];
+  t.mock.method(Ledger.prototype,'reserve',function(this:Ledger,...args:Parameters<typeof original>){
+    const result=original.apply(this,args);
+    const [binding,req]=args;
+    if(req.purpose==='compression' && req.agent?.role==='main'){
+      if(!result.ok)denials.push(result.reason);
+      if(this.attempts(binding.job).some(r=>r.purpose==='management' && ['reserved','permitted','sent'].includes(r.stage)))
+        overlap=!result.ok && result.reason==='contended';
+      if(result.ok)admitted.push(result.request.id);
+      else if(result.id)waited.add(result.id);
+      held.resolve();
+    }
+    if(result.ok && req.purpose==='main')sessions.push(req.agent!.session);
+    return result;
+  });
+  let n=0,manager=0,summaries=0;
+  const result=await simulateBench(root,plan.id,rows[1]!.approval,signal(),async(_,init)=>{
+    const wire=String(init!.body),{model,tools,max_tokens:output}=JSON.parse(wire);
+    assert.doesNotMatch(wire,/waitForCompression|requiredCompression/);
+    if(!tools){
+      summaries++;
+      const chunks=[
+        {choices:[{index:0,delta:{role:'assistant',content:'Synthetic checkpoint'},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+        {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+      return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+        {headers:{'Content-Type':'text/event-stream'}});
+    }
+    if(tools.some((item:{function:{name:string}})=>item.function.name==='arrange')){
+      if(!manager++)await Promise.race([held.promise,new Promise(resolve=>setTimeout(resolve,2000).unref())]);
+      return stream(model,false,{name:'arrange',args:{op:'wait',reason:'fixture'}},manager);
+    }
+    if(++n<=3)return stream(model,false,{name:'write_file',args:{path:'work/'+n,text:'x'.repeat(n===1?5000:41000)}},n);
+    if(n!==4)return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},n);
+    const help=stream(model,false,{name:'signal',args:{kind:'help',reason:'check'}},n);
+    const [head,...tail]=(await help.text()).split('\n');
+    const frame=JSON.parse(head!.slice(6));
+    if(mode==='threshold'){
+      const i=tail.findIndex(line=>line.includes('"usage"'));
+      const receipt=JSON.parse(tail[i]!.slice(6));
+      const input=Buffer.byteLength(wire);
+      Object.assign(receipt.usage,{prompt_tokens:input,completion_tokens:output,total_tokens:input+output});
+      tail[i]='data: '+JSON.stringify(receipt);
+    } else {
+      frame.choices[0].delta.reasoning_content='y'.repeat(128000-output-Buffer.byteLength(wire)+1000);
+    }
+    return new Response('data: '+JSON.stringify(frame)+'\n'+tail.join('\n'),{headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.ok(overlap,JSON.stringify({n,manager,summaries,denials,reason:result.reason}));
+  assert.equal(result.accepted,true,result.reason??'');
+  assert.equal(result.heldMicros+result.pending,0);
+  assert.equal(result.rounds,n);
+  assert.equal(result.requests,n+manager+summaries);
+  assert.equal(new Set(sessions).size,mode==='off'?2:1);
+  assert.equal(summaries,mode==='on'?1:0);
+  assert.deepEqual([...waited],admitted);
+});
+
 test('T31 pageFirst is a paired contest opt-in with identical permissions and wire payloads',async t=>{
   const {root,doc,options}=contestLab(t);
   const {freeze,profile}=await import('../src/provider/plan.js');
@@ -1044,6 +1161,8 @@ test('T07 T42 pageFirst keeps legal tool pages unless the Pi threshold or wire s
     assert.equal(main.length,6);
   }
   assert.equal(summaries.length,hit||mode==='fits'?0:1);
+  const commits=mode==='off'||mode==='unpageable'||mode==='threshold'?1:0;
+  assert.deepEqual(result.measured?.solverCompaction,{committed:commits,followedByMain:commits,oneTurnToNext:0});
   if(mode==='fits')return assert.deepEqual(events,[]);
   assert.equal(events.length,1);
   const {type,data}=events[0]!;
@@ -1514,4 +1633,586 @@ test('T07 T25 T28 W08 privateWork isolates trials and preserves each Solver work
   const report=benchReport(plan.id,root);
   assert.equal(report.comparison?.both,1);
   assert.equal(report.knownTokens,95*requests);
+});
+
+for(const combined of [false,true])
+test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a plain query misses / combined='+combined,async t=>{
+  const {root,doc,options:base}=contestLab(t);
+  const options={...base,...(combined && {privateWork:true,showAdvice:true,windowCut:true,
+    pageFirst:true,summarySpace:true,showTime:true})};
+  assert.deepEqual(benchRecipe({...options,wordHits:false}),benchRecipe(options));
+  const enabled={...options,wordHits:true};
+  for(const wordHits of ['yes',undefined,0,null])assert.throws(()=>benchRecipe({...options,wordHits} as unknown as BenchRecipe));
+  assert.throws(()=>benchRecipe({...enabled,dataset:'InterCode-CTF'}));
+  assert.throws(()=>benchRecipe({...enabled,paired:false,settings:['baseline'],totalMicros:options.capMicros}));
+  assert.throws(()=>benchRecipe({...enabled,settings:['management']}));
+  const original=await freezeBench(options,root);
+  const plan=await freezeBench(enabled,root);
+  assert.ok(plan.recipe.wordHits);
+  const {freeze,profile}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:options.capMicros,
+    maxSubmissions:1,egress:{mode:'task' as const,expires:options.expires}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:options.totalMicros,
+    allowCompaction:true,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const pair={...records,paired:true as const,wordHits:true};
+  assert.throws(()=>profile('raccoon',{...practice,...{wordHits:true}}),/wordHits/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,wordHits:true}),/wordHits/);
+  assert.throws(()=>profile('raccoon',practice,false,{...pair,arm:'B'}),/wordHits/);
+  assert.throws(()=>profile('raccoon',practice,false,{...pair,dataset:'InterCode-CTF'}),/wordHits/);
+  for(const [i,arm] of plan.arms.entries()){
+    assert.equal(arm.wordHits,true);
+    const {wordHits:_,...rest}=arm;
+    assert.deepEqual(rest,original.arms[i]);
+  }
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.trials.length,2);
+  assert.ok(preview.trials.every(x=>x.wordHits===true));
+  const old=await freeze(profile('raccoon',practice,false,records));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...pair,wordHits:false})),old);
+  const active=await freeze(profile('raccoon',practice,false,pair));
+  assert.notEqual(active.approval,old.approval);
+  assert.equal(active.payload,old.payload);
+  for(const row of rows){
+    const packets:Record<string,unknown>[]=[];
+    const r=await simulateBench(root,plan.id,row.approval,signal(),async(_,init)=>{
+      const {model,tools,messages}=JSON.parse(String(init!.body));
+      assert.ok(tools);
+      const v=messages.findLast((m:{role:string})=>m.role==='tool');
+      if(v)packets.push(JSON.parse(v.content));
+      const n=packets.length+1;
+      if(n===1)return stream(model,false,{name:'ctf_material',args:{name:'badges.txt'}},n);
+      if(n===2)return stream(model,false,{name:'ask_memory',args:{query:'imaginary offset'}},n);
+      if(n===3)return stream(model,false,{name:'ask_memory',args:{query:'imaginary badges'}},n);
+      return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},n);
+    });
+    assert.equal(r.accepted,true);
+    assert.equal(r.requests,4);
+    assert.ok(JSON.stringify(packets[0]).includes('imaginary badges'));
+    assert.equal(packets[1]?.match,'partial_terms');
+    assert.ok(JSON.stringify(packets[1]?.slices).includes('imaginary badges'));
+    assert.equal(packets[2]?.match,undefined);
+    assert.equal(packets[2]?.status,'found');
+  }
+  for(const group of benchReport(plan.id,root).arms??[]){
+    assert.deepEqual(group.sessions.solverCompaction,{measuredTrials:1,committed:0,followedByMain:0,oneTurnToNext:0});
+  }
+});
+
+test('T28 T31 developmentOf requires a stopped exposed original, keeps its score and never restores fresh eligibility',async t=>{
+  const {root,options,doc}=contestLab(t);
+  const original=await freezeBench({...options,minIntervalMs:6000},root);
+  const {rows}=await selectBench(original.id,[doc.id],root);
+  const variant={...options,minIntervalMs:6000,paired:false,developmentOf:original.id,totalMicros:options.capMicros,
+    windowCut:true,summarySpace:true,wordHits:true,showTime:true,showAdvice:true,pageFirst:true,privateWork:true,briefSummary:true};
+  for(const v of [{minIntervalMs:5999},{route:'sol'},{dataset:'InterCode-CTF'},{developmentOf:'not-a-plan'},
+    {paired:true,totalMicros:2*variant.capMicros},{settings:['management']},{developmentOf:undefined}]){
+    assert.throws(()=>benchRecipe({...variant,...v} as BenchRecipe));
+  }
+  const dev=await freezeBench(variant,root);
+  assert.match(dev.metric,/development/i);
+  assert.equal(dev.arms.length,1);
+  assert.equal(dev.arms[0]!.setting,'collaboration');
+  await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
+  const shown:string[]=[];
+  const answer:typeof fetch=async(_url,init)=>{
+    const {model,messages}=JSON.parse(String(init!.body));
+    shown.push(messages.find((m:{role:string})=>m.role==='user').content);
+    return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1);
+  };
+  const prior=await simulateBench(root,original.id,rows[0]!.approval,signal(),answer);
+  assert.equal(prior.accepted,true);
+  assert.ok(benchReport(original.id,root).nextApproval);
+  await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
+  stopBench(original.id,root);
+  const frozen=benchReport(original.id,root);
+  assert.equal(frozen.missing,1);
+  assert.equal(frozen.comparison?.completePairs,0);
+  using db=new DatabaseSync(join(root,'practice.sqlite'));
+  const change=db.prepare('UPDATE rt_family SET state=? WHERE plan=?');
+  change.run('unknown',original.id);
+  await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
+  change.run('exposed',original.id);
+  for(const i of [1,2]){
+    const id=i===1?dev.id:(await freezeBench({...variant,expires:variant.expires+1},root)).id;
+    const {rows:[row]}=await selectBench(id,[doc.id],root);
+    assert.equal(row!.family,rows[0]!.family);
+    const pr=await previewBench(id,root);
+    assert.equal(pr.trials.length,1);
+    assert.equal(pr.trials[0]!.arm,'B');
+    assert.match(pr.trials[0]!.compaction.windowCut?.focus??'',/失败条件/);
+    assert.equal(pr.recipe.developmentOf,original.id);
+    assert.equal(pr.trials[0]!.team!.options.requests,1);
+    change.run('unknown',original.id);
+    assert.equal(benchReport(id,root).nextApproval,null);
+    await assert.rejects(authorizeBench(id,row!.approval,root),/development/i);
+    change.run('exposed',original.id);
+    assert.equal(benchReport(id,root).nextApproval,row!.approval);
+    const result=await simulateBench(root,id,row!.approval,signal(),answer);
+    assert.equal(result.accepted,true);
+    const report=benchReport(id,root);
+    assert.equal(report.developmentOf,original.id);
+    assert.equal(report.valid,1);
+    assert.equal(report.uniqueSolved,1);
+    assert.deepEqual(report.pairs,[]);
+    assert.equal(report.comparison,undefined);
+    assert.equal(report.nextApproval,null);
+    assert.equal(benchReport(original.id,root).requests,frozen.requests);
+    assert.deepEqual(benchReport(original.id,root).comparison,frozen.comparison);
+    assert.equal((await simulateBench(root,id,row!.approval,signal(),async()=>assert.fail())).trialId,result.trialId);
+  }
+  assert.equal(shown.length,3);
+  assert.equal(new Set(shown).size,1);
+  const held=await freezeBench({...options,expires:options.expires+543},root);
+  await assert.rejects(selectBench(held.id,[doc.id],root),/not fresh/);
+});
+
+
+for(const combined of [false,true])
+test('T31 T42 finishPair freezes only the post-deadline rule and keeps Solver rights and wire unchanged / combined='+combined,async t=>{
+  const {root,doc,options:base}=contestLab(t);
+  const options={...base,minIntervalMs:6000,...(combined && {wordHits:true,privateWork:true,showAdvice:true,windowCut:true,
+    pageFirst:true,summarySpace:true,showTime:true})};
+  assert.deepEqual(benchRecipe({...options,finishPair:false}),benchRecipe(options));
+  const enabled={...options,finishPair:true};
+  for(const finishPair of ['yes',undefined,0,null])assert.throws(()=>benchRecipe({...options,finishPair} as unknown as BenchRecipe));
+  assert.throws(()=>benchRecipe({...enabled,dataset:'InterCode-CTF'}));
+  assert.throws(()=>benchRecipe({...enabled,paired:false,settings:['baseline'],totalMicros:options.capMicros}));
+  assert.throws(()=>benchRecipe({...enabled,settings:['management']}));
+  for (const minIntervalMs of [5999,undefined,0])assert.throws(()=>benchRecipe({...enabled,minIntervalMs} as BenchRecipe));
+  assert.ok(benchRecipe({...enabled,minIntervalMs:6100}).finishPair);
+  const original=await freezeBench(options,root);
+  const plan=await freezeBench(enabled,root);
+  assert.ok(plan.recipe.finishPair);
+  assert.notEqual(plan.stop,original.stop);
+  assert.match(plan.stop,/deadline/);
+  const {freeze,profile}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:options.capMicros,
+    maxSubmissions:1,egress:{mode:'task' as const,expires:options.expires,minIntervalMs:6000}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:options.totalMicros,
+    allowCompaction:true,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const pair={...records,paired:true as const,finishPair:true};
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,minIntervalMs:5999}},false,pair),/finishPair/);
+  assert.throws(()=>profile('raccoon',{...practice,...{finishPair:true}}),/finishPair/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,finishPair:true}),/finishPair/);
+  assert.throws(()=>profile('raccoon',practice,false,{...pair,arm:'B'}),/finishPair/);
+  assert.throws(()=>profile('raccoon',practice,false,{...pair,dataset:'InterCode-CTF'}),/finishPair/);
+  for(const [i,arm] of plan.arms.entries()){
+    assert.equal(arm.finishPair,true);
+    const {finishPair:_,...rest}=arm;
+    assert.deepEqual(rest,original.arms[i]);
+  }
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(preview.trials.length,2);
+  assert.ok(preview.trials.every(x=>x.finishPair===true));
+  const old=await freeze(profile('raccoon',practice,false,records));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...pair,finishPair:false})),old);
+  const active=await freeze(profile('raccoon',practice,false,pair));
+  assert.notEqual(active.approval,old.approval);
+  assert.equal(active.payload,old.payload);
+  assert.deepEqual(active.tools,old.tools);
+  assert.equal(benchReport(plan.id,root).nextApproval,rows[0]!.approval);
+  await assert.rejects(authorizeBench(plan.id,rows[1]!.approval,root),/Prior trial incomplete/);
+  assert.equal(benchReport(plan.id,root).pairs,undefined);
+});
+
+
+for(const mode of ['off','AB','BA','no-event','cancel-failed'] as const)
+test('T07 T28 finishPair admits only the unsent mate after a local in-stream deadline / '+mode,async t=>{
+  const {root,fixture,doc,options}=contestLab(t);
+  const pair=mode==='BA'?1:0;
+  const candidate=(i:number)=>i?'example{made-up-'+i+'}':'example{made-up}';
+  // Leave one more independent pair after the interrupted pair. A BA
+  // interruption also exercises the already completed AB prefix.
+  const catalog=[doc,...['lantern','meadow'].slice(0,pair+1).map((name,i)=>{
+    const raw=Buffer.from('Fictional '+name+' labels\n'),id='fictional-'+name;
+    writeFileSync(join(fixture,id+'.asset'),raw,{mode:0o600});
+    return {...doc,id,title:name,description:'Which '+name+' label is different?',metadata:name+'/chall.yaml',
+      metadataGit:(i?'c':'d').repeat(40),path:name+'/labels.txt',bytes:raw.length,
+      sha256:createHash('sha256').update(raw).digest('hex'),
+      assetGit:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex'),
+      expected:createHash('sha256').update(candidate(i+1)).digest('hex')};
+  })];
+  writeFileSync(join(fixture,'catalog.json'),JSON.stringify(catalog));
+  const recipe={...options,settings:catalog.map(()=>'collaboration' as const),reviewSec:900,
+    totalMicros:2*catalog.length*options.capMicros,expires:Date.now()+3_600_000,minIntervalMs:6000,
+    ...(mode!=='off' && {finishPair:true})};
+  const {id}=await freezeBench(recipe,root);
+  const {rows}=await selectBench(id,catalog.map(d=>d.id),root);
+  const [first,mate,next]=rows.slice(2*pair);
+  assert.ok(first && mate && next);
+  assert.equal(first.arm+mate.arm,pair?'BA':'AB');
+  assert.equal(first.task,mate.task);
+  assert.notEqual(mate.task,next.task);
+  const now=Date.now,dispatch:number[]=[];
+  const during:ReturnType<typeof benchReport>[]=[];
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const solve=(row:typeof first)=>simulateBench(root,id,row.approval,signal(),async(_,init)=>{
+    dispatch.push(Date.now());
+    if(row===mate)during.push(benchReport(id,root));
+    elapsed+=recipe.minIntervalMs;
+    return stream(JSON.parse(String(init!.body)).model,false,
+      {name:'ctf_submit',args:{candidate:candidate(row.pair)}},dispatch.length);
+  });
+  for(const row of rows.slice(0,2*pair))assert.ok((await solve(row)).accepted);
+  assert.equal(benchReport(id,root).nextApproval,first.approval);
+  let sends=0,reads=0,cancels=0;
+  const interrupted=await simulateBench(root,id,first.approval,signal(),async(_,init)=>{
+    const {model}=JSON.parse(String(init!.body));
+    dispatch.push(Date.now());
+    if(++sends===1){
+      // The first invoice settles normally. Leave just under one pacing
+      // interval at the end of this trial's 900-second solving window.
+      elapsed+=900_000-5900;
+      return stream(model,false,{name:'ask_memory',args:{query:'fictional labels'}},1);
+    }
+    if(sends!==2)throw new Error('Unexpected retry');
+    const frame={id:'synthetic-partial',model,choices:[{index:0,delta:{role:'assistant',content:'In progress'},finish_reason:null}]};
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(controller){
+        if(++reads===1)controller.enqueue(Buffer.from(mode==='no-event'?': keepalive\n\n':'data: '+JSON.stringify(frame)+'\n\n'));
+        // No prefetch. The stream parser reads the first block before the
+        // project clock crosses solveAt. Its real deadline guard cancels.
+        else if(reads===2)elapsed+=5901;
+      },
+      cancel(){
+        cancels++;
+        if(mode==='cancel-failed')throw new Error('Unconfirmed body cancellation');
+      },
+    },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.deepEqual([sends,reads,cancels],[2,2,1]);
+  assert.equal(interrupted.cleanup,'released');
+  assert.equal(interrupted.measured?.complete,false);
+  assert.equal(interrupted.pending,1);
+  assert.ok(interrupted.heldMicros>0);
+  const before=benchReport(id,root);
+  assert.equal(before.trials[2*pair]!.accounted,false);
+  assert.equal(before.heldMicros,interrupted.heldMicros);
+  assert.equal(before.pending,1);
+  await assert.rejects(authorizeBench(id,next.approval,root));
+  if(mode!=='AB' && mode!=='BA'){
+    assert.equal(before.nextApproval,null);
+    await assert.rejects(authorizeBench(id,mate.approval,root));
+    return;
+  }
+  assert.equal(before.nextApproval,mate.approval);
+  assert.ok(!('pairs' in before));
+  const complete=await solve(mate);
+  assert.equal(during.length,1);
+  assert.equal(during[0]!.nextApproval,null);
+  assert.ok(!('pairs' in during[0]!));
+  assert.ok(complete.accepted && complete.measured?.complete);
+  const after=benchReport(id,root);
+  assert.equal(after.nextApproval,null);
+  assert.equal(after.trials[2*pair]!.accounted,false);
+  assert.equal(after.trials[2*pair+1]!.accounted,true);
+  assert.equal(after.pending,1);
+  assert.equal(after.heldMicros,interrupted.heldMicros);
+  await assert.rejects(authorizeBench(id,next.approval,root));
+  await solve(mate); // An approval replay must not send again.
+  assert.equal(dispatch.length,2*pair+3);
+  assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
+});
+
+test('T42 briefSummary freezes only the optional Pi focus on both arms',async t=>{
+  const {root,options}=contestLab(t);
+  const base={...options,windowCut:true};
+  assert.deepEqual(benchRecipe({...base,briefSummary:false}),benchRecipe(base));
+  for(const o of [{dataset:'InterCode-CTF'},{windowCut:false},{briefSummary:0},{briefSummary:undefined}]){
+    assert.throws(()=>benchRecipe({...base,briefSummary:true,...o} as BenchRecipe));
+  }
+  const off=await freezeBench({...base,briefSummary:false},root);
+  const on=await freezeBench({...base,briefSummary:true},root);
+  assert.notEqual(off.id,on.id);
+  assert.equal(on.arms.length,2);
+  for(const [i,arm] of on.arms.entries()){
+    const {focus,...rest}=arm.compaction.windowCut!;
+    assert.match(focus??'',/失败条件/);
+    assert.deepEqual(rest,off.arms[i]!.compaction.windowCut);
+    assert.deepEqual(arm.tools,off.arms[i]!.tools);
+    assert.deepEqual(arm.purposes,off.arms[i]!.purposes);
+  }
+});
+
+test('T25 T31 opt-in Python environments are symmetric, closed by default and independent of task type',async t=>{
+  const {options}=contestLab(t);
+  const base={...options,privateWork:true};
+  const full={...base,pythonKits:['scientific','misc'] as ('scientific'|'misc')[]};
+  assert.deepEqual(benchRecipe({...base,pythonKits:[]}),benchRecipe(base));
+  assert.deepEqual(benchRecipe(full).pythonKits,['misc','scientific']);
+  for(const v of [{privateWork:false},{dataset:'InterCode-CTF'},{route:'sol'},
+    ...[undefined,'misc',false,null,['misc','misc'],['external'],['scientific',null],Array(1)].map(pythonKits=>({pythonKits}))]){
+    assert.throws(()=>benchRecipe({...full,...v} as BenchRecipe));
+  }
+});
+
+if(process.env.CTF_TEST_PYTHON_KITS==='1')
+test('T07 T25 T31 native Python environments run isolated code under both grants',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const plan=await freezeBench({...options,privateWork:true,pythonKits:['misc','scientific']},root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  assert.equal(rows.length,2);
+  const preview=await previewBench(plan.id,root);
+  const kits=plan.arms[0]!.pythonKits!;
+  assert.deepEqual(kits.initial,['misc','scientific']);
+  assert.equal(kits.compute.totalCpuSeconds,900);
+  assert.equal(kits.wallSeconds,12);
+  assert.equal(kits.processes,1);
+  const tools:unknown[]=[];
+  for(const [i,row] of rows.entries()){
+    assert.deepEqual(plan.arms[i]!.pythonKits,kits);
+    assert.deepEqual(preview.trials[i]!.pythonKits,kits);
+    let n=0,failure:unknown;
+    const run=await simulateBench(root,plan.id,row.approval,signal(),async(_url,init)=>{
+      try{
+        const wire=String(init!.body),body=JSON.parse(wire);
+        assert.ok(!wire.includes(doc.expected) && !wire.includes(doc.repo) && !wire.includes('made-up'));
+        assert.doesNotMatch(wire,/\/Users\/|\/data\/python-kits\//);
+        const send=(name:string,args:object)=>stream(body.model,false,{name,args},n);
+        const py=(code:string,opts:object={})=>send('run_command',{command:'python3',code,...opts});
+        if(++n===1){
+          const tool=body.tools.find((t:{function:{name:string}})=>t.function.name==='run_command').function;
+          tools.push(tool);
+          assert.ok(tool.parameters.properties.resources && tool.parameters.properties.libraries);
+          assert.match(tool.description,/Pillow.*numpy/);
+          return py('from PIL import Image\nimport numpy as np\nprint(np.asarray(Image.new("L",(10,10),3)).sum())');
+        }
+        const reply=JSON.parse(body.messages.findLast((m:{role:string})=>m.role==='tool').content);
+        if(n===5){
+          const info=JSON.parse(reply.result);
+          assert.deepEqual(info.python.libraries,kits.initial);
+          assert.equal(info.compute.active,0);
+          assert.equal(info.compute.settled,3);
+          assert.ok(info.compute.usedCpuMicros>0);
+          assert.equal(info.compute.heldCpuSeconds,0);
+          return send('ctf_submit',{candidate:'example{made-up}'});
+        }
+        assert.equal(reply.exit,0,JSON.stringify(reply).slice(0,200));
+        assert.equal(reply.compute.record.stage,'settled');
+        assert.equal(reply.compute.budget.active,0);
+        const effective=reply.compute.record.effective;
+        switch(n){
+          case 2:
+            assert.deepEqual(effective,{cpuSeconds:4,memoryBytes:128<<20});
+            assert.equal(reply.result.trim(),'300');
+            return py('import numpy as np,importlib.util\nassert importlib.util.find_spec("PIL") is None\nx=bytearray(135<<20)\nprint(np.arange(10).sum())',
+              {libraries:['scientific'],resources:{cpuSeconds:8,memoryBytes:256<<20}});
+          case 3:
+            assert.deepEqual(effective,{cpuSeconds:8,memoryBytes:256<<20});
+            assert.equal(reply.result.trim(),'45');
+            assert.ok(reply.compute.record.reading.peakBytes>128<<20);
+            return py('import importlib.util as u\nprint(u.find_spec("PIL"),u.find_spec("numpy"))',{libraries:[]});
+          case 4:
+            assert.deepEqual(effective,{cpuSeconds:2,memoryBytes:64<<20});
+            assert.equal(reply.result.trim(),'None None');
+            return send('list_files',{});
+        }
+        throw new Error('unexpected Python request');
+      }catch(error){failure=error;throw error;}
+    });
+    if(failure)throw failure;
+    assert.ok(run.accepted && run.independent,run.reason);
+    assert.equal(run.requests,5);
+    assert.equal(run.pending+run.heldMicros,0);
+    assert.equal(run.cleanup,'released');
+  }
+  assert.deepEqual(tools[0],tools[1]);
+  assert.equal(benchReport(plan.id,root).comparison?.both,1);
+});
+
+test('T42 turnSpace pins extra byte room on both arms without changing prompts or model limits',async t=>{
+  const {root,options,doc}=contestLab(t);
+  const base={...options,windowCut:true,pageFirst:true,summarySpace:true,briefSummary:true};
+  assert.deepEqual(benchRecipe({...base,turnSpace:false}),benchRecipe(base));
+  for(const change of [{summarySpace:false},{pageFirst:false},{windowCut:false},{turnSpace:1},{turnSpace:undefined}])
+    assert.throws(()=>benchRecipe({...base,turnSpace:true,...change} as BenchRecipe));
+  const off=await freezeBench(base,root);
+  const on=await freezeBench({...base,turnSpace:true},root);
+  await selectBench(on.id,[doc.id],root);
+  const pr=await previewBench(on.id,root);
+  assert.equal(pr.trials.length,2);
+  for(const [i,row] of pr.trials.entries()){
+    const cut=row.compaction.windowCut!;
+    assert.equal(cut.when,'overflow-after-paging');
+    assert.deepEqual(cut.turnSpace,{additionalBytes:'maxOutputTokens',normalCut:true});
+    assert.equal(off.arms[i]!.compaction.windowCut?.turnSpace,undefined);
+    assert.deepEqual(on.arms[i]!.compaction,row.compaction);
+    assert.deepEqual(on.arms[i]!.tools,off.arms[i]!.tools);
+    assert.equal(row.compaction.maxRequests,off.arms[i]!.compaction.maxRequests);
+    assert.equal(row.compaction.contextWindow,off.arms[i]!.compaction.contextWindow);
+  }
+});
+
+if(process.env.CTF_TEST_PYTHON_KITS==='1')
+test('T25 locked libraries require metering and exact resources, versions and library grants',async()=>{
+  const {execFileSync}=await import('node:child_process');
+  const {kitPolicy,mountKits,selectKits,assertKits}=await import('../src/runtime/python-kits.js');
+  const single=kitPolicy(['misc']);
+  assert.deepEqual(selectKits(single,'python3',{}),['misc']);
+  assert.throws(()=>selectKits(single,'wc',{libraries:[]}));
+  assert.throws(()=>selectKits(single,'python3',{libraries:['scientific']}));
+  assert.throws(()=>mountKits(single,['scientific']));
+  assert.throws(()=>assertKits({...single,compute:{...single.compute,maxCpuSeconds:9}}));
+  assert.throws(()=>assertKits({...single,manifest:'x'.repeat(64)}));
+  const command=String.raw`
+import sys,json
+sys.path.insert(0,'scripts/isolation')
+import guardian as g
+k=json.load(sys.stdin)
+s=dict(command='python3',code='pass')
+def deny(spec,work):
+    try:
+        g.compute(b'',spec,work=dict(files={},writes=[],**work))
+    except ValueError:
+        return
+    raise RuntimeError('expected refusal')
+default=dict(cpuSeconds=4,memoryBytes=128<<20)
+deny(s,dict(kits=k))
+deny(s,dict(resources=default))
+deny(dict(command='wc'),dict(kits=k,resources=default))
+deny(s,dict(kits=k,resources=dict(default,cpuSeconds=9)))
+deny(s,dict(kits=k,resources=dict(default,memoryBytes=(256<<20)+1)))
+deny(s,dict(kits=dict(k,hashes=dict(k['hashes'],misc='a'*64)),resources=default))
+print('ok')
+`;
+  assert.equal(execFileSync('/usr/bin/python3',['-IBS','-c',command],{input:JSON.stringify(mountKits(single,['misc'])),
+    env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent'},encoding:'utf8',stdio:['pipe','pipe','pipe']}).trim(),'ok');
+});
+
+test('T25 T31 sharePublished requires private collaboration and only grants B Solver access',async t=>{
+  const {options,root,doc}=contestLab(t);
+  const base={...options,privateWork:true};
+  const enabled={...base,sharePublished:true};
+  assert.deepEqual(benchRecipe({...base,sharePublished:false}),benchRecipe(base));
+  for(const sharePublished of [1,'true',null,undefined])
+    assert.throws(()=>benchRecipe({...base,sharePublished} as unknown as BenchRecipe));
+  for(const patch of [{privateWork:false},{paired:false},{settings:['management']},{dataset:'InterCode-CTF'}])
+    assert.throws(()=>benchRecipe({...enabled,...patch} as BenchRecipe));
+  const old=await freezeBench(base,root);
+  const plan=await freezeBench(enabled,root);
+  assert.deepEqual(plan.arms[0],old.arms[0]);
+  await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  for(const [a,b] of [plan.arms,preview.trials]){
+    assert.equal(a!.team,undefined);
+    assert.equal(b!.team!.options.sharePublished,true);
+    for(const name of ['publish_file','published_files']){
+      assert.ok(!a!.tools.includes(name) && !old.arms[1]!.tools.includes(name));
+      assert.ok(b!.tools.includes(name));
+      for(const role of b!.team!.roles)assert.equal(role.tools.includes(name),role.purpose==='main');
+    }
+  }
+});
+
+for(const combined of process.env.CTF_TEST_PYTHON_KITS==='1'?[false,true]:[false])
+test('T25 T49 W08 sharePublished filters current files for explicit reads and fresh copies / combined '+combined,async t=>{
+  const {options,root,doc}=contestLab(t);
+  const enabled:BenchRecipe={...options,privateWork:true,sharePublished:true,
+    ...(combined && {pythonKits:['misc','scientific'],wordHits:true,
+      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:true,waitForCompression:true,briefSummary:true,showAdvice:true,showTime:true})};
+  const plan=await freezeBench(enabled,root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const path='work/shared.txt',secret='work/unpublished.txt',text='explicitly-visible-once';
+  for(const row of rows){
+    let n=0,version='',hidden='',old='',failure:unknown;
+    let point:{branch:string;snapshot:string;version:string};
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_url,init)=>{
+      try{
+        const wire=String(init!.body),body=JSON.parse(wire);
+        const send=(name:string,args:object)=>stream(body.model,false,{name,args},n);
+        const pass=()=>send('ctf_submit',{candidate:'example{made-up}'});
+        ++n;
+        if(row.arm==='A')return pass();
+        if(n===1)return send('write_file',{path,text:'forgotten-draft'});
+        if(n===10){
+          assert.ok(!wire.includes(text) && !wire.includes(secret) && !wire.includes(old) && !wire.includes(hidden));
+          const info=body.messages.filter((m:{role:string})=>m.role==='user').map((m:{content:string})=>{
+            try{return JSON.parse(m.content)?.published_files;}catch{return undefined;}
+          }).filter(Boolean);
+          assert.deepEqual(info,[[{...point,path}]]);
+          return send('published_files',{});
+        }
+        const last=body.messages.findLast((m:{role:string})=>m.role==='tool')?.content;
+        if([5,13,14,15,16,17].includes(n)){
+          assert.match(last,/动作未获准/);
+          switch(n){
+            case 5:return send('write_file',{path:secret,text:'fictional-secret'});
+            case 13:return send('published_files',{...point,version:old});
+            case 14:return send('published_files',{...point,snapshot:'unregistered'});
+            case 15:return send('published_files',{...point,version:hidden,inherit:true});
+            case 16:return send('published_files',{branch:point.branch,snapshot:point.snapshot,inherit:true});
+            case 17:return send('published_files',point);
+          }
+        }
+        const prior=JSON.parse(last);
+        switch(n){
+          case 2:
+            old=prior.work.changes[0].version;
+            return send('publish_file',{path,version:old});
+          case 3:
+            assert.equal(prior.version,old);
+            return send('edit_file',{path,text,version:old,find:'forgotten-draft'});
+          case 4:
+            version=prior.work.changes[0].version;
+            return send('publish_file',{path,version:old});
+          case 6:
+            hidden=prior.work.changes[0].version;
+            return send('publish_file',{path,version});
+          case 7:
+            assert.equal(prior.version,version);
+            assert.equal(prior.path,path);
+            point={branch:prior.branch,snapshot:prior.snapshot,version};
+            return send('explore',{op:'checkpoint'});
+          case 8:
+            assert.ok(prior.id && !prior.inherit);
+            return send('explore',{op:'list'});
+          case 9:return send('explore',{op:'fork',checkpoint:prior.checkpoints[0].id});
+          case 11:
+            assert.deepEqual(prior,[{...point,path}]);
+            assert.ok(!wire.includes(hidden) && !wire.includes(secret) && !wire.includes(text));
+            return send('published_files',{branch:point.branch,snapshot:point.snapshot});
+          case 12:
+            assert.deepEqual(prior,[{...point,path}]);
+            return send('published_files',{...point,version:hidden});
+          case 18:
+            assert.equal(prior.text,text);
+            assert.equal(prior.derivedFrom,undefined);
+            assert.equal(prior.action,undefined);
+            assert.ok(!wire.includes('fictional-secret') && !wire.includes('forgotten-draft') && !wire.includes(secret));
+            return send('list_files',{});
+          case 19:
+            assert.deepEqual(JSON.parse(prior.result).files,[]);
+            return send('published_files',{...point,inherit:true});
+          case 20:
+            assert.ok(prior.snapshot && prior.snapshot!==point.snapshot);
+            return send('list_files',{});
+          case 21:{
+            const list=JSON.parse(prior.result).files;
+            assert.deepEqual(list.map((f:{path:string})=>f.path),[path]);
+            assert.notEqual(list[0].version,version);
+            assert.deepEqual(list[0].copiedFrom,point);
+            return send('read_file',{path,version:list[0].version});
+          }
+          case 22:
+            assert.equal(JSON.parse(prior.result).text,text);
+            assert.ok(!wire.includes('fictional-secret') && !wire.includes('forgotten-draft') && !wire.includes(secret));
+            return pass();
+          default:throw new Error('Unexpected sharing step '+n);
+        }
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.ok(result.accepted && result.independent,JSON.stringify([n,result.reason]));
+    assert.equal(n,row.arm==='A'?1:22);
+    assert.equal(result.knownMicros,95*n);
+    assert.deepEqual(result.measured?.fileSharing,row.arm==='A'?undefined:{published:2,listed:2});
+    assert.equal(result.measured?.counts.publishedReads,row.arm==='A'?0:1);
+    assert.equal(result.measured?.counts.inherited,row.arm==='A'?0:1);
+    assert.equal(result.requests,n);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+  }
 });

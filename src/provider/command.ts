@@ -11,9 +11,11 @@ import { digest } from '../runtime/policy.js';
 import { releaseRegistered } from '../runtime/workspace.js';
 import type { freeze, Route } from './plan.js';
 import { firstResponseFault } from './protocol.js';
+import { deadlineProof, firstOfPair } from './deadline.js';
 
 type Preview=Awaited<ReturnType<typeof freeze>>;
 type RecordData={
+  finishPair?:true;
   command:{id:string;action:'run';applicant:string;approver:string;decision:'approved';network:boolean;
     at:number;route:Route;model:string;recipient:string;currency:string;capMicros:number;seconds:number;
     expires:number|null;parameters:string;installation:string;policy:string|null};
@@ -40,11 +42,15 @@ function locate(root:string,id:string) {
 // Immutable receipt is committed before enrollment. A second transaction
 // holds the writer lock until the last resource is released or the process
 // dies. A replay can still inspect the committed row without acquiring it.
-export function beginCommand(directory:string,database:string,preview:Preview,identity:string,network:boolean) {
+export function beginCommand(directory:string,database:string,preview:Preview,identity:string,network:boolean,
+  row?:Parameters<typeof firstOfPair>[1]) {
   owned(directory,true);
   const path=join(directory,'command.sqlite');
   const actor=operator();
+  const finishPair=!!row && preview.route==='raccoon' && preview.collection==='contest-benchmark' &&
+    firstOfPair(preview.experiment,row,!!preview.team);
   const record:RecordData={
+    ...(finishPair && {finishPair:true}),
     command:{id:preview.approval,action:'run',applicant:actor,approver:actor,decision:'approved',network,
       at:Date.now(),route:preview.route,model:preview.model,recipient:preview.recipient,currency:preview.currency,
       capMicros:preview.capMicros,seconds:preview.seconds,expires:'constraint' in preview?preview.constraint?.expires??null:null,
@@ -57,7 +63,7 @@ export function beginCommand(directory:string,database:string,preview:Preview,id
     db.exec('BEGIN IMMEDIATE; CREATE TABLE receipt(id INTEGER PRIMARY KEY CHECK(id=1),body TEXT NOT NULL,hash TEXT NOT NULL)');
     db.prepare('INSERT INTO receipt VALUES(1,?,?)').run(JSON.stringify(record),digest(record));
     db.exec('COMMIT; BEGIN IMMEDIATE');
-    return {trialId:record.trialId,[Symbol.dispose](){db.close();}};
+    return {trialId:record.trialId,...(record.finishPair && {finishPair:true as const}),[Symbol.dispose](){db.close();}};
   } catch(error) { db.close(); throw error; }
 }
 
@@ -100,7 +106,7 @@ function status(entry:Entry) {
     const report=inspect(entry,store);
     const pendingIds:string[]=[];
     let measured:Measurements|undefined,compute:ReturnType<Ledger['computeUsage']>;
-    let responseFault:ReturnType<typeof firstResponseFault>;
+    let responseFault:ReturnType<typeof firstResponseFault>,pairDeadline=false;
     if (report?.jobId && report.execution!=='unknown') {
       const book=new Ledger(entry.database,Date.now,true);
       try {
@@ -110,13 +116,27 @@ function status(entry:Entry) {
         const event=events.findLast(e=>e.name==='experiment_summary');
         if(event)measured=measurements(event.details);
         responseFault=firstResponseFault(events.findLast(e=>e.name==='provider_response')?.details);
+        if(entry.finishPair===true && command.route==='raccoon' && command.currency==='TOK' && command.policy &&
+            report.task.source==='Contest-CTF' && report.phase==='finished' && report.valid && report.outcome==='unsolved' &&
+            report.reason==='solve_deadline' && report.solvingStoppedBy==='solve_deadline' && report.host!=='cancelled' &&
+            report.execution.phase==='closed' && report.execution.policyHash===entry.identity &&
+            report.cleanup==='released' && report.quality!=='unknown' && report.quality.outstandingResources===0 &&
+            report.quality.interventions===0 && report.usage.pending===1 && pendingIds.length===1 &&
+            measured?.complete===false && responseFault?.fault==='aborted'){
+          const marks=events.filter(e=>e.name==='pair_deadline');
+          const proof=marks.length===1 && deadlineProof(book,entry.database,report.jobId,command.id);
+          pairDeadline=!!proof && proof.policy===command.policy && proof.trial===trialId &&
+            proof.requestId===pendingIds[0] && proof.solveAt===report.limits?.solveAt &&
+            proof.known===report.usage.knownMicros && proof.held===report.usage.heldMicros &&
+            proof.held===report.usage.heldTokens && digest(proof)===digest(marks[0]!.details);
+        }
       }
       finally {book.close();}
     }
     return {command,trialId,...(compute && {compute}),...(measured && {measured}),phase:report?.phase??'claimed',outcome:report?.outcome,reason:report?.reason,
       cleanup:report?.cleanup??'none',requests:report?.usage.requests??0,pending:report?.usage.pending??0,
       knownMicros:report?.usage.knownMicros??0,heldMicros:report?.usage.heldMicros??0,pendingIds,
-      ...(responseFault && {responseFault}),
+      ...(responseFault && {responseFault}),...(pairDeadline && {pairDeadline:true as const}),
       usage:report?.usage,times:report?.times,collaboration:report?.collaboration,quality:report?.quality,
       intervened:!!report?.interventions.length || !!(report?.quality && report.quality!=='unknown' && report.quality.interventions),
       eligible:!!report?.valid,

@@ -1,3 +1,4 @@
+import type {KitMount} from './python-kits.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants as fs, closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync,
   readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -179,7 +180,7 @@ export function workspaceSources(ws: Workspace, task: PublicTask, taskHash: stri
 
 // Only this fixed, trusted supervisor is spawned on the host. Keep the
 // control pipe open after the complete frame. EOF requests cancellation.
-function requestGuardian(mode: 'read' | 'compute' | 'work', frame: Buffer, maxOutput: number, signal: AbortSignal, bwrap?: string, started?:()=>void) {
+function requestGuardian(mode: 'read' | 'compute' | 'work', frame: Buffer, maxOutput: number, signal: AbortSignal, bwrap?: string, started?:()=>void, watchdogMs=7000) {
   signal.throwIfAborted();
   return new Promise<Buffer>((resolve, reject) => {
     const child = spawn('/usr/bin/python3', ['-IBS', guardian, ...(mode === 'read' ? [] : [started?'metered':mode])], {
@@ -191,7 +192,7 @@ function requestGuardian(mode: 'read' | 'compute' | 'work', frame: Buffer, maxOu
       cancelled = true;
       child.stdin.destroy();
     };
-    const timer = setTimeout(cancel, 7000);
+    const timer = setTimeout(cancel, watchdogMs);
     signal.addEventListener('abort', cancel, { once: true });
     const chunks: Buffer[] = [];
     let length = 0, first=true, failed=false;
@@ -312,8 +313,9 @@ export function snapshotBytes(ws: Workspace, hash: string, data?: Buffer) {
 }
 
 export async function workCommand(ws: Workspace, spec: Command, work: {
-  files: Record<string, string>; writes: string[]; script?: string;
+  files: Record<string, string>; writes: string[]; script?: string; kits?: KitMount;
 }, signal: AbortSignal, meter?:{effective:Resources;started:()=>void;notStarted:()=>void;settle:(reading:Reading)=>void}) {
+  if (work.kits && !meter) throw new Error('Python kits require compute metering');
   if (!ws.workOwner || ws.files.length > 1 || !validCommand(spec, !!work.script)) throw new Error('No work grant');
   const input = verifiedInput(ws, 0) ?? Buffer.alloc(0);
   const proof = digest(ws);
@@ -324,7 +326,7 @@ export async function workCommand(ws: Workspace, spec: Command, work: {
   header.writeUInt32BE(input.length, 4);
   let spawned=false;
   const response = await requestGuardian('work', Buffer.concat([header, encoded, input]), 2 << 20, signal,undefined,
-    meter && (()=>{spawned=true;meter.started();}));
+    meter && (()=>{spawned=true;meter.started();}),work.kits && meter?14000:7000);
   const r = JSON.parse(new TextDecoder('utf8', { fatal: true }).decode(response));
   if (meter) {
     if (!spawned) {

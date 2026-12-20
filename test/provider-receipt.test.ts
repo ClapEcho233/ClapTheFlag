@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import { diagnosticAdapter, type Observation } from '../src/provider/adapter.js';
 import { profile } from '../src/provider/plan.js';
 import { eventResponse, responseLimits } from '../src/provider/sse.js';
+import { Refusal } from '../src/runtime/calls.js';
 
 const plan = profile('raccoon');
 const envelope = { model: plan.preview.model, id: 'synthetic' };
@@ -16,6 +17,113 @@ const invoice = { choices: [{ index: 0, delta: {}, finish_reason: null }], usage
 const bill = data(invoice);
 const conflict = data({ ...invoice, usage: { prompt_tokens: 35, completion_tokens: 10, total_tokens: 45 } });
 const done = 'data: [DONE]\n\n';
+
+const partial=data({choices:[{index:0,delta:{role:'assistant',content:'example'},finish_reason:null}]});
+async function deadlineRun(mode:string,wire=partial,coalesced=false) {
+  const route=mode==='off'?plan:{...plan,preview:{...plan.preview,experiment:{
+    ordinal:0,network:false,template:'fixture',repeat:0,arm:'A',finishPair:true as const,
+    maxDurationSec:10,totalMicros:500000,cleanRoomRetries:0}}};
+  const observations:Observation[]=[];
+  if(mode==='prior-failure')observations.push({fault:'network'});
+  const controller=new AbortController(), deadline=new Refusal('deadline');
+  const abort=()=>controller.abort(mode==='manual'?new Refusal('aborted'):deadline);
+  let reads=0,cancels=0;
+  const adapter=diagnosticAdapter(route,'synthetic-only',observations,async(_,init)=>{
+    const body=new ReadableStream<Uint8Array>({
+      start(source) {
+        // Native fetch can terminate the reader with the signal reason
+        // before our cancel listener runs. This proves client state only.
+        if(mode==='fetch-first')init!.signal!.addEventListener('abort',()=>source.error(init!.signal!.reason),{once:true});
+      },
+      pull(source) {
+        if (++reads===1) {
+          source.enqueue(Buffer.from(wire));
+          if(coalesced)queueMicrotask(function stop(){
+            if (observations[0]?.sseEvents)abort();
+            else queueMicrotask(stop);
+          });
+          return;
+        }
+        if (mode==='network')source.error(new Error('closed by upstream'));
+        if (mode==='eof')source.close();
+        queueMicrotask(abort);
+        return new Promise<void>(()=>{});
+      },
+      cancel() {
+        cancels++;
+        if(mode==='cancel-failed')throw new Error('cancel failed');
+        if(mode==='cancel-same')throw deadline;
+        if(mode==='cancel-unknown')return new Promise<void>(()=>{});
+      },
+    },{highWaterMark:0});
+    return new Response(body,{status:mode==='other-status'?201:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  const quote=adapter.authorize(route.context,route.preview.capMicros,'main');
+  const now=Date.now();
+  const invoice=await adapter.send(route.context,{...quote,id:'local-request',purpose:'main',
+    job:'job',epoch:0,branch:'branch',index:0,revision:'test',upper:route.preview.reserve,
+    at:now-1000,until:mode==='early'?now+10000:now,stage:'permitted',action:'test',manifest:[]},
+    controller.signal,()=>{},undefined,mode==='untrusted'?undefined:()=>mode!=='external' && controller.signal.reason===deadline);
+  const observation=observations.at(-1)!;
+  assert.equal(observations.length,mode==='prior-failure'?2:1);
+  assert.equal(observation.fault,'aborted');
+  assert.equal(invoice.reply.stopReason,'error');
+  assert.equal(reads,coalesced?1:2);
+  assert.equal(cancels,['network','fetch-first','eof'].includes(mode)?0:1);
+  return {observation,invoice,now};
+}
+
+for(const mode of ['ok','fetch-first'])
+test('T44 finishPair identifies a local solve deadline only after client termination / '+mode,async()=>{
+  const {observation,invoice,now}=await deadlineRun(mode);
+  assert.equal(invoice.usage,null);
+  assert.equal(observation.localEnd?.requestId,'local-request');
+  assert.equal(observation.localEnd?.kind,'deadline');
+  assert.ok(observation.localEnd!.at>=now);
+});
+
+for(const mode of ['off','manual','external','untrusted','early','network','eof','other-status',
+  'prior-failure','cancel-failed','cancel-same','cancel-unknown'])
+test('T44 finishPair needs an internal deadline and confirmed body termination / '+mode,async()=>{
+  const {observation,invoice}=await deadlineRun(mode);
+  assert.equal(observation.localEnd,undefined);
+  assert.equal(invoice.usage,null);
+});
+
+for(const [label,wire] of [
+  ['wrong model',partial.replace(envelope.model,'unexpected')],
+  ['unknown id',partial.replace('"id":"synthetic",','')],
+  ['unknown model',partial.replace('"model":"'+envelope.model+'",','')],
+  ['wrong choice',partial.replace('"index":0','"index":1')],
+  ['unknown tool',tool.replace('ctf_submit','unbound_tool')],
+  ['bad delta',partial.replace('"content":"example"','"content":12')],
+  ['partial frame',partial+'data: {'],
+  ['premature sentinel',partial+done],
+  ['missing terminal invoice',tool+terminal+done],
+  ['conflicting counters',tool+terminal+bill+conflict],
+] as const)test('T44 finishPair preserves earlier reception faults / '+label,async()=>{
+  const {observation,invoice}=await deadlineRun('ok',wire);
+  assert.equal(observation.localEnd,undefined);
+  assert.equal(invoice.usage,null);
+});
+
+for(const [label,suffix] of [
+  ['bad JSON','data: {\n\n'],['truncated','data: {'],['invalid event',data({choices:[null]})],
+  ['model mismatch',terminal.replace(envelope.model,'wrong')],['conflict',terminal+bill+conflict],
+  ['stream failure',data({error:{type:'failed'}})],['trailing record',done+terminal],
+  ['stream limit',' '.repeat(responseLimits.streamBytes)],
+] as const)test('T44 finishPair never hides same-read faults / '+label,async()=>{
+  const {observation,invoice}=await deadlineRun('ok',tool+suffix,true);
+  assert.equal(observation.localEnd,undefined);
+  assert.equal(invoice.usage,null);
+});
+
+test('T44 finishPair keeps a valid same-read invoice without delivering any tool',async()=>{
+  const {observation,invoice}=await deadlineRun('ok',tool+terminal+bill+done,true);
+  assert.deepEqual(invoice.usage,expected);
+  assert.deepEqual(invoice.reply.content,[]);
+  assert.equal(observation.localEnd?.kind,'deadline');
+});
 
 // Real Pi decoder, deterministic local transport. Stop between two events in
 // the same read. Any demand for another chunk after cancellation is a failure.

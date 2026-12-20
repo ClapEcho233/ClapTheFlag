@@ -6,6 +6,7 @@ import { MemoryAgent } from './evidence-legacy.js';
 import { mockReviewer } from './evidence-reviewer.js';
 import { header } from '../src/evidence/views.js';
 import { SolverMemory, type MemoryOptions } from '../src/evidence/session.js';
+import { MAX_FIELD_BYTES } from '../src/evidence/capture.js';
 import { inspectEvidence } from '../src/offline/inspect.js';
 import { AUDITOR } from '../src/offline/run.js';
 import type { ReviewPackage } from '../src/evidence/review.js';
@@ -1046,6 +1047,253 @@ test('P1 recall preserves explicit lookup, all-visible fallback, replay and with
   h.l.store.withdrawTrace(TRIAL,b.traceId,'withdrawn');
   assert.ok(h.session.isolated());
   await assert.rejects(search('after'), /Inactive memory binding/);
+});
+
+test('T46 wordHits ranks distinct literal terms in individual authorized excerpts without promoting claims',async t=>{
+  const options={wordHits:true,intentView:true};
+  const h=fixture(t,options);
+  const {session,l,calls}=h;
+  const left='header\r\nRiverbank river river\nblue first river\nBLUE idle';
+  const right='summary\nCafe\u0301, BLUE, RIVER\nriver second blue';
+  const a=session.capture('left',{...read,result:left});
+  const b=session.capture('right',{...read,result:right,version:'edition-3'});
+  const citation=l.cite(session.reader,a.traceId,'result','Riverbank');
+  l.store.propose(session.reader,{kind:'note',topic:'river',assertion:'blue speculation',citations:[citation]});
+  const query=' RIVER\t river   blue  café ';
+  const result=await session.tool('terms','ask_memory',{query});
+  const reply=body(result);
+  assert.equal(reply.match,'partial_terms');
+  assert.equal(reply.status,'found');
+  assert.deepEqual(reply.entries,[]);
+  assert.deepEqual(reply.intents,[]);
+  assert.deepEqual(reply.slices.map((c:TraceCitation)=>c.quote),
+    ['Cafe\u0301, BLUE, RIVER','blue first river','river second blue','Riverbank river river','BLUE idle']);
+  assert.deepEqual(reply.attempts.map((r:TraceCitation)=>r.traceId),[b.traceId,a.traceId]);
+  for(const c of reply.slices) {
+    const raw=c.traceId===a.traceId?left:right;
+    assert.equal(Buffer.from(raw).subarray(c.start,c.end).toString(),c.quote);
+    assert.ok(l.store.locate(session.reader,'query',c).ok);
+  }
+  assert.deepEqual(result.versions.sort(),[read.version,'edition-3']);
+  await session.delivered('terms','delivered');
+  assert.ok(session.validOutput('terms'));
+  const one=await session.tool('one','ask_memory',{query,limit:1});
+  assert.deepEqual(body(one).slices,reply.slices.slice(0,1));
+  assert.deepEqual(body(one).attempts,reply.attempts.slice(0,1));
+  assert.deepEqual(one.versions,['edition-3']);
+  assert.equal(body(one).omitted,5);
+  assert.deepEqual(l.store.reviews(TRIAL),[]);
+  assert.deepEqual(calls,[]);
+});
+
+test('T46 wordHits keeps default, exact, constrained, one-term and explicit semantic modes unchanged',async t=>{
+  const h=fixture(t,{semantic:true,intentView:true});
+  const ref=h.session.capture('material',{...read,result:'header\nblue flagstone\nstone\nriver\nCedar   field'});
+  const entry=h.l.store.facts(h.session.reader,'query')[0]!;
+  const goal='blue notebook';
+  await h.session.tool('goal','propose_note',{kind:'intent',goal,basis:[{id:entry.id,rev:entry.rev}]});
+  const query='blue river';
+  const settings={wordHits:true,semantic:true,intentView:true};
+  const ask=async(action:string,input:object)=>body(await h.session.tool(action,'ask_memory',input));
+  const probes=[{query,id:ref.traceId},{query,id:entry.id},{query,name:read.name},{query,topic:entry.topic},
+    {query,version:read.version},{query:'blue BLUE'},{query:'blue'},{query:'unseen terms'},
+    {query:'CEDAR field'},{query:'stone river'},{query:goal},{query,semantic:false}];
+  const before=await Promise.all(probes.map((p,i)=>ask('before-'+i,p)));
+  assert.equal(before[10].intents.length,1);
+  const baseline=await ask('missing',{query});
+  assert.equal(baseline.status,'no_visible_match');
+  const off={...settings,wordHits:false};
+  h.restart(off);
+  assert.deepEqual(await ask('disabled',{query}),baseline);
+  h.restart(settings);
+  for (const [i,input] of probes.entries()) assert.deepEqual(await ask('after-'+i,input),before[i]);
+  assert.deepEqual(await ask('missing',{query}),baseline);
+  assert.deepEqual(h.calls,[]);
+});
+
+test('T40 T46 T48 wordHits keeps exact assertions ahead of excerpts, even if clipped, and never replaces semantic lookup',async t=>{
+  let room=Infinity;
+  const calls:string[]=[];
+  const h=fixture(t,{wordHits:true,semantic:true,queryRoom:()=>room,call:async purpose=>{
+    calls.push(purpose);
+    return {answers:[],conflict:false};
+  }});
+  const {session,l}=h;
+  const ref=session.capture('local',{...read,result:'header\nblue paint\nriver pebble'});
+  const basis=l.cite(session.reader,ref.traceId,'result','header');
+  const entry=l.store.propose(session.reader,{kind:'note',topic:'provisional',assertion:'blue current '+'?'.repeat(500),
+    citations:[basis]});
+  const ask=async(action:string,input:object)=>body(await session.tool(action,'ask_memory',input));
+  const exact=await ask('assertion',{query:'blue current'});
+  assert.equal(exact.entries[0].id,entry.id);
+  assert.equal(exact.match,undefined);
+  room=540;
+  const clipped=await ask('small',{query:'blue current'});
+  assert.deepEqual(clipped.entries,[]);
+  assert.deepEqual(clipped.slices,[]);
+  assert.equal(clipped.match,undefined);
+  room=Infinity;
+  const query='river blue';
+  assert.equal((await ask('ordinary',{query})).match,'partial_terms');
+  await session.delivered('ordinary','delivered');
+  assert.equal((await ask('plain',{query,semantic:false})).status,'no_visible_match');
+  assert.deepEqual(calls,[]);
+  assert.equal((await ask('semantic',{query,semantic:true})).match,undefined);
+  assert.deepEqual(calls,['semantic']);
+  assert.deepEqual(l.store.reviews(TRIAL),[]);
+});
+
+test('T39 T45 wordHits accounts for both escaped and local bytes, pairs sources and pins clipped replies',async t=>{
+  let room=Infinity;
+  const h=fixture(t,{wordHits:true,intentView:true,queryRoom:()=>room});
+  const query='orchid hyacinth';
+  const wire=(text:string)=>Buffer.byteLength(JSON.stringify(text))-2;
+  const ask=async(action:string)=>h.session.tool(action,'ask_memory',{query});
+  h.session.capture('east',{...read,version:'east',result:'header\norchid '+String.raw`"\\`.repeat(35)});
+  h.session.capture('west',{...read,version:'west',result:'cover\nhyacinth meadow'});
+  const full=await ask('full');
+  assert.equal(body(full).slices.length,2);
+  room=wire(full.text);
+  assert.deepEqual(await ask('exact-fit'),full);
+  room--;
+  const clipped=await ask('clipped');
+  assert.ok(wire(clipped.text)<=room);
+  const fewer=body(clipped);
+  assert.equal(fewer.match,'partial_terms');
+  assert.equal(fewer.omitted,2);
+  assert.equal(fewer.slices.length,1);
+  assert.equal(fewer.attempts.length,1);
+  assert.equal(fewer.attempts[0].traceId,fewer.slices[0].traceId);
+  assert.deepEqual(clipped.versions,['east']);
+  await h.session.delivered('clipped','delivered');
+  room=170;
+  const tiny=await ask('tiny');
+  assert.ok(wire(tiny.text)<=room);
+  assert.equal(body(tiny).status,'omitted');
+  assert.deepEqual(body(tiny).attempts,[]);
+  assert.deepEqual(tiny.versions,[]);
+  await h.session.delivered('tiny','delivered');
+  room=Infinity;
+  h.restart();
+  assert.deepEqual(await ask('clipped'),clipped);
+  assert.deepEqual(await ask('tiny'),tiny);
+  h.session.capture('bulky',{...read,result:'title\n'+('orchid '+'\\'.repeat(900)+'\n').repeat(70)});
+  const busy=await ask('busy');
+  assert.ok(body(busy).omitted>0);
+  assert.ok(Buffer.byteLength(busy.text)<=MAX_FIELD_BYTES);
+  const visible=body(busy);
+  assert.deepEqual(new Set(visible.attempts.map((a:TraceCitation)=>a.traceId)),
+    new Set(visible.slices.map((s:TraceCitation)=>s.traceId)));
+  h.session.capture('later',{...read,result:'orchid hyacinth'});
+  assert.equal(body(await ask('fresh')).match,undefined);
+  assert.deepEqual(await ask('clipped'),clipped);
+  const db=new DatabaseSync(h.l.file,{readOnly:true});
+  try {
+    const rows=db.prepare("SELECT refs FROM ev_actions WHERE purpose='tool'").all();
+    assert.ok(rows.length>0);
+    assert.doesNotMatch(JSON.stringify(rows),/orchid|hyacinth/);
+  } finally { db.close(); }
+  assert.deepEqual(h.calls,[]);
+});
+
+for(const team of [false,true]) {
+  test('T05 T46 T49 wordHits respects adjacent private text and shares after replay / '+(team?'team':'clean room'),async t=>{
+    const h=fixture(t,{wordHits:true});
+    if (team) h.l.store.saveTeam(TRIAL,0,JSON.stringify({root:'b1'}),5000,10000);
+    const trace=h.session.capture('archive',{...read,args:{name:'arg-private'},result:'left-private violet right-private\ngold later'});
+    const share=(quote:string)=>{
+      const c=h.l.cite(h.session.reader,trace.traceId,'result',quote);
+      return h.l.store.share(TRIAL,h.l.store.observe(TRIAL,c).id,'author');
+    };
+    const open=()=>new SolverMemory(h.l.store,{...h.session.options,branchId:'next',runId:'next-run',...(!team&&{parent:'b1'})});
+    let peer=open();
+    try {
+      const ask=async(action:string,query='gold violet')=>body(await peer.tool(action,'ask_memory',{query}));
+      assert.equal((await ask('empty')).status,'no_visible_match');
+      const initial=share('violet');
+      const narrow=await ask('before');
+      assert.equal(narrow.match,'partial_terms');
+      assert.deepEqual(narrow.slices.map((s:TraceCitation)=>s.quote),['violet']);
+      assert.equal(narrow.omitted,0);
+      assert.doesNotMatch(JSON.stringify(narrow),/private|later/);
+      assert.equal((await ask('neighbors','private later')).status,'no_visible_match');
+      await peer.delivered('before','delivered');
+      peer.close();
+      h.restart();
+      peer=open();
+      share('gold later');
+      assert.deepEqual(await ask('before'),narrow);
+      assert.deepEqual((await ask('after')).slices.map((s:TraceCitation)=>s.quote),['violet','gold later']);
+      assert.equal((await ask('empty')).slices.length,0);
+      h.l.store.contest(TRIAL,initial.id,{by:'author',reason:'removed'});
+      assert.equal(peer.validOutput('before'),false);
+      const revoked=await ask('before');
+      assert.deepEqual(revoked.slices,[]);
+      assert.deepEqual(revoked.attempts,[]);
+      assert.equal(revoked.omitted,0);
+      assert.equal(revoked.status,'no_visible_match');
+      assert.deepEqual((await ask('still-visible')).slices.map((s:TraceCitation)=>s.quote),['gold later']);
+      assert.deepEqual(h.calls,[]);
+    } finally { peer.close(); }
+  });
+}
+
+test('T05 T49 wordHits does not duplicate a replay on overlapping shares or keep a range withdrawn during fitting',async t=>{
+  const {l,session}=fixture(t,{wordHits:true});
+  const result='violet\ngold later';
+  const trace=session.capture('archive',{...read,result});
+  const share=(quote:string)=>{
+    const c=l.cite(session.reader,trace.traceId,'result',quote);
+    return l.store.share(TRIAL,l.store.observe(TRIAL,c).id,'author');
+  };
+  const narrow=share('violet');
+  const other=share('gold later');
+  let duringFit:(()=>void)|undefined;
+  const peer=new SolverMemory(l.store,{...session.options,branchId:'new',parent:'b1',runId:'new-run',
+    queryRoom:()=>{duringFit?.();return Infinity;}});
+  const ask=async (action:string,query='violet bloom')=>body(await peer.tool(action,'ask_memory',{query}));
+  const remove=(id:string)=>l.store.contest(TRIAL,id,{by:'author',reason:'withdrawn'});
+  try {
+    const old=await ask('old');
+    assert.equal(old.slices.length,1);
+    await peer.delivered('old','delivered');
+    const broad=share(result);
+    assert.deepEqual(await ask('old'),old);
+    remove(broad.id);
+    duringFit=()=>remove(narrow.id);
+    assert.deepEqual((await ask('old')).slices,[]);
+    assert.equal(peer.validOutput('old'),false);
+    // Revalidate the precise range when registering the first delivery,
+    // even when a different range of the same trace remains authorized.
+    share('later');
+    duringFit=()=>remove(other.id);
+    await assert.rejects(ask('racing','gold bloom'),/Memory evidence changed/);
+  } finally { peer.close(); }
+});
+
+test('T05 T34 wordHits binds actual raw delivery to its grant and drops expired or unsubmitted text',async t=>{
+  const h=fixture(t,{wordHits:true});
+  const {session,l}=h;
+  session.capture('source',{...read,result:'title\namber'});
+  session.inline('not-submitted',[{field:'unseen',text:'violet draft',version:'v2'}],'unsent');
+  const input={query:'amber violet'};
+  const grantId=l.store.grantAccess(TRIAL,{readerId:'peer'});
+  const peer=new SolverMemory(l.store,{...session.options,branchId:'other',workerId:'other',runId:'other-run',readerId:'peer',grantId});
+  try {
+    const hit=body(await peer.tool('peer-query','ask_memory',input));
+    assert.equal(hit.match,'partial_terms');
+    assert.deepEqual(hit.slices.map((s:TraceCitation)=>s.quote),['amber']);
+    await peer.delivered('peer-query','delivered');
+    l.store.revokeAccess(TRIAL,grantId);
+    assert.equal(peer.validOutput('peer-query'),false);
+    assert.ok(peer.isolated());
+    await assert.rejects(peer.tool('peer-query','ask_memory',input),/Inactive memory binding/);
+    assert.equal(session.isolated(),false);
+    assert.deepEqual(body(await session.tool('owner','ask_memory',input)).slices.map((s:TraceCitation)=>s.quote),['amber']);
+    h.at(5001);
+    assert.equal(body(await session.tool('past','ask_memory',input)).status,'no_visible_match');
+    assert.deepEqual(h.calls,[]);
+  } finally { peer.close(); }
 });
 
 test('T25 T42 publishing a fact preserves the author’s delivered evidence but never a corrected or peer receipt',async t=>{

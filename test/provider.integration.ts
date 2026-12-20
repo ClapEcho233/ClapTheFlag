@@ -3889,6 +3889,47 @@ for (const route of ['flash','sol','raccoon'] as const) test('E1 provider team e
   assert.equal(result.cleanup,'released');
 });
 
+test('E1 provider forwards only the fixed work-goal refusal, then accepts a current board reference',async t=>{
+  const team={options:{...providerCollaboration.options,inheritWork:true,requests:1},cleanRoomRetries:0};
+  const practice={...exercise(t),team};
+  const p=await previewCheck('sol',practice);
+  const send=(name:string,args:unknown)=>responseStream(p.model,name,args);
+  let n=0,failure:unknown,goal:{id:string;rev:number};
+  const path='work/example';
+  const result=await simulateCheck(practice.root,'sol',p.approval,new AbortController().signal,async(_,init)=>{
+    const wire=String(init!.body);
+    try {
+      switch(++n) {
+        case 1: return send('goal',{question:'Check layout',basis:[]});
+        case 2: goal=toolResult(wire);return send('write_file',{path,text:'no',goal:{...goal,rev:goal.rev+1}});
+        case 3: {
+          const last=wireMessages(wire).findLast(m=>m.type==='function_call_output');
+          assert.equal(last?.output,'goal 引用无效或不可用，未执行。可省略 goal。');
+          return send('write_file',{path,text:'ok',goal});
+        }
+        case 4: {
+          const version=toolResult(wire).work.changes[0].version;
+          return send('edit_file',{path,find:'ok',text:'next',version,goal});
+        }
+        case 5: return send('run_command',{command:'wc',args:['-c','input'],goal});
+        case 6: return send('ask_memory',{id:goal.id});
+        case 7: {
+          const page=toolResult(wire);
+          assert.deepEqual(page.work.map((r:{tool:string})=>r.tool),['run_command','edit_file','write_file']);
+          assert.equal(page.work[0].exit,0);
+          assert.deepEqual(page.work[0].index.goal,goal);
+          assert.deepEqual(page.intents,[]);
+          return send('ctf_submit',{candidate:'fixture{pass}'});
+        }
+        default: throw new Error('Unexpected request');
+      }
+    }catch(e){failure=e;throw e;}
+  },practice);
+  if(failure)throw failure;
+  assert.equal(result.outcome,'solved',result.reason);
+  assert.equal(n,7);
+});
+
 test('E1 provider team forks a file at a pinned checkpoint and resumes its private transcript',async t=>{
   const team={options:{...providerCollaboration.options,inheritWork:true,maxBranches:2},cleanRoomRetries:0};
   const practice={...exercise(t),team};

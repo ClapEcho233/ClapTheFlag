@@ -15,6 +15,7 @@ import { categories, digest, roleFor } from '../src/runtime/policy.js';
 import { fileTools, workLimits } from '../src/runtime/work-policy.js';
 import { inspectWorkspace, prepareWorkspace, releaseRegistered } from '../src/runtime/workspace.js';
 import { bindTeam, declarations, initialTeam, previewTeam, teamOptions, teamPolicy, type Agent } from '../src/team/plan.js';
+import { Board } from '../src/team/board.js';
 import { executeTeam } from '../src/team/runtime.js';
 import { scope, usage } from './runtime-lab.js';
 
@@ -49,30 +50,31 @@ test('E0 privateWork is off by default and only grants serial provider Solvers b
   }
 });
 
-function privateScope() {
+function privateScope(sharePublished=false,cleanRoomRetries=0) {
+  const config=resolveOptions({...settings,cleanRoomRetries});
   const limits=effectiveLimits(config);
-  const policy=teamPolicy(enabled,config,recipient);
+  const policy=teamPolicy({...enabled,...(sharePublished && {sharePublished:true as const})},config,recipient);
   const plan=bindTeam(policy,config,note,price,limits,15000,15000,account);
   const base=scope(), quota={micros:account.capMicros};
   const p:Scope={...base,recipient,team:plan,taskHash:plan.task,features:features(config),flexibleOutput:true,
     estimateCurrency:account.currency,price,offlineWork:true,workIndex:true,
-    limits:{...limits,cleanRoomRetries:0,maxRounds:settings.maxRounds,job:quota,batch:quota,global:quota},
+    limits:{...limits,cleanRoomRetries,maxRounds:settings.maxRounds,job:quota,batch:quota,global:quota},
     grants:plan.roles.map(({purpose})=>({purpose,role:roleFor[purpose],categories:[...categories],
       recipient,versions:plan.sources,revision:'synthetic',expires:base.solveAt}))};
-  return {p,plan};
+  return {p,plan,config};
 }
 
-function setup(t:TestContext) {
-  const {p,plan}=privateScope();
+function setup(t:TestContext,sharePublished=false,cleanRoomRetries=0,clock=now) {
+  const {p,plan,config}=privateScope(sharePublished,cleanRoomRetries);
   const dir=mkdtempSync(join(tmpdir(),'private-team-'));
-  const book=new Ledger(':memory:',now);
-  const store=new EvidenceStore(':memory:',{now});
+  const book=new Ledger(':memory:',clock);
+  const store=new EvidenceStore(':memory:',{now:clock});
   const createWorkspace=()=>prepareWorkspace(book,p.job,dir,note.materials.map(m=>m.text),undefined,true);
   book.prepare(p.job);
   const workspace=createWorkspace();
   const binding=book.open(p,inspectWorkspace(workspace));
   book.checkpoint(binding,inspectWorkspace(workspace));
-  const memory=new SolverMemory(store,{now,trialId:p.trial,jobId:p.job,workerId:binding.worker,
+  const memory=new SolverMemory(store,{now:clock,trialId:p.trial,jobId:p.job,workerId:binding.worker,
     branchId:binding.branch,runId:'initial',workspace:workspace.generation,active:()=>book.active(binding).ok,
     work:{book,binding},memoryAgent:false,intentView:true,retainUntil:p.solveAt,deadline:p.solveAt});
   t.after(()=>{
@@ -97,15 +99,148 @@ function setup(t:TestContext) {
         return {...await supplier({context,request,signal}),confirmed:true,usage:usage()};
       }
     });
-    const calls=new Calls(book,binding,provider(),now);
+    const calls=new Calls(book,binding,provider(),clock);
     let closed=false;
     try {
-      return await executeTeam({calls,plan,memory,now,recovered,provider,task:note,workspace,createWorkspace,config,
+      return await executeTeam({calls,plan,memory,now:clock,recovered,provider,task:note,workspace,createWorkspace,config,
         submit(){closed=true;return 'accepted';},receive:()=>closed,remaining:()=>1});
     } finally { await calls.retire(); }
   }
   return {run,p,plan,store,book,binding,memory,workspace,createWorkspace};
 }
+
+test('E0 work goal declarations require both the index and intent view',()=>{
+  for(const intentView of [false,true])for(const work of [false,true]) {
+    const tools=declarations(work?enabled:serial,{...config,intentView},'main',true);
+    for(const name of ['write_file','edit_file','run_command']) {
+      const declaration=JSON.stringify(tools.find(t=>t.name===name)??null);
+      assert.equal(declaration.includes('"goal"'),work && intentView);
+      assert.equal(declaration.includes('当前黑板目标'),work && intentView);
+    }
+  }
+});
+
+for(const stop of ['expired','revoked'] as const)
+test('E1 a valid board goal cannot outlive its grant / '+stop,async t=>{
+  let at=now(),n=0;
+  const {run,p,book}=setup(t,false,0,()=>at);
+  await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    if(++n===1)return tool('goal',{question:'Example',basis:[]});
+    const goal=JSON.parse(lastTool(context));
+    if(stop==='expired')at=p.solveAt;
+    else book.revoke(p.job,'main',p.team!.sources[0]!);
+    return tool('write_file',{path:'work/late',text:'no',goal});
+  });
+  assert.equal(n,2);
+  assert.equal(book.effects(p.job).filter(e=>e.kind==='write_file').length,0);
+});
+
+test('E1 a current board goal binds a branch-local action and remains a historical link, never a private intent', async t=>{
+  const {run,p,store,book,memory}=setup(t);
+  let n=0, goal:{id:string;rev:number}, reply='', historical='';
+  const result=await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    switch(++n) {
+      case 1: return tool('goal',{question:'Check the layout',basis:[]});
+      case 2: goal=JSON.parse(lastTool(context));return tool('write_file',{path:'work/example',text:'hello',goal});
+      case 3: return tool('ask_memory',{id:goal.id});
+      case 4: reply=lastTool(context);return tool('goal',{question:'Compare captions',basis:[]});
+      case 5: return tool('ask_memory',{id:goal.id});
+      case 6: historical=lastTool(context);return tool('ctf_submit',{candidate:'synthetic'});
+      default: throw new Error('Unexpected request');
+    }
+  });
+  assert.equal(n,6,result.cause);
+  assert.match(goal!.id,/^goal\//);
+  const effects=book.effects(p.job);
+  const writes=effects.filter(e=>e.kind==='write_file');
+  assert.equal(writes.length,1);
+  assert.deepEqual(writes[0]!.work!.settlement!.index!.goal,goal!);
+  for (const text of [reply,historical]) {
+    const page=JSON.parse(text);
+    assert.equal(page.work.length,1);
+    assert.deepEqual(page.work[0].index.goal,goal!);
+    assert.deepEqual(page.intents,[]);
+    assert.doesNotMatch(text,/Check the layout|hello/);
+  }
+  const lookup=effects.find(e=>e.kind==='ask_memory')!.id;
+  assert.ok(memory.validOutput(lookup));
+  assert.equal((await memory.tool(lookup,'ask_memory',{id:goal!.id})).text,reply);
+  store.withdrawTrace(p.trial,writes[0]!.work!.settlement!.traceId,'removed');
+  assert.equal(memory.validOutput(lookup),false);
+  assert.deepEqual(store.workFor(memory.reader,goal!.id),[]);
+});
+
+test('E1 invalid board references cannot start an effect, including inherited parent goals',async t=>{
+  const {run,p,book}=setup(t);
+  let n=0, goal:{id:string;rev:number}, original:{id:string;rev:number}, parent='',point='';
+  const write=(goal:{id:string;rev:number})=>tool('write_file',{path:'work/rejected'+n,text:'no',goal});
+  const result=await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    switch(++n) {
+      case 1: parent=request.agent!.session;return tool('goal',{question:'First',basis:[]});
+      case 2: original=JSON.parse(lastTool(context));return write({...original,rev:original.rev+1});
+      case 3: return write({id:'goal/'+digest('synthetic'),rev:1});
+      case 4: return tool('goal',{question:'Second',basis:[]});
+      case 5: goal=JSON.parse(lastTool(context));return write(original);
+      case 6: return tool('explore',{op:'checkpoint'});
+      case 7: point=JSON.parse(lastTool(context)).id;return tool('explore',{op:'fork',checkpoint:point});
+      case 8: assert.notEqual(request.agent!.session,parent);return write(goal);
+      case 9: return tool('ask_memory',{id:goal.id});
+      case 10: assert.deepEqual(JSON.parse(lastTool(context)).work,[]);return tool('write_file',{path:'work/plain',text:'ok'});
+      case 11: return tool('ctf_submit',{candidate:'synthetic'});
+      default: throw new Error('Unexpected request');
+    }
+  });
+  assert.equal(n,11,result.cause);
+  const writes=book.effects(p.job).filter(e=>e.kind==='write_file');
+  assert.equal(writes.length,1);
+  assert.equal(writes[0]!.work!.settlement!.index!.goal,undefined);
+});
+
+test('E1 a plausible restored goal without a settled creation receipt is not a work capability',async t=>{
+  const {run,p,plan,binding,store,book}=setup(t);
+  const first:Agent={role:'main',session:'first',branch:binding.branch,worker:binding.worker};
+  const manager:Agent={role:'management',session:'manager',branch:'manager',worker:'manager'};
+  const base=initialTeam(note,plan,binding.branch,first,manager,now());
+  const goal=new Board(base.board).record({agent:first,versions:plan.sources},'goal','Example','open');
+  const forged={...base,solvers:[{...base.solvers[0],goal:goal.id}]};
+  store.saveTeam(p.trial,0,JSON.stringify(forged),p.solveAt,serial.storageBytes);
+  let n=0,refusal='';
+  const result=await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    if(++n===1)return tool('write_file',{path:'work/stale',text:'no',goal});
+    refusal=lastTool(context);
+    return tool('ctf_submit',{candidate:'synthetic'});
+  },true);
+  assert.equal(n,2,result.cause);
+  assert.match(refusal,/goal.*未执行/);
+  assert.equal(book.effects(p.job).filter(e=>e.kind==='write_file').length,0);
+});
+
+test('E1 revising a transitive board dependency retires the current work goal',async t=>{
+  const {run,p,book}=setup(t);
+  let n=0,goal:{id:string;rev:number};
+  const result=await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    switch(++n) {
+      case 1: return tool('publish',{name:'sample',previous:0,content:'blue'});
+      case 2: {
+        const {id,rev}=JSON.parse(lastTool(context));
+        return tool('goal',{question:'First',basis:[{id,rev}]});
+      }
+      case 3: return tool('goal',{question:'Second',basis:[JSON.parse(lastTool(context))]});
+      case 4: goal=JSON.parse(lastTool(context));return tool('publish',{name:'sample',previous:1,content:'red'});
+      case 5: return tool('write_file',{path:'work/stale',text:'no',goal});
+      case 6: return tool('ctf_submit',{candidate:'synthetic'});
+      default: throw new Error('Unexpected request');
+    }
+  });
+  assert.equal(n,6,result.cause);
+  assert.match(goal!.id,/^goal\//);
+  assert.equal(book.effects(p.job).filter(e=>e.kind==='write_file').length,0);
+});
 
 test('E1 private work survives a return but never enters another branch or the collaboration index', async t=>{
   const {run,p,store,book}=setup(t);
@@ -298,4 +433,120 @@ test('E1 only explicit text and original material facts cross private work bound
   assert.deepEqual(store.facts(memory.reader,'peer').map(f=>f.id),[original.id]);
   const exposed=JSON.stringify([peer,JSON.parse(store.teamCheckpoint(p.trial)!.body).board]);
   for(const text of [raw,secret.id,ref.traceId,'never-publish.py']) assert.ok(!exposed.includes(text),text);
+});
+
+test('T25 sharePublished keeps filenames, version IDs and contents off the manager and board',async t=>{
+  const {run,store,p,book}=setup(t,true);
+  const path='work/visible.txt',text='fictional-peer-only';
+  let n=0,manager='',version='',shared='',received='';
+  const result=await run(({context,request})=>{
+    if(request.purpose==='management'){
+      manager+=JSON.stringify(context);
+      return tool('arrange',{op:'start',reason:'fixture'});
+    }
+    switch(++n){
+      case 1:return tool('write_file',{path,text});
+      case 2:
+        version=JSON.parse(lastTool(context)).work.changes[0].version;
+        return tool('publish_file',{version,path});
+      case 3:
+        shared=lastTool(context);
+        return tool('signal',{kind:'end',reason:'fixture'});
+      case 4:
+        assert.ok(JSON.stringify(context).includes(version));
+        assert.ok(!JSON.stringify(context).includes(text));
+        return tool('published_files',{});
+      case 5:{
+        const [{branch,snapshot,version}]=JSON.parse(lastTool(context));
+        return tool('published_files',{branch,snapshot,version});
+      }
+      case 6:
+        received=JSON.parse(lastTool(context)).text;
+        return tool('ctf_submit',{candidate:'synthetic'});
+      default:throw new Error('Unexpected request');
+    }
+  });
+  assert.equal(n,6,result.cause);
+  assert.equal(received,text);
+  const projection=manager+JSON.stringify(JSON.parse(store.teamCheckpoint(p.trial)!.body).board);
+  assert.ok(manager && version && shared);
+  for(const value of [path,text,version,JSON.parse(shared).snapshot,'publish_file','published_files'])
+    assert.ok(!projection.includes(value),value);
+  assert.equal(book.effects(p.job).filter(e=>e.work?.shared).length,1);
+  assert.equal(book.effects(p.job).filter(e=>e.kind==='inherit_work').length,0);
+});
+
+for(const mode of ['withdrawn','revoked','clean','tampered'] as const)
+test('T25 T49 sharePublished refuses withdrawn authority or crossing the isolation boundary / '+mode,async t=>{
+  const {book,binding,workspace,memory,store,p,plan,createWorkspace}=setup(t,true,mode==='clean'?1:0);
+  const {performWork}=await import('../src/runtime/work.js');
+  const {TeamFiles}=await import('../src/team/work.js');
+  const owner:Agent={role:'main',branch:binding.branch,session:'owner',worker:binding.worker};
+  const manager:Agent={role:'management',branch:'manager',session:'manager',worker:'manager'};
+  const proof=inspectWorkspace(workspace);
+  book.enterSession(binding,owner,proof);
+  const state=book.workState(binding,proof);
+  const args={path:'work/selected',text:'temporary-publication'};
+  book.beginEffect(binding,'write','write_file',args,state.head,owner);
+  const r=await performWork(book,binding,workspace,'write','write_file',args,new AbortController().signal);
+  const ref=memory.capture('write',{tool:'write_file',staged:true,name:'work/',version:state.versions[0]!,
+    versions:state.versions,args,result:r.output,exit:'success'});
+  assert.ok(book.endEffect(binding,'write',digest(r.output),r.change,{
+    ...ref,exit:0,reason:null,publication:'committed'}));
+  memory.reconcileWork('write');
+  const input={path:args.path,version:JSON.parse(r.output).changes[0].version};
+  const head=book.workState(binding,proof).head;
+  book.beginEffect(binding,'share','publish_file',input,head,owner);
+  const item=book.publishable(binding,owner,input);
+  assert.deepEqual(book.readPublished(binding,owner,{}),[]);
+  assert.ok(book.endEffect(binding,'share',digest(item),undefined,undefined,item));
+  assert.deepEqual(book.readPublished(binding,owner,{}),[item]);
+  book.leaveSession(binding,owner,'paused');
+  book.enterSession(binding,manager);
+  assert.throws(()=>book.readPublished(binding,manager,{}));
+  assert.throws(()=>book.beginEffect(binding,'arrange','arrange',{inherit:item},undefined,manager));
+  book.leaveSession(binding,manager,'ended');
+  const target=createWorkspace(),targetProof=inspectWorkspace(target);
+  const request={branch:item.branch,snapshot:item.snapshot,version:item.version};
+  const source={branch:item.branch,snapshot:item.snapshot,versions:[item.version]};
+  const peer:Agent={...owner,session:'new',branch:'new'};
+  if(mode==='clean'){
+    const next=book.cleanRoom(binding,'switch','manual',{workspace:targetProof,identity:p.identity,
+      authorized:true,isolated:true,stopped:true,unsafe:false,handoff:'fixture',input:plan.first,
+      team:{by:owner,revision:1}});
+    assert.ok(next.accepted);
+    peer.branch=next.binding.branch;
+    book.enterSession(next.binding,peer,targetProof);
+    assert.deepEqual(book.readPublished(next.binding,peer,{}),[]);
+    assert.throws(()=>book.readPublished(next.binding,peer,request));
+    assert.throws(()=>book.preparePublished(next.binding,peer,source));
+    assert.throws(()=>book.readPublished(binding,owner,request));
+    return;
+  }
+  book.enterSession(binding,peer,targetProof);
+  const fresh=book.workState(binding,targetProof).head;
+  assert.throws(()=>book.beginEffect(binding,'forged','inherit_work',{...source,versions:[]},fresh,peer));
+  assert.throws(()=>book.beginEffect(binding,'all','inherit_work',{...source,versions:[item.version,'other']},fresh,peer));
+  assert.throws(()=>book.solverWorkspace(binding,owner));
+  assert.throws(()=>book.workState(binding,proof));
+  if(mode==='tampered'){
+    book.beginEffect(binding,'copy','inherit_work',source,fresh,peer);
+    let saved=false;
+    assert.equal(book.endEffect(binding,'copy','forged',{hash:'f'.repeat(64),bytes:0,save(){saved=true;}},
+      {...ref,exit:0,reason:null,publication:'committed',inherited:source}),false);
+    assert.equal(saved,false);
+    assert.deepEqual(book.workState(binding,targetProof).head,fresh);
+    return;
+  }
+  const calls=new Calls(book,binding,async()=>{throw new Error('No requests permitted');},now);
+  try{
+    const files=new TeamFiles(calls,memory,()=>[owner,peer]);
+    assert.deepEqual(files.selected({},peer,target,memory),[item]);
+    if(mode==='withdrawn')store.withdrawTrace(p.trial,ref.traceId,'fixture');
+    else book.revoke(p.job,'main');
+    assert.throws(()=>files.selected({},peer,target,memory));
+    assert.throws(()=>files.selected(request,peer,target,memory));
+    assert.throws(()=>files.selected({...request,inherit:true},peer,target,memory));
+    assert.equal(book.effects(p.job).filter(e=>e.kind==='inherit_work').length,0);
+  }finally{await calls.retire();}
 });

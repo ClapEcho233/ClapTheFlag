@@ -1,3 +1,4 @@
+import {kitNames, verifyKits, type PythonKit} from '../runtime/python-kits.js';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,17 +25,25 @@ type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
-  privateWork?: boolean; showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; contestRevision?:string;
+  developmentOf?: string;
+  waitForCompression?: boolean;
+  pythonKits?: PythonKit[]; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','summarySpace','dataset','minIntervalMs','showTime','showAdvice','contestRevision','privateWork'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','privateWork','sharePublished','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+  const dev=fields.has('developmentOf');
+  if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
+      input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
+      !Array.isArray(input.settings) || input.settings.length!==1 || input.settings[0]!=='collaboration' ||
+      integer(input.minIntervalMs??0)<6000))
+    throw new Error('Development requires one previously exposed Flash contest task with serial collaboration');
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
       [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
-      input.settings.includes('collaboration') && (input.route!=='raccoon' || !input.paired ||
+      input.settings.includes('collaboration') && (input.route!=='raccoon' || !input.paired && !dev ||
         input.settings.some(s=>s!=='collaboration')))
     throw new Error('Invalid public comparison');
   const capMicros = integer(input.capMicros, 1);
@@ -42,6 +51,7 @@ export function benchRecipe(input: BenchRecipe) {
   if (integer(input.totalMicros, 1) !== count * capMicros) throw new Error('Inconsistent total cap');
   const r: BenchRecipe = {route:input.route, settings:[...input.settings], paired:input.paired, capMicros,
     totalMicros:input.totalMicros, expires:integer(input.expires,1), maxSubmissions:integer(input.maxSubmissions,1)};
+  if (dev) r.developmentOf=input.developmentOf!;
   if (fields.has('minIntervalMs')) r.minIntervalMs=integer(input.minIntervalMs,1);
   if (fields.has('dataset')) {
     if((input.dataset!==intercode.dataset && input.dataset!==contests.dataset) || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
@@ -63,14 +73,32 @@ export function benchRecipe(input: BenchRecipe) {
     if (input.windowCut) r.windowCut=true;
   }
   if (fields.has('pageFirst')) {
-    if (typeof input.pageFirst !== 'boolean' || input.pageFirst && (!r.windowCut || !r.paired || r.dataset!==contests.dataset))
+    if (typeof input.pageFirst !== 'boolean' || input.pageFirst && (!r.windowCut || !r.paired && !dev || r.dataset!==contests.dataset))
       throw new Error('pageFirst requires paired Flash contest trials with windowCut');
     if (input.pageFirst) r.pageFirst=true;
+  }
+  if (fields.has('waitForCompression')) {
+    if (typeof input.waitForCompression!=='boolean' || input.waitForCompression &&
+        (!r.pageFirst || !r.settings.every(s=>s==='collaboration')))
+      throw new Error('waitForCompression requires Flash contest collaboration with pageFirst');
+    if (input.waitForCompression) r.waitForCompression=true;
+  }
+  if (fields.has('briefSummary')) {
+    if (typeof input.briefSummary!=='boolean' || input.briefSummary &&
+        (!r.windowCut || r.dataset!==contests.dataset || !r.settings.includes('collaboration')))
+      throw new Error('briefSummary requires the paired or development Flash contest with windowCut');
+    if (input.briefSummary) r.briefSummary=true;
   }
   if (fields.has('summarySpace')) {
     if (typeof input.summarySpace !== 'boolean' || input.summarySpace && !r.windowCut)
       throw new Error('summarySpace requires windowCut');
     if (input.summarySpace) r.summarySpace=true;
+  }
+  if(fields.has('turnSpace')){
+    if(typeof input.turnSpace!=='boolean' || input.turnSpace &&
+       (!r.summarySpace || !r.pageFirst || !r.settings.every(s=>s==='collaboration')))
+      throw new Error('turnSpace requires Flash collaboration, summarySpace and pageFirst');
+    if(input.turnSpace)r.turnSpace=true;
   }
   if(fields.has('showAdvice')){
     if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
@@ -79,9 +107,33 @@ export function benchRecipe(input: BenchRecipe) {
   }
   if (fields.has('privateWork')) {
     if (typeof input.privateWork!=='boolean' || input.privateWork && (r.dataset!==contests.dataset ||
-        r.route!=='raccoon' || !r.paired || !r.settings.every(s=>s==='collaboration')))
+        r.route!=='raccoon' || !r.paired && !dev || !r.settings.every(s=>s==='collaboration')))
       throw new Error('privateWork requires paired Flash contest collaboration');
     if (input.privateWork) r.privateWork=true;
+  }
+  if (fields.has('sharePublished')) {
+    if (typeof input.sharePublished!=='boolean' || input.sharePublished && !r.privateWork)
+      throw new Error('sharePublished requires a private collaboration workspace');
+    if (input.sharePublished) r.sharePublished=true;
+  }
+  if (fields.has('pythonKits')) {
+    const enabled=kitNames(input.pythonKits);
+    if (enabled.length) {
+      if (!r.privateWork) throw new Error('Python environments require private work');
+      r.pythonKits=enabled;
+    }
+  }
+  if (fields.has('finishPair')) {
+    if (typeof input.finishPair!=='boolean' || input.finishPair && (r.route!=='raccoon' || r.dataset!==contests.dataset ||
+        !r.paired || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000))
+      throw new Error('finishPair requires paired Flash contest collaboration and a six-second minimum interval');
+    if (input.finishPair) r.finishPair=true;
+  }
+  if(fields.has('wordHits')){
+    if(typeof input.wordHits!=='boolean' || input.wordHits &&
+        (r.dataset!==contests.dataset || !r.settings.includes('collaboration')))
+      throw new Error('wordHits requires a paired Flash contest with collaboration');
+    if(input.wordHits)r.wordHits=true;
   }
   if(fields.has('showTime')){
     if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
@@ -100,7 +152,7 @@ function schedule(r: BenchRecipe) {
   return r.settings.flatMap((setting, pair) => {
     const arms = r.paired ? ['baseline',setting] as Setting[] : [setting];
     if (pair % 2) arms.reverse();
-    return arms.map(setting => ({pair,setting,arm:!r.paired ? 'single' : setting === 'baseline' ? 'A' : 'B'}));
+    return arms.map(setting => ({pair,setting,arm:!r.paired && !r.developmentOf ? 'single' : setting === 'baseline' ? 'A' : 'B'}));
   }).map((slot,ordinal)=>({...slot,ordinal}));
 }
 
@@ -133,15 +185,18 @@ function source(recipe:BenchRecipe) {
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
-  ...(r.pageFirst && {pageFirst:true,paired:true as const}),
-  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.showTime && {showTime:true as const})} as const);
+  ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:true}),
+  ...(r.waitForCompression && {waitForCompression:true}),
+  ...(r.pythonKits && {pythonKits:r.pythonKits}),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
+  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits) && {paired:true as const}),
+  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:true}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.privateWork && {privateWork:true}),...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.pythonKits && {pythonKits:r.pythonKits}),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -169,18 +224,32 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
       recipe.maxSubmissions,team(setting,recipe),grant(recipe),limits(recipe))})));
   const first=policies[0]!.spec;
   for(const {setting,spec} of policies) {
-    // Private work is paired. Neither participant may inherit files or
-    // authorize an advisor to operate on a Solver's workspace.
+    if (spec.experiment?.finishPair!==recipe.finishPair || recipe.finishPair && spec.experiment?.paired!==true)
+      throw new Error('Incompatible finishPair policy');
+    if(spec.experiment?.turnSpace!==recipe.turnSpace ||
+       spec.compaction.windowCut?.turnSpace?.normalCut!==recipe.turnSpace)
+      throw new Error('Incompatible turnSpace');
+    if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||
+       spec.compaction.windowCut?.waitForCompression!==recipe.waitForCompression)
+      throw new Error('Incompatible waitForCompression');
+    if (spec.experiment?.developmentOf!==recipe.developmentOf) throw new Error('Incompatible development scope');
+    // File sharing is always explicit and restricted to the collaboration Solver.
+    const share=!!recipe.sharePublished && setting==='collaboration';
+    const sharing=['published_files','publish_file'];
+    if (!isDeepStrictEqual(spec.pythonKits?.initial,recipe.pythonKits) ||
+        !isDeepStrictEqual(spec.pythonKits,first.pythonKits) ||
+        spec.team && !isDeepStrictEqual(spec.team.options.pythonKits,recipe.pythonKits))
+      throw new Error('Incompatible Python environment');
     if (!isDeepStrictEqual(spec.privateWork,recipe.privateWork?workLimits:undefined) ||
         spec.workIndex!==recipe.privateWork || recipe.privateWork && (
           !fileTools.every(name=>spec.declarations.some(d=>d.name===name)) ||
-          spec.declarations.some(d=>d.name==='published_files') ||
-          spec.team?.roles.some(role=>role.tools.some(name=>name==='published_files' ||
-            role.purpose!=='main' && (name==='run_command' || fileTools.some(tool=>tool===name))))))
+          sharing.some(name=>spec.declarations.some(d=>d.name===name)!==share) ||
+          spec.team?.roles.some(role=>sharing.some(name=>role.tools.includes(name)!==(share && role.purpose==='main')) ||
+            role.purpose!=='main' && role.tools.some(name=>name==='run_command' || fileTools.some(tool=>tool===name)))))
       throw new Error('Incompatible private workspace policy');
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
-        spec.team.options.privateWork!==recipe.privateWork || !isDeepStrictEqual(spec.team.work,spec.privateWork) ||
+        spec.team.options.sharePublished!==recipe.sharePublished || spec.team.options.privateWork!==recipe.privateWork || !isDeepStrictEqual(spec.team.work,spec.privateWork) ||
         !isDeepStrictEqual(spec.config,first.config) || !isDeepStrictEqual(spec.compaction,first.compaction) ||
         !isDeepStrictEqual(spec.declarations.slice(0,first.declarations.length),first.declarations)))
       throw new Error('Incompatible collaboration baseline');
@@ -190,10 +259,12 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         !isDeepStrictEqual(spec.price,first.price)) throw new Error('Incompatible policies');
   }
   return {kind:catalog(recipe).kind, recipe, network:local.network, ledger:local.ledger, policies,
-    selection:catalog(recipe).selection, concurrency:1, freshOnly:true,
-    order:'one attempt per setting and task, alternating A/B then B/A',
-    metric:'independent local exact-match acceptance per task and setting, no substitution',
-    stop:'no retry, stop on incomplete accounting, infrastructure fault, revocation or expiry'};
+    selection:catalog(recipe).selection, concurrency:1, freshOnly:!recipe.developmentOf,
+    order:recipe.developmentOf?'one B development attempt only':'one attempt per setting and task, alternating A/B then B/A',
+    metric:recipe.developmentOf?'development only, independent receipt on previously exposed data':'independent local exact-match acceptance per task and setting, no substitution',
+    stop:recipe.finishPair
+      ? 'no retry, stop on faults, revocation, expiry or incomplete accounting except one same-pair mate after a verified local deadline with full hold, then stop'
+      : 'no retry, stop on incomplete accounting, infrastructure fault, revocation or expiry'};
 }
 type Plan=Awaited<ReturnType<typeof policy>>;
 
@@ -209,13 +280,17 @@ function collaborationView(setting:Setting, team:Plan['policies'][number]['spec'
 export async function freezeBench(input:BenchRecipe,lab?:string) {
   const local=paths(lab);
   const p=await policy(input,local,true);
+  const kits=p.policies[0]!.spec.pythonKits;
+  if(kits)verifyKits(kits);
   const {id,at}=freezePolicy(local.root,p);
   return {id,at,recipe:p.recipe,selection:p.selection,network:p.network,order:p.order,metric:p.metric,stop:p.stop,
     arms:p.policies.map(({setting,spec})=>({setting,compaction:spec.compaction,model:spec.model.id,recipient:spec.recipient,
       revision:spec.revision,price:spec.price,tools:spec.declarations.map(t=>t.name),installation:spec.installation.digest,
       isolation:spec.isolation.policy,purposes:spec.purposes,maxDurationSec:spec.config.maxDurationSec,
       ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
+      ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
+      ...(spec.experiment?.wordHits && {wordHits:true}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
       ...(spec.team?.options.management && {reviewSec:spec.team.options.reviewSec}),
       cleanRoomRetries:spec.config.cleanRoomRetries,reminders:spec.reminders,workspaceNetwork:spec.workspaceNetwork,
@@ -307,8 +382,12 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
   const spec=p.policies.find(v=>v.setting===s.setting)!.spec;
   if(preview.installation!==spec.installation.digest || preview.recipient!==spec.recipient ||
       !isDeepStrictEqual(plan.config,spec.config) || !isDeepStrictEqual(preview.revision,spec.revision) ||
+      preview.experiment?.developmentOf!==r.developmentOf ||
+      preview.experiment?.finishPair!==spec.experiment?.finishPair || spec.experiment?.finishPair!==r.finishPair ||
+      preview.experiment?.wordHits!==spec.experiment?.wordHits || spec.experiment?.wordHits!==r.wordHits ||
       !isDeepStrictEqual(preview.compaction,spec.compaction) ||
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
+      !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
       !isDeepStrictEqual(preview.team?.environment,spec.team?.environment) || preview.workspaceNetwork ||
@@ -327,6 +406,18 @@ export async function selectBench(id:string,ids:string[],lab?:string) {
   if (!Array.isArray(ids) || ids.length!==p.recipe.settings.length || !ids.every(t=>typeof t==='string') ||
       new Set(p.recipe.dataset?ids:ids.map(series)).size!==ids.length) throw new Error('Expected distinct benchmark tasks');
   checkHistory(local,ids,p.recipe);
+  const origin=p.recipe.developmentOf;
+  if (origin) {
+    const previous=benchReport(origin,lab);
+    if (!previous.recipe.paired || previous.recipe.developmentOf || previous.recipe.route!=='raccoon' ||
+        previous.dataset!==contests.dataset || previous.revision!==source(p.recipe).revision ||
+        previous.nextApproval || !previous.pairs ||
+        !previous.trials.some(t=>t.id===ids[0] && t.phase==='finished' && t.cleanup==='released' && t.requests>0))
+      throw new Error('Development requires a finished prior benchmark and an exposed task');
+    using db=new DatabaseSync(local.file,{readOnly:true});
+    const family=previous.trials.find(t=>t.id===ids[0])!.family;
+    if (!confirmedOrigin(db,origin,family)) throw new Error('Development requires confirmed prior exposure');
+  }
   const dir=join(local.root,'suite-'+id);
   mkdirSync(dir,{mode:0o700});
   const items: Awaited<ReturnType<typeof materialize>>[]=[];
@@ -337,7 +428,11 @@ export async function selectBench(id:string,ids:string[],lab?:string) {
   db.exec('BEGIN IMMEDIATE');
   const rows:Row[]=items.map(({row,material})=>{
     const {id:family}=registerFamily(db,material.task,material.provenance.family,material.raw);
-    if(exposed(db,family))throw new Error('Task family is not fresh');
+    if (origin) {
+      const prior=roster(local,origin).rows.find(t=>t.id===row.id && t.family===family);
+      if (!prior || prior.sha256!==row.sha256 || prior.task!==row.task || !confirmedOrigin(db,origin,family))
+        throw new Error('Development task differs from its confirmed origin');
+    } else if(exposed(db,family))throw new Error('Task family is not fresh');
     return {...row,family};
   });
   if(new Set(rows.map(r=>r.family)).size!==ids.length || new Set(rows.map(r=>r.approval)).size!==rows.length)
@@ -370,6 +465,8 @@ function state(local:Paths,id:string,row:Row) {
 export async function previewBench(id:string,lab?:string) {
   const local=paths(lab),{p,rows}=roster(local,id);
   verifyPolicy(local.root,id,await policy(p.recipe,local,false));
+  const kits=p.policies[0]!.spec.pythonKits;
+  if(kits)verifyKits(kits);
   const slots=schedule(p.recipe);
   const trials=[];
   for (const [i,row] of rows.entries()) {
@@ -380,9 +477,11 @@ export async function previewBench(id:string,lab?:string) {
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries}=item.preview;
     const options=item.preview.team?.options;
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
+      ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),
+      ...(item.preview.experiment?.wordHits && {wordHits:true}),...(item.preview.experiment?.finishPair && {finishPair:true}),
       ...(options?.management && {reviewSec:options.reviewSec}),
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries});
   }
@@ -391,11 +490,34 @@ export async function previewBench(id:string,lab?:string) {
 
 // An unconfirmed permit can still be released. Only confirmed exposure in
 // another plan permanently blocks this slot. Dispatch rechecks atomically.
-function familyConflict(local:Paths,id:string,row:Row) {
+function confirmedOrigin(db:DatabaseSync,origin:string,family:string) {
+  return !!db.prepare("SELECT 1 FROM rt_family WHERE family=? AND plan=? AND state='exposed' LIMIT 1").get(family,origin);
+}
+function familyConflict(local:Paths,id:string,row:Row,origin?:string) {
   using db=new DatabaseSync(local.file,{readOnly:true});
+  if (origin) return confirmedOrigin(db,origin,row.family)?undefined:'unknown';
   const other=db.prepare(`SELECT state FROM rt_family WHERE family=? AND state<>'unsent' AND plan<>?
     ORDER BY (state='exposed') DESC LIMIT 1`).get(row.family,id);
   return other && (other.state==='exposed'?'exposed':'unknown');
+}
+
+// One exception belongs to the next ordinal, never to the trial that
+// timed out. That first trial remains unaccounted and blocks every later pair.
+// Both authorization and the masked progress view must reach the same decision.
+function canFinishPair(recipe:BenchRecipe,rows:Row[],index:number,s:ReturnType<typeof state>) {
+  if (!recipe.finishPair || !s || s.pairDeadline!==true ||
+      !recipe.paired || recipe.dataset!==contests.dataset || recipe.route!=='raccoon' ||
+      (recipe.minIntervalMs??0)<6000 || index<0 || index%2!==0) return false;
+  const first=rows[index],mate=rows[index+1];
+  return !!first && !!mate && first.ordinal===index && mate.ordinal===index+1 &&
+    first.pair===index/2 && first.pair===mate.pair && first.family===mate.family &&
+    first.task===mate.task && first.id===mate.id && first.sha256===mate.sha256 &&
+    first.arm!==mate.arm && first.approval!==mate.approval && recipe.settings[first.pair]==='collaboration' &&
+    s.phase==='finished' && s.outcome==='unsolved' && s.reason==='solve_deadline' && validResult(s) &&
+    s.responseFault?.fault==='aborted' && s.measured?.localComplete===true && s.cleanup==='released' &&
+    !s.compute?.active && s.requests>0 && s.pending===1 && s.pendingIds.length===1 && s.heldMicros>0 &&
+    s.knownMicros+s.heldMicros<=recipe.capMicros && !!s.quality && s.quality!=='unknown' &&
+    !s.quality.outstandingResources;
 }
 
 export async function authorizeBench(id:string,approval:string,lab?:string) {
@@ -406,16 +528,19 @@ export async function authorizeBench(id:string,approval:string,lab?:string) {
   const prior=state(local,id,row);
   if(prior)return {replay:true as const,prior};
   if(benchStopped(local.root,id) || Date.now()>=p.recipe.expires)throw new Error('Inactive benchmark');
-  for(const previous of rows.slice(0,ordinal)) {
-    const s=state(local,id,previous);
-    if(!s || !clearToContinue(s))throw new Error('Prior trial incomplete');
+  for (let i=0;i<ordinal;i++) {
+    const s=state(local,id,rows[i]!);
+    if (!s || !clearToContinue(s) && !(i+1===ordinal && canFinishPair(p.recipe,rows,i,s)))
+      throw new Error('Prior trial incomplete');
   }
   verifyPolicy(local.root,id,await policy(p.recipe,local,false));
   checkHistory(local,[row.id],p.recipe);
   const slot=schedule(p.recipe)[ordinal]!;
   const item=await materialize(local,id,p,row.id,slot,false);
   if(!isDeepStrictEqual({...item.row,family:row.family},row))throw new Error('Changed trial');
-  if(familyConflict(local,id,row))throw new Error('Family claimed by another plan');
+  if (familyConflict(local,id,row,p.recipe.developmentOf))
+    throw new Error(p.recipe.developmentOf?'Lost development exposure':'Family claimed by another plan');
+  if(item.preview.pythonKits)verifyKits(item.preview.pythonKits);
   return {id,plan:item.plan,preview:item.preview,expected:item.expected,row,route:p.recipe.route,
     familyId:row.family,network:local.network,expires:p.recipe.expires,totalMicros:p.recipe.totalMicros,replay:false as const};
 }
@@ -452,16 +577,21 @@ export function benchReport(id:string,lab?:string) {
   const local=paths(lab),{p,rows}=roster(local,id);
   const states=rows.map(t=>state(local,id,t));
   const expired=Date.now()>=p.recipe.expires,revoked=benchStopped(local.root,id);
-  const next=states.findIndex(s=>!s || !clearToContinue(s));
-  const complete=next<0;
+  const blocked=states.findIndex(s=>!s || !clearToContinue(s));
+  const complete=blocked<0;
+  const next=canFinishPair(p.recipe,rows,blocked,states[blocked]) && !states[blocked+1] ? blocked+1 : blocked;
   const current=states[next];
   const unclaimed=!complete && !revoked && !expired && !current;
-  const conflict=unclaimed?familyConflict(local,id,rows[next]!):undefined;
+  const conflict=unclaimed?familyConflict(local,id,rows[next]!,p.recipe.developmentOf):undefined;
   const canStart=unclaimed && !conflict;
   // A verdict is durable before measurements and cleanup. A valid trial
   // can become eligible for continuation as soon as its resources are released.
-  const reveal=complete || expired || revoked || conflict==='exposed' || current?.phase==='not_started' ||
-    current?.phase==='finished' && current.cleanup==='released';
+  // A pending first arm must not unmask a claimed mate whose measurement
+  // and release have yet to be committed, including during reconciliation.
+  const laterActive=p.recipe.finishPair && states.some((s,i)=>i>blocked && !!s &&
+    s.phase!=='not_started' && !(s.phase==='finished' && s.cleanup==='released'));
+  const reveal=complete || expired || revoked || conflict==='exposed' || !laterActive &&
+    (current?.phase==='not_started' || current?.phase==='finished' && current.cleanup==='released');
   const accepted=new Set<string>();
   const trials=rows.map((row,i)=>{
     const s=states[i], valid=!!s && validResult(s);
@@ -469,6 +599,7 @@ export function benchReport(id:string,lab?:string) {
     return {...row,phase:s?.phase??'unclaimed',requests:s?.requests??0,knownMicros:s?.knownMicros??0,
       heldMicros:s?.heldMicros??0,pending:s?.pending??0,cleanup:s?.cleanup??null,
       accounted:!!s && clearToContinue(s),
+      ...(reveal && canFinishPair(p.recipe,rows,i,s) && {pairDeadline:true}),
       ...(reveal && {valid,outcome:s?.outcome??null,reason:s?.reason??(i===next?conflict??null:null),
         completed:valid && s?.accepted===true,intervened:s?.intervened??false,rounds:s?.rounds??0,
         submissions:s?.submissions??0,totalMs:s?.times?.total??null,usage:s?.usage?.byPurpose,
@@ -501,6 +632,7 @@ export function benchReport(id:string,lab?:string) {
       })};
   }):[];
   return {id,...source(p.recipe),network:p.network,recipe:p.recipe,complete,expired,revoked,
+    ...(p.recipe.developmentOf && {developmentOf:p.recipe.developmentOf}),
     ...(conflict && {familyConflict:conflict}),
     nextApproval:canStart?rows[next]!.approval:null,blockedBy:!complete && !canStart?rows[next]!.approval:null,
     planned,unclaimed:trials.filter(t=>t.phase==='unclaimed').length,plannedTasks:p.recipe.settings.length,

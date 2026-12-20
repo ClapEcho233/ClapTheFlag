@@ -58,7 +58,8 @@ export type Revision = { id: string; rev: number };
 type Sources = { entries: Revision[]; traces: TraceRef[] };
 type Organization = { entryId: string; traces: TraceRef[] };
 export type Receipt = Sources & {
-  name: string; review?: Revision[]; intents?: Revision[];
+  name: string; review?: Revision[]; intents?: Revision[]; boardWork?: string[];
+  partialTerms?: { omitted: number };
   // null records a verified response whose answers were all clipped.
   semantic?: Sources | null;
 };
@@ -1004,6 +1005,7 @@ export class EvidenceStore {
     const gate = this.#gate(ctx, reader, 'query');
     if (!reader.branchId || gate.access.identity !== 'worker' || ctx.isolating.has(reader.branchId)) return [];
     const goals = this.#intents(ctx, reader, 'query', true);
+    let liveBoard: boolean | undefined;
     return this.#db.prepare(`SELECT details FROM ev_events WHERE trial_id=? AND name='work_settled'
       ORDER BY seq DESC`).all(ctx.trialId).flatMap(row => {
       const r = JSON.parse(String(row.details)) as WorkSettlement & { action: string; snapshot?: string };
@@ -1012,7 +1014,11 @@ export class EvidenceStore {
           t.usageExpired || restricted(t, 'result') || t.workspace !== ctx.branches.get(reader.branchId)?.workspace ||
           !admit(reader, 'query', { type: 'trace', trace: t }, gate).ok) return [];
       const { goal } = r.index;
-      if (goal && !goals.some(g => g.id === goal.id && g.rev === goal.rev)) return [];
+      // A board link identifies the settled attempt, never a fact-backed intent.
+      // Later assignment changes do not rewrite that historical reference.
+      if (r.index.boardGoal) {
+        if (!goal || !(liveBoard ??= this.hasTeamCheckpoint(ctx.trialId))) return [];
+      } else if (goal && !goals.some(g => g.id === goal.id && g.rev === goal.rev)) return [];
       return [{ ...r, tool: t.tool, inputs: t.material?.versions, historical: true }];
     });
   }
@@ -1878,16 +1884,19 @@ export class EvidenceStore {
 
   // The material index is rebuilt directly from the permitted archive. The
   // index itself holds neither independent text nor stale access decisions.
-  history(reader: Reader, filter: HistoryFilter): History {
+  history(reader: Reader, filter: HistoryFilter, options?: {
+    wordHits?: boolean; onlyTraces?: readonly TraceRef[];
+  }): History & { match?: 'partial_terms' } {
     return this.#read(reader.trialId, ctx => {
       const gate = this.#gate(ctx, reader, 'query');
       const fold = (s: string) => s.normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
       const query = fold(filter.query ?? '');
-      const selected = new Map([...ctx.traces].filter(([, trace]) =>
+      const key = (c: BriefSource) => traceKey(c.traceId, c.version);
+      const pinned = options?.onlyTraces && new Set(options.onlyTraces.map(key));
+      const selected = new Map([...ctx.traces].filter(([id, trace]) => (!pinned || pinned.has(id)) &&
         !trace.expired && !trace.withdrawn && admit(reader, 'query', { type: 'trace', trace }, gate).ok &&
         matchesMaterial(trace, filter)));
-      const key = (c: BriefSource) => traceKey(c.traceId, c.version);
-      const scoped = ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
+      const scoped = pinned ? [] : ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
         .map(e => this.#shown(ctx, reader, 'query', gate, e))
         .filter(e => (!filter.topic || e.topic === filter.topic || e.topic.startsWith(filter.topic + '/')) &&
           (!filter.id || e.id === filter.id || e.citations.some(c => c.traceId === filter.id)) &&
@@ -1899,15 +1908,28 @@ export class EvidenceStore {
       const linked = new Set(entries.flatMap(e => e.citations.map(key)));
       const sources = query && (filter.topic || filter.id) ? new Set(scoped.flatMap(e => e.citations.map(key))) : linked;
       const result: History = { entries, attempts: [], slices: [] };
+      // Only authorized presentation slices participate. Keep provisional
+      // matches alongside the ordinary phrase scan, never a scan per word.
+      const terms = options?.wordHits && query && !entries.length && Object.keys(filter).every(k => k === 'query' || k === 'limit')
+        ? [...new Set(query.split(' '))] : [];
+      const ranked: { slice: TraceCitation; score: number }[] = [];
+      const partialAttempts: History['attempts'] = [];
       for (const [k, t] of selected) {
         if ((filter.topic || filter.id && filter.id !== t.id) && !sources.has(k)) continue;
         const start = result.slices.length;
+        const previous = ranked.length;
         for (const field of ['result', 'arguments'] as const) {
           const ref = { traceId: t.id, version: t.version, field };
           for (const w of this.#windows(ctx, { reader, purpose: 'query', gate }, t, field)) {
             const prior = result.slices.length;
             for (const slice of excerpt(ref, w)) {
-              if (!query || fold(slice.quote).includes(query)) result.slices.push(slice);
+              const text = query ? fold(slice.quote) : '';
+              if (!query || text.includes(query)) result.slices.push(slice);
+              else if (terms.length > 1 && !result.slices.length) {
+                let score = 0;
+                for (const term of terms) if (text.includes(term)) score++;
+                if (score) ranked.push({ slice, score });
+              }
             }
             // A keyword can straddle two presentation slices. Locate it in
             // this authorized window only, preserving the original bytes.
@@ -1919,13 +1941,18 @@ export class EvidenceStore {
             }
           }
         }
-        if (query && start === result.slices.length && !linked.has(k)) continue;
-        result.attempts.push({
+        const partial = !result.slices.length && ranked.length > previous;
+        if (query && start === result.slices.length && !linked.has(k) && !partial) continue;
+        (partial ? partialAttempts : result.attempts).push({
           traceId: t.id, version: t.version, name: t.material?.name ?? t.tool, materialVersion: t.material?.version ?? String(t.version),
           source: t.material?.inline ? 'inline' : 'tool',
           ...(!t.material?.inline && { action: t.callId, exit: t.exit }),
           truncated: t.fields.result.truncated, captured: t.fields.result.stored && !restricted(t, 'result'),
         });
+      }
+      if (ranked.length && !result.slices.length && !result.attempts.length && !entries.length) {
+        return { entries, slices: ranked.sort((a,b) => b.score - a.score).map(r => r.slice),
+          attempts: partialAttempts, match: 'partial_terms' };
       }
       return result;
     });
@@ -2197,16 +2224,24 @@ export class EvidenceStore {
     });
   }
 
+  #validBoardWork(ctx: Ctx, reader: Reader, refs: Receipt) {
+    if (!refs.boardWork?.length) return true;
+    const visible = this.#workIndex(ctx, reader);
+    return refs.boardWork.every(id => visible.some(r => r.action === id && r.index?.boardGoal &&
+      refs.traces.some(t => t.metadataOnly && t.traceId === r.traceId && t.version === r.version)));
+  }
+
   registerReply(reader: Reader, action: string, refs: Receipt) {
     return this.#write(reader.trialId, ctx => {
       const gate = this.#gate(ctx, reader, 'query');
       const inputs = dependencies(refs);
-      const valid = (!refs.intents || refs.intents.every(ref =>
+      const valid = this.#validBoardWork(ctx, reader, refs) && (!refs.intents || refs.intents.every(ref =>
         this.#intents(ctx, reader, 'query', true).some(i => i.id === ref.id && i.rev === ref.rev))) &&
         inputs.entries.every(ref => ctx.entries.some(e => e.id === ref.id && e.rev === ref.rev &&
         admit(reader, 'query', { type: 'entry', entry: e }, gate).ok)) &&
         (!refs.semantic || refs.semantic.traces.every(ref => this.#validRange(ctx, { reader, purpose: 'query', gate }, ref))) &&
         refs.traces.every(ref => {
+          if (refs.partialTerms) return this.#validRange(ctx, { reader, purpose: 'query', gate }, ref);
           const trace = ctx.traces.get(traceKey(ref.traceId, ref.version));
           return trace && !restricted(trace, ref.field) && admit(reader, 'query', { type: 'trace', trace }, gate).ok;
         });
@@ -2282,6 +2317,7 @@ export class EvidenceStore {
       if (!row.refs || row.state !== 'delivered') return false;
       const refs = JSON.parse(String(row.refs)) as Receipt & { grantId?: string };
       if (refs.grantId && (refs.grantId !== reader.grantId || !gate.access.raw)) return false;
+      if (!this.#validBoardWork(ctx, reader, refs)) return false;
       if (refs.intents?.length) {
         // A private revision receipt is historical. A later progress edit
         // does not revoke the receipt unless its own basis became invalid.

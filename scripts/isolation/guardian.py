@@ -1,5 +1,6 @@
 """Supervise one non-forking offline process. Only the supervisor is trusted."""
 import base64
+import errno
 import re
 import hashlib
 import json
@@ -269,8 +270,134 @@ def collect(root, ids, writes):
     return results
 
 
+# Only a trusted work frame can name an installed package set. The
+# supervisor verifies its bytes, but never imports the runtime or wheels.
+KIT_NAMES = ('runtime', 'misc', 'scientific')
+KIT_ENV = dict(ENV, VECLIB_MAXIMUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
+               OMP_NUM_THREADS='1', OMP_THREAD_LIMIT='1', MKL_NUM_THREADS='1')
+
+
+def kit_mode(path, libc):
+    info = path.lstat()
+    if (info.st_uid not in (0, os.getuid()) or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
+            or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise ValueError('untrusted kit entry')
+    # Darwin extended ACLs can grant write access despite read-only mode
+    # bits. sys/acl.h: EXTENDED, FIRST_ENTRY/NEXT_ENTRY, ALLOW/DENY and
+    # the data, append, removal, attribute, ACL and ownership write bits.
+    acl = ctypes.c_void_p(libc.acl_get_link_np(os.fsencode(path), 0x100))
+    if not acl.value:
+        if ctypes.get_errno() != errno.ENOENT:
+            raise ValueError('cannot verify kit ACL')
+        return info
+    try:
+        pos, entry, tag, mask = 0, ctypes.c_void_p(), ctypes.c_int(), ctypes.c_uint64()
+        changes = sum(1 << n for n in (2, 4, 5, 6, 8, 10, 12, 13))
+        while libc.acl_get_entry(acl, pos, ctypes.byref(entry)) == 0:
+            if (libc.acl_get_tag_type(entry, ctypes.byref(tag)) or tag.value not in (1, 2) or
+                    libc.acl_get_permset_mask_np(entry, ctypes.byref(mask)) or tag.value == 1 and mask.value & changes):
+                raise ValueError('untrusted kit ACL')
+            pos = -1
+        if ctypes.get_errno() != errno.EINVAL:
+            raise ValueError('cannot verify kit ACL')
+        return info
+    finally:
+        libc.acl_free(acl)
+
+
+def kit_hash(base, libc):
+    entries = []
+    pending = [base]
+    while pending:
+        path = pending.pop()
+        name = path.relative_to(base).as_posix()
+        if re.search(r'[\x00-\x1f\x7f-\x9f]', name):
+            raise ValueError('invalid kit path')
+        info = kit_mode(path, libc)
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+            continue
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError('changed kit entry')
+            h = hashlib.sha256()
+            for chunk in iter(lambda: source.read(1 << 20), b''):
+                h.update(chunk)
+            after = os.fstat(fd)
+            if info.st_ctime_ns != after.st_ctime_ns or info.st_size != after.st_size:
+                raise ValueError('changed kit file')
+        entries.append((name.encode('utf8'), h.hexdigest().encode('ascii')))
+    h = hashlib.sha256()
+    for name, fingerprint in sorted(entries):
+        h.update(fingerprint + b'  ' + name + b'\n')
+    return h.hexdigest()
+
+
+def verify_kits(kits):
+    if (not DARWIN or platform.machine() != 'arm64' or not isinstance(kits, dict) or
+            set(kits) != {'root', 'hashes', 'use'} or not isinstance(kits['root'], str) or
+            kits['use'] not in (['misc'], ['scientific'], ['misc', 'scientific'])):
+        raise ValueError('invalid Python kits')
+    root, hashes = Path(kits['root']), kits['hashes']
+    if (not root.is_absolute() or str(root) != kits['root'] or '..' in root.parts or
+            root.parts[-3:-1] != ('data', 'python-kits') or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', root.name) or
+            re.search(r'[\x00-\x1f\x7f-\x9f]', str(root)) or not isinstance(hashes, dict) or set(hashes) != set(KIT_NAMES) or
+            any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in hashes.values())):
+        raise ValueError('invalid kit manifest')
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.acl_get_link_np.restype = ctypes.c_void_p
+    for parent in (*reversed(root.parents), root):
+        if not stat.S_ISDIR(kit_mode(parent, libc).st_mode):
+            raise ValueError('invalid kit directory')
+    if set(os.listdir(root)) != set(KIT_NAMES):
+        raise ValueError('invalid kit roots')
+    for name in KIT_NAMES:
+        path = root / name
+        if not stat.S_ISDIR(path.lstat().st_mode) or kit_hash(path, libc) != hashes[name]:
+            raise ValueError('changed Python kit')
+    runtime = root / 'runtime'
+    executable = runtime / 'bin/python3.13'
+    if not stat.S_ISREG(executable.lstat().st_mode) or not os.access(executable, os.X_OK):
+        raise ValueError('invalid kit executable')
+    return runtime, executable, [str(root / name) for name in kits['use']]
+
+
+# -I ignores PYTHONPATH and -S suppresses site initialization. Supply
+# only verified package roots, keeping submitted bytes out of the launcher.
+KIT_MAIN = """def _start():
+    import sys
+    if (sys.version_info[:3] != (3, 13, 12) or sys.prefix != %r or
+            any(not p.startswith(sys.prefix + '/') for p in sys.path)):
+        raise SystemExit('unexpected Python runtime')
+    sys.path.extend(%r)
+    # NumPy asks for the architecture via uname. Seatbelt denies the host
+    # name. Keep that denial and expose only the public platform fields.
+    platform_fields = %r
+    if platform_fields:
+        import os
+        try:
+            os.uname()
+        except PermissionError:
+            identity = os.uname_result(platform_fields)
+            os.uname = lambda: identity
+    del sys.argv[0]
+    del sys.orig_argv[2:4]
+    filename = sys.argv[0]
+    with open(filename, 'rb') as source:
+        program = compile(source.read(), filename, 'exec', dont_inherit=True)
+    globals()['__file__'] = filename
+    del globals()['_start']
+    exec(program, globals())
+_start()
+"""
+
+
 def program(root, spec, filters, work=None):
     name = spec['command']
+    packaged = work is not None and 'kits' in work
+    if 'kits' in spec or packaged and (not DARWIN or name != 'python3'):
+        raise ValueError('kits require a Darwin Python work command')
     argv = spec.get('args', [])
     if name not in COMMANDS or not isinstance(argv, list) or len(argv) > 64:
         raise ValueError('unsupported command')
@@ -291,12 +418,21 @@ def program(root, spec, filters, work=None):
     path = backend()
     if DARWIN:
         prefix = Path(sys.prefix).resolve()
-        if name == 'python3':
+        selected = []
+        if packaged:
+            prefix, python, selected = verify_kits(work['kits'])
+            executable = str(python)
+            fields = ('Darwin', '', platform.release(), '', 'arm64') if 'scientific' in work['kits']['use'] else None
+            argv[1:1] = ['-c', KIT_MAIN % (str(prefix), selected, fields)]
+        elif name == 'python3':
             app = prefix / 'Resources/Python.app/Contents/MacOS/Python'
             executable = str(app if app.is_file() else Path(sys.executable).resolve())
         paths = dict(BIN=executable, LIB=str(prefix), ROOT=str(root),
                      SCRIPT=str(script), INPUT=str(root / 'input'))
         profile = COMMAND_PROFILE
+        for i, package in enumerate(selected):
+            paths['KIT%d' % i] = package
+            profile += '(allow file-read* file-map-executable (subpath (param "KIT%d")))' % i
         if work:
             paths['WORK'] = str(root / 'work')
             profile += '(allow file-read* (subpath (param "WORK")))'
@@ -324,17 +460,22 @@ def program(root, spec, filters, work=None):
                   '--seccomp', str(filters.fileno()), executable, *argv]
 
 
-def compute(data, spec, control=None, seconds=5, on_start=None, work=None, on_spawn=None):
+def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on_spawn=None):
     if len(data) > INPUT_LIMIT:
         raise ValueError('input limit')
     metered = work is not None and 'resources' in work
+    packaged = work is not None and 'kits' in work
+    if packaged and (not DARWIN or not metered or spec.get('command') != 'python3'):
+        raise ValueError('Python kits require metered Darwin Python work')
+    max_cpu, max_memory, wall = (8, 256 << 20, 12) if metered and packaged else (2, 64 << 20, 5)
+    seconds = wall if seconds is None else min(seconds, wall)
     cpu, memory = 2, 64 << 20
     if metered:
         limits = work['resources']
         if not isinstance(limits, dict) or set(limits) != {'cpuSeconds', 'memoryBytes'}:
             raise ValueError('invalid resource fields')
         cpu, memory = limits['cpuSeconds'], limits['memoryBytes']
-        if type(cpu) is not int or type(memory) is not int or not 1 <= cpu <= 2 or not 1 <= memory <= 64 << 20:
+        if type(cpu) is not int or type(memory) is not int or not 1 <= cpu <= max_cpu or not 1 <= memory <= max_memory:
             raise ValueError('invalid resource limit')
     with tempfile.TemporaryDirectory(prefix='ctf-run-') as tmp, tempfile.TemporaryFile() as filters:
         root = Path(tmp).resolve()
@@ -352,7 +493,7 @@ def compute(data, spec, control=None, seconds=5, on_start=None, work=None, on_sp
                         return dict(cancelledBeforeStart=True)
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                              env=ENV, cwd=str(root) if DARWIN else '/', close_fds=True,
+                              env=KIT_ENV if packaged else ENV, cwd=str(root) if DARWIN else '/', close_fds=True,
                               preexec_fn=lambda: apply_limits(cpu, memory),
                               pass_fds=() if DARWIN else (filters.fileno(),)) as child, selectors.DefaultSelector() as sel:
             sel.register(child.stdout, selectors.EVENT_READ)
@@ -397,6 +538,8 @@ def compute(data, spec, control=None, seconds=5, on_start=None, work=None, on_sp
                     child.kill()
                 child.wait(timeout=3)
             result = dict(exit=child.returncode, reason=reason, output=bytes(output[:CAP]).decode('utf8', 'replace'))
+            if packaged:
+                result['output'] = result['output'].replace(work['kits']['root'], '<python-kit>')
             if metered:
                 usage = resource.getrusage(resource.RUSAGE_CHILDREN)
                 elapsed = (usage.ru_utime - before.ru_utime) + (usage.ru_stime - before.ru_stime)
@@ -426,6 +569,8 @@ def compute_request(persistent=False, metered=False):
     data = receive(length)
     work = spec.pop('work') if persistent else None
     if metered and 'resources' not in work:
+        sys.exit(64)
+    if work is not None and 'kits' in work and not metered:
         sys.exit(64)
     # Only this supervisor owns the framing channel. Child output is always
     # collected separately and encoded inside the final JSON receipt.

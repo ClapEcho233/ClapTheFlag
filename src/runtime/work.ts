@@ -1,3 +1,4 @@
+import { assertKits, mountKits, selectKits, type KitMount } from './python-kits.js';
 import {environment} from './environment.js';
 import type {ComputeRecord} from './compute.js';
 import { createHash } from 'node:crypto';
@@ -172,7 +173,9 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     files.set(path, file);
     changes.push({ kind: old ? 'modified' : 'added', ...describe(file) });
   }
-  const team=name==='list_files' || name==='run_command' ? book.state(binding.job).plan.team : undefined;
+  const scope=name==='list_files' || name==='run_command' ? book.state(binding.job).plan : undefined;
+  const team=scope?.team,python=scope?.pythonKits;
+  if (python) assertKits(python);
   if(team?.options.compute && (!team.environment ||
       environment().view.fingerprint!==team.environment.view.fingerprint))
     throw new Error('Execution environment changed');
@@ -181,11 +184,23 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > files.size ||
         ((offset || args.snapshot !== undefined) && args.snapshot !== state.head.base)) return denied('version_conflict');
     return reply({ files: [...files.values()].slice(offset).map(describe), offset, snapshot: state.head.base, limits, snapshots: state.count,
-      remainingBytes: limits.historyBytes - state.used,environment:team?.environment?.view,compute:book.computeUsage(binding.job) });
+      remainingBytes: limits.historyBytes - state.used,environment:team?.environment?.view,
+      ...(python && {python:{versions:python.versions,libraries:python.initial,selection:python.selection,
+        wallSeconds:python.wallSeconds,network:false}}),compute:book.computeUsage(binding.job) });
   }
   if (name === 'run_command') {
     const { script, version, goal: _goal, writes = [],resources, ...command } = args;
-    const metered=team?.options.compute;
+    const metered=python?.compute??team?.options.compute;
+    let kits:KitMount|undefined;
+    if (python) {
+      // Only the enumerated library names come from the model. Paths and
+      // content fingerprints come exclusively from the approved installation.
+      let use;
+      try { use=selectKits(python,String(command.command),args); }
+      catch { return denied('invalid_command'); }
+      if(use.length) kits=mountKits(python,use);
+      delete command.libraries;
+    }
     if(!metered && resources!==undefined)return denied('invalid_command');
     if (script !== undefined && (!validPath(script) || command.command !== 'python3' || command.code !== undefined ||
         !files.has(script) || files.get(script)?.version !== version)) return denied('script_version');
@@ -205,7 +220,7 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     const hold=metered && book.reserveCompute(binding,action,args);
     if(hold?.stage==='rejected')return {...denied(hold.reason),compute:{record:hold,budget:book.computeUsage(binding.job)}};
     let record:ComputeRecord|undefined;
-    const run = await workCommand(ws, command as { command: string }, { files: data, writes: paths,
+    const run = await workCommand(ws, command as { command: string }, { files: data, writes: paths,...(kits && {kits}),
       ...(typeof script === 'string' && { script }) }, signal,hold?.stage==='held'?{
         effective:hold.effective,started:()=>book.launchCompute(binding,action,true),
         notStarted:()=>book.launchCompute(binding,action,false),settle:reading=>{record=book.settleCompute(binding,action,reading);}

@@ -1,6 +1,7 @@
 import { convertToLlm } from '@earendil-works/pi-coding-agent';
 import type { AgentTool } from '@earendil-works/pi-agent-core';
 import type { Agent } from '../team/plan.js';
+import type { Ref } from '../team/board.js';
 import { fileTools, type FileTool } from './work-policy.js';
 import { Drafts, candidateEvent, type CandidateEvent } from './drafts.js';
 import { performWork, stageCommand, type WorkReceipt } from './work.js';
@@ -18,7 +19,7 @@ import { compactHistory, summaryText, type BoardScope, type Checkpoint } from '.
 import { initialInputSize, initialMaterials, initialMessages } from './initial.js';
 import { Calls, Refusal, type Packet } from './calls.js';
 import { composeFirstTurn, derived, digest, upperBound, type Item } from './policy.js';
-import { buildTools, historyArguments, type ToolName } from './tools.js';
+import { buildTools, historyArguments, linksGoal, unavailableWorkGoal, type ToolName } from './tools.js';
 import { inspectWorkspace, isolatedCommand, isolatedRead, matchesTask, validCommand, workspaceSources, type Workspace } from './workspace.js';
 import type { References } from './reference.js';
 
@@ -26,7 +27,7 @@ type Brief = { id: string; text: string; versions: string[] };
 type Delivery = 'submitted' | 'unknown' | 'unsent';
 export interface MemoryPort {
   isolated(): boolean;
-  workGoal?(input: unknown): { id: string; rev: number } | undefined;
+  workGoal?(input: unknown, currentBoardGoal?: (ref: Ref) => boolean): (Ref & { boardGoal?: true }) | undefined;
   reconcileWork?(action?: string): void;
   validOutput?(action: string): boolean;
   validBrief?(id: string, historical?: boolean): boolean;
@@ -53,6 +54,7 @@ export type SessionPort = {
     context:TranscriptContext;content:string;items:Item[];valid:()=>boolean;submitted:()=>void;
   }|undefined;
   board:BoardScope; syncFacts:()=>void;
+  currentBoardGoal?:(ref:Ref)=>boolean;
   tail:(messages:Message[])=>{optional:string;required:string}; submitted:(id:string,tail:string,actual:Message[])=>void;
   boundary:(round:string,history:Continuation|undefined,tools:Message[])=>Promise<boolean>;
   active:()=>boolean; restored?:string;
@@ -119,7 +121,8 @@ export function sanitize(messages: Message[]) {
       const first = message.content[0];
       const text = message.toolName === 'ctf_material' && first?.type === 'text' && first.text === missingFile
         ? missingFile : message.toolName === 'request_clean_room' && first?.type === 'text' && first.text === unavailableRoom
-        ? unavailableRoom : '工具参数无效或动作未获准。';
+        ? unavailableRoom : linksGoal(message.toolName) && first?.type === 'text' && first.text === unavailableWorkGoal
+        ? unavailableWorkGoal : '工具参数无效或动作未获准。';
       return { ...message, content: [{ type: 'text', text }], details: {} };
     }
     if (message.role === 'toolResult') return { ...message, details: {} };
@@ -212,8 +215,9 @@ export async function executeBranch(params: BranchParams) {
     const action = digest([session?.agent.branch??binding.branch, round, id]);
     if (!ready() || signal?.aborted) return result('inactive', true);
     const actionWork = work && (name === 'run_command' || fileTools.some(t => t === name));
-    const goal = actionWork && w.plan.workIndex && args.goal !== undefined ? memory.workGoal?.(args.goal) : undefined;
-    if (actionWork && args.goal !== undefined && !goal) return result('工具参数无效或动作未获准。', true);
+    const linked = actionWork && w.plan.workIndex && config.intentView && linksGoal(name);
+    const goal = linked && args.goal !== undefined ? memory.workGoal?.(args.goal,session?.currentBoardGoal) : undefined;
+    if (actionWork && args.goal !== undefined && !goal) return result(linked ? unavailableWorkGoal : '工具参数无效或动作未获准。', true);
     const base = actionWork ? book.workState(binding, inspectWorkspace(workspace)).head : undefined;
     let change: WorkChange | undefined;
     let settlement: WorkSettlement | undefined;
@@ -268,7 +272,7 @@ export async function executeBranch(params: BranchParams) {
         if(session?.attempted)attempt={traceId:trace.traceId,version:trace.version,exit,reason:output.reason};
         if (work) settlement = { ...trace, publication, exit, reason: output.reason,
           ...(w.plan.workIndex && { index: {
-            base: base!.base, ...(goal && { goal }),
+            base: base!.base, ...(goal && { goal:{id:goal.id,rev:goal.rev}, ...(goal.boardGoal && {boardGoal:true}) }),
             ...(exit !== null && name === 'run_command' && typeof args.script === 'string' && { scriptVersion: String(args.version) }),
             changes: (output.summary?.changes ?? []).map(({ kind, version, incomplete, derivedFrom }) =>
               ({ kind, version, ...(incomplete !== undefined && { incomplete }), ...(derivedFrom && { derivedFrom }) })),
@@ -530,7 +534,7 @@ export async function executeBranch(params: BranchParams) {
   };
 
   const tools = buildTools(config, (name, id, args, signal) => calls.track(invoke(name, id, args,
-    signal ? AbortSignal.any([signal, calls.signal]) : calls.signal)), calls.solver, work, !!w.plan.workIndex, !!drafts,w.plan.team?.options.compute)
+    signal ? AbortSignal.any([signal, calls.signal]) : calls.signal)), calls.solver, work, !!w.plan.workIndex, !!drafts,w.plan.team?.options.compute,w.plan.pythonKits)
     .filter(tool => !calls.diagnostic || calls.solver && !calls.submitOnly || tool.name === 'ctf_submit');
   if (session) tools.push(...session.tools);
   const uncheck = calls.require(verified);

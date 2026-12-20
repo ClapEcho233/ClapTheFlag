@@ -32,12 +32,13 @@ export type DiagnosticAdapter = {
   authorize(context: TranscriptContext, remaining: number, purpose: Purpose):
     { payload: string; input: number; output: number; requote?: Requote };
   send(context: TranscriptContext, request: Attempt, signal: AbortSignal, dispatch: () => void,
-    afterDispatch?: () => void): Promise<Invoice>;
+    afterDispatch?: () => void, localDeadline?:()=>boolean): Promise<Invoice>;
 };
 export type Phase = 'reserved' | 'permitted' | 'received' | 'streaming' | 'reply' | 'settled' | 'delivered';
 export type Probe = (phase: Phase, request: Attempt) => void;
 export type Packet = {
   agent?: Agent; protectInput?: number;
+  requiredCompression?:true;
   authorized?:()=>boolean;
   purpose: Purpose; action: string; context: TranscriptContext; manifest: Item[];
   delivery?: Request['delivery'];
@@ -219,6 +220,7 @@ export class Calls {
       { input: inputSize(context), payload: digest(context), output: plan.limits.maxOutputTokens };
     const req: Request = {
       ...(packet.agent && {agent:structuredClone(packet.agent)}),
+      ...(packet.requiredCompression && {requiredCompression:true}),
       ...(packet.protectInput !== undefined && {protectInput:packet.protectInput}),
       action: packet.action, purpose: packet.purpose, manifest: structuredClone(packet.manifest),
       input, output, payload,
@@ -284,7 +286,8 @@ export class Calls {
         if (!this.#valid(authorized)) throw new Refusal('authorization');
         const admission = book.reserve(binding, req, waitingId && requote ? { id: waitingId, requote } : undefined);
         if (!admission.ok) {
-          if (admission.reason === 'waiting' || (admission.reason === 'contended' && req.purpose === 'main')) {
+          if (admission.reason === 'waiting' || (admission.reason === 'contended' &&
+              (req.purpose === 'main' || req.requiredCompression && admission.id))) {
             if (admission.reason === 'contended' || admission.waitMs !== undefined) waitingId = admission.id;
             else retryId = admission.id;
             if (signal.aborted) throw new Refusal('aborted');
@@ -335,7 +338,13 @@ export class Calls {
           // Pi constructs its HTTP request asynchronously. The last gate is
           // inside the single-use fetch callback, immediately before handoff.
           try {
-            invoice = await supplier.send(context, request, signal, dispatch, afterDispatch);
+            // External AbortSignals can carry arbitrary reasons. Only our own
+            // project guards can attest a local solve deadline.
+            invoice = await supplier.send(context, request, signal, dispatch, afterDispatch, () => {
+              const reason=signal.reason;
+              return signal.aborted && reason instanceof Refusal && reason.reason==='deadline' &&
+                (reason===expiry.signal.reason || reason===this.signal.reason);
+            });
             if (!dispatched) throw new Refusal('unverified_adapter');
             if (invoice.confirmed) {
               book.submitted(binding.job, request.id);

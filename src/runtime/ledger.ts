@@ -1,6 +1,7 @@
+import {assertKits,kitResources,selectKits,type KitPolicy} from './python-kits.js';
 import type { Agent, TeamPlan } from '../team/plan.js';
 import {allocation,computePlan,computeSummary,finish,type ComputeRecord,type Reading} from './compute.js';
-import { loadWork } from './work.js';
+import { loadWork, prepareInheritance, readPublication, type Inheritance } from './work.js';
 import { inspectWorkspace, type Workspace } from './workspace.js';
 import { fileTools, workLimits } from './work-policy.js';
 import { DatabaseSync } from 'node:sqlite';
@@ -24,13 +25,17 @@ export type Scope = {
   flexibleOutput?: boolean; offlineWork?: true; workIndex?: true;
   windowCut?: true;
   pageFirst?: true;
+  waitForCompression?: true;
   summarySpace?: true;
+  turnSpace?:true;
+  briefSummary?: true;
+  pythonKits?: KitPolicy;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
   identity: string; taskHash?: string; judgeHash?: string; recipient: string; limits: Limits; price?: Tariff; grants: Grant[];
   solveAt: number; judgeAt: number; totalAt: number | null;
   retry?: { max: number; waitMs: number; faults: ('busy' | 'unavailable')[] };
-  family?: { plan: string; id: string; freshOnly: boolean };
+  family?: { plan: string; id: string; freshOnly: boolean; developmentOf?:string };
 };
 export type Binding = { job: string; worker: string; epoch: number; branch: string };
 type SessionLease = { agent:Agent; epoch:number; root:string; workspace?:string;
@@ -54,11 +59,13 @@ type Submission = { brief?: string; inline?: { fieldHash: string; version: strin
 export type VisibilityReceipt = { request: string; payload: string; brief: string };
 export type Request = {
   agent?: Agent; protectInput?: number;
+  requiredCompression?: true;
   action: string; purpose: Purpose; manifest: Item[]; payload: string; input: number; output: number;
   delivery?: Submission;
 };
 export type Requote = (remaining: number) => Pick<Request, 'payload' | 'output'> | undefined;
 export type Attempt = Request & {
+  waitedForSlot?: true;
   id: string; job: string; epoch: number; branch: string; index: number; previous?: string;
   revision: string; upper: Amount; at: number; until: number; transportAt?: number; dispatchBoundAt?: number;
   stage: 'accepted' | 'reserved' | 'permitted' | 'sent' | 'pending_reconciliation' | 'released' | 'settled';
@@ -69,17 +76,18 @@ export type Denial = 'inactive' | 'deadline' | 'authorization' | 'price' | 'roun
   'exhausted' | 'pending_reconciliation' | 'contended' | 'conflict' | 'replay' | 'exposed' | 'waiting';
 type Admission = { ok: true; request: Attempt } | { ok: false; reason: Denial; id?: string; waitMs?: number };
 export type WorkBase = { workspace: string; branch: string; base: string };
+export type PublishedFile = {branch:string;snapshot:string;path:string;version:string};
 export type WorkSettlement = {
   inherited?: {branch:string;snapshot:string;versions:string[]};
   index?: {
-    goal?: { id: string; rev: number }; scriptVersion?: string; base: string;
+    goal?: { id: string; rev: number }; boardGoal?: true; scriptVersion?: string; base: string;
     changes: { kind: string; version: string; incomplete?: boolean; derivedFrom?: string }[];
   };
   traceId: string; version: number; exit: number | null; reason: string | null;
   publication: 'not_executed' | 'unchanged' | 'not_committed' | 'committed'; publicationReason?: string;
 };
 export type WorkChange = { hash: string; bytes: number; save: () => void };
-type Effect = { compute?:ComputeRecord; agent?:Agent; work?: WorkBase & { settlement?: WorkSettlement; commit?: { hash: string; bytes: number; sequence: number } }; id: string; kind: string; hash: string; epoch: number; state: 'started' | 'done'; result?: string };
+type Effect = { compute?:ComputeRecord; agent?:Agent; work?: WorkBase & { shared?:PublishedFile; settlement?: WorkSettlement; commit?: { hash: string; bytes: number; sequence: number } }; id: string; kind: string; hash: string; epoch: number; state: 'started' | 'done'; result?: string };
 type Resource = { id: string; kind: string; handle: string; proof?: string; generation?: string;
   state: 'planned' | 'held' | 'released' | 'outstanding'; reason?: string };
 type Gate = { ok: false; reason: Denial } | { ok: true };
@@ -100,18 +108,40 @@ function checkScope(p: Scope) {
   if (p.windowCut!==undefined && (p.windowCut!==true || p.estimateCurrency!=='TOK' ||
       !p.features?.allowCompaction || !p.grants.some(g=>g.purpose==='compression')))
     throw new Error('Invalid windowCut scope');
-  if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family?.freshOnly || p.family.plan!==p.global))
+  const dev=p.family?.developmentOf;
+  if (dev!==undefined && (!p.family || p.family.freshOnly || p.family.plan!==p.global || dev===p.global ||
+      !/^[a-f0-9]{64}$/.test(dev) || !p.team || p.team.options.requests!==1 ||
+      p.team.options.solvers!==1 || p.estimateCurrency!=='TOK'))
+    throw new Error('Invalid development scope');
+  if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');
+  if (p.waitForCompression!==undefined && (p.waitForCompression!==true || !p.pageFirst || p.team &&
+      (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.maxBranches ||
+       !p.team.options.independent || !p.team.options.planning)))
+    throw new Error('Invalid waitForCompression scope');
+  if (p.pythonKits) {
+    assertKits(p.pythonKits);
+    if(!p.offlineWork || !p.workIndex || p.estimateCurrency!=='TOK' || p.team?.options.compute ||
+       !p.family || p.family.plan!==p.global || !p.family.freshOnly && !dev ||
+       p.team && (!p.team.options.privateWork || digest(p.team.options.pythonKits??[])!==digest(p.pythonKits.initial)))
+      throw new Error('Invalid Python environment scope');
+  } else if (p.team?.options.pythonKits) throw new Error('Missing Python environment');
+  if (p.briefSummary!==undefined && (p.briefSummary!==true || !p.windowCut))
+    throw new Error('Invalid briefSummary scope');
+  if (p.turnSpace!==undefined && (p.turnSpace!==true || !p.pageFirst || !p.summarySpace))
+    throw new Error('Invalid turnSpace scope');
   if (p.summarySpace!==undefined && (p.summarySpace!==true || !p.windowCut))
     throw new Error('Invalid summarySpace scope');
   if (p.team) {
     const { hash, ...plan } = p.team;
     const o=plan.options;
     const work=!!(o.inheritWork || o.privateWork);
+    if (o.sharePublished!==undefined && (o.sharePublished!==true || !o.privateWork)) throw new Error('Invalid sharing grant');
     if (o.privateWork!==undefined && (o.privateWork!==true || o.inheritWork || o.compute || plan.simulated ||
         o.management!==true || o.solvers!==1 || o.requests!==1 || !Number.isSafeInteger(o.maxBranches) || (o.maxBranches??0)<1 ||
         p.offlineWork!==true || p.workIndex!==true || !plan.roles.some(r=>r.purpose==='management') ||
-        !plan.roles.some(r=>r.purpose==='main') || plan.roles.some(r=>r.tools.includes('published_files') ||
+        !plan.roles.some(r=>r.purpose==='main') || plan.roles.some(r=>
+          ['publish_file','published_files'].some(name=>r.tools.includes(name)!==(!!o.sharePublished && r.purpose==='main')) ||
           [...fileTools,'run_command'].some(name=>r.tools.includes(name)!==(r.purpose==='main')))))
       throw new Error('Invalid private work scope');
     if(plan.options.compute) {
@@ -450,6 +480,13 @@ export class Ledger {
     if (this.#frozen(w)) return { ok: false, reason: 'conflict' };
     if (req) {
       const team = w.plan.team;
+      if (req.requiredCompression!==undefined) {
+        const main=w.grants.find(g=>g.purpose==='main');
+        if (req.requiredCompression!==true || !w.plan.waitForCompression || !team ||
+            req.purpose!=='compression' || req.agent?.role!=='main' || req.protectInput===undefined ||
+            !main || !planOutbound(req.manifest.map(item=>({...item,required:true})),main,
+              w.plan.recipient,'main',w.at).ok) return { ok:false, reason:'authorization' };
+      }
       if (team && req.purpose !== 'review') {
         const a = req.agent;
         const lease=w.collaboration?.leases.find(l=>l.agent.session===a?.session);
@@ -514,6 +551,7 @@ export class Ledger {
       throw new Error('Invalid submission manifest');
     }
     req = { ...(req.agent && {agent:structuredClone(req.agent)}),
+      ...(req.requiredCompression!==undefined && {requiredCompression:req.requiredCompression}),
       ...(req.protectInput !== undefined && {protectInput:integer(req.protectInput)}),
       action: req.action, purpose: req.purpose, input: req.input, output: req.output, payload: req.payload,
       ...(delivery ? { delivery: {
@@ -537,6 +575,7 @@ export class Ledger {
       };
       if (!req.action || !req.payload || (prior && (digest(prior.agent ?? null) !== digest(req.agent ?? null) || prior.payload !== req.payload || prior.purpose !== req.purpose ||
           digest(prior.manifest) !== digest(req.manifest) || prior.input !== req.input || prior.output !== req.output ||
+          prior.requiredCompression !== req.requiredCompression || req.requiredCompression && prior.protectInput !== req.protectInput ||
           digest(prior.delivery?.inline ?? null) !== digest(req.delivery?.inline ?? null) ||
           prior.branch !== binding.branch))) return { ok: false, reason: 'conflict' };
       const gate = this.#gate(w, binding, req);
@@ -562,18 +601,20 @@ export class Ledger {
           max(json_extract(data,'$.stage') IN ('reserved','permitted','sent')) AS busy
         FROM rt_attempts WHERE global_id=?`).get(plan.global);
       let slotBusy = !!pace?.busy;
-      if (slotBusy && req.purpose !== 'main') return deny('contended');
+      if (slotBusy && req.purpose !== 'main' && !req.requiredCompression) return deny('contended');
       if (plan.team) {
         const live = attempts.filter(a => ['reserved','permitted','sent'].includes(a.stage));
-        slotBusy ||= live.length >= plan.team.options.requests ||
-          !!req.agent && live.some(r => r.agent?.session === req.agent!.session) ||
+        const sameSession = !!req.agent && live.some(r => r.agent?.session === req.agent!.session);
+        slotBusy ||= live.length >= plan.team.options.requests || sameSession ||
           req.purpose === 'main' && live.some(r => r.agent?.worker === req.agent!.worker);
         if (req.purpose !== 'main') {
-          // A waiting Solver has no reservation yet. A fast chain of auxiliary
-          // turns must not reclaim its slot between settlement and recheck.
-          const waiting = attempts.filter(a => a.stage === 'accepted' && a.purpose === 'main' &&
+          // Protect a queued Solver from an auxiliary chain. A compression
+          // waiting for pacing alone has no priority, and never outranks main.
+          const waiting = attempts.filter(a => a.stage === 'accepted' && a.id!==prior?.id &&
+            (a.purpose === 'main' || a.waitedForSlot) &&
             a.epoch === binding.epoch && a.branch === binding.branch);
-          if (slotBusy || live.length + waiting.length >= plan.team.options.requests) return deny('contended');
+          if (req.requiredCompression ? sameSession || waiting.length>0 :
+              slotBusy || live.length + waiting.length >= plan.team.options.requests) return deny('contended');
         }
       }
       if (req.purpose !== 'main' && (plan.team && req.purpose !== 'review' || req.protectInput!==undefined)) {
@@ -613,6 +654,13 @@ export class Ledger {
         if (!(dimension === 'available' && slotBusy) && !keys.some(k => upper[k] > balance[k][dimension]!)) continue;
         if (reason === 'contended' && req.purpose === 'main') {
           if (r !== prior) this.#log(w, 'waiting', { id: r.id });
+        } else if (reason === 'contended' && req.requiredCompression && slotBusy) {
+          // The ordinary auxiliary floor and available balance passed above.
+          // Persist one unreserved wait, including a race after pacing.
+          if (!r.waitedForSlot) {
+            r.waitedForSlot=true;
+            this.#save(w,r,'waiting');
+          }
         } else {
           r.stage = 'released';
           r.fault = reason;
@@ -660,6 +708,10 @@ export class Ledger {
   }
 
   #ineligible(family: NonNullable<Scope['family']>) {
+    // Both the permit and final dispatch transaction must see an earlier
+    // confirmed exposure. Unknown or later unsent permits never qualify.
+    if (family.developmentOf) return !this.#db.prepare(
+      "SELECT 1 FROM rt_family WHERE family=? AND plan=? AND state='exposed' LIMIT 1").get(family.id,family.developmentOf);
     if (!family.freshOnly) return false;
     const first = this.#db.prepare("SELECT plan FROM rt_family WHERE family=? AND state<>'unsent' ORDER BY rowid LIMIT 1")
       .get(family.id);
@@ -974,9 +1026,11 @@ export class Ledger {
         digest(lease.agent)!==digest(a) || !grant || grant.expires<=w.at ||
         !plan.sources.every(v=>grant.versions.includes(v))) return false;
     if (work && (a.role!=='main' || a.branch!==work.branch || lease.workspace!==work.workspace)) return false;
-    if (kind==='inherit_work') return !!plan.options.inheritWork && !!plan.work && !!work && !work.base;
-    if (plan.options.privateWork && (kind==='published_files' ||
-        Boolean(work)!==(kind==='run_command' || fileTools.some(name=>name===kind)))) return false;
+    if (kind==='inherit_work') return !!(plan.options.inheritWork || plan.options.sharePublished) && !!plan.work && !!work && !work.base;
+    if (kind==='publish_file' || kind==='published_files' && plan.options.privateWork) {
+      if (!plan.options.sharePublished || a.role!=='main' || Boolean(work)!==(kind==='publish_file')) return false;
+    } else if (plan.options.privateWork &&
+        Boolean(work)!==(kind==='run_command' || fileTools.some(name=>name===kind))) return false;
     return !!plan.roles.find(r=>r.purpose===a.role)?.tools.includes(kind);
   }
   // Re-check the complete original source grant under the same writer lock
@@ -1005,6 +1059,61 @@ export class Ledger {
     const head: WorkBase = { workspace, branch: binding.branch, base: branch.at(-1)?.hash ?? '' };
     return { head, branch, versions: grant.versions, used: history.reduce((n, c) => n + c.bytes, 0), count: history.length };
   }
+  // A publication is an audited pointer to one live version. Never give the
+  // reader a suspended branch's workspace, manifest, or historical versions.
+  publishable(binding:Binding,a:Agent,args:Record<string,unknown>):PublishedFile {
+    const proof=this.workProof(binding,a.branch,a.worker);
+    const w=this.state(binding.job);
+    if (!proof || typeof args.path!=='string' || typeof args.version!=='string') throw new Error('Invalid file');
+    const state=this.workState(binding,proof);
+    if (!this.#canAct(w,a,'publish_file',state.head) || !state.head.base ||
+        loadWork(this.#registeredWork(w,proof),state).files.get(args.path)?.version!==args.version)
+      throw new Error('Unavailable file version');
+    return {branch:a.branch,snapshot:state.head.base,path:args.path,version:args.version};
+  }
+  #shared(binding:Binding,a:Agent) {
+    const w=this.state(binding.job);
+    w.at=integer(this.#now(),w.at);
+    if (!w.plan.team?.options.sharePublished || !this.#gate(w,binding).ok ||
+        !this.#canAct(w,a,'published_files') || !this.#verifyWork(w)) throw new Error('No publication grant');
+    const grant=w.grants.find(g=>g.purpose==='main')!;
+    const published=this.effects(binding.job).filter(e=>e.kind==='publish_file' && e.state==='done' && e.work?.shared);
+    return w.collaboration!.leases.flatMap(l=>{
+      const {workspace,agent}=l;
+      if (!workspace || l.root!==binding.branch || agent.role!=='main') return [];
+      const records=published.filter(e=>e.work!.workspace===workspace && e.agent?.session===agent.session);
+      if (!records.length) return [];
+      const ws=this.#registeredWork(w,workspace);
+      const state=this.#workHistory({...binding,branch:agent.branch},workspace,grant);
+      const {files}=loadWork(ws,state);
+      const current=new Map<string,PublishedFile>();
+      for (const e of records) {
+        const item=e.work!.shared!;
+        if (item.branch===agent.branch && item.snapshot===e.work!.base && files.get(item.path)?.version===item.version)
+          current.set(item.version,item);
+      }
+      return [...current.values()].map(item=>({item,ws,state}));
+    });
+  }
+  readPublished(binding:Binding,a:Agent,args:Record<string,unknown>) {
+    const allowed=this.#shared(binding,a).filter(({item})=>
+      (args.branch===undefined || args.branch===item.branch) && (args.snapshot===undefined || args.snapshot===item.snapshot));
+    if (args.version===undefined) return allowed.map(({item})=>item);
+    const match=allowed.find(({item})=>item.branch===args.branch && item.snapshot===args.snapshot && item.version===args.version);
+    if (!match) throw new Error('Unpublished version');
+    // A prior revision and the writing action may describe private inputs.
+    const {action,derivedFrom,copiedFrom,...page}=readPublication(match.ws,match.state,match.item.snapshot,args) as Record<string,unknown>;
+    if (page.rejected) throw new Error('Invalid read range');
+    return page;
+  }
+  preparePublished(binding:Binding,a:Agent,source:Inheritance) {
+    if (!Array.isArray(source.versions) || source.versions.length!==1 || source.branch===a.branch)
+      throw new Error('Expected a single external version');
+    const match=this.#shared(binding,a).find(({item})=>item.version===source.versions![0] &&
+      item.branch===source.branch && item.snapshot===source.snapshot);
+    if (!match) throw new Error('Unpublished version');
+    return prepareInheritance(match.ws,match.state,source);
+  }
   #verifyWork(w: RecordState) {
     if (!w.plan.offlineWork) return !w.plan.workIndex;
     if (!mainAuthorized(w, w.at)) return false;
@@ -1020,8 +1129,9 @@ export class Ledger {
       // Cross-check the mutable effect rows against their append-only audit.
       // Older full images predate the completion digest and keep their original checks.
       const all = this.effects(w.plan.job);
-      if (w.plan.team?.options.privateWork && all.some(e=>e.kind==='inherit_work' || e.kind==='published_files' ||
-          e.work?.settlement?.inherited!==undefined)) return false;
+      const explicit=w.plan.team?.options.sharePublished;
+      if (w.plan.team?.options.privateWork && !explicit && all.some(e=>e.kind==='inherit_work' ||
+          e.kind==='publish_file' || e.kind==='published_files' || e.work?.shared || e.work?.settlement?.inherited!==undefined)) return false;
       const effects = new Map(all.filter(e => e.work).map(e => [e.id, e]));
       const pending = new Set(effects.keys());
       const started = new Set<string>();
@@ -1039,14 +1149,22 @@ export class Ledger {
             state: 'started', epoch: e.epoch, ...(e.agent && {agent:e.agent}), work: { workspace, branch, base } })) return false;
           started.add(e.id);
         } else if (!started.has(e.id) || !pending.delete(e.id) || e.state !== 'done' ||
-            record.resultRef !== e.result || (record.workHash !== undefined || e.work!.settlement) &&
+            record.resultRef !== e.result || (record.workHash !== undefined || e.work!.settlement || e.work!.shared) &&
             record.workHash !== digest(e.work)) return false;
       }
       if (started.size !== effects.size || [...pending].some(id => effects.get(id)!.state === 'done')) return false;
       for (const [proof,branch] of owners) {
         const loaded=loadWork(this.#registeredWork(w,proof), this.#workHistory({...w.active,branch}, proof, grant));
-        if (w.plan.team?.options.privateWork && loaded.snapshots.some(s=>s.files.some(f=>f.copiedFrom!==undefined)))
-          return false;
+        if (w.plan.team?.options.privateWork) for (const snapshot of loaded.snapshots) {
+          const e=effects.get(snapshot.action)!;
+          const origin=e.work!.settlement?.inherited;
+          if (explicit && e.kind==='inherit_work') {
+            const copy=snapshot.files[0]?.copiedFrom;
+            if (snapshot.base || snapshot.files.length!==1 || !copy || !origin || origin.versions.length!==1 ||
+                copy.branch!==origin.branch || copy.snapshot!==origin.snapshot || copy.version!==origin.versions[0] ||
+                e.hash!==digest(origin)) return false;
+          } else if (origin!==undefined || snapshot.files.some(f=>f.copiedFrom!==undefined)) return false;
+        }
       }
       return true;
     } catch { return false; }
@@ -1068,6 +1186,9 @@ export class Ledger {
         return prior.state === 'done' ? 'committed' as const : 'unknown' as const;
       }
       if (work && digest(work) !== digest(this.workState(binding, work.workspace).head)) throw new Error('Work conflict');
+      if (kind==='inherit_work' && w.plan.team?.options.sharePublished &&
+          hash!==digest(this.preparePublished(binding,agent!,args as Inheritance).inherited))
+        throw new Error('Invalid published version');
       const effect: Effect = { id, kind, hash, state: 'started', epoch: binding.epoch, ...(agent && {agent}), ...(work && { work }) };
       this.#db.prepare('INSERT INTO rt_effects VALUES(?,?,?)').run(binding.job, id, JSON.stringify(effect));
       this.#log(w, 'effect_started', effect);
@@ -1075,13 +1196,16 @@ export class Ledger {
     });
   }
   computeUsage(job:string) {
-    const plan=this.state(job).plan.team?.options.compute;
+    const scope=this.state(job).plan;
+    const plan=scope.pythonKits?.compute??scope.team?.options.compute;
     if(plan)return computeSummary(plan,this.effects(job).flatMap(e=>e.compute?[e.compute]:[]));
     return undefined;
   }
   reserveCompute(binding:Binding,id:string,args:Record<string,unknown>) {
     return this.#change(binding.job,w=>{
-      const plan=w.plan.team?.options.compute;
+      const python=w.plan.pythonKits;
+      const use=python && selectKits(python,String(args.command),args);
+      const plan=python && use ? kitResources(python,use) : w.plan.team?.options.compute;
       const entries=this.effects(binding.job);
       const entry=entries.find(e=>e.id===id);
       if(!plan || !entry?.work || entry.kind!=='run_command' || entry.hash!==digest(args) ||
@@ -1093,7 +1217,7 @@ export class Ledger {
       const resource=Object.hasOwn(args,'resources')?args.resources:{};
       const value=entry.compute=allocation(plan,records,resource,w.at);
       this.#db.prepare('UPDATE rt_effects SET data=? WHERE job=? AND id=?').run(JSON.stringify(entry),binding.job,id);
-      this.#log(w,'compute_request',{id,...value});
+      this.#log(w,'compute_request',{id,...value,...(use && {libraries:use})});
       return value;
     });
   }
@@ -1124,22 +1248,38 @@ export class Ledger {
       return value;
     });
   }
-  endEffect(binding: Binding, id: string, resultRef: string, change?: WorkChange, settlement?: WorkSettlement) {
+  endEffect(binding: Binding, id: string, resultRef: string, change?: WorkChange, settlement?: WorkSettlement, shared?:PublishedFile) {
     return this.#change(binding.job, w => {
       const entry = this.effects(binding.job).find(a => a.id === id);
       if (!entry || entry.epoch !== binding.epoch || !this.#gate(w, binding).ok) return false;
-      if (w.plan.team?.options.privateWork && settlement?.inherited!==undefined) return false;
+      if (w.plan.team?.options.privateWork && (settlement?.inherited!==undefined || entry.kind==='inherit_work') &&
+          (!w.plan.team.options.sharePublished || entry.kind!=='inherit_work' || !change || !settlement?.inherited ||
+            entry.hash!==digest(settlement.inherited))) return false;
       if (entry.state === 'done') return entry.result === resultRef;
       if (!this.#canAct(w,entry.agent,entry.kind,entry.work) || (change || settlement) && !entry.work) return false;
       if (entry.compute?.stage==='held' || entry.compute?.stage==='cancelled_before_start' ||
-          entry.kind==='run_command' && w.plan.team?.options.compute &&
+          entry.kind==='run_command' && (w.plan.team?.options.compute || w.plan.pythonKits) &&
           (!settlement || (settlement.exit!==null)!==(entry.compute?.stage==='settled') ||
             entry.compute?.stage==='settled' && (entry.compute.reading.exit!==settlement.exit ||
               entry.compute.reading.reason!==settlement.reason || settlement.reason==='cancelled'))) return false;
       if (settlement && (settlement.publication === 'committed') !== !!change) return false;
+      if (shared && entry.kind!=='publish_file' || entry.kind==='publish_file' && (change || settlement)) return false;
       if (entry.work) {
         const state = this.workState(binding, entry.work.workspace);
         if (digest(entry.work) !== digest(state.head)) return false;
+        if (shared) {
+          const args={path:shared.path,version:shared.version};
+          if (entry.hash!==digest(args) || digest(shared)!==digest(this.publishable(binding,entry.agent!,args))) return false;
+          entry.work.shared=shared;
+        }
+        if (w.plan.team?.options.sharePublished && settlement?.inherited) {
+          // Regenerate only the authorized delta under the writer lock. A
+          // correct origin label cannot legitimize a different staged file.
+          const pinned=this.preparePublished(binding,entry.agent!,settlement.inherited);
+          const target=this.#registeredWork(w,state.head.workspace);
+          const expected=pinned.copy(target,state.head,id,new AbortController().signal).change;
+          if (change?.hash!==expected.hash || change.bytes!==expected.bytes) return false;
+        }
         if (settlement) entry.work.settlement = settlement;
         if (change) {
           if (!/^[0-9a-f]{64}$/.test(change.hash) || state.count >= workLimits.snapshots ||

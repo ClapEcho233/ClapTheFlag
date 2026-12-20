@@ -1,3 +1,4 @@
+import {kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
 import { compactionPolicy } from '../runtime/context.js';
 import { normalizeStudy, statusMessage, type SolverStatus, type Study } from './study.js';
 import { workLimits } from '../runtime/work-policy.js';
@@ -23,27 +24,44 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;summarySpace?:boolean;showTime?:true;privateWork?:true;
+  waitForCompression?:boolean;
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || records.windowCut===undefined && records.summarySpace===undefined && records.privateWork===undefined &&
-      !Object.hasOwn(records,'pageFirst') && records.paired===undefined) return records;
+  if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+      !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
+  if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
+  if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
+  if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean') throw new Error('Invalid wordHits');
   if (Object.hasOwn(records,'pageFirst') && typeof records.pageFirst!=='boolean') throw new Error('Invalid pageFirst');
+  if (Object.hasOwn(records,'waitForCompression') && typeof records.waitForCompression!=='boolean') throw new Error('Invalid waitForCompression');
   if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
   // Preserve the old approval bytes when off, and give the opt-in fields
   // one position in both the policy and the per-trial approval.
   const copy={...records};
   delete copy.windowCut;
   delete copy.pageFirst;
+  delete copy.waitForCompression;
   delete copy.paired;
+  delete copy.wordHits;
+  delete copy.finishPair;
+  delete copy.briefSummary;
   delete copy.summarySpace;
+  delete copy.turnSpace;
+  if(Object.hasOwn(records,'turnSpace') && typeof records.turnSpace!=='boolean')throw new Error('Invalid turnSpace');
   delete copy.privateWork;
+  delete copy.pythonKits;
+  const libs=Object.hasOwn(records,'pythonKits')?kitNames(records.pythonKits):[];
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
-  if (records.pageFirst) {
-    copy.pageFirst=true;
-    if (records.paired===true) copy.paired=true;
-  }
+  if (records.pageFirst) copy.pageFirst=true;
+  if (records.waitForCompression) copy.waitForCompression=true;
+  if (records.wordHits) copy.wordHits=true;
+  if (records.finishPair) copy.finishPair=true;
+  if (records.briefSummary) copy.briefSummary=true;
+  if (libs.length) copy.pythonKits=libs;
+  if ((libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
+  if(records.turnSpace)copy.turnSpace=true;
   if (records.privateWork) copy.privateWork=true;
   return copy;
 }
@@ -119,6 +137,19 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('Invalid compression grant');
   if(experiment?.showTime!==undefined && (experiment.showTime!==true || route!=='raccoon' ||
       !benchmarkSource(experiment,route) || !maxSubmissions))throw new Error('Unexpected benchmark countdown');
+  if (experiment?.developmentOf!==undefined && (typeof experiment.developmentOf!=='string' ||
+      !/^[a-f0-9]{64}$/.test(experiment.developmentOf) || experiment.paired || experiment.dataset!=='Contest-CTF' ||
+      !collaboration || route!=='raccoon' || !material || !maxSubmissions || limits?.mode!=='task' ||
+      integer(limits.minIntervalMs??0)<6000 || !benchmarkSource(experiment,route)))
+    throw new Error('Invalid development benchmark');
+  if (experiment?.finishPair!==undefined && (experiment.finishPair!==true || experiment.paired!==true ||
+      route!=='raccoon' || experiment.dataset!=='Contest-CTF' || !material || !maxSubmissions ||
+      limits?.mode!=='task' || integer(limits.minIntervalMs??0)<6000 || !benchmarkSource(experiment,route)))
+    throw new Error('finishPair requires a paired Flash contest paced at least six seconds apart');
+  if(experiment?.wordHits!==undefined && (experiment.wordHits!==true || route!=='raccoon' ||
+      experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf || !material || !maxSubmissions ||
+      limits?.mode!=='task' || !benchmarkSource(experiment,route)))
+    throw new Error('wordHits requires a paired local Flash contest');
   const drafts=study.includes('drafts');
   const memory=(['organize','semantic'] as const).filter(p=>study.includes(p));
   if (memory.length && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
@@ -126,6 +157,11 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('Unsupported synthetic memory study');
   const privateWork=experiment?.privateWork===true;
   const requested=collaboration===undefined?undefined:checkedTeam(collaboration,privateWork);
+  const pythonKits=experiment?.pythonKits && kitPolicy(experiment.pythonKits);
+  if (pythonKits && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
+        !benchmarkSource(experiment,route) || !maxSubmissions) ||
+      requested && digest(requested.options.pythonKits??[])!==digest(pythonKits?.initial??[]))
+    throw new Error('Python environments require matching contest library permissions');
   if (privateWork && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !material ||
       limits?.mode!=='task' || work || index || requested?.options.inheritWork || requested?.options.compute))
     throw new Error('privateWork requires a matching local Flash contest benchmark');
@@ -145,8 +181,17 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       !benchmarkSource(experiment,route) || !experiment.allowCompaction || promptOnly || limits?.deny?.includes('compression')))
     throw new Error('windowCut requires a local Flash benchmark with authorized compression');
   if (experiment?.pageFirst!==undefined && (experiment.pageFirst!==true || !experiment.windowCut ||
-      experiment.dataset!=='Contest-CTF' || experiment.paired!==true))
+      experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('pageFirst requires paired Flash contest trials with windowCut');
+  if (experiment?.waitForCompression && (!experiment.pageFirst || !material || !maxSubmissions || limits?.mode!=='task' ||
+      requested && (requested.options.requests!==1 || requested.options.solvers!==1 ||
+        !requested.options.maxBranches || !requested.options.independent || !requested.options.planning)))
+    throw new Error('waitForCompression requires serial Flash contest collaboration with pageFirst');
+  if (experiment?.briefSummary!==undefined && (experiment.briefSummary!==true || !experiment.windowCut ||
+      experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
+    throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
+  if (experiment?.turnSpace!==undefined && (experiment.turnSpace!==true || !experiment.summarySpace || !experiment.pageFirst))
+    throw new Error('turnSpace requires summarySpace and pageFirst');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
@@ -185,7 +230,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     : { ...common, api: 'openai-completions', compat: { supportsStore: false, supportsDeveloperRole: false,
       supportsUsageInStreaming: true, maxTokensField: relay ? 'max_completion_tokens' : 'max_tokens' } };
   const never = async () => { throw new Error('Preview only'); };
-  const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts)
+  const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts,undefined,pythonKits)
     .filter(t => material && !promptOnly || t.name === 'ctf_submit');
   const team=requested && teamPolicy(requested.options,config,recipient);
   const declarations = team ? teamDeclarations(team.options,config,'main',true) : available.map(toToolDeclaration);
@@ -193,6 +238,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   const memoryStudy=memory.length ? {source:'synthetic' as const, purposes:memory,
     instructions:Object.fromEntries(memory.map(p=>[p,memoryInstructions[p]]))} : undefined;
   return { memoryStudy, ...(team && {team}), ...(outputView && { outputView }),
+    ...(pythonKits && {pythonKits}),
     ...(privateWork && {privateWork:workLimits,workIndex:true as const}),
     model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient };
 }
@@ -233,11 +279,11 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   const {work:checks,...proof}=isolation(test);
   if ((trio || base.team?.work || base.privateWork) && test) {
     if (!checks || Object.keys(checks).length < 13 || Object.values(checks).some(v => v !== true) ||
-        base.team?.options.compute && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
+        (base.team?.options.compute || base.pythonKits) && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
       throw new Error('Missing work isolation');
   }
   const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,
-    records?.windowCut,records?.summarySpace,records?.pageFirst), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
+    records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
     currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
@@ -265,10 +311,24 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
   if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
+  if (practice && Object.hasOwn(practice,'waitForCompression')) throw new Error('waitForCompression is a benchmark option');
+  if (practice && Object.hasOwn(practice,'briefSummary')) throw new Error('briefSummary is a benchmark option');
+  if (practice && Object.hasOwn(practice,'turnSpace')) throw new Error('turnSpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'summarySpace')) throw new Error('summarySpace is a benchmark option');
+  if (practice && Object.hasOwn(practice,'developmentOf')) throw new Error('developmentOf is a benchmark option');
+  if (practice && Object.hasOwn(practice,'finishPair')) throw new Error('finishPair is a benchmark option');
+  if (practice && Object.hasOwn(practice,'wordHits')) throw new Error('wordHits is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
+  if (practice && Object.hasOwn(practice,'pythonKits')) throw new Error('pythonKits is a benchmark option');
+  if (practice && Object.hasOwn(practice,'sharePublished') || records && Object.hasOwn(records,'sharePublished'))
+    throw new Error('sharePublished is a team option');
   if (practice && Object.hasOwn(practice,'privateWork')) throw new Error('privateWork is a benchmark option');
   records=canonicalExperiment(records);
+  if (records?.developmentOf && (records.arm!=='B' || !practice?.team || records.ordinal!==0 || records.repeat!==0))
+    throw new Error('Invalid development arm');
+  if (records?.finishPair && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid finishPair arm');
+  if (records?.wordHits && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid wordHits arm');
+  if (records?.briefSummary && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid briefSummary arm');
   if (records?.pageFirst && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid pageFirst arm');
   if (records?.privateWork && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid privateWork arm');
   if ((mode || records) && practice?.allowCompaction) throw new Error('Unexpected compression grant');
@@ -294,7 +354,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       practice.workIndex || practice.structuredOutput || practice.policyId)) throw new Error('Invalid trio profile');
   if (mode === true && (route !== 'sol' || !practice?.offlineWork || !practice.workIndex || practice.policyId))
     throw new Error('Invalid personal profile');
-  const { memoryStudy, team:collaboration, privateWork, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
+  const { memoryStudy, team:collaboration, privateWork, pythonKits, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
     policy(route, !!practice, practice?.structuredOutput, trio || practice?.offlineWork, trio || practice?.workIndex,
       personal || trio ? practice?.capMicros : undefined, practice?.maxSubmissions, study,practice?.team,constraint,records,practice?.allowCompaction);
   if (practice?.workIndex && !practice.offlineWork) throw new Error("Work index requires offline work");
@@ -353,7 +413,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const team=collaboration && bindTeam(collaboration,config,task,price,
     {contextWindow:model.contextWindow,maxOutputTokens},measure(body),input,{currency,capMicros:cap,...(records && {totalMicros:integer(records.totalMicros,cap)})});
   const preview = {
-    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace,records?.pageFirst),
+    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut,records?.summarySpace,records?.pageFirst,records?.briefSummary,records?.turnSpace,records?.waitForCompression),
     ...(team && {team}),...(records && {experiment:records}),...(memoryStudy && {memoryStudy}),
     localTrace:tracePolicy,
     ...(limit !== undefined && {maxSubmissions:limit}),
@@ -371,6 +431,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
       blackBox ? 'public-blackbox' : trio ? 'personal-public-three' : personal ? 'personal-synthetic' :
       material ? 'public-practice' : 'synthetic-only',
     ...(trio && { work: workLimits, workIndex: true }),
+    ...(pythonKits && {pythonKits}),
     ...(privateWork && {privateWork,workIndex:true}),
     ...((relayTask || blackBox) && { longTask: true }),
     ...(practice?.offlineWork && { offlineWork: workLimits }),

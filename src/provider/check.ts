@@ -1,4 +1,5 @@
 import { beginCommand, commandStatus } from './command.js';
+import { closeDeadlineTrace, deadlineProof } from './deadline.js';
 import { Measurement } from '../experiment/measure.js';
 import { authorizeBench, benchStopped, type BenchSlot } from '../experiment/bench.js';
 import { authorizeExperiment, experimentRoot, stopped, type AuthorizedSlot } from '../experiment/plan.js';
@@ -192,6 +193,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   if (approval !== preview.approval || signal.aborted) throw new Error('Approval mismatch');
   const benchmark=experiment && 'familyId' in experiment;
   const privateWork=preview.experiment?.privateWork===true;
+  if(digest(preview.experiment?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
+     preview.pythonKits && !privateWork) throw new Error('Invalid Python environment authorization');
   if (privateWork!==(preview.privateWork!==undefined) || privateWork &&
       (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
         experiment.row.setting!==(team?'collaboration':'baseline') || experiment.row.arm!==(team?'B':'A') ||
@@ -231,7 +234,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   prepareDatabase(join(directory,'evidence.sqlite'));
   const evidence = new EvidenceStore(join(directory, 'evidence.sqlite'));
   handles.defer(() => evidence.close());
-  using lease=personal?undefined:beginCommand(directory,database,preview,identity.digest,!transport);
+  using lease=personal?undefined:beginCommand(directory,database,preview,identity.digest,!transport,benchmark?experiment.row:undefined);
+  const finishPair=lease?.finishPair===true;
   const { trialId, family } = store.enroll(task, {
     ...(lease && {providerTrial:lease.trialId}),
     ...(material && {original:{task:material.task,family:material.provenance.family,...(material.raw && {raw:material.raw})}}),
@@ -277,7 +281,14 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     store.stop(trialId, 'cancelled');
     void active?.retire();
   };
-  let opened = false;
+  let opened = false, deadlineOnly=false;
+  const endTrace=(report:Extract<ReturnType<Evaluation['report']>,{blind:false}>,requests:Attempt[],
+    cleanup:string,accepted:boolean,protocolOk:boolean)=>{
+    const {outcome,reason,usage,receipts}=report;
+    trace.write('end',{outcome,reason,cleanup,usage,protocolOk,accepted,submissions:report.submissions,
+      submissionBudget:report.submissionBudget,receipts,rounds:opened ? book.state(job).rounds : 0,
+      requests:requests.map(({id,stage,delivered,submitted,usage,actual,upper})=>({id,stage,delivered,submitted,usage,actual,upper}))});
+  };
   const activity: object[] = [];
   const commandsSeen = new Set<string>();
   const published = new Map<string,number>();
@@ -298,16 +309,21 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if (config.organize) purposes.push('organize');
     if (config.semantic) purposes.push('semantic');
     if (team) for (const r of team.roles) if (r.purpose!=='main') purposes.push(r.purpose);
+    const developmentOf=benchmark && 'experiment' in preview && preview.experiment?.developmentOf;
     const scope: Scope = {
       ...(team && {team}),
       trial: trialId, job, worker: workerId, batch: trialId, global: experiment?.id ?? personal?.id ?? approval,
-      ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment}}:
+      ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment && !developmentOf,...(developmentOf && {developmentOf})}}:
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
       ...(benchmark && preview.compaction.windowCut && {windowCut:true}),
+      ...(benchmark && preview.compaction.windowCut?.focus && {briefSummary:true}),
       ...(benchmark && preview.compaction.windowCut?.pageFirst && {pageFirst:true}),
+      ...(benchmark && preview.compaction.windowCut?.waitForCompression && {waitForCompression:true}),
+      ...(benchmark && preview.compaction.windowCut?.turnSpace && {turnSpace:true}),
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
+      ...(preview.pythonKits && {pythonKits:preview.pythonKits}),
       ...((privateWork || (relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork)) && { workIndex: true }),
       taskHash: digest(task), judgeHash: digest(judge.identity), recipient, identity: identity.digest,
       solveAt, judgeAt, totalAt, estimateCurrency: currency, price, flexibleOutput: !!material,
@@ -353,6 +369,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         active: () => book.active(current).ok && !calls.signal.aborted, simulated: !!transport,
         ...(work && { work: { book, binding: current } }),
         ...(provider.direct && { alreadyVisible:provider.direct.covers }),
+        ...(benchmark && 'experiment' in preview && preview.experiment?.wordHits && {wordHits:true}),
         ...(plan.study.includes('brief') && { regional:true }),
         ...(material && { rangeReads: true, queryRoom: provider.queryRoom }),
         memoryAgent: config.memoryAgent, intentView: config.intentView, organize: config.organize, semantic: config.semantic,
@@ -436,6 +453,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         }) : await executeBranch(params);
         const reason=planStop?.();
         if(reason){
+          deadlineOnly=finishPair && reason==='metering_error' && ['completed','metering_error'].includes(result.cause);
           store.stop(trialId,reason);
           break;
         }
@@ -496,11 +514,12 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if (measure) {
       const confirmed=!benchmark || (confirmedDeliveries(book.attempts(job), observations) &&
         observations.every(o=>o.status===200 && o.complete && o.responseModelMatches));
-      book.notice(bound,'experiment_summary',measure.finish(book,job,observations,trace.status==='open' && confirmed));
+      book.notice(bound,'experiment_summary',measure.finish(book,job,observations,trace.status==='open' && confirmed,finishPair));
     }
     book.notice(bound, 'provider_response', { observations,
       ...(diagnostics && { diagnostics: diagnostics.metadata(book.attempts(job)) }) });
   } catch {
+    deadlineOnly=false;
     store.stop(trialId, signal.aborted ? 'cancelled' : 'environment_error');
   } finally {
     signal.removeEventListener('abort', cancel);
@@ -510,8 +529,23 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if (!opened && released) book.endPreparation(job);
     evidence.registerTrial({ trialId, jobId: job });
     evidence.purgeExpired(trialId);
-    store.cleanup(trialId, released ? 'released' : 'outstanding', { ...evidence.quality(trialId, job),
-      outstandingResources: book.resources(job).filter(r => r.state !== 'released').length });
+    const quality={...evidence.quality(trialId,job),
+      outstandingResources:book.resources(job).filter(r=>r.state!=='released').length};
+    // Publish any positive evidence before the final cleanup transition.
+    // A polling reader must never see a terminal release and later regain a slot.
+    if(deadlineOnly && experiment && released && !quality.outstandingResources && !quality.interventions && !signal.aborted){
+      try {
+        const proof=deadlineProof(book,database,job,approval);
+        const r=store.report(trialId);
+        if(proof && !r.blind && r.valid && r.outcome==='unsolved' && r.reason==='solve_deadline' &&
+            r.limits?.solveAt===proof.solveAt && r.cleanup==='releasing'){
+          const complete=closeDeadlineTrace(trace,()=>endTrace(r,book.attempts(job),'released',false,false),
+            ()=>!signal.aborted && Date.now()<experiment.expires && !fenced(root,experiment.id));
+          if(complete)book.notice(book.state(job).active,'pair_deadline',proof);
+        }
+      } catch { /* Missing evidence cannot open the other arm. Always finish cleanup. */ }
+    }
+    store.cleanup(trialId, released ? 'released' : 'outstanding',quality);
   }
   const report = store.report(trialId);
   if (report.blind) throw new Error('No visible check');
@@ -522,9 +556,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     execution !== 'unknown' && execution.independentSubmission;
   const protocolOk = confirmedDeliveries(requests, observations) && cleanup === 'released' && !usage.pending;
   const ok = accepted && protocolOk;
-  trace.write('end',{outcome,reason,cleanup,usage,protocolOk,accepted,submissions:report.submissions,
-    submissionBudget:report.submissionBudget,receipts,rounds:opened ? book.state(job).rounds : 0,
-    requests:requests.map(({id,stage,delivered,submitted,usage,actual,upper})=>({id,stage,delivered,submitted,usage,actual,upper}))});
+  if(trace.status!=='complete')endTrace(report,requests,cleanup,accepted,protocolOk);
   return { database, trialId, localTrace:{file:trace.file,status:trace.status}, model: preview.model, route, network: !transport,
     ...(team && {collaboration:report.collaboration,byPurpose:usage.byPurpose}),
     ...(report.submissionBudget && { submissionBudget:report.submissionBudget, submissions:report.submissions,

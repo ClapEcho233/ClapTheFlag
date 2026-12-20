@@ -2,10 +2,10 @@ import { advisorMessages, advisorTask, declarations, type Agent } from '../team/
 import { DirectHistory } from './visibility.js';
 import type { SolverDiagnostics } from './diagnostics.js';
 import { statusMessage, type SolverStatus } from './study.js';
-import { historyArguments } from '../runtime/tools.js';
+import { historyArguments, linksGoal, unavailableWorkGoal } from '../runtime/tools.js';
 import { experiment } from './output-mode.js';
 import { fitFileOutputs, fitOutputs, type OutputPage, type OutputSlot } from './output.js';
-import { errorBody, eventResponse, receptionFault } from './sse.js';
+import { errorBody, eventResponse, receptionFault, type ClientEnd } from './sse.js';
 import { protocolStages, retryAfterSeconds, streamReason, type Fault, type ProtocolCode, type ProtocolIssue, type StreamError } from './protocol.js';
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
 import { streamSimple as responses } from '@earendil-works/pi-ai/api/openai-responses';
@@ -18,6 +18,7 @@ import { parseCitation } from '../evidence/ledger.js';
 import { measure, outputAllowance, memoryInstructions, reviewInstructions, withOutput, type Profile } from './plan.js';
 
 export type Observation = { protocol?:ProtocolIssue; streamError?:StreamError; solverStatus?: SolverStatus; purpose?: Purpose; tools?: string[]; briefBytes?: number; status?: number; fault?: Fault; elapsedMs?: number; retryAfterSec?: number;
+  localEnd?:{requestId:string;kind:'deadline';at:number};
   frame?: { bytes: number; reserve: number; visibleTurns: number; omittedTurns: number; removed: number;
     firstCommandVisible: boolean; branchStart: boolean; workHits: number; goalHits: number; reads: number; pages: number };
   reviewTrigger?: 'assess' | 'conflict'; responseBytes?: number; sseEvents?: number; limit?: 'event' | 'stream' | 'body';
@@ -121,7 +122,9 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
       if (result?.role !== 'toolResult' || result.toolName !== name || result.toolCallId !== id ||
           result.content.length !== 1 || result.content[0]?.type !== 'text') return deny();
       const output = result.content[0].text;
-      if (result.isError ? !['工具参数无效或动作未获准。','文件不存在','当前额度、轮数、窗口或重试次数不足'].includes(output) :
+      const goalError = output === unavailableWorkGoal && linksGoal(name) && Object.hasOwn(step.args,'goal') &&
+        plan.config.intentView && (plan.preview.workIndex || plan.preview.team?.work);
+      if (result.isError ? !goalError && !['工具参数无效或动作未获准。','文件不存在','当前额度、轮数、窗口或重试次数不足'].includes(output) :
           digest(output) !== outputs.get(id)) return deny();
       const slot = toolSlot(plan, id, output);
       history.push(slot);
@@ -252,7 +255,7 @@ type Event = { id?: string; usage?: unknown; model?: string; error?: unknown; ty
 
 // Only terminal counters can replace the reservation. This state belongs to
 // one dispatch. It never authorizes a tool or produces a Pi message.
-function reception(observation: Observation, model: Profile['model']) {
+function reception(observation: Observation, model: Profile['model'], end?:ClientEnd) {
   const chat = model.api === 'openai-completions';
   let id: string | undefined, finished = false, conflict = false, tentative = false;
   let usage: Usage | null = null;
@@ -264,6 +267,7 @@ function reception(observation: Observation, model: Profile['model']) {
   let terminalEvent:number | undefined;
   let first:Pick<ProtocolIssue,'stage'|'code'|'event'|'outputIndex'> | undefined;
   let inspecting = true;
+  let identified=false;
   function protocol(code:ProtocolCode, outputIndex?:number) {
     observation.fault ??= 'protocol';
     if (first || observation.fault !== 'protocol') return;
@@ -318,6 +322,7 @@ function reception(observation: Observation, model: Profile['model']) {
       (!chat && data?.status === 'failed');
     const sameResponse = id !== undefined && data?.id === id &&
       observation.responseModelMatches === true && data.model === model.id;
+    if (end && (failed || trailing || cancelled && (!sameResponse || usage && !tentative))) end.invalid=true;
     if (cancelled) {
       // Audit only the terminal envelope of an already identified response.
       // No tool assembly, output capture, confirmation or finish on this path.
@@ -390,6 +395,14 @@ function reception(observation: Observation, model: Profile['model']) {
       if (chunk.choices.length && (!choice || typeof choice !== 'object' || Array.isArray(choice))) {
         protocol('chat_choices');
       } else if (choice) {
+        if (end) {
+          if (!choice.delta || typeof choice.delta!=='object' || Array.isArray(choice.delta) ||
+              'content' in choice.delta && choice.delta.content!=null && typeof choice.delta.content!=='string' ||
+              'role' in choice.delta && choice.delta.role!=='assistant' ||
+              choice.finish_reason==null && chunk.usage!=null && !finished ||
+              choice.finish_reason!=null && !['stop','tool_calls'].includes(choice.finish_reason)) end.invalid=true;
+          else if (id && observation.responseModelMatches) identified=true;
+        }
         // This gateway puts a placeholder choice in the final usage chunk.
         // It cannot start or finish a turn, change a tool, or append text.
         if (model.provider === 'raccoon' && finished && sameResponse && chunk.usage != null &&
@@ -405,6 +418,7 @@ function reception(observation: Observation, model: Profile['model']) {
       if (finished) account(chunk.usage);
     } else {
       if (typeof chunk.type !== 'string') protocol('event_type');
+      if (end && id && observation.responseModelMatches && chunk.type==='response.created') identified=true;
       if (((chunk.type==='response.output_item.added' && chunk.item?.type==='function_call') ||
         chunk.type==='response.function_call_arguments.delta') && Number.isSafeInteger(chunk.output_index))
         openCalls.add(chunk.output_index!);
@@ -429,6 +443,9 @@ function reception(observation: Observation, model: Profile['model']) {
   }
   return {
     inspect, account, protocol,
+    uncontested:(allowed:readonly string[])=>identified && !first && !conflict &&
+      (!end?.sentinel || finished && !!usage) &&
+      [...tools.values()].every(t=>allowed.includes(t.name) && (!finished || t.hasArgs)),
     audited() { if (!observation.fault) tentative = false; },
     report(stop:string, piCalls:number) {
       if (observation.fault !== 'protocol' || !first) return;
@@ -637,7 +654,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
         },
       }) };
     },
-    async send(actual, request, signal, dispatch, afterDispatch) {
+    async send(actual, request, signal, dispatch, afterDispatch, localDeadline) {
       if (sent.has(request.id)) throw new Refusal('replay');
       const review = request.purpose === 'review';
       const compression = request.purpose==='compression';
@@ -684,7 +701,9 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
         }
       }
       const start = performance.now();
-      const received = reception(observation, model);
+      const end:ClientEnd|undefined=preview.experiment?.finishPair===true && localDeadline?{}:undefined;
+      let transportSignal:AbortSignal|undefined;
+      const received = reception(observation, model, end);
       if (review) {
         const trigger = JSON.parse(String(actual.messages[0]!.content)).trigger;
         if (trigger === 'assess' || trigger === 'conflict') observation.reviewTrigger = trigger;
@@ -719,6 +738,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
           // dispatches, including transports that fail on the first call.
           observations.push(observation);
           const combined = init.signal ? AbortSignal.any([signal, init.signal]) : signal;
+          if (end) transportSignal=combined;
           const submit = () => transport(preview.url, {
               method: 'POST', body: wire, redirect: 'error', credentials: 'omit',
               headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential },
@@ -752,7 +772,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
               (fault,code) => {
                 if (fault === 'protocol') received.protocol(code ?? 'event_decode');
                 else observation.fault ??= fault;
-              }, received.audited);
+              }, received.audited,end);
           } catch (error) {
             observation.fault ??= observation.status === undefined ? (signal.aborted ? 'aborted' : 'network') :
               receptionFault(error, signal);
@@ -768,8 +788,20 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
       const reply = await stream.result();
       observation.elapsedMs = Math.ceil(performance.now() - start);
       if (refused) throw refused;
+      const prior=observation.fault;
       if (signal.aborted) observation.fault = 'aborted';
       const usage = received.usage(reply.content.some(b => b.type === 'toolCall' || (b.type === 'text' && b.text.length > 0)));
+      if (end?.closed && end.unlocked && end.boundary && !end.invalid &&
+          signal.aborted && signal.reason instanceof Refusal && signal.reason.reason==='deadline' &&
+          transportSignal?.reason===signal.reason && localDeadline?.() && reply.stopReason==='aborted' &&
+          observation.status===200 && observation.responseModelMatches &&
+          received.uncontested(auxiliary?[]:role?.tools??preview.tools) &&
+          observations.at(-1)===observation && observations.every(o=>o===observation ||
+            !o.fault && o.status===200 && o.complete && o.responseModelMatches) &&
+          (!prior || prior==='aborted') && !observation.streamError && !observation.limit) {
+        const at=Date.now();
+        if (at>=request.until) observation.localEnd={requestId:request.id,kind:'deadline',at};
+      }
       if (!observation.complete) observation.fault ??= 'incomplete';
       if (!usage) observation.fault ??= 'usage_missing';
       if (!observation.responseModelMatches) observation.fault ??= 'model_mismatch';

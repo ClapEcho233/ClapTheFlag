@@ -84,11 +84,23 @@ npm run team -- rehearse clean
 
 `Contest-CTF` 的本机 Flash 双臂评测中，允许压缩且开了 `windowCut` 时可另开 `"pageFirst":true`。两组先按已授权的工具分页核对实际窗口压力，Pi 自身阈值继续生效。此项默认关闭。
 
-同一计划可另开 `"summarySpace":true`，为实际摘要保留更多输入空间，代价是可能多移出一轮或多轮原文。两组同开，缺省关闭。报告的 `comparison` 只在配对揭晓后出现，同时列出完整配对差值和单独的缺测敏感性范围。
+同一计划可另开 `"summarySpace":true`，为实际摘要保留更多输入空间，代价是可能多移出一轮或多轮原文。两组同开，缺省关闭。报告的 `sessions.solverCompaction` 在有相应测量时列出主 Solver 摘要提交后发出主请求的次数，以及只推进一轮就再次请求摘要的次数。报告的 `comparison` 只在配对揭晓后出现，同时列出完整配对差值和单独的缺测敏感性范围。
+
+新赛事协作配对或开发计划同时启用 `pageFirst` 和 `summarySpace` 后可选 `"turnSpace":true`。连同 Pi 原切点预留压缩后下一轮的字节余量，提交前仍校验实际字节和额度。默认关闭。
+
+`"waitForCompression":true` 允许主 Solver 在分页仍超窗、唯一请求槽暂被其他会话占用时等候原压缩请求，沿用原预算和期限。要求开启 `pageFirst`，默认关闭。参见[硬限制与结算](DESIGN.md#43-硬限制与结算)。
+
+`"wordHits":true` 在本机 Flash 赛事协作配对中为两组开启。普通连续短语没有可见结果时，可返回标明部分词命中的原文片段。详见[普通查询](DESIGN.md#52-原文断言意图与简报)。默认关闭。
+
+[赛事调试与验收](DESIGN.md#106-专项能力评测)分开计分。`developmentOf` 绑定已结束且实际暴露的原配对计划，只调试一个协作组名额。开发题和新题配对可选 `briefSummary` 来缩短 Pi 摘要。只有新配对可选 `finishPair`，在本地到期、最后一笔全额冻结并确认安全结束后，允许同题另一侧首次尝试，随后停批。三个选项都默认关闭。
 
 `"showTime":true` 在本机 Flash 静态评测中把剩余求解秒数附到两组主请求的提交状态。`"showAdvice":true` 只在 `collaboration` 配对中向 B 组普通 Solver 请求附带可见且未读的顾问意见。两项相互独立，默认关闭。见[评测条件](DESIGN.md#公开赛事静态题与自主协作对照)。
 
-仅在本机 `Contest-CTF` 的 `collaboration` 配对中可加 `"privateWork":true`。两组均可在本分支 `work/` 写读文件、按版运行脚本和回查索引。整题共用 4 MiB 文件历史、64 个快照。禁止跨分支读取和继承。默认关闭。见[文件边界](DESIGN.md#84-持久化工作区与文件操作)。
+仅在本机 `Contest-CTF` 的 `collaboration` 配对中可加 `"privateWork":true`。两组均可在本分支 `work/` 写读文件、按版运行脚本和回查索引。整题共用 4 MiB 文件历史、64 个快照。默认禁止跨分支读取和继承。私有工作区默认关闭。见[文件边界](DESIGN.md#84-持久化工作区与文件操作)。
+
+新计划在 `privateWork` 下可另选 `"sharePublished":true`。仅协作组 Solver 能用 `publish_file` 明确发布当前单个文件版本。`published_files` 按版本读或向尚未写入的分支独立复制一个版本。默认关闭，无自动继承。见[工作区约束](DESIGN.md#84-持久化工作区与文件操作)。
+
+macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits":["misc","scientific"]`。需要 Apple 命令行工具和 uv 已安装的 `cpython-3.13.12-macos-aarch64-none`。在受信工作区显式运行 `/usr/bin/python3 -IBS scripts/prepare-python-kits.py`，首次准备仅从锁定来源下载指定 wheel。加 `--verify` 离线复核。用 `npm run build && CTF_TEST_PYTHON_KITS=1 node --test --test-name-pattern='native Python environments' dist/test/bench.integration.js` 验证双臂实际运行。库版本与计算限额见[研究环境](DESIGN.md#35-研究环境的预览与冻结)。
 
 换机时可用[离线导入器](scripts/contest-snapshot.mjs)核对同一题集。`node scripts/contest-snapshot.mjs list` 打印期望的本地文件名和固定提交的官方原件地址。将所列 20 份原件保存在仅所有者可读写的独立目录，文件权限 0400 或 0600。赛事元数据含本地判题信息，禁止外发给模型。`node scripts/contest-snapshot.mjs verify <目录>` 只读校验。目标目录尚不存在时，`node scripts/contest-snapshot.mjs prepare <目录>` 在项目已有的 `benchmarks/` 下创建快照。两个命令都不联网、不覆盖现有快照，使用锁文件已包含的 YAML 解析器。
 

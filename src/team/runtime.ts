@@ -8,6 +8,7 @@ import { executeBranch, type BranchParams, type Continuation, type Resumption, t
 import { isolatedRequest } from '../runtime/auxiliary.js';
 import { derived, digest, integer, planOutbound, upperBound } from '../runtime/policy.js';
 import { TeamFiles, workReadable } from './work.js';
+import type { PublishedFile } from '../runtime/ledger.js';
 import type { Inheritance } from '../runtime/work.js';
 import { inspectWorkspace, type Workspace } from '../runtime/workspace.js';
 import { sessionTrace, type TraceWriter } from '../runtime/trace.js';
@@ -37,6 +38,7 @@ type Params=BranchParams & {memory:SolverMemory; now:()=>number; ask?:Supplier; 
   provider?:(agent:Agent,writer?:TraceWriter)=>DiagnosticAdapter & {queryRoom:(brief:string)=>number};
   remaining:()=>number; plan:TeamPlan; recovered:boolean};
 type ToolContext=ReadState & {agent:Agent; calls:Calls; action:()=>string; allowed:()=>boolean; resuming?:true;
+  local?:SolverMemory; workspace?:Workspace;
   decision?:Decision; solver?:Solver; consultation?:Consultation; compared?:string; done?:boolean; reads:PresentedRef[]};
 function visiblePairs<T extends Ref>(pairs:[string,T[]][]|undefined,messages:Message[]) {
   if(!pairs)return [];
@@ -49,6 +51,7 @@ function visibleReads(owner:ReadState,messages:Message[]) {
 const agent=(role:Role,worker:string,branch:string=randomUUID()):Agent=>({role,worker,branch,session:randomUUID()});
 const running=(a:Agent):Solver=>({agent:a,state:'running'});
 const errorResult=()=>({content:[{type:'text' as const,text:'操作不可用，请核对当前授权、修订及角色。'}],details:{},isError:true});
+const teamResult=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}});
 
 export type BranchOutcome=Awaited<ReturnType<typeof executeBranch>> & {teamRoom?:TeamRoom|undefined};
 export type TeamRoom={by:Agent;revision:number;forced:boolean;handoff:string};
@@ -112,6 +115,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   const board=new Board(s.board), inbox=new Inbox(s.inbox);
   const agents=()=>s.solvers.map(x=>x.agent);
   const files=o.inheritWork?new TeamFiles(root,memory,agents):undefined;
+  const shared=o.sharePublished?new TeamFiles(root,memory,agents):undefined;
   const active=new Set<Calls>();
   const pending=new Set<Promise<void>>();
   let cause:StopCause|undefined;
@@ -421,6 +425,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         return {...citation,fact:reference(ref)};
       }
       case 'published_files':
+        if (shared && t.workspace && t.local && solver) return shared.selected(args,a,t.workspace,t.local);
         if (!files) throw new Error('Unavailable files');
         return files.read(args);
       case 'goal': {
@@ -638,15 +643,20 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       if (!t.allowed() || t.done || signal?.aborted || !available()) return errorResult();
       if (o.privateWork && (name==='arrange'||name==='explore') && Object.hasOwn(args,'inherit')) return errorResult();
       const action=digest([t.agent.session,t.action(),id]);
-      if (book.beginEffect(binding,action,name,args,undefined,t.agent)!=='execute') return errorResult();
-      let result;
+      const publishing=name==='publish_file';
+      if (publishing && (!shared || !t.workspace || !t.solver || Object.keys(args).length!==2)) return errorResult();
+      const head=publishing?book.workState(binding,inspectWorkspace(t.workspace!)).head:undefined;
+      const input=publishing?{path:args.path,version:args.version}:args;
+      if (book.beginEffect(binding,action,name,input,head,t.agent)!=='execute') return errorResult();
+      let result,publication:PublishedFile|undefined;
       try {
-        const value=operate(t,name,args,action,id);
-        result={content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}};
+        if (publishing) publication=book.publishable(binding,t.agent,input);
+        const value=publication??operate(t,name,args,action,id);
+        result=teamResult(value);
       } catch {result=errorResult();}
       try {
         save();
-        if (!book.endEffect(binding,action,digest(result))) throw new Error('Unsettled effect');
+        if (!book.endEffect(binding,action,digest(result),undefined,undefined,publication)) throw new Error('Unsettled effect');
       } catch {stop('safety_stop');return errorResult();}
       if (!('isError' in result)) t.calls.toolResult(id,result.content[0]!.text);
       t.calls.trace?.write('team_tool',{action,roundId:t.action(),name,args,result});
@@ -887,8 +897,19 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     const adapter=sessions.get(a.session)?.adapter;
     if (adapter) local.options.queryRoom=adapter.queryRoom;
     let round='';
-    const t:ToolContext={agent:a,calls,solver:x,action:()=>round,reads:[],allowed:()=>x.state==='running' && !x.switch};
+    const t:ToolContext={agent:a,calls,solver:x,...(shared && {workspace,local}),action:()=>round,reads:[],allowed:()=>x.state==='running' && !x.switch};
     const view=sessionView(a);
+    // A visible assignment, proposal or inherited checkpoint alone does not
+    // establish that this Solver created the goal in its current branch.
+    const currentBoardGoal=(ref:Ref)=>{
+      if (x.goal!==ref.id || !t.allowed() || !available() || scope.trial!==trialId ||
+          a.role!=='main' || a.branch!==local.reader.branchId || a.worker!==local.reader.workerId) return false;
+      const item=board.get(view,ref.id);
+      if (item?.kind!=='goal' || item.author!==a.session || !currentRefs(view,[ref])) return false;
+      const receipt=digest(teamResult(reference(item)));
+      return book.effects(job).some(e=>e.kind==='goal' && e.state==='done' &&
+        e.result===receipt && e.agent && digest(e.agent)===digest(a));
+    };
     // Project a reference, never the bytes or a success claim. Readers must
     // resolve the exact snapshot against current authorization on every read.
     const publishFiles=()=>{
@@ -911,10 +932,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       const assigned=x.goal && board.get(view,x.goal);
       const goal=assigned && !board.stale(view,[assigned]) ? assigned : undefined;
       const published=files?.index().filter(f=>f.branch!==a.branch);
+      const directory=!x.started && shared ? shared.directory(a):undefined;
       return {required:notices.length?JSON.stringify({notices}):'',
-        optional:index.length || goal || published?.length || x.snapshot ?
+        optional:index.length || goal || published?.length || directory?.length || x.snapshot ?
           JSON.stringify({index,goal:goal?{...reference(goal),question:goal.title}:undefined,
-            ...(published?.length && {published}),...(x.snapshot && {inheritedSnapshot:x.snapshot})}):''};
+            ...(directory?.length && {published_files:directory}),...(published?.length && {published}),...(x.snapshot && {inheritedSnapshot:x.snapshot})}):''};
     };
     const unwatch=calls.require(()=>x.state==='running' && !local.isolated());
     try {
@@ -930,6 +952,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           {initialBrief:primary && initialBrief?initialBrief:local.brief('cleanroom')}),...(x.history && {continuation:x.history}),
         ...(unfinished && unsent?.agent?.session===a.session && {unfinished}),
         session:{agent:a,tools:tools(t),tail,board:summaryScope(t),syncFacts,
+          ...(plan.work && p.config.intentView && {currentBoardGoal}),
           ...resumeMarker(t,!!x.history && !!x.started),
           ...adviceAppendix(t),
           checkpoint:history=>{x.history=history;x.checksum=digest(history);save();},...(x.checksum && {restored:x.checksum}),

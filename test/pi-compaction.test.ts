@@ -259,3 +259,87 @@ for (const at of ['first','in-flight','pre-commit','committed']) {
     assert.equal(book.state(plan.job).checkpoint.history,state.checkpoint.history);
   });
 }
+
+test('T42 briefSummary adds only an optional focus to both Pi segments',async t=>{
+  const seen:string[][]=[];
+  for (const on of [false,true]){
+    const plan=scope();
+    plan.estimateCurrency='TOK';
+    plan.features=resolveOptions({allowCompaction:true});
+    plan.windowCut=true;
+    if (on) Object.assign(plan,{briefSummary:true});
+    const {book,binding}=lab(t,plan);
+    const sent:string[]=[];
+    const calls=new Calls(book,binding,({context,request})=>{
+      assert.equal(request.purpose,'compression');
+      assert.equal(request.output,plan.limits.maxOutputTokens);
+      sent.push(JSON.stringify(context.messages.map(m=>m.content)));
+      return {reply:fauxAssistantMessage('checkpoint '+sent.length),usage:usage(11)};
+    });
+    const result=await compactHistory(options(calls,split));
+    assert.ok(result);
+    assert.equal(sent.length,2);
+    assert.ok(sent.every(m=>m.includes('失败条件')===on));
+    assert.doesNotMatch(JSON.stringify(result.messages),/失败条件/);
+    seen.push(sent);
+  }
+  assert.ok(seen[1]!.every((m,i)=>m.length>seen[0]![i]!.length));
+});
+
+test('T42 turnSpace checks even a useful Pi boundary and leaves the old switch untouched',()=>{
+  const many=[...start,...turn('old',39000),...turn('wide',25000),...turn('tail',38000)];
+  const normal=cutHistory(many,'s',128000,true)!;
+  assert.deepEqual(normal.kept,many.slice(-4));
+  assert.deepEqual(cutHistory(many,'s',128000,true,undefined,()=>assert.fail('old path')),normal);
+  const calls:number[]=[];
+  const next=cutHistory(many,'s',128000,true,undefined,kept=>{
+    calls.push(kept.length);
+    return kept.length===2 || 'minimum';
+  },undefined,true)!;
+  assert.deepEqual(calls,[4,2]);
+  assert.deepEqual(next.kept,many.slice(-2));
+  assert.ok(next.target && next.target<20000);
+  assert.deepEqual(next.dropped,many.slice(1,-2));
+  assert.equal(next.preparation.isSplitTurn,normal.preparation.isSplitTurn);
+  assert.equal(cutHistory(many,'s',128000,true,undefined,()=>false,undefined,true),undefined);
+  const fallback=cutHistory(many,'s',128000,true,undefined,()=>'minimum',undefined,true)!;
+  assert.equal(fallback.action,normal.action);
+  const later=[...start,...turn('old',39000),user('more'),...turn('wide',25000),...turn('tail',38000)];
+  const original=cutHistory(later,'s',128000,true)!;
+  const preferred=cutHistory(later,'s',128000,true,undefined,()=>true,undefined,true)!;
+  assert.equal(original.action,preferred.action);
+  assert.deepEqual(original.kept,preferred.kept);
+});
+
+test('P1 T42 turnSpace prefers one extra output envelope and still checks actual bytes after handoff',async t=>{
+  const rows=[...start,...turn('old',39000),...turn('wide',25000),...turn('tail',38000)];
+  for(const mode of ['exact','over','late','all-tight'] as const){
+    const p=scope();
+    p.features=resolveOptions({allowCompaction:true});
+    p.estimateCurrency='TOK';
+    p.windowCut=p.summarySpace=p.pageFirst=p.turnSpace=true;
+    p.family={id:'family',plan:p.global,freshOnly:true};
+    const {book,binding}=lab(t,p);
+    const {contextWindow:window,maxOutputTokens:output}=p.limits;
+    let sends=0,extra=0,commits=0;
+    const calls=new Calls(book,binding,({request})=>{
+      assert.equal(request.output,output);
+      sends++;
+      return {reply:fauxAssistantMessage('compact'),usage:usage(5)};
+    });
+    const full=summaryText({summary:'x'.repeat(2*output),tokensBefore:contextTokens(rows)});
+    const candidate=await compactHistory({...options(calls,rows),windowCut:true,
+      size:m=>{
+        if(m===rows)return window;
+        const d=Buffer.byteLength(String(m[2]!.content))-Buffer.byteLength(full);
+        const delta=mode==='all-tight'?1:m.length===5?-output:mode==='exact'?0:1;
+        return window-output+d+delta+extra;
+      },
+      before:async()=>{if(mode==='late')extra=window;},
+      commit:()=>{commits++;}});
+    assert.equal(sends,1);
+    assert.equal(commits,mode==='late'?0:1);
+    if(mode!=='late')assert.deepEqual(candidate?.messages.slice(3),rows.slice(mode==='over'?-2:-4));
+    assert.equal(book.state(binding.job).rounds,0);
+  }
+});

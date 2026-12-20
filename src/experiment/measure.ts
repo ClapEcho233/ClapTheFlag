@@ -15,9 +15,10 @@ const counts=()=>({tools:0,commands:0,failedCommands:0,successfulAfterFailure:0,
 
 type Message={type?:string;role?:string;content?:string;output?:string;call_id?:string;tool_call_id?:string};
 type AdviceDelivery={automatic:number;manual:number;index:number};
-type Event={type:string;requestId?:string;team?:{options?:{showAdvice?:boolean}};
+type SolverCompaction={committed:number;followedByMain:number;oneTurnToNext:number};
+type Event={type:string;requestId?:string;config?:{allowCompaction?:boolean};team?:{options?:{showAdvice?:boolean;sharePublished?:true}};
   advice?:{[K in keyof AdviceDelivery]?:boolean};accepted?:boolean;callId?:string;tool?:string;action?:string;name?:string;result?:unknown;error?:boolean;
-  args?:Record<string,unknown>;agent?:{session:string};branchId?:string;epoch?:number;purpose?:string;
+  args?:Record<string,unknown>;agent?:{session:string;role?:string};branchId?:string;epoch?:number;purpose?:string;
   body?:{messages?:Message[];input?:Message[]};focus?:{omitted?:string;id:string}[]};
 type Value={traceId?:string;version?:number;status?:string;result?:string;text?:string;start?:number;end?:number;
   exit?:number;reason?:string|null;work?:unknown;intents?:unknown;partial?:boolean;field?:string;read?:string};
@@ -43,7 +44,10 @@ export class Measurement {
   #first=true;
   readonly #failures=new Set<string>();
   #complete=true;
+  #solverCompaction?:SolverCompaction;
+  readonly #afterCommit=new Map<string,'waiting'|'once'>();
   #advice?:AdviceDelivery;
+  #fileSharing?:{published:number;listed:number};
   #awaitingAdvice:string|undefined;
   constructor(template:Template|undefined,attachment:string) {
     this.#clues=template==='C01'?attachment.split('\n').filter(r=>r.includes('\tKEEP\t')):[];
@@ -56,6 +60,30 @@ export class Measurement {
   #event(e:Event) {
     const v=this.#n;
     const session=e.agent?.session??e.branchId??'root';
+    if (e.type==='start' && e.config?.allowCompaction===true)
+      this.#solverCompaction??={committed:0,followedByMain:0,oneTurnToNext:0};
+    // Count committed checkpoints followed by a main request in the same
+    // session, then another summary request after just one decision. This
+    // measures the order of requests, not use of the checkpoint's text.
+    const solver=this.#solverCompaction;
+    if(solver && (!e.agent || e.agent.role==='main')){
+      if(e.type==='compaction_committed'){
+        solver.committed++;
+        this.#afterCommit.set(session,'waiting');
+      }
+      if(e.type==='request' && this.#afterCommit.has(session)){
+        const once=this.#afterCommit.get(session)==='once';
+        if(e.purpose==='main' && !once){
+          solver.followedByMain++;
+          this.#afterCommit.set(session,'once');
+        }else if(e.purpose==='main' || e.purpose==='compression'){
+          if(once && e.purpose==='compression')solver.oneTurnToNext++;
+          this.#afterCommit.delete(session);
+        }
+      }
+    }
+    if (e.type==='start' && e.team?.options?.sharePublished===true)
+      this.#fileSharing??={published:0,listed:0};
     if (e.type==='start' && e.team?.options?.showAdvice===true)
       this.#advice??={automatic:0,manual:0,index:0};
     if (this.#advice && e.requestId) {
@@ -71,6 +99,7 @@ export class Measurement {
     }
     if(e.type==='clean_room' && e.accepted) {
       this.#awaitingAdvice=undefined;
+      this.#afterCommit.clear();
       this.#sources.clear();this.#reads.clear();this.#previous.clear();this.#started.clear();
       this.#due.clear();this.#failures.clear();this.#invocations.clear();
     }
@@ -91,7 +120,9 @@ export class Measurement {
       if(e.name==='page_write')v.pageRevisions++;
       if(e.name==='share_fact')v.shares++;
       if(e.name==='evidence_read')v.sharedReads++;
-      if(e.name==='published_files' && e.args?.version)v.publishedReads++;
+      if(this.#fileSharing && e.name==='publish_file')this.#fileSharing.published++;
+      if(this.#fileSharing && e.name==='published_files' && !e.args?.version)this.#fileSharing.listed++;
+      if(e.name==='published_files' && e.args?.version && e.args.inherit!==true)v.publishedReads++;
       if(e.name==='consult')v.consultations++;
       if(e.name==='disposition'){
         if(e.args?.decision==='adopt')v.adviceAdopted++;
@@ -230,8 +261,8 @@ export class Measurement {
       if(this.#first) {v.firstVisible=presented.size;this.#first=false;}
     }
   }
-  finish(book:Pick<Ledger,'attempts'>,job:string,observations:Observation[],complete:boolean) {
-    this.#sources.clear();this.#previous.clear();this.#reads.clear();this.#started.clear();
+  finish(book:Pick<Ledger,'attempts'>,job:string,observations:Observation[],complete:boolean,finishPair=false) {
+    this.#afterCommit.clear();this.#sources.clear();this.#previous.clear();this.#reads.clear();this.#started.clear();
     const attempts=book.attempts(job);
     const latency=allPurposes.flatMap(purpose=>{
       const timed=observations.filter(o=>o.purpose===purpose && o.elapsedMs!==undefined);
@@ -242,9 +273,13 @@ export class Measurement {
         responseMs:timed.reduce((n,o)=>n+o.elapsedMs!,0),admissions:admissions.length,
         waitMs:admissions.reduce((n,a)=>n+a.transportAt!-a.at,0)}];
     });
-    return {complete:complete && this.#complete,visibility:this.#visibility.map(row=>({...row})),
+    // Keep the transport-inclusive gate unchanged. A paired deadline can
+    // only use the independent local observer when its own trace is intact.
+    return {complete:complete && this.#complete,...(finishPair && {localComplete:this.#complete}),visibility:this.#visibility.map(row=>({...row})),
       counts:{...this.#n,everVisible:this.#visibility.filter(x=>x.presentations).length,
       windowOmissions:this.#omitted.size},latency,
+      ...(this.#solverCompaction && {solverCompaction:{...this.#solverCompaction}}),
+      ...(this.#fileSharing && {fileSharing:{...this.#fileSharing}}),
       ...(this.#advice && {adviceDelivery:{...this.#advice}})};
   }
 }
@@ -256,8 +291,12 @@ export function sessionStats(rows:readonly (Measurements|null|undefined)[]) {
   const records=rows.flatMap(m=>m?.complete && m.piMeasured!==false?[m.counts]:[]);
   const sum=(key:'compactions'|'summaryRequests'|'successfulCompactions'|'sessionRestores')=>
     records.length?records.reduce((n,v)=>n+v[key],0):null;
+  const solver=rows.flatMap(m=>m?.complete && m.piMeasured!==false && m.solverCompaction?[m.solverCompaction]:[]);
+  const total=(key:keyof SolverCompaction)=>solver.reduce((n,v)=>n+v[key],0);
   return {measuredTrials:records.length,attempts:sum('compactions'),summaryRequests:sum('summaryRequests'),
-    committed:sum('successfulCompactions'),restores:sum('sessionRestores')};
+    committed:sum('successfulCompactions'),restores:sum('sessionRestores'),
+    ...(solver.length && {solverCompaction:{measuredTrials:solver.length,committed:total('committed'),
+      followedByMain:total('followedByMain'),oneTurnToNext:total('oneTurnToNext')}})};
 }
 
 // Only numeric fields from the frozen measurement schema can enter reports.
@@ -298,8 +337,17 @@ export function measurements(raw:unknown):Measurements|undefined {
       n.summaryRequests>2*n.compactions || legacy && (n.summaryRequests || n.successfulCompactions || n.sessionRestores)) return;
   // A missing or malformed diagnostic is not a zero and cannot change
   // the validity of an already adjudicated trial.
+  const s=m.solverCompaction;
+  const progress=s && !legacy && [s.committed,s.followedByMain,s.oneTurnToNext].every(v=>Number.isSafeInteger(v) && v>=0) &&
+    s.committed<=n.successfulCompactions && s.followedByMain<=s.committed && s.followedByMain<=n.solverRequests &&
+    s.oneTurnToNext<=s.followedByMain && s.oneTurnToNext<=Math.max(0,n.summaryRequests-1);
+  const f=m.fileSharing;
+  const sharing=f && [f.published,f.listed].every(v=>Number.isSafeInteger(v) && v>=0) && f.published+f.listed<=n.tools;
   const d=m.adviceDelivery;
   const shown=d && [d.automatic,d.manual,d.index].every(v=>Number.isSafeInteger(v) && v>=0 && v<=n.solverRequests);
-  return {complete:m.complete,counts:n,visibility,latency,...(legacy && {piMeasured:false as const}),
+  return {complete:m.complete,counts:n,visibility,latency,
+    ...(!legacy && typeof m.localComplete==='boolean' && {localComplete:m.localComplete}),...(legacy && {piMeasured:false as const}),
+    ...(progress && {solverCompaction:{committed:s.committed,followedByMain:s.followedByMain,oneTurnToNext:s.oneTurnToNext}}),
+    ...(sharing && {fileSharing:{published:f.published,listed:f.listed}}),
     ...(shown && {adviceDelivery:{automatic:d.automatic,manual:d.manual,index:d.index}})};
 }

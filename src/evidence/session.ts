@@ -3,8 +3,8 @@ import type { FileTool } from '../runtime/work-policy.js';
 import { MAX_FIELD_BYTES, withinCapture, type SettledToolExecution } from './capture.js';
 import { intentFacts } from './intents.js';
 import { omitted, organizerReply, semanticReply, semanticSnapshot } from './experiments.js';
-import { CHANNEL_KINDS, parseCitation, type Entry, type Reader } from './ledger.js';
-import { inlineRange, retention, type HistoryFilter, type Inline, type RetentionPolicy } from './materials.js';
+import { CHANNEL_KINDS, parseCitation, traceKey, type Entry, type Reader } from './ledger.js';
+import { inlineRange, retention, type History, type HistoryFilter, type Inline, type RetentionPolicy } from './materials.js';
 import { EvidenceStore, type Receipt, type Revision } from './store.js';
 import { byteLength, byteSpan, PAGE_BYTES, sliceBytes, type TraceCitation } from './traces.js';
 import { DEFAULT_BUDGET, estimateTokens, type LivingBrief } from './views.js';
@@ -15,7 +15,7 @@ export type MemoryOptions = RetentionPolicy & {
   trialId: string; jobId: string; workerId: string; branchId: string; workspace: string; runId: string;
   parent?: string; now?: () => number; active: () => boolean; readerId?: string; grantId?: string;
   sourcePolicies?: Readonly<Record<string, RetentionPolicy>>;
-  memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean;
+  memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean; wordHits?: boolean;
   work?: { book: import('../runtime/ledger.js').Ledger; binding: import('../runtime/ledger.js').Binding };
   regional?: boolean; alreadyVisible?: (hit: TraceCitation, inline: boolean) => boolean;
   queryRoom?: (brief: string) => number; rangeReads?: boolean; simulated?: boolean; deadline?: number;
@@ -39,6 +39,60 @@ function briefText(brief: LivingBrief, budget: number) {
 }
 
 const wireSize = (text: string) => byteLength(JSON.stringify(text)) - 2;
+
+// Fit each excerpt together with the first occurrence of its source. Never
+// send a partial result without the marker, or a source with no delivered hit.
+function partialResult(found: History, replay: Receipt | null, limit: number, room: number, intents: boolean): Response {
+  const key = (r: Ref) => traceKey(r.traceId, r.version);
+  const range = (r: Receipt['traces'][number]) => JSON.stringify([key(r),r.field,r.start,r.end]);
+  const prior = replay && new Map(replay.traces.map((r,i) => [r.metadataOnly ? key(r) : range(r),i]));
+  const sources = new Map(found.attempts.filter(a => !prior || prior.has(key(a))).map(a => [key(a),a]));
+  // Multiple authorized windows may contain the very same excerpt.
+  const unique = new Map<string, TraceCitation>();
+  for (const c of found.slices) {
+    const id = range(c);
+    if (!prior || prior.has(id) && sources.has(key(c))) unique.set(id,c);
+  }
+  const candidates = [...unique.values()];
+  if (prior) candidates.sort((a,b) => prior.get(range(a))! - prior.get(range(b))!);
+  const attempts: History['attempts'] = [], slices: TraceCitation[] = [];
+  const used = new Set<string>();
+  // Another shared excerpt can keep a trace visible after its old hit
+  // disappears. Count only surviving pairs, dropping stale omission totals.
+  const total = candidates.length + (prior ? new Set(candidates.map(key)).size : sources.size);
+  const omitted = total + (replay?.partialTerms && total === replay.traces.length ? replay.partialTerms.omitted : 0);
+  const body = { entries: [], slices, attempts, omitted, status: 'found', match: 'partial_terms',
+    ...(intents && { intents: [] }) };
+  const header = JSON.stringify(body);
+  let bytes = MAX_FIELD_BYTES - byteLength(header);
+  let wire = room - wireSize(header);
+  for (const c of candidates.slice(0,limit)) {
+    const source = sources.get(key(c))!;
+    const first = !used.has(key(c));
+    const left = body.omitted - 1 - Number(first);
+    const delta = Number(slices.length > 0) + Number(first && attempts.length > 0) +
+      String(left).length - String(body.omitted).length;
+    const json = JSON.stringify(c) + (first ? JSON.stringify(source) : '');
+    const n = byteLength(json) + delta, cost = wireSize(json) + delta;
+    if (n > bytes || cost > wire) continue;
+    bytes -= n;
+    wire -= cost;
+    body.omitted = left;
+    slices.push(c);
+    if (first) { used.add(key(c)); attempts.push(source); }
+  }
+  let output: object = body;
+  if (!slices.length) {
+    const status = omitted ? 'omitted' : 'no_visible_match';
+    output = { entries: [], slices, attempts, omitted, status, ...(intents && { intents: [] }) };
+    if (wireSize(JSON.stringify(output)) > room) output = { status };
+    if (wireSize(JSON.stringify(output)) > room) throw new Error('No memory reply space');
+  }
+  return { body: output, partialTerms: { omitted: body.omitted }, entries: [],
+    traces: [...slices, ...attempts.map(({ traceId, version }) => ({
+      traceId, version, field: 'result' as const, metadataOnly: true as const,
+    }))] };
+}
 
 // Keep the local reply first. Charge the complete envelope once, then each
 // whole answer with its citations, before registering anything for delivery.
@@ -161,11 +215,16 @@ export class SolverMemory {
     return true;
   }
 
-  workGoal(input: unknown) {
+  workGoal(input: unknown, currentBoardGoal?: (ref: Revision) => boolean) {
     if (!this.#indexed() || !this.options.intentView || !input || typeof input !== 'object') return;
     const ref = input as Revision;
     const goal = this.store.intents(this.reader).find(i => i.id === ref.id && i.rev === ref.rev);
     if (goal && ['open', 'testing'].includes(goal.state)) return revision(goal);
+    if (!goal && currentBoardGoal && typeof ref.id === 'string' && Number.isSafeInteger(ref.rev) && ref.rev > 0 &&
+        !this.#lifetime.signal.aborted && this.options.active() && !this.isolated() &&
+        this.store.hasTeamCheckpoint(this.reader.trialId) && currentBoardGoal(revision(ref))) {
+      return { ...revision(ref), boardGoal: true as const };
+    }
   }
 
   reconcileWork(action?: string) {
@@ -356,10 +415,26 @@ export class SolverMemory {
     return this.options.queryRoom(brief.text);
   }
 
-  #query(input: unknown, replay: Receipt | null, semanticRoom?: number): Response {
+  #query(input: unknown, replay: Receipt | null, semanticRoom?: number, wordHits = false): Response {
     const filter = filterInput(input);
-    const found = this.store.history(this.reader, filter);
+    // Replay checks the original pointers against today's authorized windows.
+    // A newly added exact hit must not replace or expand the registered reply.
+    if (replay?.partialTerms) {
+      if (!wordHits) throw new Error('Partial query unavailable');
+      const room = this.#queryRoom();
+      const original = this.store.history(this.reader, {}, { onlyTraces: replay.traces });
+      return partialResult(original, replay, filter.limit ?? Infinity, room, !!this.options.intentView);
+    }
+    const found = this.store.history(this.reader, filter, { wordHits: wordHits && !replay });
     const visible = this.options.intentView ? this.store.intents(this.reader) : [];
+    const intentHit = (i: typeof visible[number]) =>
+      !filter.query || [i.goal, i.condition, i.method].some(s => s?.includes(filter.query!));
+    if (found.match === 'partial_terms') {
+      if (!visible.some(intentHit)) return partialResult(found, null, filter.limit ?? Infinity,
+        this.#queryRoom(), !!this.options.intentView);
+      found.slices = [];
+      found.attempts = [];
+    }
     const target = visible.find(i => i.id === filter.id);
     if (target) {
       for (const ref of intentFacts(target)) {
@@ -412,14 +487,16 @@ export class SolverMemory {
       const linked = intentFacts(i).some(r => found.entries.some(e => r.id === e.id && r.rev === e.rev));
       if ((filter.name || filter.version || filter.topic) && !linked) return false;
       if (filter.id && i.id !== filter.id && (target || !linked)) return false;
-      return linked || !filter.query || [i.goal, i.condition, i.method].some(s => s?.includes(filter.query!));
+      return linked || intentHit(i);
     });
     // On an explicit ID lookup the goal itself is the requested item.
     // Reserve it before the evidence excerpts, without bypassing filters.
     const selected = matching.slice(0, limit);
     const exact = target && selected.includes(target) && fits(target) ? [target] : [];
     const work = related.filter(r => permitted(r) && (!r.index?.goal || !replay ||
-      replay.intents?.some(i => i.id === r.index!.goal!.id && i.rev === r.index!.goal!.rev))).slice(0, limit).filter(fits);
+      (r.index.boardGoal ? replay.boardWork?.includes(r.action) :
+        replay.intents?.some(i => i.id === r.index!.goal!.id && i.rev === r.index!.goal!.rev)))).slice(0, limit).filter(fits);
+    const boardWork = work.filter(r => r.index?.boardGoal).map(r => r.action);
     const entries = found.entries.filter(e => !replay || replay.entries.some(r => r.id === e.id && r.rev === e.rev))
       .slice(0, limit).filter(fits);
     let candidates = found.slices.filter(permitted);
@@ -453,7 +530,9 @@ export class SolverMemory {
     return {
       body: { entries, slices, attempts, ...(indexed && { work }), omitted, status: count ? 'found' : omitted ? 'omitted' : 'no_visible_match',
         ...(this.options.intentView && { intents }) },
-      ...(this.options.intentView && { intents: [...intents.map(revision), ...work.flatMap(r => r.index?.goal ? [r.index.goal] : [])] }),
+      ...(boardWork.length && { boardWork }),
+      ...(this.options.intentView && { intents: [...intents.map(revision),
+        ...work.flatMap(r => r.index?.goal && !r.index.boardGoal ? [r.index.goal] : [])] }),
       entries: entries.map(revision), traces: [...slices, ...[...attempts, ...work].map(t => ({
         traceId: t.traceId, version: t.version, field: 'result' as const, metadataOnly: true as const,
       }))],
@@ -504,7 +583,7 @@ export class SolverMemory {
   }
 
   async #ask(action: string, input: Record<string, unknown>, replay: Receipt | null, signal: AbortSignal): Promise<Response> {
-    if (!Object.hasOwn(input, 'semantic')) return this.#query(input, replay);
+    if (!Object.hasOwn(input, 'semantic')) return this.#query(input, replay, undefined, this.options.wordHits === true);
     const { semantic, ...raw } = input;
     if (!this.options.semantic || this.options.memoryAgent === false || typeof semantic !== 'boolean') {
       throw new Error('Semantic lookup unavailable');

@@ -1,0 +1,27 @@
+{
+  "id": "macos-arm64-cp31312-pillow13.0.0-numpy2.5.5",
+  "versions": {
+    "runtime": "3.13.12",
+    "misc": "13.0.0",
+    "scientific": "2.5.5"
+  },
+  "hashes": {
+    "runtime": "3a38a1f8994d6f8db9cc3eed0342bf11c8e921eeabfb35fbdf2c2119dde0e3a6",
+    "misc": "6c6e0ff20d25558f312fe25c230c3a15c67389edb51a9816976e930dbd5c9c2d",
+    "scientific": "af50386e560573ca6ef4b69dd1dbf5b96b44f61acb8ed39faacfbdfb85fa65b2"
+  },
+  "wheels": {
+    "misc": {
+      "name": "pillow",
+      "url": "https://files.pythonhosted.org/packages/98/c8/ccede3dcc4f274b80fb49199eed1ef34ba05566c8b71976b9d1f111da2e3/pillow-13.0.0-cp313-cp313-macosx_11_0_arm64.whl",
+      "sha256": "f11a3c1358bb3c68012a7b1f41b223c3db9f7bfde90b481df028cfe1c3363313",
+      "size": 4852187
+    },
+    "scientific": {
+      "name": "numpy",
+      "url": "https://files.pythonhosted.org/packages/03/bd/a1a721ab8da5632c811caf56b7735646a440eddbbf6e57817ae1a900c9c9/numpy-2.5.5-cp313-cp313-macosx_14_0_arm64.whl",
+      "sha256": "e0cf407a83118faf0463ade48a4533982f1737c7c58aac29e08855f7d9ad2977",
+      "size": 5508218
+    }
+  }
+}

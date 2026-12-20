@@ -285,3 +285,51 @@ test('T28 T46 exact quote receipts count only after delivery and bind their actu
   assert.equal(out.counts.resultsOmitted,1);
   assert.ok(!JSON.stringify(out).includes('兰'));
 });
+
+test('T28 T42 Solver progress after compaction is measured within the same session only',()=>{
+  const m=new Measurement(undefined,'');
+  const session=(id:string,role='main')=>{
+    const agent={session:id,role};
+    const event=(type:string,purpose?:string)=>m.observe({agent,type,purpose,body:{messages:[]}});
+    return {send:()=>event('request',role),
+      checkpoint:()=>{event('compaction');event('request','compression');event('compaction_committed');},
+      retry:()=>{event('compaction');event('request','compression');event('request','compression');event('compaction_failed');}};
+  };
+  m.observe({type:'start',config:{allowCompaction:true}});
+  const a=session('a'),b=session('b'),manager=session('mgr','management');
+  a.checkpoint();manager.checkpoint();manager.send();manager.retry();
+  b.send();b.retry();a.send();a.retry();
+  a.checkpoint();b.send();a.send();b.checkpoint();a.send();a.retry();
+  m.observe({type:'clean_room',accepted:true});b.send();b.retry();
+  const result=m.finish(emptyLedger,'job',[],true);
+  const expected={committed:3,followedByMain:2,oneTurnToNext:1};
+  assert.deepEqual(Reflect.get(result,'solverCompaction'),expected);
+  const copy=measurements({...result,solverCompaction:{...expected,foreign:'hidden'}});
+  assert.ok(copy);
+  assert.deepEqual(copy,result);
+  for(const corrupt of [undefined,null,{}, {...expected,oneTurnToNext:3},{...expected,followedByMain:-1},
+    {...expected,committed:5},{...expected,followedByMain:3.1}]){
+    const old=measurements({...result,solverCompaction:corrupt});
+    assert.ok(old);
+    assert.equal(Reflect.get(old,'solverCompaction'),undefined);
+  }
+  assert.deepEqual(Reflect.get(sessionStats([{...copy,complete:false},copy,undefined]),'solverCompaction'),
+    {...expected,measuredTrials:1});
+  assert.equal(Reflect.get(sessionStats([{...copy,complete:false}]),'solverCompaction'),undefined);
+});
+
+test('T42 a paused branch is not a new Solver and a split summary only counts once',()=>{
+  const m=new Measurement(undefined,'');
+  m.observe({type:'start',config:{allowCompaction:true}});
+  const event=(type:string,purpose?:string)=>m.observe({type,branchId:'worker',purpose,body:{messages:[]}});
+  event('compaction');event('request','compression');event('compaction_committed');
+  event('session_restored');event('request','main');event('compaction');
+  event('request','compression');event('request','compression');event('compaction_committed');
+  const result=m.finish(emptyLedger,'job',[],true);
+  assert.deepEqual(Reflect.get(result,'solverCompaction'),{committed:2,followedByMain:1,oneTurnToNext:1});
+  const off=new Measurement(undefined,'');
+  off.observe({type:'start',config:{allowCompaction:false}});
+  const normal=off.finish(emptyLedger,'job',[],true);
+  assert.equal(Reflect.get(normal,'solverCompaction'),undefined);
+  assert.equal(Reflect.get(sessionStats([normal]),'solverCompaction'),undefined);
+});

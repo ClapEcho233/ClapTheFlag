@@ -1,3 +1,4 @@
+import type {KitPolicy} from './python-kits.js';
 import type { ToolCall } from '@earendil-works/pi-ai';
 import { fileJSON } from '../evidence/capture.js';
 import type { ComputePlan } from './compute.js';
@@ -7,6 +8,9 @@ import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { arr, bool, int, lit, obj, oneOf, opt, str, union } from '@earendil-works/pi-schema';
 import { KINDS } from '../evidence/ledger.js';
 import { toolsFor, type Resolved } from '../preview.js';
+
+export const unavailableWorkGoal = 'goal 引用无效或不可用，未执行。可省略 goal。';
+export const linksGoal = (name: string) => ['write_file','edit_file','run_command'].includes(name);
 
 // Replay and Pi summarization must agree on the same public arguments, including
 // byte offsets. Keep the original arguments only for the executing tool.
@@ -28,7 +32,7 @@ const note = obj({ kind: oneOf(noteKinds), topic: text, assertion: text, citatio
   appliesTo: opt(text), reopenWhen: opt(text), scope: opt(oneOf(['branch', 'worker'])), verify: opt(bool()) });
 const observe = obj({ kind: lit('observe'), citation: union([material, pointer]) });
 
-function schemas(config: Resolved, commands: boolean, work: boolean, index: boolean, drafts:boolean, compute?:ComputePlan) {
+function schemas(config: Resolved, commands: boolean, work: boolean, index: boolean, drafts:boolean, compute?:ComputePlan, python?:KitPolicy) {
   const link = work && index && config.intentView ? { goal: opt(ref) } : {};
   const proposals = [note, observe] as object[];
   if (config.intentView) proposals.push(obj({
@@ -44,7 +48,8 @@ function schemas(config: Resolved, commands: boolean, work: boolean, index: bool
     write_file: obj({ ...link, path: text, version: opt(text), text: str() }),
     edit_file: obj({ ...link, path: text, version: text, find: text, text: str() }),
     delete_file: obj({ path: text, version: text }),
-    run_command: obj({ ...link, ...(compute && {resources:opt(obj({
+    run_command: obj({ ...link, ...(python && {libraries:opt(arr(oneOf(python.initial),{maxItems:python.initial.length}))}),
+      ...(compute && {resources:opt(obj({
       cpuSeconds:opt(int({minimum:1})),memoryBytes:opt(int({minimum:1}))}))}), ...(work && { script: opt(text), version: opt(text),
       writes: opt(arr(obj({ path: text, version: opt(text) }), { maxItems: 16 })) }), command: oneOf(commandNames),
       args: opt(arr(str({ maxLength: 4096 }), { maxItems: 64 })), code: opt(str({ minLength: 1, maxLength: 65536 })) }),
@@ -85,26 +90,32 @@ const labels: Record<ToolName, string> = {
   reference_lookup: '查询获准的只读资料快照，结果仅供参考',
 };
 
-export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan): AgentTool[] {
-  const schema = schemas(config, commands, work, index, drafts, compute);
+export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan, python?:KitPolicy): AgentTool[] {
+  if(python && (!work || !commands || compute))throw new Error('Incompatible Python command plan');
+  const schema = schemas(config,commands,work,index,drafts,python?.compute??compute,python);
   return [...toolsFor(config), ...(commands ? ['run_command'] : []), ...(work ? fileTools : []), ...(drafts ? ['ctf_draft'] : [])].map(tool => {
     const name = tool as ToolName;
     const label = work && name === 'run_command' ?
       '独立离线进程。' + commandInput + 'python3 用 code 或已有 work/ 脚本 script 和当前 version。写入前用 writes 指定目标列表，每项含 path 和已有文件的 version；新文件预建为空。其余只读。没有 shell、网络、子进程。' +
-      (compute?'可选 resources={cpuSeconds,memoryBytes}。默认 '+compute.cpuSeconds+' 秒、'+compute.memoryBytes+
+      (python?'预装 Python '+python.versions.runtime+'，默认可直接 import '+
+        python.initial.map(k=>k==='misc'?'PIL（Pillow '+python.versions.misc+'，misc）':'numpy（'+python.versions.scientific+'，scientific）').join(' 和 ')+
+        '。可用 libraries 选择本次加载的库名列表，空列表使用基础环境。启用预装库时默认 4 CPU 秒、128 MiB，resources={cpuSeconds,memoryBytes} 上限 8 秒、256 MiB，墙钟 12 秒。'+
+        '基础环境及非 Python 命令上限 2 CPU 秒、64 MiB、墙钟 5 秒。共享 900 CPU 秒，list_files 可查余量。':
+       compute?'可选 resources={cpuSeconds,memoryBytes}。默认 '+compute.cpuSeconds+' 秒、'+compute.memoryBytes+
         ' 字节。上限 '+compute.maxCpuSeconds+' 秒、'+compute.maxMemoryBytes+' 字节。全题共享 '+compute.totalCpuSeconds+
         ' CPU 秒，命令并发 1。用 list_files 查询当前环境、命令及可用整数配额。墙钟 5 秒、':'CPU 2 秒、墙钟 5 秒、64 MiB 内存、')+
       '输出和单文件各 65536 字节。' : labels[name];
     const description = drafts && name === 'ctf_submit' ? '正式提交。传完整 candidate 或当前分支的 draftId，二选一。暂存和验证均可选。' :
       work && index && name === 'ask_memory' ? label +
       '。单独传 id 为动作、文件版本或目标 ID，按新到旧查历史执行与发布记录。当前状态请核对 list_files。' :
-      work && index && config.intentView && ['write_file', 'edit_file', 'run_command'].includes(name) ?
-      label + ' 可选 goal={id,rev} 关联当前未完成的黑板目标。' : commands && name === 'read_trace' ? label +
+      work && index && config.intentView && linksGoal(name) ?
+      label + ' 可选 goal={id,rev} 关联本分支 open/testing 意图，或协作时由本会话用 goal 声明且仍有效的当前黑板目标。' : commands && name === 'read_trace' ? label +
       '。本分支命令和材料工具的 result 可省略 quote，给出 traceId、version、field、start、end。' +
       '按 UTF-8 字节 [start,end) 读取，每次至多 ' + PAGE_BYTES + ' 字节，边界向内对齐。partial 表示仅展示首尾，omitted 可回读。'
       : commands && name === 'propose_note' ? label +
       '。工具返回的 traceId/version 和 result 原文可供引用，start/end 为 UTF-8 字节半开区间。' +
-      (config.intentView ? '可用 kind=intent、goal 和 basis 中的可见事实 id/rev 建立黑板目标。' : '') +
+      (config.intentView ? '可用 kind=intent、goal 和 basis 中的可见事实 id/rev 建立' +
+        (work && index ? '本分支意图。' : '黑板目标。') : '') +
       (config.memoryAgent ? '核验有引文支持的推论可传 verify=true，独立审校按需执行。' : '') : label;
     return { name, label, description, parameters: schema[name], executionMode: 'sequential',
       execute: (id, args, signal) => run(name, id, args as Record<string, unknown>, signal) };
