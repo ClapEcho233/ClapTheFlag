@@ -2966,3 +2966,60 @@ test('T25 T28 T31 signalProgress is optional and reaches only a later management
   }
   assert.deepEqual({managers,mains,issued,seen},{managers:1,mains:6,issued:8,seen:1});
 });
+
+for(const materialReplayPages of [false,true])
+test('T25 T31 T46 materialReplayPages preserves first delivery and allows exact middle reads in each arm / '+materialReplayPages,async t=>{
+  const phrase='blue card',text='A plain line.\n'.repeat(1300)+phrase+'\nAnother line.\n'.repeat(1150);
+  const {root,doc,options}=contestLab(t,Buffer.from(text));
+  const base={...options,minIntervalMs:6100,capMicros:2000000,totalMicros:4000000,
+    windowCut:true,pageFirst:true,summarySpace:true,turnSpace:'half' as const,
+    privateWork:true,sourcePages:true,showAdvice:true,handoffHints:true,passProposal:'direct' as const,signalProgress:true};
+  const frozen=await freezeBench({...base,materialReplayPages},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.deepEqual(rows.map(x=>x.arm),['A','B']);
+  for(const part of [...preview.trials,...frozen.arms])
+    assert.equal(part.materialReplayPages,materialReplayPages || undefined);
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  let initial:string|undefined;
+  for(const row of rows){
+    let count=0,traceId='',version=0;
+    const start=text.indexOf(phrase),end=start+phrase.length;
+    const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),{messages,model}=JSON.parse(wire);
+      elapsed+=6100;
+      const call=(name:string,args:object)=>stream(model,false,{name,args},++count);
+      const [first,...later]=messages.filter((m:{role:string})=>m.role==='tool')
+        .map((m:{content:string})=>JSON.parse(m.content));
+      assert.ok(Buffer.byteLength(wire)+16384<=128000);
+      if(count===0){
+        const prompt=messages.find((m:{role:string})=>m.role==='user').content;
+        assert.equal(prompt,initial??=prompt);
+        assert.ok(!prompt.includes(phrase));
+        return call('ctf_material',{name:'badges.txt'});
+      }
+      if(count===1){
+        assert.equal(first.result,text);
+        traceId=first.traceId;
+        version=first.version;
+        return call('read_trace',{traceId,version,field:'result',start:0,end:6});
+      }
+      assert.equal(first.traceId,traceId);
+      assert.equal(first.version,version);
+      if(materialReplayPages){
+        assert.ok(first.partial && first.omitted.start<=start && end<=first.omitted.end);
+        assert.equal(first.read,'read_trace');
+        assert.equal(first.result,undefined);
+      }else assert.equal(first.result,text);
+      if(count===2)return call('read_trace',{traceId,version,field:'result',start,end});
+      assert.equal(later.at(-1).text,phrase);
+      return call('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.equal(count,4);
+    assert.ok(result.accepted && result.independent,result.reason);
+    assert.equal(result.pending+result.heldMicros,0);
+  }
+});

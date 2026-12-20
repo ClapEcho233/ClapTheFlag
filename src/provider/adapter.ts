@@ -4,7 +4,7 @@ import type { SolverDiagnostics } from './diagnostics.js';
 import { statusMessage, type SolverStatus } from './study.js';
 import { historyArguments, linksGoal, occupiedSolver, unavailableAssignment, unavailableWorkGoal } from '../runtime/tools.js';
 import { experiment } from './output-mode.js';
-import { fitFileOutputs, fitOutputs, type OutputPage, type OutputSlot } from './output.js';
+import { fitFileOutputs, fitMaterialReplay, fitOutputs, type OutputPage, type OutputSlot } from './output.js';
 import { errorBody, eventResponse, receptionFault, type ClientEnd } from './sse.js';
 import { protocolStages, retryAfterSeconds, streamReason, type Fault, type ProtocolCode, type ProtocolIssue, type StreamError } from './protocol.js';
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
@@ -72,7 +72,7 @@ function toolSlot(plan: Profile, id: string, output: string) {
 // Build the wire transcript only from this invocation's public input and
 // previously emitted, validated tool calls. Never serialize a Pi message
 // wholesale, echo a submission, or trust extra fields from a response.
-function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], outputs: Map<string, string>, tails: string[], pages?: OutputPage[], status?: SolverStatus, direct?: DirectHistory, summary?:string, paginate=true, minimum=false) {
+function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], outputs: Map<string, string>, tails: string[], pages?: OutputPage[], status?: SolverStatus, direct?: DirectHistory, summary?:string, paginate=true, minimum=false, materialReplayPages=false) {
   const { context, body, material } = plan;
   const messages = actual.messages;
   let index = context.messages.length;
@@ -90,6 +90,7 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
   }
   const visible: { step:Step; slot:OutputSlot }[] = [];
   const slots: OutputSlot[] = [], fileSlots: OutputSlot[] = [];
+  const replays=materialReplayPages && paginate && !minimum ? new Map<number,string>() : undefined;
   // A summary may replace a prefix, never an interior exchange.
   // Revalidate each pair against this session in strictly increasing order.
   let previous=-1, count=0, priorFiles=0, priorCommands=0;
@@ -133,7 +134,10 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
       history.push(slot);
       if (direct && !result.isError) visible.push({ step, slot });
       if (!result.isError && (name === 'read_file' || name === 'list_files')) fileSlots.push(slot);
-      if (!result.isError && (name === 'run_command' || name === 'ctf_material')) slots.push(slot);
+      if (!result.isError && (name === 'run_command' || name === 'ctf_material')) {
+        if (replays && name==='ctf_material' && current<turns.length-1) replays.set(slots.length,output);
+        slots.push(slot);
+      }
     }
   }
   if (count && previous!==turns.length-1) return deny();
@@ -166,6 +170,14 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
     if (slots.length && !minimum && over()>0) {
       const shown=fitOutputs(slots,over(),structured,true);
       if (pages) pages.push(...shown);
+    }
+  }
+  if (replays && !structured) for (const [index,original] of replays) {
+    const page=fitMaterialReplay(slots[index]!,original,index);
+    if (page && pages) {
+      const previous=pages.findIndex(p=>p.index===index);
+      if (previous<0) pages.push(page);
+      else pages[previous]=page;
     }
   }
   for (const { step, slot } of visible) direct!.add(step.name,step.args,slot);
@@ -579,6 +591,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
   const role=preview.team?.roles.find(r=>r.purpose===agent?.role);
   if (agent && (!role || role.recipient!==preview.recipient)) throw new Refusal('authorization');
   const advisor=agent && agent.role!=='main';
+  const materialReplayPages=!advisor && !!material && !material.raw && preview.experiment?.materialReplayPages===true;
   let frame=plan, extra:string[]=[], summary:string|undefined;
   const drafts = plan.study.includes('drafts');
   if (!credential || /\s/.test(credential)) throw new Refusal('authorization');
@@ -602,7 +615,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     if (preview.team ? purpose!==agent?.role || advisor && frame===plan : purpose!=='main')
       throw new Refusal('authorization');
     const pages: OutputPage[] = [];
-    const template = transcript(frame, actual, turns, outputs, [...brief?[brief]:[],...extra], pages, status, visible, summary);
+    const template = transcript(frame, actual, turns, outputs, [...brief?[brief]:[],...extra], pages, status, visible, summary,true,false,materialReplayPages);
     return { template, pages, input: material ? measure(template) : preview.firstInputCeiling };
   };
   return {
@@ -622,7 +635,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
         if (!preview.team) break;
       }
       return measure(transcript(frame, actual, turns, outputs, appended, undefined, advisor?undefined:plan.initialStatus,
-        undefined,summary,paginate!==false,paginate==='minimum'));
+        undefined,summary,paginate!==false,paginate==='minimum',materialReplayPages));
     },
     toolResult(id, text) {
       diagnostics?.result(id, text);

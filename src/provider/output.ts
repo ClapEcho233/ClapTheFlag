@@ -1,4 +1,4 @@
-import { byteSpan } from '../evidence/traces.js';
+import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import { MODE_PLACEHOLDER } from '../evidence/capture.js';
 import type { OutputExperiment } from './output-mode.js';
 import { blockLayout, layout, regions, wireSize } from './structure.js';
@@ -10,6 +10,28 @@ export type OutputPage = { index: number; bytes: number } &
 function write(slot: OutputSlot, text: string) {
   if ('content' in slot) slot.content = text;
   else slot.output = text;
+}
+
+// Run after required paging. Only shorten a prior, validated material result.
+// Never replace a smaller legal view or reveal part of a previously omitted gap.
+export function fitMaterialReplay(slot: OutputSlot, original: string, index: number) {
+  const {result,...meta}=JSON.parse(original);
+  if (typeof result!=='string' || !result.isWellFormed() || !meta.traceId ||
+      !Number.isSafeInteger(meta.version) || meta.version<1 || meta.field!=='result' || meta.partial) return;
+  const source=Buffer.from(result), bytes=source.length;
+  if (bytes<=PAGE_BYTES) return;
+  const head=byteSpan(source,0,Math.ceil(PAGE_BYTES/2));
+  const tail=byteSpan(source,bytes-Math.floor(PAGE_BYTES/2),bytes);
+  const omitted={start:head.end,end:tail.start};
+  const text=JSON.stringify({...meta,bytes,partial:true,head,tail,omitted,read:'read_trace'});
+  const current='content' in slot?slot.content:slot.output;
+  if (wireSize(text)>=wireSize(current)) return;
+  if (current!==original) {
+    const gap=JSON.parse(current).omitted;
+    if (!gap || omitted.start>gap.start || omitted.end<gap.end) return;
+  }
+  write(slot,text);
+  return {index,bytes,...omitted};
 }
 
 // Slots are freshly built wire fields, already matched against the original

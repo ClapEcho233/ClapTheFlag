@@ -32,13 +32,14 @@ export type BenchRecipe = {
   sourcePages?: boolean;
   signalProgress?: boolean;
   compactReceipts?: boolean;
+  materialReplayPages?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -104,6 +105,12 @@ export function benchRecipe(input: BenchRecipe) {
        (!r.summarySpace || !r.pageFirst || !r.settings.every(s=>s==='collaboration')))
       throw new Error('turnSpace requires Flash collaboration, summarySpace and pageFirst');
     if(input.turnSpace)r.turnSpace=input.turnSpace;
+  }
+  if(fields.has('materialReplayPages')){
+    if(typeof input.materialReplayPages!=='boolean' || input.materialReplayPages &&
+       (r.turnSpace!=='half' || (r.minIntervalMs??0)<6000))
+      throw new Error('materialReplayPages requires a serial Flash contest with half turnSpace');
+    if(input.materialReplayPages)r.materialReplayPages=true;
   }
   if(fields.has('waitForAdvice')){
     if(typeof input.waitForAdvice!=='boolean' || input.waitForAdvice &&
@@ -243,6 +250,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.waitForAdvice && {waitForAdvice:true}),
   ...(r.waitForCompression && {waitForCompression:true}),
   ...(r.compactReceipts && {compactReceipts:true}),
+  ...(r.materialReplayPages && {materialReplayPages:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
@@ -291,6 +299,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
           spec.experiment?.[k]!==recipe[k] || spec.purposes.includes(k)!==!!recipe[k]) ||
         !isDeepStrictEqual(first.memoryStudy,spec.memoryStudy))
       throw new Error('Incompatible contest memory');
+    if(spec.experiment?.materialReplayPages!==recipe.materialReplayPages)throw new Error('Incompatible materialReplayPages');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half'))
@@ -365,6 +374,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}),
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
       ...(spec.experiment?.compactReceipts && {compactReceipts:true}),
+      ...(spec.experiment?.materialReplayPages && {materialReplayPages:true}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...(spec.experiment?.wordHits && {wordHits:spec.experiment?.wordHits}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
@@ -465,6 +475,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
       !isDeepStrictEqual(preview.memoryStudy,spec.memoryStudy) ||
       preview.experiment?.compactReceipts!==spec.experiment?.compactReceipts ||
+      preview.experiment?.materialReplayPages!==spec.experiment?.materialReplayPages ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
@@ -558,6 +569,7 @@ export async function previewBench(id:string,lab?:string) {
       ...(item.preview.memoryStudy && {memoryStudy:item.preview.memoryStudy}),
       ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
       ...(item.preview.experiment?.compactReceipts && {compactReceipts:true}),
+      ...(item.preview.experiment?.materialReplayPages && {materialReplayPages:true}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),

@@ -24,11 +24,11 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForAdvice?:boolean;waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;
+  waitForAdvice?:boolean;waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -50,6 +50,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.briefSummary;
   delete copy.summarySpace;
   delete copy.turnSpace;
+  delete copy.materialReplayPages;
   for(const purpose of ['organize','semantic'] as const){
     if(Object.hasOwn(records,purpose) && typeof records[purpose]!=='boolean')throw new Error('Invalid memory option');
     delete copy[purpose];
@@ -81,6 +82,10 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if ((copy.organize || copy.semantic || copy.waitForAdvice || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if(records.turnSpace)copy.turnSpace=records.turnSpace;
+  if(Object.hasOwn(records,'materialReplayPages')) {
+    if(typeof records.materialReplayPages!=='boolean')throw new Error('Invalid materialReplayPages');
+    if(records.materialReplayPages)copy.materialReplayPages=true;
+  }
   if (records.privateWork) copy.privateWork=true;
   return copy;
 }
@@ -230,6 +235,9 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
   if (experiment?.turnSpace!==undefined && (experiment.turnSpace!==true && experiment.turnSpace!=='half' || !experiment.summarySpace || !experiment.pageFirst))
     throw new Error('turnSpace requires summarySpace and pageFirst');
+  if (experiment?.materialReplayPages && (experiment.turnSpace!=='half' || !material || !maxSubmissions ||
+      limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || structuredOutput))
+    throw new Error('materialReplayPages requires a serial local Flash contest with half turnSpace');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
@@ -359,6 +367,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'waitForCompression')) throw new Error('waitForCompression is a benchmark option');
   if (practice && Object.hasOwn(practice,'briefSummary')) throw new Error('briefSummary is a benchmark option');
   if(practice && ['organize','semantic'].some(k=>Object.hasOwn(practice,k))) throw new Error('Memory option requires a frozen plan');
+  if (practice && Object.hasOwn(practice,'materialReplayPages')) throw new Error('materialReplayPages is a benchmark option');
   if (practice && Object.hasOwn(practice,'turnSpace')) throw new Error('turnSpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'summarySpace')) throw new Error('summarySpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'developmentOf')) throw new Error('developmentOf is a benchmark option');
