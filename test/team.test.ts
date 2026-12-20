@@ -284,6 +284,54 @@ test('E0 two SQLite connections cannot claim two handoffs, forge a role, or spen
   assert.equal(runtime.leases.find(l=>l.agent.session===a.session)!.starts,1);
 });
 
+for(const mode of ['clear','reserved','uncertain','submitted','cancelled','revoked','expired','stale'] as const)
+test('T07 T28 declining an unstarted resume is fenced by the current handoff and ledger / '+mode,t=>{
+  const p=scope(),frozen=previewTeam({...plan,requests:1,maxBranches:3},
+    {cleanRoomRetries:0,maxOutputTokens:512,contextWindow:100000},note);
+  p.team=frozen;
+  p.taskHash=frozen.task;
+  p.limits.cleanRoomRetries=0;
+  p.grants=frozen.roles.map(({purpose})=>({purpose,role:roleFor[purpose],categories:[...categories],
+    recipient:p.recipient,versions:frozen.sources,revision:'r',expires:p.solveAt}));
+  const {book,binding,clock}=lab(t,p);
+  const solver={role:'main' as const,session:'solver',worker:binding.worker,branch:binding.branch};
+  const req={agent:solver,purpose:solver.role,action:'work',payload:'body',input:frozen.first,output:512,
+    manifest:[{category:'prompt' as const,versions:frozen.sources}]};
+  book.enterSession(binding,solver);
+  const first=book.reserve(binding,req);
+  assert.ok(first.ok && book.markSent(binding,first.request.id,req.payload).ok);
+  assert.ok(book.submitted(p.job,first.request.id).ok);
+  book.settle(p.job,first.request.id,{input:frozen.first,output:1,cacheRead:0,cacheWrite:0});
+  book.deliver(binding,first.request.id,'ok');
+  book.leaveSession(binding,solver,'paused');
+  const h=book.handoff(binding),agent={...solver,handoff:h.id};
+  book.enterSession(binding,agent);
+  if(mode==='cancelled')book.stop(p.job,'cancelled');
+  if(mode==='revoked')book.revoke(p.job,'main');
+  if(mode==='expired')clock.now=h.until;
+  if(mode==='reserved'||mode==='uncertain'||mode==='submitted'){
+    const next=book.reserve(binding,{...req,agent,action:'next'});
+    assert.ok(next.ok);
+    if(mode!=='reserved'){
+      assert.ok(book.markSent(binding,next.request.id,req.payload).ok);
+      if(mode==='uncertain')book.cancel(p.job,next.request.id);
+      else assert.ok(book.submitted(p.job,next.request.id).ok);
+    }
+  }
+  const before=book.state(p.job),balance=book.balance(p.job);
+  const origin=mode==='stale'?{...binding,epoch:binding.epoch+1}:binding;
+  assert.equal(book.declineUnstartedResume(origin,agent),mode==='clear');
+  const after=book.state(p.job);
+  assert.equal(after.rounds,before.rounds);
+  assert.deepEqual(book.balance(p.job),balance);
+  if(mode==='clear'){
+    assert.equal(book.declineUnstartedResume(binding,agent),false);
+    assert.deepEqual(book.handoff(binding),h);
+    assert.throws(()=>book.enterSession(binding,agent));
+    book.enterSession(binding,{...agent,session:'another',branch:'another'});
+  }else assert.deepEqual(after.collaboration,before.collaboration);
+});
+
 for (const mode of ['yield','cancel','revoke','spare'] as const)
 test('E0 T07 a waiting Solver keeps its identity across a management turn / '+mode,t=>{
   const p=scope();

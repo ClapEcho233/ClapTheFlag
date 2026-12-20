@@ -111,6 +111,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     manager??agent('management',randomUUID()),now());
   if (s.hash!==plan.hash || s.root!==binding.branch || manager && digest(s.manager)!==digest(manager))
     throw new Refusal('authorization');
+  const recoveredGap=s.gap?.id;
   // Reject stale transfer capabilities before replaying a wake or exposing
   // a checkpoint index, even if the stored object carries today's plan hash.
   if (o.privateWork && (s.solvers.some(x=>x.inherit!==undefined || x.snapshot!==undefined) ||
@@ -1097,6 +1098,17 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         if (!o.management || !contextLimited || !x.started || openBlock()) {
           if (ongoing().length<=1 || !contextLimited && outcome.cause!=='round_limit') stop(outcome.cause);
           if (cause) return;
+        }
+        // Brief trimming and Pi compaction may still fail after selection.
+        // Reuse the original handoff without reopening its management turn.
+        if(contextLimited && s.gap?.successor===a.session){
+          if(s.gap.id===recoveredGap || s.gap.id!==a.handoff || p.remaining()<=0 ||
+             branchSlots()<=0 && !paused().length || !book.declineUnstartedResume(binding,a)){
+            stop(outcome.cause);
+            return;
+          }
+          delete s.gap.successor;
+          s.gap.decided=true;
         }
         delete x.switch;
       }

@@ -491,6 +491,28 @@ export class Ledger {
       this.#log(w,'session_leave',{agent,phase});
     });
   }
+  // Only a resumed context rejected before its first main admission can
+  // relinquish this handoff. Retire its lease in the same transaction.
+  declineUnstartedResume(binding:Binding,agent:Agent) {
+    return this.#change(binding.job,w=>{
+      const runtime=w.collaboration;
+      const h=runtime?.handoffs.find(h=>h.id===agent.handoff);
+      const lease=runtime?.leases.find(l=>l.agent.session===agent.session);
+      const main=w.grants.find(g=>g.purpose==='main');
+      if(!this.#gate(w,binding).ok || !main || w.at>=main.expires ||
+         !w.plan.team?.sources.every(v=>main.versions.includes(v)) ||
+         !h?.resumed || h.session!==agent.session || h.request || h.started!==undefined || w.at>=h.until ||
+         !lease || lease.epoch!==binding.epoch || lease.root!==binding.branch || lease.phase!=='running' ||
+         agent.role!=='main' || digest(lease.agent)!==digest(agent) ||
+         this.attempts(binding.job).some(r=>r.stage==='accepted' || held(r) ||
+           r.agent?.handoff===h.id && r.purpose==='main'))return false;
+      lease.phase='ended';
+      delete h.session;
+      delete h.resumed;
+      this.#log(w,'session_leave',{agent,phase:'ended',unstarted:true});
+      return true;
+    });
+  }
   handoff(binding:Binding) {
     return this.#change(binding.job,w=>{
       const runtime=w.collaboration;

@@ -1031,6 +1031,50 @@ test('E1 T07 return target / '+(direct?'explicit':'oldest')+' / '+(tight?'tight'
   assert.equal(r.usage.pending,0);
 });
 
+for(const mode of ['fits','too-large','compact','direct','manager','none'] as const)
+test('E1 T07 a full handoff skips an unadmittable return before committing its successor / '+mode,async t=>{
+  const oversized=mode!=='fits' && mode!=='manager';
+  const serial={...team,requests:1,maxBranches:3};
+  const cfg={...config,maxOutputTokens:4096,allowCompaction:mode==='compact'};
+  const contextWindow=previewTeam(serial,cfg,note).first+cfg.maxOutputTokens+1800;
+  let n=0;
+  const {r,requests,state,events}=await run(t,({request,context})=>{
+    if(request.purpose==='compression')return {...answer('short summary'),usage:usage(5)};
+    if(request.purpose==='management' && mode==='manager' && n===3){
+      const input=JSON.parse(String(context.messages[1]!.content));
+      return tool('arrange',{op:'resume',session:input.solvers[1].session,reason:'use second route'});
+    }
+    if(request.purpose==='management')return {...command('wait'),usage:usage(5)};
+    if(++n===1)return {reply:fauxAssistantMessage([
+      {type:'text',text:'a'.repeat(oversized?3000:12)},
+      fauxToolCall('signal',{kind:'handoff',reason:'keep this route'})
+    ],{stopReason:'toolUse'}),usage:usage(5)};
+    if(n===2)return tool('signal',{kind:mode==='none'?'end':'handoff',reason:'another route'});
+    if(mode==='direct'){
+      if(n===3)return tool('explore',{op:'list'});
+      if(n===4)return tool('explore',{op:'return',session:JSON.parse(lastTool(context)).paused[0].session});
+    }
+    if(n===3)return tool('signal',{kind:'end',reason:'return to an earlier route'});
+    return pass();
+  },{now:()=>100,team:serial,config:{...cfg,contextWindow}});
+  const main=requests.filter(q=>q.purpose==='main');
+  const gaps=state.collaboration!.handoffs;
+  assert.equal(gaps.length,3);
+  assert.equal(r.usage.pending,0);
+  assert.equal(state.rounds,main.length);
+  if(mode==='none'){
+    assert.equal(r.reason,'window_exhausted');
+    assert.equal(main.length,3);
+    assert.equal(gaps[2]!.request,undefined);
+    return;
+  }
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(main.length,mode==='direct'?5:4);
+  assert.equal(main.at(-1)!.agent!.session,main[mode==='fits'?0:1]!.agent!.session);
+  assert.deepEqual(gaps.map(h=>h.request),[main[1]!.id,main[2]!.id,main.at(-1)!.id]);
+  assert.equal(events.filter(e=>e.name==='continued' && e.handoff===gaps[2]!.id).length,1);
+});
+
 for(const pause of [true,false])test('E1 C11 the frozen branch ceiling preserves an eligible paused solver / '+pause,async t=>{
   const serial={...team,maxBranches:1};
   let n=0;
