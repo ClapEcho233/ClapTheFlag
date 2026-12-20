@@ -31,7 +31,7 @@ export type BenchRecipe = {
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
   advicePages?: boolean;
-  signalProgress?: boolean;
+  signalProgress?: boolean|'reply';
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
@@ -150,9 +150,9 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.passProposal)r.passProposal=input.passProposal;
   }
   if(fields.has('signalProgress')){
-    if(typeof input.signalProgress!=='boolean' || input.signalProgress && r.passProposal!=='direct')
+    if(typeof input.signalProgress!=='boolean' && input.signalProgress!=='reply' || input.signalProgress && r.passProposal!=='direct')
       throw new Error('signalProgress requires direct proposal delivery');
-    if(input.signalProgress)r.signalProgress=true;
+    if(input.signalProgress)r.signalProgress=input.signalProgress;
   }
   for(const purpose of ['organize','semantic'] as const){
     if(!fields.has(purpose))continue;
@@ -276,7 +276,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
     reviewMicros:r.capMicros,storageBytes:2000000,
     ...(full && r.sourcePages && {sourcePages:true}),
     ...(full && r.advicePages && {advicePages:true}),
-    ...(full && r.signalProgress && {signalProgress:true}),
+    ...(full && r.signalProgress && {signalProgress:r.signalProgress}),
     ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }

@@ -136,6 +136,11 @@ function checkScope(p: Scope) {
     throw new Error('Invalid development scope');
   if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');
+  if (team?.options.signalProgress==='reply' && (!benchmark || p.estimateCurrency!=='TOK' ||
+      p.recipient!==contestMemoryRecipient || !p.family || !p.family.freshOnly && !dev || (p.limits.minIntervalMs??0)<6000 ||
+      team.options.passProposal!=='direct' || !team.options.handoffHints || !team.options.showAdvice ||
+      !team.options.management || team.options.requests!==1 || team.options.solvers!==1 || !team.options.maxBranches))
+    throw new Error('Invalid reply scope');
   if (team?.options.advicePages!==undefined && (team.options.advicePages!==true || !p.pageFirst ||
       p.recipient!==contestMemoryRecipient || !p.taskHash || (p.limits.minIntervalMs??0)<6000 || p.retry ||
       !team.options.showAdvice || !team.options.management || !team.options.planning || !team.options.independent ||

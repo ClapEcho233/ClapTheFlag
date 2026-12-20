@@ -658,19 +658,27 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
             item.rev!==ref.rev || !item.paragraphs[0])continue;
         const valid=()=>!board.withheldAdvice(view,ref) && currentRefs(view,[ref]);
         if(!valid())continue;
-        const content=JSON.stringify(proposal?{proposal:{...reference(item),classification:'author_opinion',
+        const message=proposal?{proposal:{...reference(item),classification:'author_opinion',
           author:'management',question:item.title,basis:item.paragraphs[0].basis}}:
           {advice:{...reference(item),classification:'author_opinion',
-          finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}});
-        const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
-        if(unsent?.action===action && digest(context)!==unsent.payload)continue;
-        let input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
-        if(o.advicePages && input+scope.limits.maxOutputTokens>scope.limits.contextWindow)
-          input=sessions.get(session)?.adapter?.adviceSize?.(context)??input;
-        const need=upperBound(scope.price,input,scope.limits.maxOutputTokens),balance=book.balance(job);
-        if(need.tokens>scope.limits.contextWindow || need.tokens>balance.tokens.available! ||
-            need.micros>balance.micros.available! || !canRecordAdvice(t,view,context.messages,ref))continue;
-        return {context,content,items,valid,submitted:()=>t.reads.push({...ref,advice:'auto'})};
+          finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}};
+        // Keep the complete proposal if the optional reply hint does not fit.
+        // Recovery may only replay the exact variant previously reserved.
+        let selected;
+        for(const reply of proposal && o.signalProgress==='reply'?[false,true]:[false]){
+          const content=JSON.stringify(reply?{...message,replyHint:
+            '管理者看不到私有计算。可同轮用 signal，kind 选 progress，reason 简述核对结果、排除条件或疑点。'}:message);
+          const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
+          if(unsent?.action===action && digest(context)!==unsent.payload)continue;
+          let input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
+          if(o.advicePages && input+scope.limits.maxOutputTokens>scope.limits.contextWindow)
+            input=sessions.get(session)?.adapter?.adviceSize?.(context)??input;
+          const need=upperBound(scope.price,input,scope.limits.maxOutputTokens),balance=book.balance(job);
+          if(need.tokens>scope.limits.contextWindow || need.tokens>balance.tokens.available! ||
+              need.micros>balance.micros.available! || !canRecordAdvice(t,view,context.messages,ref))break;
+          selected={context,content};
+        }
+        if(selected)return {...selected,items,valid,submitted:()=>t.reads.push({...ref,advice:'auto'})};
       }
     }};
   }

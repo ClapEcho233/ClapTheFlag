@@ -2964,21 +2964,42 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
   assert.deepEqual({managers,mains,issued,seen,described},{managers:expected,mains:6,issued:7+expected,seen:Number(!!passProposal),described:!!passProposal});
 });
 
-test('T25 T28 T31 signalProgress is optional and reaches only a later management request',async t=>{
+for(const mode of ['original','reply','tight','combined'] as const)
+test('T25 T28 T31 signalProgress is optional and reaches only a later management request / '+mode,async t=>{
+  const signalProgress=mode==='original'?true:'reply' as const;
   const {root,doc,options}=contestLab(t);
   const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,
     showAdvice:true,handoffHints:true,waitForAdvice:true,passProposal:'direct' as const};
   assert.deepEqual(benchRecipe({...base,signalProgress:false}),benchRecipe(base));
   for(const bad of [{passProposal:true},{passProposal:false},{minIntervalMs:5999},{signalProgress:1},
     {signalProgress:null},{handoffHints:false},{settings:['management']},{dataset:'InterCode-CTF'}])
-    assert.throws(()=>benchRecipe({...base,signalProgress:true,...bad} as BenchRecipe));
-  const frozen=await freezeBench({...base,signalProgress:true},root);
+    assert.throws(()=>benchRecipe({...base,signalProgress,...bad} as BenchRecipe));
+  const frozen=await freezeBench({...base,signalProgress,...(mode==='combined' && {
+    waitForAdvice:'measured',advicePages:true,pageFirst:true,sourcePages:true,semantic:true,semanticHints:true,
+    wordHits:'scoped',privateWork:true,sharePublished:true,showTime:true,summarySpace:true,turnSpace:'half',
+    waitForCompression:true,windowCut:true,briefSummary:true,
+    ...(process.env.CTF_TEST_PYTHON_KITS==='1' && {pythonKits:['misc','scientific'] as ['misc','scientific'],
+      kitMemoryMiB:256,compactReceipts:true}),
+  })},root);
   const {rows}=await selectBench(frozen.id,[doc.id],root);
   const preview=await previewBench(frozen.id,root);
   assert.equal(preview.sent,0);
   assert.equal(preview.trials[0]!.team,undefined);
-  assert.equal(preview.trials[1]!.team!.options.signalProgress,true);
-  assert.equal(frozen.arms[1]!.team!.options.signalProgress,true);
+  assert.equal(preview.trials[1]!.team!.options.signalProgress,signalProgress);
+  assert.equal(frozen.arms[1]!.team!.options.signalProgress,signalProgress);
+  let refused=false;
+  if(mode==='tight'){
+    const {Calls}=await import('../src/runtime/calls.js');
+    const measure=Calls.prototype.inputSize;
+    t.mock.method(Calls.prototype,'inputSize',function(this:InstanceType<typeof Calls>,...args:Parameters<typeof measure>){
+      const tail=args[0].messages.at(-1);
+      if(tail?.role==='user' && String(tail.content).includes('replyHint')){
+        refused=true;
+        return 128000;
+      }
+      return measure.apply(this,args);
+    });
+  }
   const now=Date.now,detail='Two printed colours differ',question='Can the two readings be compared?';
   let elapsed=0,managers=0,mains=0,issued=0,seen=0;
   t.mock.method(Date,'now',()=>now()+elapsed);
@@ -2991,6 +3012,16 @@ test('T25 T28 T31 signalProgress is optional and reaches only a later management
       const users=messages.filter((m:{role:string})=>m.role==='user').flatMap((m:{content:string})=>{
         try{return [JSON.parse(m.content)];}catch{return [];}
       });
+      const selected=users.find((u:{proposal?:{question:string}})=>u.proposal?.question===question);
+      const hint=(mode==='reply'||mode==='combined') && !!selected;
+      assert.equal(wire.includes('replyHint'),hint);
+      if(selected){
+        assert.equal(row.arm,'B');
+        assert.equal(tool('arrange'),undefined);
+        assert.deepEqual(selected.proposal,{id:selected.proposal.id,rev:1,classification:'author_opinion',
+          author:'management',question,basis:[]});
+        if(hint)assert.match(selected.replyHint,/管理者.*私有.*可.*同轮.*signal.*progress.*reason/);
+      }
       if(tool('arrange')){
         assert.equal(row.arm,'B');
         assert.equal(++managers,1);
@@ -3019,6 +3050,7 @@ test('T25 T28 T31 signalProgress is optional and reaches only a later management
     assert.equal(r.pending+r.heldMicros,0);
   }
   assert.deepEqual({managers,mains,issued,seen},{managers:1,mains:6,issued:8,seen:1});
+  assert.equal(refused,mode==='tight');
 });
 
 for(const materialReplayPages of [false,true])
@@ -3173,15 +3205,16 @@ test('T25 T31 advicePages freezes only the collaboration arm, with no new tools 
   assert.deepEqual(preview.trials.map(q=>q.team?.options.advicePages),[undefined,true]);
 });
 
-type AdviceMode='direct'|'both'|'latest'|'compact'|'room'|'mixed';
+type AdviceMode='direct'|'both'|'latest'|'compact'|'room'|'mixed'|'reply';
 async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
   const {Calls}=await import('../src/runtime/calls.js');
   const {LocalTrace}=await import('../src/runtime/trace.js');
-  const mixed=mode==='mixed',both=mode==='both';
+  const mixed=mode==='mixed',both=mode==='both',protectLatest=mode==='latest'||mode==='reply';
   const {root,doc,options}=contestLab(t,mixed?Buffer.from('blue label\n'.repeat(600)):undefined);
   const plan=await freezeBench({...options,capMicros:2000000,totalMicros:4000000,maxSubmissions:3,
     minIntervalMs:6100,privateWork:true,showAdvice:true,advicePages,handoffHints:true,waitForAdvice:mixed?'measured':true,
     passProposal:'direct',sourcePages:true,showTime:true,pageFirst:true,windowCut:true,waitForCompression:true,
+    ...(mode==='reply' && {signalProgress:'reply' as const}),
     ...(mixed && {summarySpace:true,turnSpace:'half',materialReplayPages:true,signalProgress:true})},root);
   const {rows}=await selectBench(plan.id,[doc.id],root);
   const question='Do both sample labels have two colors?';
@@ -3248,7 +3281,10 @@ async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
         if(!['tool','user'].includes(msg.role))continue;
         let q;
         try{q=JSON.parse(msg.content);}catch{continue;}
-        if(msg.role==='user' && q?.proposal){sent.push([n,'proposal']);appendices.push(q.proposal);}
+        if(msg.role==='user' && q?.proposal){
+          sent.push([n,'proposal']);appendices.push(q.proposal);
+          assert.equal(!!q.replyHint,mode==='reply');
+        }
         if(msg.role==='user' && q?.advice){sent.push([n,'advice']);appendices.push(q.advice);}
         if(q?.omitted)gaps.push([q.omitted.start,q.omitted.end]);
         if(q?.result){
@@ -3262,9 +3298,9 @@ async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
       if(n<=3)return send('write_file',{path:'work/'+n,text:'x'.repeat(n===1?5000:mixed?35000:mode==='room'?34000:38000)});
       if(n===4 && mixed)return send('ctf_material',{name:'badges.txt'});
       if(n<=6)return send('read_file',{path:'work/1',start:0,end:2000});
-      const excess=mode==='latest'?2650:mode==='compact'?7600:mode==='room'?-7500:100;
+      const excess=protectLatest?2650:mode==='compact'?7600:mode==='room'?-7500:100;
       if(n===7)return send('signal',{kind:'help',reason:'review '+('a'.repeat(Math.max(1,128000-max_tokens-bytes+excess)))});
-      if(n===8 && mode==='latest')return send('read_file',{path:'work/1',start:0,end:2000});
+      if(n===8 && protectLatest)return send('read_file',{path:'work/1',start:0,end:2000});
       if(n===8 && both)return send('goal',{question:'Which row is green?',basis:[]});
       if(n<11)return send('explore',{op:'list'});
       return send('ctf_submit',{candidate:'example{made-up}'});
@@ -3286,7 +3322,7 @@ async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
   assert.equal(submitted,n);
   assert.ok(trace.every(v=>v.output===16384 && v.bytes+v.output<=128000));
   const expected=!advicePages && mode!=='room'?[]:both?[[9,'advice'],[10,'proposal']]:
-    [[mode==='latest'?10:mode==='compact'?8:9,'proposal']];
+    [[protectLatest?10:mode==='compact'?8:9,'proposal']];
   assert.deepEqual(sent,expected);
   assert.deepEqual(delivered,sent);
   for(const [i,[,label]] of sent.entries()){
@@ -3295,14 +3331,14 @@ async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
     assert.deepEqual(item,{rev:1,classification:'author_opinion',basis:[],
       ...(label==='proposal'?{id:decisions[0]!.goal,question,author:'management'}:{...answer,id:item.id})});
   }
-  if(mode==='latest'){
+  if(protectLatest){
     assert.equal(trace[8]!.files.at(-1),2000);
     assert.ok(trace[8]!.files.slice(0,-1).every(end=>end<100));
   }
   return {trace,sent};
 }
 
-for(const mode of ['direct','both','latest','compact','room','mixed'] as const)
+for(const mode of ['direct','both','latest','compact','room','mixed','reply'] as const)
 test('T07 T25 T28 advicePages reuses only already paged history / '+mode,async t=>{
   let reference:Awaited<ReturnType<typeof advicePageRun>>;
   await t.test('off',async child=>{reference=await advicePageRun(child,mode,false);});

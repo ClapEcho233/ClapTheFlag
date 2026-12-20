@@ -203,6 +203,26 @@ test('T42 materialReplayPages is off by default, requires half and is pinned to 
     assert.throws(()=>profile('raccoon',practice,false,{...records,materialReplayPages:true,...invalid} as ExperimentSlot));
 });
 
+test('T25 T31 signalProgress reply is a serial contest B setting without additional tool or prompt changes',t=>{
+  const {practice,records}=sample(t);
+  const options={...team.options,showAdvice:true,handoffHints:true,passProposal:'direct' as const,signalProgress:true};
+  const before={...practice,team:{...team,options}};
+  const on={...practice,team:{...team,options:{...options,signalProgress:'reply' as const}}};
+  const full={...records,arm:'B'};
+  const old=profile('raccoon',before,false,full),enabled=profile('raccoon',on,false,full);
+  assert.equal(enabled.preview.team?.options.signalProgress,'reply');
+  assert.notEqual(enabled.preview.team?.hash,old.preview.team?.hash);
+  assert.deepEqual(enabled.preview.team?.roles,old.preview.team?.roles);
+  assert.deepEqual(enabled.body,old.body);
+  const {paired:_,...dev}=full;
+  assert.equal(profile('raccoon',on,false,{...dev,developmentOf:'b'.repeat(64)}).preview.team?.options.signalProgress,'reply');
+  for(const patch of [{arm:'A'},{arm:'single'},{dataset:'InterCode-CTF'}])
+    assert.throws(()=>profile('raccoon',on,false,{...full,...patch} as ExperimentSlot));
+  assert.throws(()=>profile('raccoon',{...on,egress:{...practice.egress,minIntervalMs:5999}},false,full));
+  for(const patch of [{showAdvice:false},{handoffHints:false},{passProposal:true},{requests:2},{signalProgress:'always'}])
+    assert.throws(()=>profile('raccoon',{...on,team:{...team,options:{...options,...patch} as typeof options}},false,full));
+});
+
 test('T07 T25 T31 advicePages is scoped to the frozen Solver of a serial contest B plan',t=>{
   const {practice,records}=sample(t);
   const opts={...team.options,showAdvice:true};
