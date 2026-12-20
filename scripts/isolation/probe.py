@@ -251,6 +251,101 @@ print("ok")
     return checks
 
 
+def linux_kits():
+    """Opt-in only. Ordinary isolation checks do not require installed wheels."""
+    check(sys.platform == 'linux', 'Linux required')
+    lock = json.loads(g.LINUX_LOCK.read_bytes())
+    root = g.HERE.parents[1] / 'data' / 'python-kits' / lock['id']
+    checks, charges = {}, {}
+    both = ['misc', 'scientific']
+
+    def trial(code, use, mib, **options):
+        resources = dict(cpuSeconds=8 if use else 2, memoryBytes=mib << 20)
+        work = dict(files={'work/staged': ''}, writes=['work/staged'], resources=resources)
+        if use:
+            work['kits'] = dict(root=str(root), hashes=lock['hashes'], use=use)
+        return g.compute(b'fixture', dict(command='python3', code=code), work=work, **options)
+
+    code = """
+import importlib.util, os, resource, socket
+def denied(call):
+    try: call()
+    except OSError: return
+    raise AssertionError('isolation missing')
+assert os.geteuid() != 0 and os.getpid() == 1
+assert resource.getrlimit(resource.RLIMIT_AS) == (mib << 20,) * 2
+assert resource.getrlimit(resource.RLIMIT_CPU) == ((8 if use else 2),) * 2
+assert os.getenv('TMPDIR') == '/nonexistent' and 'CTF_BWRAP' not in os.environ
+for fd in range(3, 32): denied(lambda: os.fstat(fd))
+denied(socket.socket)
+denied(os.fork)
+denied(lambda: open('/etc/passwd', 'rb'))
+denied(lambda: open('input', 'wb'))
+denied(lambda: open('work/unlisted', 'wb'))
+assert not os.path.exists('/proc') and not os.path.exists('/home')
+assert (sorted(os.listdir('/kits')) if os.path.isdir('/kits') else []) == use
+for kind, package in [('misc', 'PIL'), ('scientific', 'numpy')]:
+    spec = importlib.util.find_spec(package)
+    if kind not in use:
+        assert spec is None
+        continue
+    assert spec.origin.startswith('/kits/' + kind + '/')
+    denied(lambda: open(spec.origin, 'ab'))
+    denied(lambda: open('/kits/' + kind + '/other', 'wb'))
+if 'misc' in use:
+    from PIL import Image
+    im = Image.new('L', (2, 3), 9)
+    assert im.histogram()[9] == 6
+if 'scientific' in use:
+    assert os.getenv('OPENBLAS_NUM_THREADS') == os.getenv('OMP_NUM_THREADS') == '1'
+    import numpy as np
+    assert (np.array([1,2,3]) @ np.array([5,6,7])) == 38
+    assert np.allclose(np.fft.fft([1,0,1,0]), [2,0,2,0])
+    # The two imported packages plus LAPACK's workspace can exceed 128 MiB.
+    if mib == 256 or 'misc' not in use:
+        assert np.allclose(np.linalg.solve([[2.,1.],[1.,2.]],[4.,5.]), [1.,2.])
+    if 'misc' in use: assert np.asarray(im).sum() == 54
+print('verified')
+"""
+    for use, mib in [([], 64), (['misc'], 128), (['scientific'], 128), (both, 128), (both, 256)]:
+        name = ('+'.join(use) or 'base') + '-' + str(mib)
+        result = trial('use, mib = %r, %d\n' % (use, mib) + code, use, mib)
+        check(result['exit'] == 0 and not result['reason'] and result['output'] == 'verified\n',
+              (name, result['output'][-500:]))
+        checks[name] = True
+    # A busy prefix distinguishes actual job usage from launcher overhead.
+    # Each case runs under a fresh backend. The guardian never trusts stdout
+    # or an in-job clock reading to create a billing receipt.
+    burn = 'import time\nwhile time.process_time() < 0.25: pass\n'
+    for label, tail, reason in [('success', 'pass', None), ('nonzero', 'raise SystemExit(7)', None),
+                                ('timeout', 'time.sleep(5)', 'timeout'),
+                                ('output', 'print("x"*70000)', 'output_limit')]:
+        result = trial(burn + tail, both, 256, seconds=1.5)
+        check(result['reason'] == reason and (reason or result['exit'] == (7 if label == 'nonzero' else 0)),
+              (label, result['reason'], result['exit']))
+        charges[label] = result['compute']['cpuMicros']
+    reader, writer = os.pipe()
+    started = []
+    try:
+        def cancel(pid, directory):
+            started.append((pid, directory))
+            os.write(writer, b'x')
+        result = trial(burn + 'print("ready",flush=True)\ntime.sleep(5)', both, 256,
+                       control=reader, on_start=cancel)
+        check(result['reason'] == 'cancelled' and 'files' not in result and len(started) == 1, 'cancel')
+        pid, directory = started[0]
+        check(not Path(directory).exists() and not Path('/proc', str(pid)).exists(), 'teardown')
+        checks['release'] = True
+        charges['cancel'] = result['compute']['cpuMicros']
+    finally:
+        os.close(reader)
+        os.close(writer)
+    for label, value in charges.items():
+        check(240000 <= value < 500000, ('missing or duplicated CPU', label, value))
+        checks['meter_' + label] = True
+    print(json.dumps(dict(checks=checks, cpuMicros=charges)))
+
+
 def probe():
     proof = g.proof()
     data = 'offline note\n已确认'.encode()
@@ -335,6 +430,8 @@ def probe():
 if __name__ == '__main__':
     if len(sys.argv) == 1:
         probe()
+    elif sys.argv[1:] == ['linux-kits']:
+        linux_kits()
     elif sys.argv[1] == 'controller':
         subprocess.Popen([sys.executable, '-IBS', __file__, 'supervise', sys.argv[2]], stdin=subprocess.PIPE)
         time.sleep(12)

@@ -276,6 +276,7 @@ def collect(root, ids, writes):
 KIT_NAMES = ('runtime', 'misc', 'scientific')
 KIT_ENV = dict(ENV, VECLIB_MAXIMUM_THREADS='1', OPENBLAS_NUM_THREADS='1',
                OMP_NUM_THREADS='1', OMP_THREAD_LIMIT='1', MKL_NUM_THREADS='1')
+LINUX_LOCK = HERE.parent / 'python-kits.linux-x86_64.lock.json'
 
 
 def kit_mode(path, libc):
@@ -283,6 +284,9 @@ def kit_mode(path, libc):
     if (info.st_uid not in (0, os.getuid()) or info.st_mode & (0o022 | stat.S_ISUID | stat.S_ISGID)
             or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
         raise ValueError('untrusted kit entry')
+    # Linux reflects the effective POSIX ACL group mask in the mode bits.
+    if not DARWIN:
+        return info
     # Darwin extended ACLs can grant write access despite read-only mode
     # bits. sys/acl.h: EXTENDED, FIRST_ENTRY/NEXT_ENTRY, ALLOW/DENY and
     # the data, append, removal, attribute, ACL and ownership write bits.
@@ -315,6 +319,8 @@ def kit_hash(base, libc):
         if re.search(r'[\x00-\x1f\x7f-\x9f]', name):
             raise ValueError('invalid kit path')
         info = kit_mode(path, libc)
+        if not DARWIN and stat.S_IMODE(info.st_mode) != (0o555 if stat.S_ISDIR(info.st_mode) else 0o444):
+            raise ValueError('unsealed Linux kit entry')
         if stat.S_ISDIR(info.st_mode):
             pending.extend(path.iterdir())
             continue
@@ -336,7 +342,9 @@ def kit_hash(base, libc):
 
 
 def verify_kits(kits):
-    if (not DARWIN or platform.machine() != 'arm64' or not isinstance(kits, dict) or
+    supported = (DARWIN and platform.machine() == 'arm64' or
+                 sys.platform == 'linux' and platform.machine() == 'x86_64')
+    if (not supported or not isinstance(kits, dict) or
             set(kits) != {'root', 'hashes', 'use'} or not isinstance(kits['root'], str) or
             kits['use'] not in (['misc'], ['scientific'], ['misc', 'scientific'])):
         raise ValueError('invalid Python kits')
@@ -346,17 +354,33 @@ def verify_kits(kits):
             re.search(r'[\x00-\x1f\x7f-\x9f]', str(root)) or not isinstance(hashes, dict) or set(hashes) != set(KIT_NAMES) or
             any(not isinstance(v, str) or not re.fullmatch(r'[0-9a-f]{64}', v) for v in hashes.values())):
         raise ValueError('invalid kit manifest')
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.acl_get_link_np.restype = ctypes.c_void_p
+    libc = None
+    if DARWIN:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.acl_get_link_np.restype = ctypes.c_void_p
     for parent in (*reversed(root.parents), root):
         if not stat.S_ISDIR(kit_mode(parent, libc).st_mode):
             raise ValueError('invalid kit directory')
-    if set(os.listdir(root)) != set(KIT_NAMES):
+    groups = KIT_NAMES if DARWIN else KIT_NAMES[1:]
+    if set(os.listdir(root)) != set(groups):
         raise ValueError('invalid kit roots')
-    for name in KIT_NAMES:
+    if not DARWIN:
+        manifest = kit_mode(LINUX_LOCK, None)
+        if not stat.S_ISREG(manifest.st_mode) or manifest.st_size > 65536:
+            raise ValueError('invalid Linux kit manifest')
+        lock = json.loads(LINUX_LOCK.read_bytes())
+        executable = Path('/usr/bin/python3')
+        if (root != HERE.parents[1] / 'data' / 'python-kits' / lock['id'] or
+                stat.S_IMODE(root.lstat().st_mode) != 0o555 or lock['hashes'] != hashes or
+                platform.python_version() != lock['versions']['runtime'] or
+                digest(executable.read_bytes()) != hashes['runtime']):
+            raise ValueError('changed Linux runtime or kit manifest')
+    for name in groups:
         path = root / name
         if not stat.S_ISDIR(path.lstat().st_mode) or kit_hash(path, libc) != hashes[name]:
             raise ValueError('changed Python kit')
+    if not DARWIN:
+        return Path('/usr'), executable, [str(root / name) for name in kits['use']]
     runtime = root / 'runtime'
     executable = runtime / 'bin/python3.13'
     if not stat.S_ISREG(executable.lstat().st_mode) or not os.access(executable, os.X_OK):
@@ -368,7 +392,7 @@ def verify_kits(kits):
 # only verified package roots, keeping submitted bytes out of the launcher.
 KIT_MAIN = """def _start():
     import sys
-    if (sys.version_info[:3] != (3, 13, 12) or sys.prefix != %r or
+    if (sys.version_info[:3] != %r or sys.prefix != %r or
             any(not p.startswith(sys.prefix + '/') for p in sys.path)):
         raise SystemExit('unexpected Python runtime')
     sys.path.extend(%r)
@@ -397,8 +421,8 @@ _start()
 def program(root, spec, filters, work=None):
     name = spec['command']
     packaged = work is not None and 'kits' in work
-    if 'kits' in spec or packaged and (not DARWIN or name != 'python3'):
-        raise ValueError('kits require a Darwin Python work command')
+    if 'kits' in spec or packaged and name != 'python3':
+        raise ValueError('kits require a Python work command')
     argv = spec.get('args', [])
     if name not in COMMANDS or not isinstance(argv, list) or len(argv) > 64:
         raise ValueError('unsupported command')
@@ -416,16 +440,19 @@ def program(root, spec, filters, work=None):
     executable = '/usr/bin/' + name
     if name == 'python3':
         argv = ['-IBS', existing or 'main.py'] + argv
+    selected = []
+    if packaged:
+        prefix, python, selected = verify_kits(work['kits'])
+        executable = str(python)
+        fields = ('Darwin', '', platform.release(), '', 'arm64') if DARWIN and 'scientific' in work['kits']['use'] else None
+        visible = selected if DARWIN else ['/kits/' + k for k in work['kits']['use']]
+        version = (3, 13, 12) if DARWIN else sys.version_info[:3]
+        argv[1:1] = ['-c', KIT_MAIN % (version, str(prefix), visible, fields)]
     path = backend()
     if DARWIN:
-        prefix = Path(sys.prefix).resolve()
-        selected = []
-        if packaged:
-            prefix, python, selected = verify_kits(work['kits'])
-            executable = str(python)
-            fields = ('Darwin', '', platform.release(), '', 'arm64') if 'scientific' in work['kits']['use'] else None
-            argv[1:1] = ['-c', KIT_MAIN % (str(prefix), selected, fields)]
-        elif name == 'python3':
+        if not packaged:
+            prefix = Path(sys.prefix).resolve()
+        if not packaged and name == 'python3':
             app = prefix / 'Resources/Python.app/Contents/MacOS/Python'
             executable = str(app if app.is_file() else Path(sys.executable).resolve())
         paths = dict(BIN=executable, LIB=str(prefix), ROOT=str(root),
@@ -446,10 +473,14 @@ def program(root, spec, filters, work=None):
     filters.seek(0)
     cmd = [path, '--unshare-user', '--unshare-net', '--unshare-pid', '--unshare-ipc', '--unshare-uts',
            '--unshare-cgroup-try', '--die-with-parent', '--new-session', '--cap-drop', 'ALL',
-           '--disable-userns', '--clearenv', '--setenv', 'HOME', '/nonexistent',
-           '--setenv', 'PATH', '/nonexistent', '--setenv', 'TMPDIR', '/nonexistent',
+           '--disable-userns', '--clearenv',
            '--ro-bind', executable, executable, '--ro-bind', '/usr/lib/x86_64-linux-gnu', '/lib/x86_64-linux-gnu',
            '--symlink', '/lib/x86_64-linux-gnu', '/lib64']
+    for key, value in (KIT_ENV if packaged else ENV).items():
+        cmd += ['--setenv', key, value]
+    if packaged:
+        for source, target in zip(selected, visible, strict=True):
+            cmd += ['--ro-bind', source, target]
     if name == 'python3':
         lib = '/usr/lib/python%d.%d' % sys.version_info[:2]
         cmd += ['--ro-bind', lib, lib, '--ro-bind', str(script), '/job/main.py']
@@ -496,8 +527,8 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
         raise ValueError('input limit')
     metered = work is not None and 'resources' in work
     packaged = work is not None and 'kits' in work
-    if packaged and (not DARWIN or not metered or spec.get('command') != 'python3'):
-        raise ValueError('Python kits require metered Darwin Python work')
+    if packaged and (not metered or spec.get('command') != 'python3'):
+        raise ValueError('Python kits require metered Python work')
     max_cpu, max_memory, wall = (8, 256 << 20, 12) if metered and packaged else (2, 64 << 20, 5)
     seconds = wall if seconds is None else min(seconds, wall)
     cpu, memory = 2, 64 << 20

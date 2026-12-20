@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IBS
-"""Explicit macOS setup: /usr/bin/python3 -IBS scripts/prepare-python-kits.py [--verify]."""
+"""Prepare read-only Python kits on Linux x86-64 or macOS arm64, or verify them offline."""
 import argparse
 import hashlib
 import io
@@ -10,16 +10,21 @@ import platform
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 
 HERE = Path(__file__).resolve()
-LOCK = json.loads(HERE.with_name("python-kits.lock.json").read_text("utf-8"))
-ROOT = next(p for p in HERE.parents if (p / "AGENTS.md").is_file() and (p / "package.json").is_file())
+LINUX = sys.platform == "linux" and platform.machine() == "x86_64"
+MANIFEST = "python-kits.linux-x86_64.lock.json" if LINUX else "python-kits.lock.json"
+LOCK = json.loads(HERE.with_name(MANIFEST).read_text("utf-8"))
+ROOT = HERE.parent.parent
 BINARY = "bin/python3.13"
 LIB = "lib/libpython3.13.dylib"
 STDLIB = "lib/python3.13"
 GROUPS = ("runtime", "misc", "scientific")
+# Linux already exposes a read-only, trusted Debian Python inside bubblewrap.
+PACKAGES = GROUPS[1:] if LINUX else GROUPS
 
 
 def require(ok, message):
@@ -29,14 +34,24 @@ def require(ok, message):
 
 def validate_lock():
     versions = LOCK["versions"]
+    target = "linux-x86_64" if LINUX else "macos-arm64"
+    version = "3.13.5" if LINUX else "3.13.12"
     require(set(versions) == set(LOCK["hashes"]) == set(GROUPS) and
-            versions["runtime"] == "3.13.12" and
+            versions["runtime"] == version and
             all(re.fullmatch(r"\d+\.\d+\.\d+", v) for v in versions.values()) and
-            LOCK["id"] == "macos-arm64-cp31312-pillow{misc}-numpy{scientific}".format(**versions),
+            LOCK["id"] == f"{target}-cp{version.replace('.', '')}-pillow{versions['misc']}-numpy{versions['scientific']}",
             "Invalid kit identity")
+    if LINUX:
+        python = Path("/usr/bin/python3").resolve(strict=True)
+        info = python.stat()
+        require(python == Path("/usr/bin/python3.13") == Path(sys.executable).resolve(strict=True)
+                and platform.python_version() == version and info.st_uid == 0 and not info.st_mode & 0o022
+                and hashlib.sha256(python.read_bytes()).hexdigest() == LOCK["hashes"]["runtime"],
+                "Unverified system Python")
     for key, name, minimum in (("misc", "pillow", 11), ("scientific", "numpy", 14)):
         spec = LOCK["wheels"][key]
-        filename = f"{name}-{versions[key]}-cp313-cp313-macosx_{minimum}_0_arm64.whl"
+        tag = "manylinux_2_27_x86_64.manylinux_2_28_x86_64" if LINUX else f"macosx_{minimum}_0_arm64"
+        filename = f"{name}-{versions[key]}-cp313-cp313-{tag}.whl"
         require(spec["name"] == name and re.fullmatch(
             r"https://files\.pythonhosted\.org/packages/[\da-f]{2}/[\da-f]{2}/[\da-f]{60}/"
             + re.escape(filename), spec["url"]), "Unsupported wheel")
@@ -115,11 +130,17 @@ def runtime(root):
             write(root, path.relative_to(src).as_posix(), data)
 
 
-def wheel(root):
+def wheel(root, wheel_dir):
     spec = LOCK["wheels"][root.name]
-    raw = subprocess.check_output(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
-                                   "--proto", "=https", "--max-time", "90", "--max-filesize",
-                                   str(spec["size"]), spec["url"]])
+    if wheel_dir is None:
+        raw = subprocess.check_output(["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error",
+                                       "--proto", "=https", "--max-time", "90", "--max-filesize",
+                                       str(spec["size"]), spec["url"]])
+    else:
+        path = wheel_dir / spec["url"].rsplit("/", 1)[1]
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_size == spec["size"], "Invalid wheel file")
+        raw = path.read_bytes()
     require(len(raw) == spec["size"] and hashlib.sha256(raw).hexdigest() == spec["sha256"],
             "Wheel digest mismatch")
     # Both pinned wheels are flat. No pip, hooks, .pth processing or target imports.
@@ -139,16 +160,18 @@ def check(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify", action="store_true", help="offline verification only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify", action="store_true", help="offline verification only")
+    mode.add_argument("--wheel-dir", type=Path, help="prepare offline from the two pinned wheel files")
     args = parser.parse_args()
-    require(platform.system() == "Darwin" and platform.machine() == "arm64"
-            and int(platform.mac_ver()[0].split(".")[0]) >= 14, "Requires macOS 14+ arm64")
+    require(LINUX or (sys.platform == "darwin" and platform.machine() == "arm64"
+            and int(platform.mac_ver()[0].split(".")[0]) >= 14), "Requires Linux x86-64 or macOS 14+ arm64")
     validate_lock()
     base = ROOT
     for part in ("data", "python-kits"):
         base = base / part
         if not args.verify and not os.path.lexists(base):
-            base.mkdir(exist_ok=True)
+            base.mkdir(mode=0o700, exist_ok=True)
         require(stat.S_ISDIR(base.lstat().st_mode), "Unsafe kit directory")
     dest = base / LOCK["id"]
     if not args.verify and not os.path.lexists(dest):
@@ -157,9 +180,12 @@ def main():
             # Keep the rename in this parent. macOS cannot move a sealed
             # directory across parents because that would change its "..".
             stage = Path(tmp)
-            for key in GROUPS:
+            for key in PACKAGES:
                 group = stage / key
-                (runtime if key == "runtime" else wheel)(group)
+                if key == "runtime":
+                    runtime(group)
+                else:
+                    wheel(group, args.wheel_dir)
                 for path in group.rglob("*"):
                     path.chmod(0o555 if path.is_dir() or path == group / BINARY else 0o444)
                 group.chmod(0o555)
@@ -167,8 +193,8 @@ def main():
             stage.chmod(0o555)
             stage.rename(dest)
     require(dest.lstat().st_mode == (stat.S_IFDIR | 0o555) and
-            {p.name for p in dest.iterdir()} == set(GROUPS), "Missing or unexpected kit entries")
-    for key in GROUPS:
+            {p.name for p in dest.iterdir()} == set(PACKAGES), "Missing or unexpected kit entries")
+    for key in PACKAGES:
         check(dest / key)
     print(json.dumps({k: LOCK[k] for k in ("id", "hashes", "versions")}, sort_keys=True))
 

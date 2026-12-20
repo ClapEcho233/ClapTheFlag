@@ -1,0 +1,27 @@
+{
+  "id": "linux-x86_64-cp3135-pillow13.0.0-numpy2.5.5",
+  "versions": {
+    "runtime": "3.13.5",
+    "misc": "13.0.0",
+    "scientific": "2.5.5"
+  },
+  "hashes": {
+    "runtime": "889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9",
+    "misc": "5e92711ca602e289eaa1b20613153139708429ae377d590e0ac8e9f91ad1909b",
+    "scientific": "01ac7c3f52b9388b59031d665e0b0be33fadc3295cdb9e111116bb8caa51b01e"
+  },
+  "wheels": {
+    "misc": {
+      "name": "pillow",
+      "url": "https://files.pythonhosted.org/packages/ef/fe/f5cdaa2d1c4086e757430f368c271a58ee29cfe7378e7ae7b9d964015c25/pillow-13.0.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256": "5f56499c1a74d2b862beb0c33b8016f99d095858455df9d21583bbbc1c15b582",
+      "size": 7142544
+    },
+    "scientific": {
+      "name": "numpy",
+      "url": "https://files.pythonhosted.org/packages/40/d6/68dd5a83914bbcaf32b3165993f7955979916708cb0156d1e28231e18803/numpy-2.5.5-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+      "sha256": "824025655df929268bfe6b47ed91a00d14209a6f760847cf150be446829e1ce4",
+      "size": 15713899
+    }
+  }
+}
