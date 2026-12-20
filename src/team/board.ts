@@ -1,18 +1,21 @@
 import { digest, integer } from '../runtime/policy.js';
 import { readText } from '../material.js';
+import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import type { Agent } from './plan.js';
 
 export type Ref={id:string;rev:number};
-export type PresentedRef=Ref & {pending?:boolean;advice?:'auto'|'read'|'index'};
-export const presented=({id,rev,pending}:PresentedRef):PresentedRef=>({id,rev,...(pending && {pending})});
+type Range={start:number;end:number};
+export type PresentedRef=Ref & {pending?:boolean;advice?:'auto'|'read'|'index';sourceRanges?:Range[]};
+export const presented=({id,rev,pending,source}:Ref & {pending?:boolean;source?:{range?:Range}}):PresentedRef=>
+  ({id,rev,...(pending && {pending}),...(source && {sourceRanges:source.range?[source.range]:[]})});
 export type Paragraph={text:string;basis:Ref[]};
 type Kind='source'|'artifact'|'page'|'goal'|'proposal'|'advice'|'dispute'|'disposition'|'attempt'|'fact';
 export type RecordItem=Ref & {
   kind:Kind; author:string; title:string; paragraphs:Paragraph[]; links:string[];
-  versions:string[]; archived:boolean; branch?:string; target?:Ref;
+  versions:string[]; archived:boolean; branch?:string; target?:Ref; paged?:true;
 };
 export type View={agent:Agent; versions:string[]; blind?:boolean};
-export type BoardState={records:RecordItem[]; consumed:{session:string;item:Ref;advice?:'auto'|'read'}[];
+export type BoardState={records:RecordItem[]; consumed:{session:string;item:Ref;advice?:'auto'|'read';sourceRanges?:Range[]}[];
   notices:{session:string;item:Ref;cause:Ref;delivered?:boolean}[]};
 export const emptyBoard=():BoardState=>({records:[],consumed:[],notices:[]});
 export const reference=({id,rev}:Ref):Ref=>({id,rev});
@@ -59,7 +62,7 @@ export class Board {
     return undefined;
   }
   write(v:View, input:{kind:Kind;id:string;previous:number;title:string;paragraphs:Paragraph[];
-      links?:string[];archived?:boolean;target?:Ref;private?:boolean}) {
+      links?:string[];archived?:boolean;target?:Ref;private?:boolean;paged?:boolean}) {
     const {kind,paragraphs}=input;
     const id=readText(input.id);
     const prior=this.state.records.findLast(r=>r.id===id);
@@ -76,6 +79,7 @@ export class Board {
       paragraphs:paragraphs.map(p=>({text:kind==='source' || kind==='artifact'?p.text:readText(p.text),
         basis:p.basis.map(reference)})),
       versions:[...v.versions],links:[...new Set(input.links??[])].map(readText),archived:!!input.archived,
+      ...(kind==='source' && (prior?.paged || input.paged) && {paged:true}),
       ...(input.private && {branch:v.agent.branch}),...(input.target && {target:reference(input.target)})};
     this.state.records.push(item);
     if (prior) {
@@ -89,12 +93,15 @@ export class Board {
     }
     return reference(item);
   }
-  record(v:View,kind:Kind,title:string,text:string,basis:Ref[]=[],target?:Ref) {
+  record(v:View,kind:Kind,title:string,text:string,basis:Ref[]=[],target?:Ref,paged=false) {
     const id=kind+'/'+digest([v.agent.session,title,text,basis,target]);
     const prior=this.get(v,id);
-    return prior?reference(prior):this.write(v,{kind,id,previous:0,title,paragraphs:[{text,basis}],...(target&&{target})});
+    return prior?reference(prior):this.write(v,{kind,id,previous:0,title,paragraphs:[{text,basis}],paged,...(target&&{target})});
   }
-  read(v:View,query:{id?:string;rev?:number;query?:string}={}) {
+  read(v:View,query:{id?:string;rev?:number;query?:string;start?:number;end?:number;full?:boolean}={}) {
+    const range=query.start!==undefined || query.end!==undefined;
+    const explicit=range || query.full===true;
+    if(explicit && (!query.id || query.query || range && query.full))throw new Error('Invalid source request');
     const items:RecordItem[]=[];
     const seen=new Set<string>();
     const queue=query.id?[query.id]:[...new Set(this.state.records.map(r=>r.id))];
@@ -107,7 +114,7 @@ export class Board {
       items.push(item);
     }
     return items.flatMap(item=>{
-      const {paragraphs,versions,branch,links,...meta}=item;
+      const {paragraphs,versions,branch,links,paged,...meta}=item;
       const history=query.rev!==undefined && query.id===item.id;
       const body=paragraphs.map(p=>{
         const stale=this.stale(v,p.basis);
@@ -115,8 +122,30 @@ export class Board {
       });
       if (query.query && !JSON.stringify([meta.title,body]).includes(query.query)) return [];
       const pending=body.some(p=>p.pending) || history && this.stale(v,[item]);
+      const direct=explicit && query.id===item.id;
+      if(direct && !paged)throw new Error('Not a paged source');
+      let source:{encoding:'utf-8';bytes:number;pageBytes:number;range?:Range}|undefined;
+      if(paged){
+        const p=body[0];
+        if(!p || !('text' in p) || body.length!==1)throw new Error('Source unavailable');
+        // Offsets refer only to the approved, redacted text on this board.
+        const bytes=Buffer.byteLength(p.text);
+        if(bytes>PAGE_BYTES || direct){
+          source={encoding:'utf-8',bytes,pageBytes:PAGE_BYTES};
+          if(direct && range){
+            const start=query.start??0,end=query.end??Math.min(bytes,start+PAGE_BYTES);
+            if(!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start<0 || end<=start ||
+               end>bytes || end-start>PAGE_BYTES)throw new Error('Invalid source range');
+            const page=byteSpan(Buffer.from(p.text),start,end);
+            if(!page.text)throw new Error('Empty source range');
+            source.range={start:page.start,end:page.end};
+            p.text=page.text;
+          }else if(direct)source.range={start:0,end:bytes};
+        }
+      }
       const result={...meta,...(pending && !history && {title:'待核对'}),pending,history,links:links.filter(id=>!!this.get(v,id)),
-        ...(query.id && {paragraphs:body}),classification:objective(item)?item.kind:'author_opinion'};
+        ...(source && {source}),...(query.id && (!source || source.range) && {paragraphs:body}),
+        classification:objective(item)?item.kind:'author_opinion'};
       return [result];
     });
   }
@@ -146,6 +175,17 @@ export class Board {
   consume(session:string,refs:PresentedRef[],view?:View,issued:BoardState['notices']=[]) {
     const delta=this.#newReads(session,refs,view);
     this.state.consumed.push(...delta.consumed);
+    // Keep the revision for invalidation even when only its index arrived.
+    for(const r of refs)if(r.sourceRanges){
+      const use=this.state.consumed.find(x=>x.session===session && equal(x.item,r))!;
+      const ranges:Range[]=[];
+      for(const span of [...(use.sourceRanges??[]),...r.sourceRanges].sort((a,b)=>a.start-b.start)){
+        const last=ranges.at(-1);
+        if(last && span.start<=last.end)last.end=Math.max(last.end,span.end);
+        else ranges.push({...span});
+      }
+      use.sourceRanges=ranges;
+    }
     // A title in the index is not the body. Upgrade a prior read only after
     // the complete answer was present in an actually submitted request.
     for (const r of refs) if (r.advice) {

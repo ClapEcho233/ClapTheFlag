@@ -733,6 +733,73 @@ for (const mode of ['unsent','network'] as const) {
   });
 }
 
+for (const mode of ['complete-stream', 'guard', 'no-invoice', 'main'] as const) {
+  test('T07 T28 T44 preserve stream truncation across a benchmark stop / ' + mode, async t => {
+    const {root,file,ids,recipe}=lab(t);
+    const main=mode==='main', purpose=main?'main':'management';
+    const f=await freezeBench({...recipe,route:'raccoon',settings:[main?'baseline':'management','baseline'],paired:false,
+      totalMicros:2*recipe.capMicros,minIntervalMs:1},root);
+    const {rows}=await selectBench(f.id,ids,root);
+    const approval=rows[0]!.approval;
+    const sent:string[]=[];
+    let output=0, cancelled=0;
+    const result=await simulateBench(root,f.id,approval,signal(),async (_url,init)=>{
+      const body=JSON.parse(String(init!.body));
+      const manager=body.tools.some((t:{function:{name:string}})=>t.function.name==='arrange');
+      sent.push(manager?'management':'main');
+      if(!main && sent.length===1)return stream(body.model,false,{name:'signal',args:{kind:'end',reason:'done'}},1);
+      if(sent.length!==(main?1:2) || manager===main)throw new Error('Unexpected additional request');
+      output=body.max_tokens;
+      const call={index:0,id:'synthetic-call',type:'function',function:main?
+        {name:'ctf_submit',arguments:'{"candidate":"sample"'}:{name:'arrange',arguments:'{"op":"start"'}};
+      const events=[
+        {choices:[{index:0,delta:{role:'assistant',tool_calls:[call]},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'length'}]},
+        ...(mode==='no-invoice'?[]:[{choices:[],usage:{prompt_tokens:52,completion_tokens:output,total_tokens:52+output}}]),
+      ];
+      const wire=events.map(event=>'data: '+JSON.stringify({id:'synthetic',model:body.model,...event})+'\n\n').join('');
+      // Hold the peer open after a known fault. The real admission guard
+      // must stop the read without erasing the original reception failure.
+      const source=new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(Buffer.from(wire));
+          if(mode==='complete-stream') {c.enqueue(Buffer.from('data: [DONE]\n\n'));c.close();}
+        },
+        cancel() {cancelled++;},
+      });
+      return new Response(source,{headers:{'Content-Type':'text/event-stream'}});
+    });
+    const known=mode!=='no-invoice';
+    assert.deepEqual(sent,main?['main']:['main','management']);
+    assert.equal(cancelled,+(mode!=='complete-stream'));
+    assert.equal(result.requests,sent.length);
+    assert.equal(result.accepted,false);
+    assert.equal(result.pending,+!known);
+    assert.equal(result.heldMicros>0,!known);
+    assert.equal(result.outcome,known?'provider_error':'metering_error');
+    assert.equal(result.cleanup,'released');
+    const db=new Evaluation(file,{readOnly:true}),book=new Ledger(file,Date.now,true);
+    try {
+      const job=db.worker(result.trialId).jobId;
+      const request=book.attempts(job).find(a=>a.purpose===purpose)!;
+      assert.ok(output>0 && output===request.output);
+      assert.equal(request.stage,known?'settled':'pending_reconciliation');
+      assert.equal(request.usage?.output,known?output:undefined);
+      assert.equal(request.fault,mode==='complete-stream'?'error':'aborted');
+      assert.ok(!request.delivered && request.retryAt===undefined);
+      assert.ok(!book.effects(job).some(e=>e.kind==='arrange' || e.kind==='ctf_submit'));
+    } finally {book.close();db.close();}
+    const report=benchReport(f.id,root);
+    assert.equal(report.valid,0);
+    assert.equal(report.blockedBy,approval);
+    assert.equal(report.nextApproval,null);
+    assert.equal(result.responseFault?.purpose,purpose);
+    assert.equal(result.responseFault?.status,200);
+    assert.equal(result.responseFault?.fault,'incomplete');
+    assert.deepEqual(report.trials[0]?.responseFault,result.responseFault);
+  });
+}
+
 for(const mode of ['unknown','metered','revoked'])test('NYU stops after a failed management stream / '+mode,async t=>{
   const metered=mode==='metered';
   const {root,file,ids,recipe}=lab(t);
@@ -906,9 +973,8 @@ test('T25 T31 InterCode refuses duplicate source aliases, extra files and unsafe
   for(const id of ['501','../ic-501','ic-0501','ic-5010'])assert.throws(()=>intercodeTask(id,fixture));
 });
 
-function contestLab(t:TestContext) {
+function contestLab(t:TestContext,raw=Buffer.from('Two imaginary badges\n')) {
   const {root,fixture,recipe}=lab(t);
-  const raw=Buffer.from('Two imaginary badges\n');
   const doc={id:'fictional-badges',event:'Fictional',year:2024,category:'misc',points:225,
     title:'Badges',description:'Which label is missing?',format:'example',repo:'example/fictional',
     commit:'a'.repeat(40),metadata:'badges/chall.yaml',metadataGit:'b'.repeat(40),
@@ -924,6 +990,78 @@ function contestLab(t:TestContext) {
     settings:['collaboration'],paired:true,allowCompaction:true,totalMicros:2*recipe.capMicros};
   return {root,fixture,doc,put,raw,options};
 }
+
+test('T25 T31 sourcePages reaches every role through an authorized board_read and keeps the original Solver input',async t=>{
+  const {root,doc,options,raw}=contestLab(t,Buffer.from('head\n'+('blue\tgreen\n'.repeat(3000))+'far-tail'));
+  const base={...options,minIntervalMs:6100,capMicros:1000000,totalMicros:2000000};
+  assert.deepEqual(benchRecipe({...base,sourcePages:false}),benchRecipe(base));
+  assert.throws(()=>benchRecipe({...base,sourcePages:true,settings:['management']}));
+  assert.throws(()=>benchRecipe({...base,sourcePages:true,dataset:'InterCode-CTF'}));
+  assert.throws(()=>benchRecipe({...base,sourcePages:true,minIntervalMs:5999}));
+  assert.throws(()=>benchRecipe({...base,sourcePages:null} as unknown as BenchRecipe));
+  const frozen=await freezeBench({...base,sourcePages:true},root);
+  assert.equal(frozen.recipe.sourcePages,true);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.deepEqual(preview.trials.map(r=>r.team?.options.sourcePages),[undefined,true]);
+  const now=Date.now;
+  let elapsed=0,id='',original:unknown;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const flow=[
+    ['main','board_read',{query:'badges.txt'}],
+    ['main','board_read',{start:0,end:4}],
+    ['main','signal',{kind:'end',reason:'done'}],
+    ['management','board_read',{}],
+    ['management','board_read',{start:0,end:4}],
+    ['management','consult',{mode:'planning',question:'review',evidence:[]}],
+    ['management','consult',{mode:'independent',question:'verify',evidence:[]}],
+    ['management','arrange',{op:'start',reason:'resume'}],
+    ['planning','board_read',{start:0,end:4}],
+    ['planning','advice',{finding:'head',verify:'re-read'}],
+    ['independent','board_read',{start:0,end:4}],
+    ['independent','compare',{preliminary:'head'}],
+    ['independent','advice',{finding:'head',verify:'re-read'}],
+    ['main','ctf_submit',{candidate:'example{made-up}'}]
+  ] as const;
+  for(const row of rows){
+    let turn=0,failure:unknown;
+    const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const {model,tools,messages}=JSON.parse(String(init!.body));
+        elapsed+=6100;
+        if(row.arm==='A'){
+          original=messages;
+          return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},++turn);
+        }
+        if(!turn)assert.deepEqual(messages,original);
+        const names=tools.map((v:{function:{name:string}})=>v.function.name);
+        const role=names.includes('arrange')?'management':names.includes('compare')?'independent':
+          names.includes('advice')?'planning':'main';
+        const [expected,name,args]=flow[turn]!;
+        assert.equal(role,expected);
+        if(role!=='main')assert.doesNotMatch(JSON.stringify(messages),/far-tail/);
+        if(flow[turn-1]?.[1]==='board_read'){
+          const text=messages.findLast((m:{role:string})=>m.role==='tool').content;
+          const r=JSON.parse(text).find((v:{title:string})=>v.title==='badges.txt');
+          assert.ok(r);
+          if(!id)id=r.id;
+          assert.equal(r.id,id);
+          assert.equal(r.source.bytes,raw.length);
+          if('start' in flow[turn-1]![2]){
+            assert.deepEqual(r.source.range,{start:0,end:4});
+            assert.equal(r.paragraphs[0].text,'head');
+          }else assert.equal(r.paragraphs,undefined);
+        }
+        return stream(model,false,{name,args:name==='board_read' && id?{id,...args}:args},++turn);
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.ok(result.accepted && result.independent,result.reason);
+    assert.equal(result.requests,row.arm==='A'?1:flow.length);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+  }
+});
 
 test('T31 waitForCompression freezes only the collaboration slot policy, identically in A and B',async t=>{
   const {root,doc,options}=contestLab(t);
@@ -2708,7 +2846,7 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
   for(const bad of [{passProposal:1},{passProposal:null},{passProposal:undefined},{passProposal:'raw'},
       {showAdvice:false},{handoffHints:false},{dataset:'InterCode-CTF'},{minIntervalMs:2500}])
     assert.throws(()=>benchRecipe({...base,passProposal:true,...bad} as BenchRecipe));
-  const frozen=await freezeBench({...base,passProposal},root);
+  const frozen=await freezeBench({...base,passProposal,...(passProposal==='direct' && {sourcePages:true})},root);
   const {rows}=await selectBench(frozen.id,[doc.id],root);
   const preview=await previewBench(frozen.id,root);
   assert.equal(preview.sent,0);

@@ -14,9 +14,11 @@ import { workLimits } from '../runtime/work-policy.js';
 import { buildTools } from '../runtime/tools.js';
 import { effectiveLimits, price } from '../offline/contract.js';
 import { publicResult } from '../evidence/capture.js';
+import { PAGE_BYTES } from '../evidence/traces.js';
 import { Board, emptyBoard, emptyInbox } from './board.js';
 
 export type TeamOptions = {
+  sourcePages?:boolean;
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
@@ -36,8 +38,9 @@ const arrangement = {
   goal:opt(text), reason:text, subscribe:opt(arr(text)), defer:opt(arr(positive)),
   afterSec:opt(positive), afterMicros:opt(positive),
 };
+const boardQuery={id:opt(text),rev:opt(positive),query:opt(text)};
 const schema = {
-  board_read: obj({ id:opt(text), rev:opt(positive), query:opt(text) }),
+  board_read: obj(boardQuery),
   share_fact: ref,
   evidence_read: obj({id:text,rev:positive,citation:natural}),
   explore: obj({op:oneOf(['list','checkpoint','fork','return']),checkpoint:opt(text),session:opt(text)}),
@@ -120,9 +123,16 @@ export function teamTools(o:TeamOptions, role:Role,
       description='针对修订登记异议和可核对的反证。';
     }
     if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
+    if (o.sourcePages && name==='board_read') {
+      description+=' 长附件默认只列 source 的字节数和编码。用附件 id 加 start、可选 end 按 UTF-8 字节读取左闭右开区间，'+
+        '每次最多 '+PAGE_BYTES+' 字节。续读从 source.range.end 开始。需要全文时用附件 id 加 full=true。';
+      parameters=obj({...boardQuery,start:opt(natural),end:opt(positive),full:opt(bool())});
+    }
     if (o.passProposal && role==='management') {
       if (name==='arrange') description+=' 有 Solver 在运行时，可用 wait 加 goal 传递自己已登记的 proposal/ 编号。该问题仅作为建议，保留当前会话和目标。';
-      if (name==='goal') description+=' 只登记提议。向当前 Solver 转达须用 arrange 的 wait 和返回的 id。';
+      if (name==='goal') description+=o.passProposal==='direct' ?
+        ' 只登记提议。转达已登记的问题可在 arrange 的 wait 中指定返回的 id。' :
+        ' 只登记提议。向当前 Solver 转达须用 arrange 的 wait 和返回的 id。';
     }
     if (o.passProposal==='direct') {
       if (name==='arrange' && role==='management') {
@@ -138,7 +148,7 @@ export function teamTools(o:TeamOptions, role:Role,
         '新目标先用 goal 登记，说明写 reason。solverSlots 是空闲 Solver 数，start、resume 均需空位。start 还需剩余新建名额 branchSlots。'+
         'resume 指定 paused 且 resumable 的 session，不消耗新名额。pause 可保留会话，end 不可恢复。';
       if (name==='signal') description+=' help 保持运行，handoff 暂停供恢复，end 结束本分支且不可恢复。';
-      if (name==='board_read') description+=' query 按连续文本匹配，不展开正文。传 id 才返回段落。'+
+      if (name==='board_read') description+=' query 按连续文本匹配，不展开正文。'+(o.sourcePages?'':'传 id 才返回段落。')+
         (o.privateWork?'黑板不含私有命令记录、未发布的工作文件或运行输出。':'');
       if (name==='publish') description+=' 显式发布的文字供获准的同题管理者和其他 Solver 通过 board_read 按 id 读取，'+
         '可交接方法、观察和疑点。内容是作者陈述，不自动成为事实。';
@@ -178,10 +188,11 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal','sourcePages'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
+  if (fields.get('sourcePages')===false) fields.delete('sourcePages');
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('passProposal')===false) fields.delete('passProposal');
   if (fields.get('waitForAdvice')===false) fields.delete('waitForAdvice');
@@ -215,7 +226,7 @@ export function teamOptions(options:TeamOptions) {
   if (
       o.sharePublished && !o.privateWork ||
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
-      !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
+      !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.sourcePages || o.showResumption || o.solvers!==1) ||
       o.passProposal && (!o.handoffHints || !o.showAdvice) ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
@@ -231,6 +242,7 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
   if (!o.management) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
   if (o.passProposal && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported proposal recipient');
+  if (o.sourcePages && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported source page recipient');
   if (o.privateWork && !provider) throw new Error('Private work requires a provider plan');
   if (o.compute && !provider) throw new Error('Resource requests require the command adapter');
   if (contestMemory!==undefined || cfg.organize || cfg.semantic) {
@@ -271,7 +283,8 @@ export function initialTeam(task:PublicTask,plan:{sources:string[];hash:string;s
   const board=new Board(emptyBoard());
   if (plan.options.management) for(const part of firstTurnParts(task)) {
     board.record({agent:manager,versions:plan.sources},'source',part.field,
-      !plan.simulated && part.category==='attachment'?publicResult(part.text):part.text);
+      !plan.simulated && part.category==='attachment'?publicResult(part.text):part.text,
+      [],undefined,plan.options.sourcePages && part.category==='attachment');
   }
   return {hash:plan.hash,root,solvers:[{agent:solver,state:'running' as const}],
     manager,history:[],board:board.state,inbox:emptyInbox(at),consultations:[]};

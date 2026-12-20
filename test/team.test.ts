@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage, fauxToolCall, type Message } from '@earendil-works/pi-ai';
-import { Board, emptyBoard, emptyInbox, Inbox, type View } from '../src/team/board.js';
-import { previewTeam, teamTools } from '../src/team/plan.js';
+import { Board, emptyBoard, emptyInbox, Inbox, presented, type View } from '../src/team/board.js';
+import { initialTeam, previewTeam, teamTools } from '../src/team/plan.js';
+import { PAGE_BYTES } from '../src/evidence/traces.js';
 import { note } from '../src/offline/fixtures.js';
 import { EvidenceStore } from '../src/evidence/store.js';
 import { lab, scope } from './runtime-lab.js';
@@ -12,6 +13,96 @@ import { categories, roleFor } from '../src/runtime/policy.js';
 const view:View={agent:{branch:'b',session:'m',worker:'w',role:'management'},versions:['v']};
 const plan={management:true,pages:true,planning:true,independent:true,solvers:1,requests:2,
   storageBytes:1_000_000,reviewSec:5,reviewMicros:10,handoffSec:1};
+
+test('T25 sourcePages limits large attachment expansion without changing the prompt or shorter material',()=>{
+  const text='x'.repeat(PAGE_BYTES-1)+'字'+('Z\nZ\tQXYQ'.repeat(4100))+'tail';
+  const task={...note,prompt:text+'prompt',materials:[{name:'annual.txt',text},
+    {name:'small.txt',text:'t'.repeat(PAGE_BYTES)}]};
+  for(const sourcePages of [undefined,false,true]){
+    const options={...plan,...(sourcePages!==undefined && {sourcePages})};
+    const board=new Board(initialTeam(task,{options,sources:view.versions,hash:'fixture',simulated:false},'root',
+      {...view.agent,role:'main'},view.agent,0).board);
+    const [prompt,large,small]=board.read(view);
+    const read=(id:string)=>board.read(view,{id})[0]!;
+    assert.deepEqual(read(prompt!.id).paragraphs,[{text:task.prompt,basis:[],pending:false}]);
+    assert.deepEqual(read(small!.id).paragraphs,[{text:'t'.repeat(PAGE_BYTES),basis:[],pending:false}]);
+    const result=read(large!.id);
+    if(!sourcePages){
+      assert.deepEqual(result.paragraphs,[{text,basis:[],pending:false}]);
+      assert.ok(Buffer.byteLength(JSON.stringify(result))>40000);
+      continue;
+    }
+    assert.ok(!result.paragraphs,'expanded attachment '+Buffer.byteLength(JSON.stringify(result))+' bytes');
+    assert.deepEqual(result.source,{encoding:'utf-8',bytes:Buffer.byteLength(text),pageBytes:PAGE_BYTES});
+    const id=large!.id;
+    assert.deepEqual(board.read(view,{query:'tail'}).map(r=>r.id),[prompt!.id,id]);
+    assert.deepEqual(board.read({...view,versions:[]},{id:large!.id}),[]);
+    assert.deepEqual(board.read({...view,versions:[]},{id,full:true}),[]);
+    assert.deepEqual(board.read(view,{id,rev:2,start:0}),[]);
+    const link=board.write(view,{kind:'page',id:'page/link',title:'links',previous:0,paragraphs:[],links:[id]});
+    assert.deepEqual(board.read(view,link)[1],result);
+    assert.throws(()=>board.read(view,{...link,full:true}));
+    for(const invalid of [{id,start:-1},{id,start:0.5},{id,end:PAGE_BYTES+1},{id,start:0,end:0},
+        {id,start:PAGE_BYTES,end:PAGE_BYTES+1},{id,start:Buffer.byteLength(text)},{id,start:0,full:true},
+        {id,query:'x',start:0},{full:true},{start:0}]){
+      assert.throws(()=>board.read(view,invalid));
+    }
+    let reconstructed='',start=0;
+    while(start<Buffer.byteLength(text)){
+      const page=board.read(view,{id,rev:1,start})[0]!;
+      const range=page.source!.range!,p=page.paragraphs![0]!;
+      assert.ok('text' in p && p.text.length>0);
+      assert.equal(range.start,start);
+      assert.ok(range.end>start && range.end<=start+PAGE_BYTES);
+      if(!start)assert.equal(range.end,PAGE_BYTES-1);
+      reconstructed+=p.text;
+      start=range.end;
+    }
+    assert.equal(reconstructed,text);
+    assert.deepEqual(board.read(view,{id,full:true})[0]!.paragraphs,[{text,basis:[],pending:false}]);
+    assert.deepEqual(board.state.consumed,[]);
+  }
+});
+
+test('T25 sourcePages attributes only submitted ranges, preserves notices and separates revisions on restore',()=>{
+  const board=new Board(emptyBoard()),session=view.agent.session;
+  const body='a'.repeat(PAGE_BYTES+1);
+  const ref=board.record(view,'source','a.txt',body,[],undefined,true);
+  const read=(start:number,end:number)=>presented(board.read(view,{...ref,start,end})[0]!);
+  const menu=presented(board.read(view,ref)[0]!);
+  board.consume(session,[menu],view);
+  const first=board.state.consumed[0]!;
+  assert.deepEqual(first.sourceRanges,[]);
+  const pending=read(0,10);
+  board.notices(session,[pending],view);
+  assert.deepEqual(first.sourceRanges,[]);
+  board.consume(session,[read(20,30),pending,read(20,30),menu],view);
+  assert.deepEqual(first.sourceRanges,[{start:0,end:10},{start:20,end:30}]);
+  board.consume(session,[read(5,25)],view);
+  assert.deepEqual(first.sourceRanges,[{start:0,end:30}]);
+  const restored=new Board(structuredClone(board.state));
+  const next=restored.write(view,{kind:'source',id:ref.id,title:'a.txt',previous:1,
+    paragraphs:[{text:'b'.repeat(PAGE_BYTES+1),basis:[]}]});
+  assert.equal(restored.notices(session,[],view).length,1);
+  const old=restored.read(view,{...ref,full:true})[0]!;
+  assert.equal(old.pending,true);
+  assert.deepEqual(old.paragraphs,[{text:body,basis:[],pending:false}]);
+  const latest=restored.read(view,{...next,start:0,end:3})[0]!;
+  assert.deepEqual(latest.paragraphs,[{text:'bbb',basis:[],pending:false}]);
+  restored.consume(session,[presented(latest)],view);
+  assert.deepEqual(restored.state.consumed.map(r=>r.sourceRanges),[[{start:0,end:30}],[{start:0,end:3}]]);
+  assert.deepEqual(restored.read({...view,versions:[]},{...ref,full:true}),[]);
+});
+
+test('E0 sourcePages is absent unless enabled and preserves role and tool grants',()=>{
+  const settings={cleanRoomRetries:0},original=previewTeam(plan,settings,note);
+  assert.deepEqual(previewTeam({...plan,sourcePages:false},settings,note),original);
+  assert.throws(()=>previewTeam({...plan,sourcePages:'true'} as unknown as typeof plan,settings,note));
+  const on=previewTeam({...plan,sourcePages:true},settings,note);
+  assert.notEqual(on.hash,original.hash);
+  assert.deepEqual(on.roles.map(r=>r.tools),original.roles.map(r=>r.tools));
+  for(const [i,role] of on.roles.entries())assert.notEqual(role.schema,original.roles[i]!.schema);
+});
 
 test('E0 frozen roles reject unverified combinations and never give reasoners effects',()=>{
   assert.throws(()=>previewTeam({...plan,storageBytes:1},{cleanRoomRetries:0},note),/storage/i);

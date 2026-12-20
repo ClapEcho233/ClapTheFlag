@@ -29,6 +29,7 @@ export type BenchRecipe = {
   waitForCompression?: boolean;
   waitForAdvice?: boolean;
   passProposal?: boolean|'direct';
+  sourcePages?: boolean;
   compactReceipts?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
@@ -36,7 +37,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -114,6 +115,12 @@ export function benchRecipe(input: BenchRecipe) {
        (r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000))
       throw new Error('handoffHints requires serial Flash contest collaboration');
     if(input.handoffHints)r.handoffHints=true;
+  }
+  if(fields.has('sourcePages')){
+    if(typeof input.sourcePages!=='boolean' || input.sourcePages &&
+       (r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000))
+      throw new Error('sourcePages requires serial Flash contest collaboration');
+    if(input.sourcePages)r.sourcePages=true;
   }
   if(fields.has('showAdvice')){
     if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
@@ -239,6 +246,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
+    ...(full && r.sourcePages && {sourcePages:true}),
     ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
@@ -303,6 +311,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
       throw new Error('Incompatible private workspace policy');
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
+        spec.team.options.sourcePages!==recipe.sourcePages ||
         spec.team.options.passProposal!==recipe.passProposal ||
         spec.team.options.waitForAdvice!==recipe.waitForAdvice ||
         spec.team.options.handoffHints!==recipe.handoffHints ||
