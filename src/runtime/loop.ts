@@ -9,7 +9,7 @@ import type { WorkChange, WorkSettlement } from './ledger.js';
 import { randomUUID } from 'node:crypto';
 import { runAgentLoop, runAgentLoopContinue, type AgentLoopConfig, type AgentToolResult } from '@earendil-works/pi-agent-core';
 import { normalizeContext, type Message, type TranscriptContext } from '@earendil-works/pi-ai';
-import type { PublicTask } from '../material.js';
+import { readText, type PublicTask } from '../material.js';
 import { publicHistory } from './trace.js';
 import { publicResult } from '../evidence/capture.js';
 import type { StopCause } from '../judging.js';
@@ -60,7 +60,7 @@ export type SessionPort = {
   boundary:(round:string,history:Continuation|undefined,tools:Message[])=>Promise<boolean>;
   active:()=>boolean; restored?:string;
   attempted?:(action:string,tool:string,trace:{traceId:string;version:number;exit:number|null|'success'|'error';reason?:string|null},
-    work?:WorkSettlement)=>void;
+    work?:WorkSettlement,progress?:string)=>void;
   canSwitch:()=>boolean;
   switchRoom:(action:string,manual:boolean)=>void;
 };
@@ -227,6 +227,12 @@ export async function executeBranch(params: BranchParams) {
     const action = digest([session?.agent.branch??binding.branch, round, id]);
     if (!ready() || signal?.aborted) return result('inactive', true);
     const actionWork = work && (name === 'run_command' || fileTools.some(t => t === name));
+    let progress:string|undefined;
+    if(name==='run_command' && Object.hasOwn(args,'progress')){
+      if(!actionWork || w.plan.team?.options.signalProgress!=='command' || session?.agent.role!=='main')
+        return result('工具参数无效或动作未获准。',true);
+      try{progress=readText(args.progress);}catch{return result('工具参数无效或动作未获准。',true);}
+    }
     const linked = actionWork && w.plan.workIndex && config.intentView && linksGoal(name);
     const goal = linked && args.goal !== undefined ? memory.workGoal?.(args.goal,session?.currentBoardGoal) : undefined;
     if (actionWork && args.goal !== undefined && !goal) return result(linked ? unavailableWorkGoal : '工具参数无效或动作未获准。', true);
@@ -369,7 +375,8 @@ export async function executeBranch(params: BranchParams) {
     }
     calls.trace?.write('tool_result',{action,tool:name,callId:id,result:text,error,
       elapsedMs:Math.ceil(performance.now()-started),settlement,delta});
-    if(attempt)session?.attempted?.(action,name,attempt,settlement);
+    if(attempt)session?.attempted?.(action,name,attempt,settlement,
+      progress && !signal?.aborted && ready()?progress:undefined);
     if (settlement) params.observeWork?.(action, name, args, settlement);
     if (name==='ctf_draft' || name==='ctf_submit')
       params.observeCandidate?.(candidateEvent(name,args,text,prepared,drafts));
@@ -547,7 +554,8 @@ export async function executeBranch(params: BranchParams) {
   };
 
   const tools = buildTools(config, (name, id, args, signal) => calls.track(invoke(name, id, args,
-    signal ? AbortSignal.any([signal, calls.signal]) : calls.signal)), calls.solver, work, !!w.plan.workIndex, !!drafts,w.plan.team?.options.compute,w.plan.pythonKits)
+    signal ? AbortSignal.any([signal, calls.signal]) : calls.signal)), calls.solver, work, !!w.plan.workIndex, !!drafts,w.plan.team?.options.compute,w.plan.pythonKits,
+    w.plan.team?.options.signalProgress==='command')
     .filter(tool => !calls.diagnostic || calls.solver && !calls.submitOnly || tool.name === 'ctf_submit');
   if (session) tools.push(...session.tools);
   const uncheck = calls.require(verified);

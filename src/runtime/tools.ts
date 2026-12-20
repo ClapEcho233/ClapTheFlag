@@ -23,6 +23,17 @@ export function historyArguments(name:string, args:ToolCall['arguments']):ToolCa
 }
 
 const text = str({ minLength: 1 });
+// The baseline, preview and Pi all use the same optional field. Preserve
+// required parameters and the closed object schema of the command itself.
+export function withCommandProgress<T extends {name:string;description:string;parameters:object}>(tool:T):T {
+  if(tool.name!=='run_command')return tool;
+  const schema=tool.parameters;
+  if(!('properties' in schema) || !schema.properties || typeof schema.properties!=='object' ||
+     'progress' in schema.properties)throw new Error('Invalid command schema');
+  return {...tool,description:tool.description+
+    ' 可选 progress 用一句话简述已有进展，供管理者下次醒来时查看。仅转达这句自述，私有代码、文件和输出不会转发。',
+    parameters:{...schema,properties:{...schema.properties,progress:text}}};
+}
 const revision = int({ minimum: 1 });
 const ref = obj({ id: text, rev: revision });
 const range = { start: int({ minimum: 0 }), end: revision, quote: text };
@@ -92,10 +103,10 @@ const labels: Record<ToolName, string> = {
   reference_lookup: '查询获准的只读资料快照，结果仅供参考',
 };
 
-export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan, python?:KitPolicy): AgentTool[] {
+export function buildTools(config: Resolved, run: Run, commands = false, work = false, index = false, drafts = false, compute?:ComputePlan, python?:KitPolicy,commandProgress=false): AgentTool[] {
   if(python && (!work || !commands || compute))throw new Error('Incompatible Python command plan');
   const schema = schemas(config,commands,work,index,drafts,python?.compute??compute,python);
-  return [...toolsFor(config), ...(commands ? ['run_command'] : []), ...(work ? fileTools : []), ...(drafts ? ['ctf_draft'] : [])].map(tool => {
+  const tools:AgentTool[]=[...toolsFor(config), ...(commands ? ['run_command'] : []), ...(work ? fileTools : []), ...(drafts ? ['ctf_draft'] : [])].map(tool => {
     const name = tool as ToolName;
     const label = work && name === 'run_command' ?
       '独立离线进程。' + commandInput + 'python3 用 code 或已有 work/ 脚本 script 和当前 version。写入前用 writes 指定目标列表，每项含 path 和已有文件的 version；新文件预建为空。其余只读。没有 shell、网络、子进程。' +
@@ -125,4 +136,5 @@ export function buildTools(config: Resolved, run: Run, commands = false, work = 
     return { name, label, description: detail, parameters: schema[name], executionMode: 'sequential',
       execute: (id, args, signal) => run(name, id, args as Record<string, unknown>, signal) };
   });
+  return commandProgress?tools.map(withCommandProgress):tools;
 }

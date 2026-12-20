@@ -203,6 +203,30 @@ test('T42 materialReplayPages is off by default, requires half and is pinned to 
     assert.throws(()=>profile('raccoon',practice,false,{...records,materialReplayPages:true,...invalid} as ExperimentSlot));
 });
 
+test('T25 T31 signalProgress command adds one optional parameter on private serial B only',t=>{
+  const {practice,records}=sample(t);
+  const opts={...team.options,privateWork:true,showAdvice:true,handoffHints:true,passProposal:'direct' as const};
+  const full={...records,arm:'B',privateWork:true as const};
+  const frozen=(signalProgress:true|'reply'|'command')=>({...practice,team:{...team,options:{...opts,signalProgress}}});
+  const previous=profile('raccoon',frozen('reply'),false,full),on=profile('raccoon',frozen('command'),false,full);
+  assert.equal(on.preview.team?.options.signalProgress,'command');
+  assert.notEqual(on.preview.team?.hash,previous.preview.team?.hash);
+  assert.deepEqual(on.preview.team?.roles.slice(1),previous.preview.team?.roles.slice(1));
+  const declarations=(p:typeof on)=>JSON.parse(JSON.stringify(p.body)).tools.map((t:{function:object})=>t.function);
+  const old=declarations(previous),fresh=declarations(on);
+  assert.deepEqual(old,declarations(profile('raccoon',frozen(true),false,full)));
+  const cmd=fresh.find((t:{name:string})=>t.name==='run_command');
+  assert.deepEqual(cmd.parameters.properties.progress,{type:'string',minLength:1});
+  assert.ok(!cmd.parameters.required.includes('progress'));
+  assert.match(cmd.description,/progress.*私有.*代码.*文件.*输出/);
+  delete cmd.parameters.properties.progress;
+  cmd.description=old.find((t:{name:string})=>t.name==='run_command').description;
+  assert.deepEqual(fresh,old);
+  assert.throws(()=>profile('raccoon',frozen('command'),false,{...full,arm:'A'}));
+  const unbound={...frozen('command'),team:{...team,options:{...opts,privateWork:false,signalProgress:'command' as const}}};
+  assert.throws(()=>profile('raccoon',unbound,false,{...records,arm:'B'}));
+});
+
 test('T25 T31 signalProgress reply is a serial contest B setting without additional tool or prompt changes',t=>{
   const {practice,records}=sample(t);
   const options={...team.options,showAdvice:true,handoffHints:true,passProposal:'direct' as const,signalProgress:true};

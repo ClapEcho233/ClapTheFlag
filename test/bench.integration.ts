@@ -3011,6 +3011,112 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
   assert.deepEqual({managers,mains,issued,seen,described},{managers:expected,mains:6,issued:7+expected,seen:Number(!!passProposal),described:!!passProposal});
 });
 
+for(const mode of ['normal','cancel','revoke','combined'] as const)
+test('T25 T28 signalProgress command sends only the explicit settled note on the next wake / '+mode,async t=>{
+  const interrupted=mode==='cancel' || mode==='revoke';
+  const {Inbox}=await import('../src/team/board.js');
+  const {root,doc,options}=contestLab(t);
+  const input={...options,minIntervalMs:6100,capMicros:2000000,totalMicros:4000000,showAdvice:true,
+    handoffHints:true,waitForAdvice:true,passProposal:'direct' as const,privateWork:true,signalProgress:'command' as const};
+  for(const bad of [{privateWork:false},{passProposal:true},{showAdvice:false},{minIntervalMs:5999},
+    {settings:['management']},{dataset:'InterCode-CTF'}])assert.throws(()=>benchRecipe({...input,...bad} as BenchRecipe));
+  const frozen=await freezeBench({...input,...(mode==='combined' && {
+    showTime:'limits',pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'latest',briefSummary:true,
+    waitForCompression:true,waitForAdvice:'measured',sourcePages:true,advicePages:true,materialReplayPages:true,
+    sharePublished:true,semanticHints:true,semantic:true,wordHits:'scoped',
+    ...(process.env.CTF_TEST_PYTHON_KITS==='1' && {pythonKits:['misc','scientific'] as ['misc','scientific'],
+      kitMemoryMiB:256,compactReceipts:true})
+  })},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.deepEqual(preview.trials.map(q=>q.team?.options.signalProgress),[undefined,'command']);
+  const detail='Two earlier labels differ',negative='One earlier reading remains uncertain',question='Which reading is clearer?';
+  const controller=new AbortController(),notes:string[]=[],exits:(number|null)[]=[];
+  let n=0,m=0,issued=0,elapsed=0,seen=0,replays=0;
+  const now=Date.now,begin=Ledger.prototype.beginEffect,end=Ledger.prototype.endEffect,push=Inbox.prototype.push;
+  const actions=new Map<string,Parameters<typeof begin>>();
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  t.mock.method(Inbox.prototype,'push',function(this:InstanceType<typeof Inbox>,change:Parameters<typeof push>[0]){
+    if(change.kind==='progress')notes.push(change.detail!);
+    return push.call(this,change);
+  });
+  t.mock.method(Ledger.prototype,'beginEffect',function(this:Ledger,...args:Parameters<typeof begin>){
+    const status=begin.apply(this,args);
+    if(args[2]==='run_command' && status==='execute')actions.set(args[1],args);
+    return status;
+  });
+  t.mock.method(Ledger.prototype,'endEffect',function(this:Ledger,...args:Parameters<typeof end>){
+    const ok=end.apply(this,args),command=actions.get(args[1]);
+    if(ok && command)exits.push(args[4]!.exit);
+    if(ok && command && (command[3] as {progress?:string}).progress===detail){
+      assert.equal(begin.apply(this,command),'committed');
+      replays++;
+      if(mode==='cancel')controller.abort();
+      if(mode==='revoke')this.revoke(args[0].job,'main');
+    }
+    return ok;
+  });
+  for(const row of rows){
+    let failure:unknown;
+    const result=await simulateBench(root,frozen.id,row.approval,controller.signal,async(_,init)=>{
+      try{
+        const wire=String(init!.body),{model,tools,messages}=JSON.parse(wire);
+        elapsed+=6100;
+        const send=(name:string,args:object)=>stream(model,false,{name,args},++issued);
+        const command=tools.find((t:{function:{name:string}})=>t.function.name==='run_command')?.function;
+        const users=messages.filter((v:{role:string})=>v.role==='user').flatMap((v:{content:string})=>{
+          try{return [JSON.parse(v.content)];}catch{return [];}
+        });
+        if(row.arm==='A'){
+          assert.equal(command.parameters.properties.progress,undefined);
+          return send('ctf_submit',{candidate:'example{made-up}'});
+        }
+        if(!command){
+          assert.equal(++m,1);
+          assert.doesNotMatch(wire,/private-color|not-executed|absent-script|print\(|SystemExit/);
+          const changes=users.find((v:{changes?:unknown})=>v.changes).changes;
+          assert.ok(changes.some((x:{kind:string})=>x.kind==='help'));
+          assert.deepEqual(changes.filter((x:{kind:string})=>x.kind==='progress')
+            .map((x:{detail:string;classification:string})=>[x.detail,x.classification]),
+            [[detail,'author_opinion'],[negative,'author_opinion']]);
+          return send('arrange',{op:'wait',reason:'follow up',proposal:{question}});
+        }
+        assert.ok(command.parameters.properties.progress);
+        if(users.some((v:{proposal?:{question:string};replyHint?:string})=>v.proposal?.question===question && v.replyHint))seen++;
+        if(++n===1)return send('run_command',{command:'python3',script:'work/absent-script',version:'none',progress:'not-executed'});
+        if(n===2)return send('run_command',{command:'python3',code:'print(1)',progress:'  '});
+        if(n===3){
+          const id='multiple-'+ ++issued;
+          const calls=[{command:'python3',code:'print("private-color")',progress:detail},
+            {command:'python3',code:'print("unshared")'}].map((args,index)=>({index,id:id+'-'+index,type:'function',
+              function:{name:'run_command',arguments:JSON.stringify(args)}}));
+          const chunks=[{choices:[{index:0,delta:{role:'assistant',tool_calls:calls},finish_reason:null}]},
+            {choices:[{index:0,delta:{},finish_reason:'tool_calls'}]},
+            {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+          return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id,...c})+'\n\n').join('')+'data: [DONE]\n\n',
+            {headers:{'Content-Type':'text/event-stream'}});
+        }
+        if(n===4)return send('run_command',{command:'python3',code:'raise SystemExit(7)',progress:negative});
+        if(n===5){assert.equal(m,0);return send('signal',{kind:'help',reason:'another view'});}
+        if(n<9)return send('explore',{op:'list'});
+        return send('ctf_submit',{candidate:'example{made-up}'});
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    if(row.arm==='A')continue;
+    assert.equal(replays,1,JSON.stringify({n,m,reason:result.reason,notes}));
+    assert.deepEqual(notes,interrupted?[]:[detail,negative]);
+    assert.deepEqual(exits,interrupted?[null,0]:[null,0,0,7]);
+    assert.equal(actions.size,exits.length);
+    if(interrupted){assert.equal(m,0);assert.equal(result.accepted,false);}
+    else{
+      assert.ok(result.accepted && result.independent,result.reason);
+      assert.equal(result.requests,10);
+      assert.deepEqual([n,m,seen],[9,1,1]);
+    }
+  }
+});
+
 for(const mode of ['original','reply','tight','combined'] as const)
 test('T25 T28 T31 signalProgress is optional and reaches only a later management request / '+mode,async t=>{
   const signalProgress=mode==='original'?true:'reply' as const;

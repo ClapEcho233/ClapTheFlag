@@ -205,6 +205,8 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
   }
   if (name === 'run_command') {
     const { script, version, goal: _goal, writes = [],resources, ...command } = args;
+    // Progress stays bound to the action hash and out of the subprocess.
+    if(team?.options.signalProgress==='command')delete command.progress;
     const metered=python?.compute??team?.options.compute;
     let kits:KitMount|undefined;
     if (python) {

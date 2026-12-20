@@ -665,7 +665,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         // Keep the complete proposal if the optional reply hint does not fit.
         // Recovery may only replay the exact variant previously reserved.
         let selected;
-        for(const reply of proposal && o.signalProgress==='reply'?[false,true]:[false]){
+        for(const reply of proposal && (o.signalProgress==='reply' || o.signalProgress==='command')?[false,true]:[false]){
           const content=JSON.stringify(reply?{...message,replyHint:
             '管理者看不到私有计算。可同轮用 signal，kind 选 progress，reason 简述核对结果、排除条件或疑点。'}:message);
           const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
@@ -1046,7 +1046,15 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           ...adviceAppendix(t),
           checkpoint:history=>{x.history=history;x.checksum=digest(history);save();},...(x.checksum && {restored:x.checksum}),
           active:()=>x.state==='running' && !cause && !switching,
-          ...(o.management && {attempted:(action,tool,trace,work)=>{
+          ...(o.management && {attempted:(action,tool,trace,work,progress)=>{
+            // A denied command has a trace too. Only an executed, settled
+            // action can carry its author's explicit message to the inbox.
+            if(progress && tool==='run_command' && o.signalProgress==='command' && o.privateWork &&
+                work && work.exit!==null && (work.publication==='committed' || work.publication==='unchanged') &&
+                t.allowed() && available()){
+              event({key:action,kind:'progress',session:a.session,detail:progress,classification:'author_opinion'});
+              save();
+            }
             // Work receipts remain searchable from this branch's local
             // evidence index. The board and its readers span branches.
             if (o.privateWork && (work || tool!=='ctf_material')) return;

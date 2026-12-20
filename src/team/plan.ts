@@ -20,7 +20,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 export type TeamOptions = {
   sourcePages?:boolean;
   advicePages?:boolean;
-  signalProgress?:boolean|'reply';
+  signalProgress?:boolean|'reply'|'command';
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
@@ -191,7 +191,8 @@ export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessa
 const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
 export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
   const work=!!(o.inheritWork || o.privateWork);
-  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,o.pythonKits && kitPolicy(o.pythonKits,o.kitMemoryMiB)):[];
+  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,
+    o.pythonKits && kitPolicy(o.pythonKits,o.kitMemoryMiB),o.signalProgress==='command'):[];
   return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
 }
 
@@ -228,7 +229,7 @@ export function teamOptions(options:TeamOptions) {
   for (const k of switches) if (typeof o[k]!=='boolean') throw new Error('Invalid switch');
   for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean' &&
       !(k==='passProposal' && o[k]==='direct') && !(k==='waitForAdvice' && o[k]==='measured') &&
-      !(k==='signalProgress' && o[k]==='reply')) throw new Error('Invalid collaboration switch');
+      !(k==='signalProgress' && (o[k]==='reply' || o[k]==='command'))) throw new Error('Invalid collaboration switch');
   for (const k of numbers) integer(o[k],1);
   if (fields.has('maxBranches')) {
     integer(o.maxBranches,1);
@@ -243,6 +244,7 @@ export function teamOptions(options:TeamOptions) {
       o.passProposal && (!o.handoffHints || !o.showAdvice) ||
       o.advicePages && (!o.showAdvice || !o.maxBranches || !o.planning || !o.independent) ||
       o.signalProgress && o.passProposal!=='direct' ||
+      o.signalProgress==='command' && !o.privateWork ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
@@ -254,7 +256,7 @@ export function teamOptions(options:TeamOptions) {
 export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, contestMemory?:true) {
   const o=teamOptions(options);
   if (o.waitForAdvice && recipient!==contestMemoryRecipient) throw new Error('Unsupported advisor wait');
-  if (o.signalProgress==='reply' && recipient!==contestMemoryRecipient) throw new Error('Unsupported reply recipient');
+  if ((o.signalProgress==='reply' || o.signalProgress==='command') && recipient!==contestMemoryRecipient) throw new Error('Unsupported reply recipient');
   if (o.advicePages && (recipient!==contestMemoryRecipient || !cfg.allowCompaction ||
       !cfg.maxSubmissions || String(cfg.maxSubmissions).length!==1)) throw new Error('Unsupported advicePages plan');
   if (!o.management) throw new Error("Disabled collaboration");
@@ -313,7 +315,7 @@ export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, 
     account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
   if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
   if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
-  if (policy.options.signalProgress==='reply' && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))
+  if ((policy.options.signalProgress==='reply' || policy.options.signalProgress==='command') && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))
     throw new Error('Invalid reply binding');
   if (policy.options.advicePages && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))
     throw new Error('Invalid advicePages binding');

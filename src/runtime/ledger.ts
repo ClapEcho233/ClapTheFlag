@@ -1,5 +1,6 @@
 import {assertKits,kitResources,selectKits,type KitPolicy} from './python-kits.js';
 import type { Agent, TeamPlan } from '../team/plan.js';
+import { readText } from '../material.js';
 import {allocation,computePlan,computeSummary,finish,type ComputeRecord,type Reading} from './compute.js';
 import { loadWork, prepareInheritance, readPublication, type Inheritance } from './work.js';
 import { inspectWorkspace, type Workspace } from './workspace.js';
@@ -136,7 +137,8 @@ function checkScope(p: Scope) {
     throw new Error('Invalid development scope');
   if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');
-  if (team?.options.signalProgress==='reply' && (!benchmark || p.estimateCurrency!=='TOK' ||
+  if ((team?.options.signalProgress==='reply' || team?.options.signalProgress==='command') &&
+      (team.options.signalProgress==='command' && !team.options.privateWork || !benchmark || p.estimateCurrency!=='TOK' ||
       p.recipient!==contestMemoryRecipient || !p.family || !p.family.freshOnly && !dev || (p.limits.minIntervalMs??0)<6000 ||
       team.options.passProposal!=='direct' || !team.options.handoffHints || !team.options.showAdvice ||
       !team.options.management || team.options.requests!==1 || team.options.solvers!==1 || !team.options.maxBranches))
@@ -1277,6 +1279,11 @@ export class Ledger {
   beginEffect(binding: Binding, id: string, kind: string, args: unknown, work?: WorkBase, agent?:Agent) {
     return this.#change(binding.job, w => {
       if (!id || !this.#gate(w, binding).ok || !this.#canAct(w,agent,kind,work)) throw new Error('Inactive effect');
+      if(kind==='run_command' && args && typeof args==='object' && 'progress' in args){
+        if(w.plan.team?.options.signalProgress!=='command' || !work || agent?.role!=='main')
+          throw new Error('Command progress not authorized');
+        readText(args.progress);
+      }
       if (w.plan.team?.options.privateWork && (kind==='arrange' || kind==='explore') &&
           args && typeof args==='object' && Object.hasOwn(args,'inherit')) throw new Error('Inheritance disabled');
       const hash = digest(args);

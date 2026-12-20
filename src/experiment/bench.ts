@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { registerFamily } from '../batch/families.js';
 import { readPlainObject } from '../material.js';
 import { fileTools, workLimits } from '../runtime/work-policy.js';
+import { withCommandProgress } from '../runtime/tools.js';
 import { digest, integer, isTurnSpace, type TurnSpace } from '../runtime/policy.js';
 import { benchmarkTask, benchCategories, dataset, eligibility } from '../provider/trio-source.js';
 import { contestSnapshot,contestTask,contests } from '../provider/contest-source.js';
@@ -31,7 +32,7 @@ export type BenchRecipe = {
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
   advicePages?: boolean;
-  signalProgress?: boolean|'reply';
+  signalProgress?: boolean|'reply'|'command';
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
@@ -151,7 +152,8 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.passProposal)r.passProposal=input.passProposal;
   }
   if(fields.has('signalProgress')){
-    if(typeof input.signalProgress!=='boolean' && input.signalProgress!=='reply' || input.signalProgress && r.passProposal!=='direct')
+    if(typeof input.signalProgress!=='boolean' && input.signalProgress!=='reply' && input.signalProgress!=='command' ||
+        input.signalProgress && r.passProposal!=='direct')
       throw new Error('signalProgress requires direct proposal delivery');
     if(input.signalProgress)r.signalProgress=input.signalProgress;
   }
@@ -170,6 +172,7 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('privateWork requires paired Flash contest collaboration');
     if (input.privateWork) r.privateWork=true;
   }
+  if(r.signalProgress==='command' && !r.privateWork)throw new Error('Command progress requires private work');
   if (fields.has('sharePublished')) {
     if (typeof input.sharePublished!=='boolean' || input.sharePublished && !r.privateWork)
       throw new Error('sharePublished requires a private collaboration workspace');
@@ -347,7 +350,9 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
           spec.team?.roles.some(role=>sharing.some(name=>role.tools.includes(name)!==(share && role.purpose==='main')) ||
             role.purpose!=='main' && role.tools.some(name=>name==='run_command' || fileTools.some(tool=>tool===name)))))
       throw new Error('Incompatible private workspace policy');
-    // Only the coordination tools may extend the original Solver's capabilities.
+    // The sole permitted change to an existing tool is the opted-in progress field.
+    const expected=recipe.signalProgress==='command' && !first.team && setting==='collaboration'?
+      first.declarations.map(withCommandProgress):first.declarations;
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
         spec.team.options.sourcePages!==recipe.sourcePages ||
         spec.team.options.advicePages!==recipe.advicePages ||
@@ -357,7 +362,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         spec.team.options.handoffHints!==recipe.handoffHints ||
         spec.team.options.sharePublished!==recipe.sharePublished || spec.team.options.privateWork!==recipe.privateWork || !isDeepStrictEqual(spec.team.work,spec.privateWork) ||
         !isDeepStrictEqual(spec.config,first.config) || !isDeepStrictEqual(spec.compaction,first.compaction) ||
-        !isDeepStrictEqual(spec.declarations.slice(0,first.declarations.length),first.declarations)))
+        !isDeepStrictEqual(spec.declarations.slice(0,expected.length),expected)))
       throw new Error('Incompatible collaboration baseline');
     if (spec.workspaceNetwork || spec.externalSubmission || spec.technicalRetries || spec.model.id!==(recipe.route==='raccoon'?localFlash.id:'gpt-6.2-sol') ||
         spec.recipient!==first.recipient || spec.config.cleanRoomRetries!==first.config.cleanRoomRetries ||
