@@ -27,7 +27,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
-  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
+  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
@@ -149,10 +149,10 @@ export function benchRecipe(input: BenchRecipe) {
     if (input.finishPair) r.finishPair=true;
   }
   if(fields.has('wordHits')){
-    if(typeof input.wordHits!=='boolean' || input.wordHits &&
+    if((typeof input.wordHits!=='boolean' && input.wordHits!=='scoped') || input.wordHits &&
         (r.dataset!==contests.dataset || !r.settings.includes('collaboration')))
       throw new Error('wordHits requires a paired Flash contest with collaboration');
-    if(input.wordHits)r.wordHits=true;
+    if(input.wordHits)r.wordHits=input.wordHits;
   }
   if(fields.has('showTime')){
     if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
@@ -206,7 +206,7 @@ const kitOptions=(r:BenchRecipe)=>r.pythonKits && {pythonKits:r.pythonKits,...(r
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
-  ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:true}),
+  ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:r.wordHits}),
   ...(r.waitForCompression && {waitForCompression:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
@@ -322,7 +322,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}),
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
-      ...(spec.experiment?.wordHits && {wordHits:true}),...(spec.experiment?.finishPair && {finishPair:true}),
+      ...(spec.experiment?.wordHits && {wordHits:spec.experiment?.wordHits}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
       ...(spec.team?.options.management && {reviewSec:spec.team.options.reviewSec}),
       cleanRoomRetries:spec.config.cleanRoomRetries,reminders:spec.reminders,workspaceNetwork:spec.workspaceNetwork,
@@ -515,7 +515,7 @@ export async function previewBench(id:string,lab?:string) {
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),
-      ...(item.preview.experiment?.wordHits && {wordHits:true}),...(item.preview.experiment?.finishPair && {finishPair:true}),
+      ...(item.preview.experiment?.wordHits && {wordHits:item.preview.experiment?.wordHits}),...(item.preview.experiment?.finishPair && {finishPair:true}),
       ...(options?.management && {reviewSec:options.reviewSec}),
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries});
   }

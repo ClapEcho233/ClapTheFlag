@@ -1196,9 +1196,9 @@ test('T39 T45 wordHits accounts for both escaped and local bytes, pairs sources 
   assert.deepEqual(h.calls,[]);
 });
 
-for(const team of [false,true]) {
-  test('T05 T46 T49 wordHits respects adjacent private text and shares after replay / '+(team?'team':'clean room'),async t=>{
-    const h=fixture(t,{wordHits:true});
+for(const scoped of [false,true])for(const team of [false,true]) {
+  test('T05 T46 T49 wordHits respects adjacent private text and shares after replay / '+(team?'team':'clean room')+' / scoped='+scoped,async t=>{
+    const h=fixture(t,{wordHits:scoped?'scoped':true});
     if (team) h.l.store.saveTeam(TRIAL,0,JSON.stringify({root:'b1'}),5000,10000);
     const trace=h.session.capture('archive',{...read,args:{name:'arg-private'},result:'left-private violet right-private\ngold later'});
     const share=(quote:string)=>{
@@ -1208,7 +1208,8 @@ for(const team of [false,true]) {
     const open=()=>new SolverMemory(h.l.store,{...h.session.options,branchId:'next',runId:'next-run',...(!team&&{parent:'b1'})});
     let peer=open();
     try {
-      const ask=async(action:string,query='gold violet')=>body(await peer.tool(action,'ask_memory',{query}));
+      const ask=async(action:string,query='gold violet')=>body(await peer.tool(action,'ask_memory',
+        {query,...(scoped&&{id:trace.traceId})}));
       assert.equal((await ask('empty')).status,'no_visible_match');
       const initial=share('violet');
       const narrow=await ask('before');
@@ -1419,4 +1420,166 @@ test('T23 T45 an omitted revision hint alone cannot request review or authorize 
   assert.ok(!l.store.notices(session.reader).some(n=>n.entryId===proposed.id));
   assert.equal(l.store.cachedBrief(session.reader,'compaction'),null);
   assert.deepEqual(calls,[]);
+});
+
+test('T46 scoped wordHits stays inside the named trace or fact and reuses only the delivered source',async t=>{
+  const h=fixture(t,{wordHits:true,semantic:true,intentView:true});
+  const origin=h.session.capture('local',{...read,result:'indigo river\ncloud\nlavender'});
+  const fact=h.l.store.facts(h.session.reader,'query').find(e=>e.citations.some(c=>c.traceId===origin.traceId))!;
+  h.session.capture('peer',{...read,version:'other',result:'indigo cloud\nsecret marker'});
+  const ask=async(action:string,input:object)=>body(await h.session.tool(action,'ask_memory',input));
+  const query='indigo cloud';
+  const off=await ask('old',{id:fact.id,query});
+  assert.equal(off.status,'no_visible_match');
+  const settings={wordHits:'scoped' as const,semantic:true,intentView:true};
+  h.restart(settings);
+  for(const id of [fact.id,origin.traceId]){
+    const hit=await ask('hit'+id,{id,query});
+    assert.equal(hit.match,'partial_terms');
+    assert.ok(hit.attempts.length && hit.slices.length);
+    for(const s of [...hit.attempts,...hit.slices])assert.equal(s.traceId,origin.traceId);
+    assert.doesNotMatch(JSON.stringify(hit),/secret marker/);
+    assert.equal((await ask('literal'+id,{id,query:'indigo river'})).match,undefined);
+    assert.equal((await ask('strict'+id,{id,query,semantic:false})).status,'no_visible_match');
+    assert.equal((await ask('version'+id,{id,version:'other',query})).status,'no_visible_match');
+    assert.deepEqual(await ask('hit'+id,{id,query}),hit);
+  }
+  assert.equal((await ask('none',{id:'unknown',query})).status,'no_visible_match');
+  assert.deepEqual(h.calls,[]);
+});
+
+test('T45 T48 scoped wordHits leaves space for explicit recall without displacing mandatory notices',async t=>{
+  const bytes=(s:string)=>s?Buffer.byteLength(JSON.stringify({role:'user',content:s}))+1:0;
+  let room=Infinity,consults=0;
+  const h=fixture(t,{semantic:true,intentView:true,wordHits:true,queryRoom:s=>room-bytes(s),
+    call:async(purpose,_action,value)=>{
+      assert.equal(purpose,'semantic');
+      consults++;
+      const {slices}=value as {slices:TraceCitation[]};
+      return {answers:[{text:'The last item',citations:[slices[0]!]}]};
+    }});
+  const old=h.session.capture('withdrawal',{...read,result:'temporary note'});
+  const oldFact=h.l.store.facts(h.session.reader,'query').find(e=>e.citations.some(c=>c.traceId===old.traceId))!;
+  h.session.markBrief(h.session.brief().id,'submitted');
+  h.l.store.contest(TRIAL,oldFact.id,{by:'operator',reason:'retracted-source'.repeat(8)});
+  assert.ok(h.l.store.notices(h.session.reader).some(n=>n.entryId===oldFact.id));
+  const ref=h.session.capture('target',{...read,result:'ochre\nlavender'});
+  const entry=h.l.store.facts(h.session.reader,'query').find(e=>e.citations.some(c=>c.traceId===ref.traceId))!;
+  for(let i=0;i<28;i++)h.session.capture('long-'+i,{...read,result:'synthetic '+i+' '+('b'.repeat(120))});
+  const question={id:entry.id,query:'last item',semantic:true};
+  const full=h.session.previewBrief(h.session.reader,'compaction');
+  room=bytes(full)-1;
+  assert.ok(room>1600);
+  await assert.rejects(h.session.tool('before','ask_memory',question),/No memory reply space/);
+  assert.equal(consults,0);
+  Object.assign(h.session.options,{wordHits:'scoped'});
+  const result=await h.session.tool('after','ask_memory',question);
+  assert.equal(consults,1);
+  const parsed=body(result);
+  assert.equal(parsed.answers?.[0]?.citations?.[0]?.traceId,ref.traceId);
+  const available=room-(Buffer.byteLength(JSON.stringify(result.text))-2);
+  const next=h.session.brief('main',Math.floor(available/4));
+  assert.ok(bytes(next.text)<=available);
+  assert.ok(next.text.includes(oldFact.id));
+  // The mandatory block alone is larger than this legal 64-token trial brief.
+  assert.equal(h.l.store.render(h.session.reader,'main',{budget:64}).notices.length,0);
+  room=512;
+  await assert.rejects(h.session.tool('tight','ask_memory',question),/No memory reply space/);
+  assert.equal(consults,1);
+  room=0;
+  await assert.rejects(h.session.tool('none','ask_memory',question),/No memory reply space/);
+  assert.equal(consults,1);
+});
+
+test('T45 T48 scoped wordHits uses an empty incremental brief after prior delivery',async t=>{
+ const bytes=(s:string)=>s?Buffer.byteLength(JSON.stringify({role:'user',content:s}))+1:0;
+ let room=Infinity,consults=0;
+ const h=fixture(t,{semantic:true,intentView:true,wordHits:'scoped',queryRoom:s=>room-bytes(s),
+    call:async(purpose,_action,value)=>{
+      assert.equal(purpose,'semantic');
+      consults++;
+      return {answers:[{text:'The last item',citations:[(value as {slices:TraceCitation[]}).slices[0]!]}]};
+    }});
+ const ref=h.session.capture('target',{...read,result:'ochre\nlavender'});
+ const entry=h.l.store.facts(h.session.reader,'query').find(e=>e.citations.some(c=>c.traceId===ref.traceId));
+ for(let i=0;i<12;i++){
+   h.session.capture('long-'+i,{...read,result:'synthetic '+i+' '+('b'.repeat(120))});
+   const b=h.session.brief(); h.session.markBrief(b.id,'submitted'); h.session.markBrief(b.id,'visible');
+ }
+ const question={id:entry!.id,query:'last item',semantic:true};
+ const full=h.session.previewBrief(h.session.reader,'compaction');
+ const main=h.session.previewBrief(h.session.reader,'main');
+ room=bytes(full)-1;
+ assert.ok(room>1600);
+ assert.equal(main,'');
+ const result=await h.session.tool('after','ask_memory',question);
+ assert.equal(consults,1);
+ assert.equal(body(result).answers?.[0]?.citations?.[0]?.traceId,ref.traceId);
+});
+test('T46 scoped wordHits does not widen named traces through a shared citation',async t=>{
+ const h=fixture(t,{wordHits:'scoped'});
+ const first=h.session.capture('A',{...read,result:'indigo river\ncloud\nlavender'});
+ const second=h.session.capture('B',{...read,result:'indigo cloud\nseparate marker'});
+ const cite=(traceId:string,quote:string)=>h.l.cite(h.session.reader,traceId,'result',quote);
+ const note=h.l.store.propose(h.session.reader,{kind:'note',topic:'color check',assertion:'uncertain',citations:[cite(first.traceId,'lavender'),cite(second.traceId,'marker')]});
+ const reply=body(await h.session.tool('ask','ask_memory',{query:'indigo cloud',id:first.traceId}));
+ const byNote=body(await h.session.tool('fact','ask_memory',{query:'indigo cloud',id:note.id}));
+ assert.equal(byNote.status,'found');
+ assert.ok(byNote.slices.some((s:TraceCitation)=>s.traceId===second.traceId));
+ const hit=body(await h.session.tool('narrow','ask_memory',{query:'marker',id:first.traceId}));
+ assert.equal(hit.status,'no_visible_match');
+ assert.equal(reply.match,'partial_terms');
+ assert.ok(reply.slices.every((s:TraceCitation)=>s.traceId===first.traceId));
+});
+test('T45 T48 scoped wordHits skips semantic work when even a minimal answer will not fit',async t=>{
+ const bytes=(s:string)=>s?Buffer.byteLength(JSON.stringify({role:'user',content:s}))+1:0;
+ let room=Infinity,consults=0;
+ const h=fixture(t,{semantic:true,intentView:true,wordHits:'scoped',queryRoom:s=>room-bytes(s),
+    call:async(purpose,_action,value)=>{
+      assert.equal(purpose,'semantic');
+      consults++;
+      const c=(value as {slices:TraceCitation[]}).slices[0]!;
+      return {answers:[{text:'q',citations:[{...c,quote:'o',end:c.start+1}]}]};
+    }});
+ const ref=h.session.capture('target',{...read,result:'ochre\nlavender'});
+ const entry=h.l.store.facts(h.session.reader,'query').find(e=>e.citations.some(c=>c.traceId===ref.traceId));
+ for(let i=0;i<14;i++)h.session.capture('long-'+i,{...read,result:'synthetic '+i+' '+('b'.repeat(120))});
+ const question={id:entry!.id,query:'last item',semantic:true};
+ for (room of [700,1200,1800,2200]){
+  const result=await h.session.tool('after'+room,'ask_memory',question);
+  assert.equal(consults,0);
+  assert.ok(!body(result).answers?.length);
+  assert.ok(Buffer.byteLength(JSON.stringify(result.text))-2<=room);
+ }
+ room=4000;
+ const delivered=body(await h.session.tool('usable','ask_memory',question));
+ assert.equal(consults,1);
+ assert.equal(delivered.answers?.[0]?.citations?.[0]?.traceId,ref.traceId);
+});
+
+test('T46 T48 scoped semantic recall pins a named trace across exact, fallback, request and replay', async t=>{
+  const packets: TraceCitation[][]=[];
+  const h=fixture(t,{wordHits:'scoped',semantic:true,call:async (_purpose,_action,payload)=>{
+    const {slices}=payload as {slices:TraceCitation[]};
+    packets.push(slices);
+    return {answers:[{text:'an interpretation',citations:[slices[0]!]}]};
+  }});
+  const a=h.session.capture('left',{...read,result:'amber cloud'});
+  const b=h.session.capture('right',{...read,result:'separate marker'});
+  const cite=(id:string,quote:string)=>h.l.cite(h.session.reader,id,'result',quote);
+  const note=h.l.store.propose(h.session.reader,{kind:'note',topic:'colors',assertion:'uncertain',
+    citations:[cite(a.traceId,'amber'),cite(b.traceId,'marker')]});
+  const ask=async(action:string,query:string,id=a.traceId)=>body(await h.session.tool(action,'ask_memory',{query,id,semantic:true}));
+  const exact=await ask('exact','amber');
+  assert.equal(packets.length,0);
+  assert.equal(exact.status,'found');
+  const unseen=await ask('absent','separate marker');
+  assert.equal(packets.length,1);
+  assert.ok(packets[0]!.every(c=>c.traceId===a.traceId));
+  assert.equal(unseen.answers[0].citations[0].traceId,a.traceId);
+  const replay=await ask('absent','separate marker');
+  assert.equal(packets.length,1);
+  for (const reply of [exact,unseen,replay]) assert.ok(!JSON.stringify(reply).includes(b.traceId));
+  assert.ok((await ask('note','separate marker',note.id)).slices.some((c:TraceCitation)=>c.traceId===b.traceId));
+  assert.equal(packets.length,1);
 });

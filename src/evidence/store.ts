@@ -1885,7 +1885,7 @@ export class EvidenceStore {
   // The material index is rebuilt directly from the permitted archive. The
   // index itself holds neither independent text nor stale access decisions.
   history(reader: Reader, filter: HistoryFilter, options?: {
-    wordHits?: boolean; onlyTraces?: readonly TraceRef[];
+    wordHits?: boolean|'scoped'; onlyTraces?: readonly TraceRef[]; pinTrace?: boolean;
   }): History & { match?: 'partial_terms' } {
     return this.#read(reader.trialId, ctx => {
       const gate = this.#gate(ctx, reader, 'query');
@@ -1894,12 +1894,19 @@ export class EvidenceStore {
       const key = (c: BriefSource) => traceKey(c.traceId, c.version);
       const pinned = options?.onlyTraces && new Set(options.onlyTraces.map(key));
       const selected = new Map([...ctx.traces].filter(([id, trace]) => (!pinned || pinned.has(id)) &&
-        !trace.expired && !trace.withdrawn && admit(reader, 'query', { type: 'trace', trace }, gate).ok &&
-        matchesMaterial(trace, filter)));
+        !trace.expired && !trace.withdrawn && admit(reader, 'query', { type: 'trace', trace }, gate).ok));
+      // A trace ID pins the source, including for literal matches. A note ID
+      // may still refer to several traces. Inspect only admitted traces here.
+      const scopedId = options?.pinTrace || options?.wordHits === 'scoped' ? filter.id : undefined;
+      const direct = scopedId && [...selected.values()].some(t => t.id === scopedId);
+      for (const [id,t] of selected) {
+        if ((direct && t.id !== scopedId) || !matchesMaterial(t, filter)) selected.delete(id);
+      }
       const scoped = pinned ? [] : ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
         .map(e => this.#shown(ctx, reader, 'query', gate, e))
         .filter(e => (!filter.topic || e.topic === filter.topic || e.topic.startsWith(filter.topic + '/')) &&
           (!filter.id || e.id === filter.id || e.citations.some(c => c.traceId === filter.id)) &&
+          (!direct || e.citations.every(c => c.traceId === scopedId)) &&
           (!(filter.name || filter.version) || e.citations.some(c => selected.has(key(c)))));
       // Entries select sources before text matching. An authorized result
       // may contain the literal outside its short observation or citation.
@@ -1910,8 +1917,8 @@ export class EvidenceStore {
       const result: History = { entries, attempts: [], slices: [] };
       // Only authorized presentation slices participate. Keep provisional
       // matches alongside the ordinary phrase scan, never a scan per word.
-      const terms = options?.wordHits && query && !entries.length && Object.keys(filter).every(k => k === 'query' || k === 'limit')
-        ? [...new Set(query.split(' '))] : [];
+      const terms = options?.wordHits && query && !entries.length && Object.keys(filter).every(k =>
+        k === 'query' || k === 'limit' || scopedId && k === 'id') ? [...new Set(query.split(' '))] : [];
       const ranked: { slice: TraceCitation; score: number }[] = [];
       const partialAttempts: History['attempts'] = [];
       for (const [k, t] of selected) {

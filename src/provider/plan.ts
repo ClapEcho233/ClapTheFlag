@@ -25,14 +25,14 @@ export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForCompression?:boolean;kitMemoryMiB?:number;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
-  if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean') throw new Error('Invalid wordHits');
+  if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean' && records.wordHits!=='scoped') throw new Error('Invalid wordHits');
   if (Object.hasOwn(records,'pageFirst') && typeof records.pageFirst!=='boolean') throw new Error('Invalid pageFirst');
   if (Object.hasOwn(records,'waitForCompression') && typeof records.waitForCompression!=='boolean') throw new Error('Invalid waitForCompression');
   if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
@@ -61,7 +61,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
   if (records.pageFirst) copy.pageFirst=true;
   if (records.waitForCompression) copy.waitForCompression=true;
-  if (records.wordHits) copy.wordHits=true;
+  if (records.wordHits) copy.wordHits=records.wordHits;
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
@@ -156,7 +156,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       route!=='raccoon' || experiment.dataset!=='Contest-CTF' || !material || !maxSubmissions ||
       limits?.mode!=='task' || integer(limits.minIntervalMs??0)<6000 || !benchmarkSource(experiment,route)))
     throw new Error('finishPair requires a paired Flash contest paced at least six seconds apart');
-  if(experiment?.wordHits!==undefined && (experiment.wordHits!==true || route!=='raccoon' ||
+  if(experiment?.wordHits!==undefined && ((experiment.wordHits!==true && experiment.wordHits!=='scoped') || route!=='raccoon' ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf || !material || !maxSubmissions ||
       limits?.mode!=='task' || !benchmarkSource(experiment,route)))
     throw new Error('wordHits requires a paired local Flash contest');

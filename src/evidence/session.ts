@@ -15,7 +15,7 @@ export type MemoryOptions = RetentionPolicy & {
   trialId: string; jobId: string; workerId: string; branchId: string; workspace: string; runId: string;
   parent?: string; now?: () => number; active: () => boolean; readerId?: string; grantId?: string;
   sourcePolicies?: Readonly<Record<string, RetentionPolicy>>;
-  memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean; wordHits?: boolean;
+  memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean; wordHits?: boolean|'scoped';
   work?: { book: import('../runtime/ledger.js').Ledger; binding: import('../runtime/ledger.js').Binding };
   regional?: boolean; alreadyVisible?: (hit: TraceCitation, inline: boolean) => boolean;
   queryRoom?: (brief: string) => number; rangeReads?: boolean; simulated?: boolean; deadline?: number;
@@ -92,6 +92,20 @@ function partialResult(found: History, replay: Receipt | null, limit: number, ro
     traces: [...slices, ...attempts.map(({ traceId, version }) => ({
       traceId, version, field: 'result' as const, metadataOnly: true as const,
     }))] };
+}
+
+// Only a lower bound for sizing, never a generated answer or a citation.
+// Nonempty text and quote each require at least one byte. A conflict
+// requires at least two answers and therefore cannot have a smaller cost.
+function answerFits(local: Response, room: number, slices: TraceCitation[]) {
+  const header = JSON.stringify({ ...local.body, answers: [], conflict: false, omittedAnswers: 0 });
+  const bytes = MAX_FIELD_BYTES - byteLength(header) - 2;
+  const wire = room - wireSize(header) - 2;
+  return slices.some(({traceId, version, field, start}) => {
+    const minimal = JSON.stringify({ text: '', status: 'inferred',
+      citations: [{ traceId, version, field, start, end: start + 1, quote: '' }] });
+    return byteLength(minimal) <= bytes && wireSize(minimal) <= wire;
+  });
 }
 
 // Keep the local reply first. Charge the complete envelope once, then each
@@ -411,26 +425,51 @@ export class SolverMemory {
 
   #queryRoom() {
     if (!this.options.queryRoom) return Infinity;
-    const brief = this.store.render(this.reader, 'compaction', { intentView: !!this.options.intentView, workIndex: this.#indexed() });
-    return this.options.queryRoom(brief.text);
+    const view = { intentView: !!this.options.intentView, workIndex: this.#indexed() };
+    const brief = this.store.render(this.reader, 'compaction', view);
+    const room = this.options.queryRoom(brief.text);
+    if (this.options.wordHits !== 'scoped') return room;
+    // The next main turn can downsize its optional brief before paginating.
+    // When the full brief consumes over half the remaining bytes, try an
+    // even split at the loop's four bytes/token and remeasure the actual text.
+    const free = this.options.queryRoom('');
+    if (!Number.isFinite(free) || free <= 0 || room >= free / 2) return room;
+    const budget = Math.min(DEFAULT_BUDGET, Math.floor(free / 8));
+    if (budget < 64) return room;
+    const small = this.store.render(this.reader, 'main', { ...view, budget });
+    const text = briefText(small, budget);
+    if (JSON.stringify(small.notices) !== JSON.stringify(brief.notices)) return room;
+    if (!text) {
+      // A genuinely empty increment has no outgoing message. A brief that
+      // failed to fit must never be priced as empty.
+      return small.entries.length || small.intents?.length || small.notices.length || small.omitted ||
+        small.pendingReviews ? room : free;
+    }
+    return Math.max(room, this.options.queryRoom(text));
   }
 
-  #query(input: unknown, replay: Receipt | null, semanticRoom?: number, wordHits = false): Response {
+  #query(input: unknown, replay: Receipt | null, semanticRoom?: number, wordHits: MemoryOptions['wordHits'] = false): Response {
     const filter = filterInput(input);
     // Replay checks the original pointers against today's authorized windows.
     // A newly added exact hit must not replace or expand the registered reply.
     if (replay?.partialTerms) {
       if (!wordHits) throw new Error('Partial query unavailable');
       const room = this.#queryRoom();
-      const original = this.store.history(this.reader, {}, { onlyTraces: replay.traces });
+      const original = wordHits === 'scoped' && filter.id
+        ? this.store.history(this.reader, { id: filter.id }, { pinTrace: true })
+        : this.store.history(this.reader, {}, { onlyTraces: replay.traces });
       return partialResult(original, replay, filter.limit ?? Infinity, room, !!this.options.intentView);
     }
-    const found = this.store.history(this.reader, filter, { wordHits: wordHits && !replay });
+    // The source restriction also applies to literal matches and semantic
+    // fallbacks. Only ordinary queries may request partial-term matching.
+    const found = this.store.history(this.reader, filter, {
+      wordHits: replay ? false : wordHits, pinTrace: this.options.wordHits === 'scoped',
+    });
     const visible = this.options.intentView ? this.store.intents(this.reader) : [];
     const intentHit = (i: typeof visible[number]) =>
       !filter.query || [i.goal, i.condition, i.method].some(s => s?.includes(filter.query!));
     if (found.match === 'partial_terms') {
-      if (!visible.some(intentHit)) return partialResult(found, null, filter.limit ?? Infinity,
+      if (!visible.some(i => (!filter.id || i.id === filter.id) && intentHit(i))) return partialResult(found, null, filter.limit ?? Infinity,
         this.#queryRoom(), !!this.options.intentView);
       found.slices = [];
       found.attempts = [];
@@ -583,7 +622,7 @@ export class SolverMemory {
   }
 
   async #ask(action: string, input: Record<string, unknown>, replay: Receipt | null, signal: AbortSignal): Promise<Response> {
-    if (!Object.hasOwn(input, 'semantic')) return this.#query(input, replay, undefined, this.options.wordHits === true);
+    if (!Object.hasOwn(input, 'semantic')) return this.#query(input, replay, undefined, this.options.wordHits);
     const { semantic, ...raw } = input;
     if (!this.options.semantic || this.options.memoryAgent === false || typeof semantic !== 'boolean') {
       throw new Error('Semantic lookup unavailable');
@@ -594,7 +633,7 @@ export class SolverMemory {
     const exact = this.#query(raw, replay, this.#queryRoom());
     if (exact.entries.length || exact.traces.length || exact.intents?.length ||
         'status' in exact.body && exact.body.status === 'omitted') return exact;
-    const candidates = this.store.history(this.reader, scope);
+    const candidates = this.store.history(this.reader, scope, { pinTrace: this.options.wordHits === 'scoped' });
     if (!(scope.name || scope.version || scope.id || scope.topic) &&
         new Set(candidates.attempts.map(t => t.materialVersion)).size !== 1) return exact;
     const packet = semanticSnapshot(query, candidates);
@@ -604,6 +643,11 @@ export class SolverMemory {
       return semanticResult(this.#query(scope, replay, room), room, result, scope.limit);
     };
     const { call } = this.options;
+    if (this.options.wordHits === 'scoped' && !replay && call) {
+      const room = this.#queryRoom();
+      const local = this.#query(scope, null, room);
+      if (!answerFits(local, room, packet.slices)) return semanticResult(local, room, 'answer_space');
+    }
     if (replay || !call || !this.store.claim(this.reader, 'semantic', action, packet).fresh) return finish('local_only');
     let answer;
     try {

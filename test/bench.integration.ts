@@ -1635,13 +1635,14 @@ test('T07 T25 T28 W08 privateWork isolates trials and preserves each Solver work
   assert.equal(report.knownTokens,95*requests);
 });
 
-for(const combined of [false,true])
+for(const combined of [false,true,'scoped'] as const)
 test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a plain query misses / combined='+combined,async t=>{
   const {root,doc,options:base}=contestLab(t);
   const options={...base,...(combined && {privateWork:true,showAdvice:true,windowCut:true,
     pageFirst:true,summarySpace:true,showTime:true})};
   assert.deepEqual(benchRecipe({...options,wordHits:false}),benchRecipe(options));
-  const enabled={...options,wordHits:true};
+  const mode = combined==='scoped'?'scoped' as const:true;
+  const enabled={...options,wordHits:mode} as const;
   for(const wordHits of ['yes',undefined,0,null])assert.throws(()=>benchRecipe({...options,wordHits} as unknown as BenchRecipe));
   assert.throws(()=>benchRecipe({...enabled,dataset:'InterCode-CTF'}));
   assert.throws(()=>benchRecipe({...enabled,paired:false,settings:['baseline'],totalMicros:options.capMicros}));
@@ -1654,20 +1655,20 @@ test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a
     maxSubmissions:1,egress:{mode:'task' as const,expires:options.expires}};
   const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:options.totalMicros,
     allowCompaction:true,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
-  const pair={...records,paired:true as const,wordHits:true};
-  assert.throws(()=>profile('raccoon',{...practice,...{wordHits:true}}),/wordHits/);
-  assert.throws(()=>profile('raccoon',practice,false,{...records,wordHits:true}),/wordHits/);
+  const pair={...records,paired:true as const,wordHits:mode} as const;
+  assert.throws(()=>profile('raccoon',{...practice,...{wordHits:mode}}),/wordHits/);
+  assert.throws(()=>profile('raccoon',practice,false,{...records,wordHits:mode}),/wordHits/);
   assert.throws(()=>profile('raccoon',practice,false,{...pair,arm:'B'}),/wordHits/);
   assert.throws(()=>profile('raccoon',practice,false,{...pair,dataset:'InterCode-CTF'}),/wordHits/);
   for(const [i,arm] of plan.arms.entries()){
-    assert.equal(arm.wordHits,true);
+    assert.equal(arm.wordHits,mode);
     const {wordHits:_,...rest}=arm;
     assert.deepEqual(rest,original.arms[i]);
   }
   const {rows}=await selectBench(plan.id,[doc.id],root);
   const preview=await previewBench(plan.id,root);
   assert.equal(preview.trials.length,2);
-  assert.ok(preview.trials.every(x=>x.wordHits===true));
+  assert.ok(preview.trials.every(x=>x.wordHits===mode));
   const old=await freeze(profile('raccoon',practice,false,records));
   assert.deepEqual(await freeze(profile('raccoon',practice,false,{...pair,wordHits:false})),old);
   const active=await freeze(profile('raccoon',practice,false,pair));
@@ -1682,7 +1683,11 @@ test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a
       if(v)packets.push(JSON.parse(v.content));
       const n=packets.length+1;
       if(n===1)return stream(model,false,{name:'ctf_material',args:{name:'badges.txt'}},n);
-      if(n===2)return stream(model,false,{name:'ask_memory',args:{query:'imaginary offset'}},n);
+      if(n===2){
+        const id=packets[0]?.traceId;
+        if(mode==='scoped')assert.equal(typeof id,'string');
+        return stream(model,false,{name:'ask_memory',args:{query:'imaginary offset',...(mode==='scoped' && {id})}},n);
+      }
       if(n===3)return stream(model,false,{name:'ask_memory',args:{query:'imaginary badges'}},n);
       return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},n);
     });

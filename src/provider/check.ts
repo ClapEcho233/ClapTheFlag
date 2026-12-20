@@ -372,7 +372,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         active: () => book.active(current).ok && !calls.signal.aborted, simulated: !!transport,
         ...(work && { work: { book, binding: current } }),
         ...(provider.direct && { alreadyVisible:provider.direct.covers }),
-        ...(benchmark && 'experiment' in preview && preview.experiment?.wordHits && {wordHits:true}),
+        ...(benchmark && 'experiment' in preview && preview.experiment?.wordHits && {wordHits:preview.experiment.wordHits}),
         ...(plan.study.includes('brief') && { regional:true }),
         ...(material && { rangeReads: true, queryRoom: provider.queryRoom }),
         memoryAgent: config.memoryAgent, intentView: config.intentView, organize: config.organize, semantic: config.semantic,
