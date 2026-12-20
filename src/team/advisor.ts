@@ -30,7 +30,9 @@ export async function advise(p:Params) {
   const signal=AbortSignal.any([calls.signal,deadline.signal]);
   const valid=()=>!signal.aborted && p.now()<p.deadline && p.valid();
   const release=calls.require(valid);
-  const limits=calls.book.state(calls.binding.job).plan.limits;
+  const {limits,team}=calls.book.state(calls.binding.job).plan;
+  // Only this wake / consultation. A new one starts without a prior.
+  const adviceWindow=team?.options.waitForAdvice==='measured'?{deadline:p.deadline,longestMs:0}:undefined;
   const frame=()=>{
     const value=JSON.stringify({task:calls.diagnostic?advisorTask(p.task):p.task,...p.input});
     calls.advisorInput(agent,value);
@@ -99,6 +101,7 @@ export async function advise(p:Params) {
       const outgoing=marker?.context??base;
       calls.brief('',[notice,marker?.content].filter((v):v is string=>!!v));
       return {agent,action,purpose:agent.role,protectInput,context:outgoing,manifest,authorized:currentSummary,
+        ...(adviceWindow && {adviceWindow}),
         onSubmission:r=>p.submitted(r.id,outgoing.messages)};
     }));
     return calls.lastFailure?.reason ?? (valid()?undefined:'aborted');

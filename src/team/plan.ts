@@ -23,7 +23,7 @@ export type TeamOptions = {
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean; passProposal?:boolean|'direct'; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean|'measured'; passProposal?:boolean|'direct'; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -225,7 +225,7 @@ export function teamOptions(options:TeamOptions) {
   const o = Object.freeze(Object.fromEntries(fields) as TeamOptions);
   for (const k of switches) if (typeof o[k]!=='boolean') throw new Error('Invalid switch');
   for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean' &&
-      !(k==='passProposal' && o[k]==='direct')) throw new Error('Invalid collaboration switch');
+      !(k==='passProposal' && o[k]==='direct') && !(k==='waitForAdvice' && o[k]==='measured')) throw new Error('Invalid collaboration switch');
   for (const k of numbers) integer(o[k],1);
   if (fields.has('maxBranches')) {
     integer(o.maxBranches,1);

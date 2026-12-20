@@ -3023,3 +3023,74 @@ test('T25 T31 T46 materialReplayPages preserves first delivery and allows exact 
     assert.equal(result.pending+result.heldMicros,0);
   }
 });
+
+for(const mode of ['original','room','queued','permit','inflight'] as const)
+test('T07 T28 measured advice declines only a late unsent management follow-up / '+mode,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,showAdvice:true};
+  const waitForAdvice=mode==='original'?true:'measured';
+  const frozen=await freezeBench({...base,waitForAdvice},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials[0]!.team,undefined);
+  assert.equal(preview.trials[1]!.team!.options.waitForAdvice,waitForAdvice);
+  const now=Date.now,reserve=Ledger.prototype.reserve,permit=Ledger.prototype.markSent;
+  const mainWaiting=Promise.withResolvers<void>(),offered=Promise.withResolvers<void>();
+  let elapsed=0,mains=0,managers=0,attempt='',permitted=false,issued=0;
+  const until=(p:Promise<void>)=>Promise.race([p,new Promise<void>(resolve=>setTimeout(resolve,3000).unref())]);
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  t.mock.method(Ledger.prototype,'reserve',function(this:Ledger,...args:Parameters<typeof reserve>){
+    const r=reserve.apply(this,args),[binding,req]=args;
+    assert.ok(this.attempts(binding.job).filter(a=>['reserved','permitted','sent'].includes(a.stage)).length<=1);
+    if(!r.ok && r.id && r.reason==='contended'){
+      if(req.purpose==='main')mainWaiting.resolve();
+      if(req.purpose==='management' && r.waitForAdvice){attempt=r.id;offered.resolve();}
+    }
+    return r;
+  });
+  t.mock.method(Ledger.prototype,'markSent',function(this:Ledger,...args:Parameters<typeof permit>){
+    const r=permit.apply(this,args);
+    if(r.ok && args[1]===attempt){
+      permitted=true;
+      if(mode==='permit')elapsed+=100000;
+    }
+    return r;
+  });
+  for(const row of rows){
+    const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),{model,tools}=JSON.parse(wire);
+      assert.doesNotMatch(wire,/waitForAdvice|adviceWindow|advice_time/);
+      const send=(name:string,args:object)=>stream(model,false,{name,args},++issued);
+      const manager=tools.some((v:{function:{name:string}})=>v.function.name==='arrange');
+      elapsed+=6100;
+      if(row.arm==='B'){
+        if(manager){
+          if(++managers===1){
+            await until(mainWaiting.promise);
+            elapsed+=40000;
+            return send('board_read',{});
+          }
+          if(mode==='inflight')elapsed+=94000;
+          return send('arrange',{op:'wait',reason:'continue'});
+        }
+        if(++mains===1)return send('signal',{kind:'help',reason:'request feedback'});
+        if(mains===2){
+          await until(offered.promise);
+          if(mode==='queued'||mode==='original')elapsed+=100000;
+          // An isolated read leaves the slot usable by the waiting manager.
+          return send('ctf_material',{name:'badges.txt'});
+        }
+        if(mains<4)return send('explore',{op:'list'});
+      }
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(result.accepted&&result.independent,result.reason);
+    assert.equal(result.heldMicros+result.pending,0);
+    assert.equal(result.rounds,row.arm==='A'?1:4);
+  }
+  assert.ok(attempt);
+  assert.equal(permitted,mode!=='queued',JSON.stringify({permitted,managers,issued,mains}));
+  assert.equal(managers,mode==='queued'||mode==='permit'?1:2);
+  assert.equal(issued,5+managers);
+});

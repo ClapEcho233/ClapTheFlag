@@ -24,7 +24,7 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForAdvice?:boolean;waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;
+  waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
@@ -34,7 +34,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
   if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean' && records.wordHits!=='scoped') throw new Error('Invalid wordHits');
   if (Object.hasOwn(records,'pageFirst') && typeof records.pageFirst!=='boolean') throw new Error('Invalid pageFirst');
-  if (Object.hasOwn(records,'waitForAdvice') && typeof records.waitForAdvice!=='boolean') throw new Error('Invalid waitForAdvice');
+  if (Object.hasOwn(records,'waitForAdvice') && typeof records.waitForAdvice!=='boolean' && records.waitForAdvice!=='measured') throw new Error('Invalid waitForAdvice');
   if (Object.hasOwn(records,'waitForCompression') && typeof records.waitForCompression!=='boolean') throw new Error('Invalid waitForCompression');
   if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
   // Preserve the old approval bytes when off, and give the opt-in fields
@@ -64,7 +64,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   const libs=Object.hasOwn(records,'pythonKits')?kitNames(records.pythonKits):[];
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
   if (records.pageFirst) copy.pageFirst=true;
-  if (records.waitForAdvice) copy.waitForAdvice=true;
+  if (records.waitForAdvice) copy.waitForAdvice=records.waitForAdvice;
   if (records.waitForCompression) copy.waitForCompression=true;
   if (records.wordHits) copy.wordHits=records.wordHits;
   if (records.finishPair) copy.finishPair=true;
@@ -221,7 +221,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (requested?.options.passProposal && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
     throw new Error('passProposal requires serial Flash contest collaboration');
-  if (requested && !!requested.options.waitForAdvice!==!!experiment?.waitForAdvice ||
+  if (requested && (requested.options.waitForAdvice||undefined)!==experiment?.waitForAdvice ||
       experiment?.waitForAdvice && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !benchmarkSource(experiment,route) || experiment.paired!==true && !experiment.developmentOf ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))

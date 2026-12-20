@@ -27,7 +27,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
-  waitForAdvice?: boolean;
+  waitForAdvice?: boolean|'measured';
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
   signalProgress?: boolean;
@@ -113,10 +113,10 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.materialReplayPages)r.materialReplayPages=true;
   }
   if(fields.has('waitForAdvice')){
-    if(typeof input.waitForAdvice!=='boolean' || input.waitForAdvice &&
+    if(typeof input.waitForAdvice!=='boolean' && input.waitForAdvice!=='measured' || input.waitForAdvice &&
        (r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000))
       throw new Error('waitForAdvice requires serial Flash contest collaboration');
-    if(input.waitForAdvice)r.waitForAdvice=true;
+    if(input.waitForAdvice)r.waitForAdvice=input.waitForAdvice;
   }
   if(fields.has('handoffHints')){
     if(typeof input.handoffHints!=='boolean' || input.handoffHints &&
@@ -247,7 +247,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:r.wordHits}),
-  ...(r.waitForAdvice && {waitForAdvice:true}),
+  ...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),
   ...(r.waitForCompression && {waitForCompression:true}),
   ...(r.compactReceipts && {compactReceipts:true}),
   ...(r.materialReplayPages && {materialReplayPages:true}),
@@ -262,7 +262,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
     reviewMicros:r.capMicros,storageBytes:2000000,
     ...(full && r.sourcePages && {sourcePages:true}),
     ...(full && r.signalProgress && {signalProgress:true}),
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {

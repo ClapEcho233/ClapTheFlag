@@ -40,6 +40,7 @@ export type Probe = (phase: Phase, request: Attempt) => void;
 export type Packet = {
   agent?: Agent; protectInput?: number;
   requiredCompression?:true;
+  adviceWindow?:{deadline:number;longestMs:number};
   authorized?:()=>boolean;
   purpose: Purpose; action: string; context: TranscriptContext; manifest: Item[];
   delivery?: Request['delivery'];
@@ -47,7 +48,7 @@ export type Packet = {
   onVisible?: (briefId: string) => void;
 };
 export class Refusal extends Error {
-  constructor(readonly reason: Denial | 'provider' | 'aborted' | 'unverified_adapter' | 'archive') { super(reason); }
+  constructor(readonly reason: Denial | 'provider' | 'aborted' | 'unverified_adapter' | 'archive' | 'advice_time') { super(reason); }
 }
 
 export const inputSize = (context: TranscriptContext) => Buffer.byteLength(JSON.stringify(context.messages));
@@ -200,6 +201,12 @@ export class Calls {
     const { plan } = book.state(binding.job);
     const adapter = typeof this.supplier !== 'function' ? this.supplier : undefined;
     const contestMemory=plan.contestMemory && isMemoryPurpose(packet.purpose);
+    const timed=plan.team?.options.waitForAdvice==='measured' &&
+      (packet.purpose==='management'||packet.purpose==='planning'||packet.purpose==='independent');
+    if(timed!==!!packet.adviceWindow || packet.adviceWindow &&
+       (!Number.isSafeInteger(packet.adviceWindow.deadline) ||
+        !Number.isSafeInteger(packet.adviceWindow.longestMs) || packet.adviceWindow.longestMs<0))
+      throw new Refusal('authorization');
     const allowed=(purpose:Purpose)=>purpose==='main' ||
       adapter?.solver && (plan.features?.allowCompaction && purpose==='compression' || plan.features?.memoryAgent && purpose==='review' ||
         (!plan.team || plan.contestMemory && plan.team.contestMemory) && isMemoryPurpose(purpose) && plan.features?.memoryAgent && plan.features[purpose] &&
@@ -287,6 +294,13 @@ export class Calls {
     const signals = [this.signal, expiry.signal, ...(external ? [external] : [])];
     const signal = AbortSignal.any(signals);
     const unguard = this.#guard(expiry, req, authorized);
+    const adviceWindow=packet.adviceWindow;
+    // This estimate can decline an optional follow-up only before transport.
+    // Passing the estimate in flight must never cancel or extend a request.
+    const checkRoom=()=>{
+      if (adviceWindow && adviceWindow.longestMs>0 && this.now()>=adviceWindow.deadline-adviceWindow.longestMs)
+        throw new Refusal('advice_time');
+    };
     const blocked = () => signal.aborted ? new Refusal('aborted') : this.#blocked(req, authorized);
     let current: Attempt | undefined;
     let lastRequest:string|undefined;
@@ -296,6 +310,7 @@ export class Calls {
       for (;;) {
         if (signal.aborted) throw new Refusal('aborted');
         if (!this.#valid(authorized)) throw new Refusal('authorization');
+        if (adviceWindow) checkRoom();
         const admission = book.reserve(binding, req, waitingId && requote ? { id: waitingId, requote } : undefined);
         if (!admission.ok) {
           if (admission.reason === 'waiting' || (admission.reason === 'contended' &&
@@ -333,6 +348,7 @@ export class Calls {
         const dispatch = () => {
           const denied = blocked();
           if (dispatched || denied) throw denied ?? new Refusal('replay');
+          if (adviceWindow) checkRoom();
           const submission = book.submitted(binding.job, request.id, binding, typeof this.supplier !== 'function');
           if (!submission.ok) throw new Refusal(submission.reason);
           dispatched = true;
@@ -449,6 +465,8 @@ export class Calls {
           const brief = book.confirmVisibility(binding, request.id, invoice.visible);
           if (brief) packet.onVisible(brief);
         }
+        if (adviceWindow && settled.transportAt!==undefined)
+          adviceWindow.longestMs=Math.max(adviceWindow.longestMs,this.now()-settled.transportAt);
         this.probe?.('delivered', settled);
         this.trace?.write('delivered',{requestId:request.id, purpose:request.purpose});
         return message;
