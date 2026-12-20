@@ -7,7 +7,7 @@ import { Writable } from 'node:stream';
 import { cleanupCommand, commandStatus, inspectCommand, replayCommand, revokeCommand } from './command.js';
 import { runCheck } from './check.js';
 import { micros } from '../runtime/policy.js';
-import { freezePractice, previewCheck, teamOption } from './plan.js';
+import { freezePractice, previewCheck, pythonOption, teamOption } from './plan.js';
 
 async function main() {
   const [operation, route, ...args] = process.argv.slice(2);
@@ -20,19 +20,20 @@ async function main() {
   const allowCompaction=i>=0;
   if (allowCompaction) args.splice(i,1);
   const team = teamOption(args);
+  const python = pythonOption(args);
   const egress=egressOption(args);
   const study = studyOption(args);
   const maxSubmissions = submissionOption(args);
   const structuredOutput = outputOption(args);
   if (operation === 'freeze' && args.length === 1 && /^\d+(?:\.\d{1,6})?$/.test(args[0]!)) {
-    return freezePractice(resolve('data'), route, cap(args[0]!), structuredOutput, study, maxSubmissions, team,egress,allowCompaction);
+    return freezePractice(resolve('data'), route, cap(args[0]!), structuredOutput, study, maxSubmissions, team,egress,allowCompaction,python);
   }
   const approval = operation === 'run' ? args.shift() : undefined;
   if (args.length && (args.length !== 4 || !/^[a-f0-9]{64}$/.test(args[3]!) || args[0] !== '--public' || !/^\d+(?:\.\d{1,6})?$/.test(args[2]!))) {
     throw new Error('Invalid practice scope');
   }
-  if ((allowCompaction || egress || team || structuredOutput || study.length || maxSubmissions !== undefined) && !args.length) throw new Error('Requires public practice');
-  const practice = args.length ? { ...(allowCompaction && {allowCompaction}), ...(team && {team}), ...(egress && {egress}), study, ...(maxSubmissions !== undefined && {maxSubmissions}), structuredOutput, directory: args[1]!, policyId: args[3]!, capMicros: cap(args[2]!) } : undefined;
+  if ((allowCompaction || egress || team || python || structuredOutput || study.length || maxSubmissions !== undefined) && !args.length) throw new Error('Requires public practice');
+  const practice = args.length ? { ...python, ...(allowCompaction && {allowCompaction}), ...(team && {team}), ...(egress && {egress}), study, ...(maxSubmissions !== undefined && {maxSubmissions}), structuredOutput, directory: args[1]!, policyId: args[3]!, capMicros: cap(args[2]!) } : undefined;
   const preview = await previewCheck(route, practice);
   if (operation === 'preview') return preview;
   if (operation !== 'run' || approval !== preview.approval) throw new Error('Preview required');

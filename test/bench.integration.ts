@@ -3095,12 +3095,14 @@ test('T07 T25 T31 native Python environments run isolated code under both grants
           assert.ok(tool.parameters.properties.resources && tool.parameters.properties.libraries);
           assert.match(tool.description,/Pillow.*misc.*numpy.*scientific/);
           assert.match(tool.description,/省略 libraries.*全部.*仅.*\[\].*基础环境.*不继承/);
+          if(process.platform==='linux')assert.match(tool.description,/128 MiB.*numpy\.linalg\.solve.*256 MiB/);
           return py('from PIL import Image\nimport numpy as np\nprint(np.asarray(Image.new("L",(10,10),3)).sum())');
         }
         const reply=JSON.parse(body.messages.findLast((m:{role:string})=>m.role==='tool').content);
         if(n===5){
           const info=JSON.parse(reply.result);
           assert.deepEqual(info.python.libraries,kits.initial);
+          if(process.platform==='linux')assert.match(info.python.memoryNote,/128 MiB.*numpy\.linalg\.solve.*256 MiB/);
           assert.equal(info.compute.active,0);
           assert.equal(info.compute.settled,3);
           assert.ok(info.compute.usedCpuMicros>0);
@@ -3216,7 +3218,13 @@ test('T07 T25 T31 kitMemoryMiB uses the frozen command default on A and B / '+me
         assert.equal(record.stage,'settled');
         if(n===2){
           assert.deepEqual(record.effective,{cpuSeconds:4,memoryBytes:memory<<20});
-          if(memory===128)assert.equal(record.reading.reason,'memory_limit');
+          if(memory===128 && process.platform==='linux'){
+            // Linux enforces RLIMIT_AS. CPython rejects this specific allocation
+            // itself, without a supervisor kill or inferred stop reason.
+            assert.equal(budget.memoryControl,'RLIMIT_AS');
+            assert.notEqual(reply.exit,0);
+            assert.match(reply.result,/MemoryError/);
+          } else if(memory===128)assert.equal(record.reading.reason,'memory_limit');
           else {
             assert.equal(reply.exit,0);
             assert.equal(reply.result.trim(),String(140<<20));

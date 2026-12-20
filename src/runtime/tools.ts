@@ -1,4 +1,4 @@
-import type {KitPolicy} from './python-kits.js';
+import {kitMemoryNote,type KitPolicy} from './python-kits.js';
 import type { ToolCall } from '@earendil-works/pi-ai';
 import { fileJSON } from '../evidence/capture.js';
 import type { ComputePlan } from './compute.js';
@@ -112,8 +112,12 @@ export function buildTools(config: Resolved, run: Run, commands = false, work = 
       '独立离线进程。' + commandInput + 'python3 用 code 或已有 work/ 脚本 script 和当前 version。写入前用 writes 指定目标列表，每项含 path 和已有文件的 version；新文件预建为空。其余只读。没有 shell、网络、子进程。' +
       (python?'预装 Python '+python.versions.runtime+'，可导入 '+
         python.initial.map(k=>k==='misc'?'PIL（Pillow '+python.versions.misc+'，misc）':'numpy（'+python.versions.scientific+'，scientific）').join(' 和 ')+
-        '。省略 libraries 启用全部获准库，显式列表仅启用所列库，[] 使用基础环境。各命令不继承上次选择。启用预装库时默认 4 CPU 秒、'+python.compute.memoryBytes/(1<<20)+' MiB，resources={cpuSeconds,memoryBytes} 上限 8 秒、256 MiB，墙钟 12 秒。'+
-        '基础环境及非 Python 命令上限 2 CPU 秒、64 MiB、墙钟 5 秒。共享 900 CPU 秒，list_files 可查余量。':
+        '。省略 libraries 启用全部获准库，显式列表仅启用所列库，[] 使用基础环境。各命令不继承上次选择。'+
+        '可用 sys.path.insert(0,"work") 导入自己的模块，标准库 wave 读写 PCM WAV，csv 和 json 处理数据。'+
+        '启用预装库时默认 '+python.compute.cpuSeconds+' CPU 秒、'+python.compute.memoryBytes/(1<<20)+
+        ' MiB，resources={cpuSeconds,memoryBytes} 上限 '+python.compute.maxCpuSeconds+' 秒、'+python.compute.maxMemoryBytes/(1<<20)+
+        ' MiB，墙钟 '+python.wallSeconds+' 秒。基础环境及非 Python 命令上限 2 CPU 秒、64 MiB、墙钟 5 秒。共享 '+
+        python.compute.totalCpuSeconds+' CPU 秒，list_files 可查余量。'+(kitMemoryNote(python)??''):
        compute?'可选 resources={cpuSeconds,memoryBytes}。默认 '+compute.cpuSeconds+' 秒、'+compute.memoryBytes+
         ' 字节。上限 '+compute.maxCpuSeconds+' 秒、'+compute.maxMemoryBytes+' 字节。全题共享 '+compute.totalCpuSeconds+
         ' CPU 秒，命令并发 1。用 list_files 查询当前环境、命令及可用整数配额。墙钟 5 秒、':'CPU 2 秒、墙钟 5 秒、64 MiB 内存、')+

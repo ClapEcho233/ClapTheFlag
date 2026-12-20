@@ -172,8 +172,9 @@ function checkScope(p: Scope) {
     throw new Error('Invalid compactReceipts scope');
   if (p.pythonKits) {
     assertKits(p.pythonKits);
-    if(!p.offlineWork || !p.workIndex || p.estimateCurrency!=='TOK' || p.team?.options.compute ||
-       !p.family || p.family.plan!==p.global || !p.family.freshOnly && !dev ||
+    if(!p.offlineWork || !p.workIndex || !p.estimateCurrency || p.team?.options.compute ||
+       !p.family || !p.taskHash || !p.flexibleOutput ||
+       benchmark && (p.estimateCurrency!=='TOK' || !p.family.freshOnly && !dev) ||
        p.team && (!p.team.options.privateWork || p.team.options.kitMemoryMiB!==p.pythonKits.kitMemoryMiB ||
          digest(p.team.options.pythonKits??[])!==digest(p.pythonKits.initial)))
       throw new Error('Invalid Python environment scope');
@@ -1369,7 +1370,9 @@ export class Ledger {
       const value=entry.compute=allocation(plan,records,resource,w.at);
       this.#db.prepare('UPDATE rt_effects SET data=? WHERE job=? AND id=?').run(JSON.stringify(entry),binding.job,id);
       this.#log(w,'compute_request',{id,...value,...(use && {libraries:use})});
-      return value;
+      // A refusal must quote a valid retry in the selected environment.
+      // The overall trial may also allow a higher ceiling for other commands.
+      return {record:value,budget:value.stage==='rejected'?computeSummary(plan,[...records,value]):undefined};
     });
   }
   // Only the supervisor's acknowledgement can move a reservation into

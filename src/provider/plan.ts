@@ -1,4 +1,4 @@
-import {kitMemory,kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
+import {kitMemory,kitNames,kitPolicy,verifyKits,type PythonKit} from '../runtime/python-kits.js';
 import { compactionPolicy } from '../runtime/context.js';
 import { normalizeStudy, statusMessage, type SolverStatus, type Study } from './study.js';
 import { workLimits } from '../runtime/work-policy.js';
@@ -113,7 +113,26 @@ function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
   throw new Error('Unexpected benchmark route');
 }
 export type ExperimentSlot=ExperimentLimits & {ordinal:number;network:boolean;template:string;repeat:number;arm:string};
-export type Practice = { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
+type PracticePython = {pythonKits?:readonly PythonKit[];kitMemoryMiB?:number};
+export type Practice = PracticePython & { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
+
+// A standalone trial needs the same command workspace and metering as a
+// benchmark arm. Its grant is bound to the practice policy, before selection.
+export function practicePython(input?:PracticePython) {
+  const pythonKits=input && Object.hasOwn(input,'pythonKits')?kitNames(input.pythonKits):[];
+  const memory=input && Object.hasOwn(input,'kitMemoryMiB')?kitMemory(input.kitMemoryMiB,!!pythonKits.length):undefined;
+  return pythonKits.length?{pythonKits:Object.freeze(pythonKits),...(memory && {kitMemoryMiB:memory})}:undefined;
+}
+export function pythonOption(args:string[]) {
+  const option=(prefix:string)=>{
+    const i=args.findIndex(s=>s.startsWith(prefix));
+    if(i>=0)return args.splice(i,1)[0]!.slice(prefix.length);
+  };
+  const kits=option('--python-kits='), memory=option('--kit-memory-mib=');
+  if(memory!==undefined && !/^\d+$/.test(memory))throw new Error('Invalid kitMemoryMiB');
+  return practicePython({...(kits!==undefined && {pythonKits:kitNames(kits.split(','))}),
+    ...(memory!==undefined && {kitMemoryMiB:Number(memory)})});
+}
 function checkedTeam(value:ProviderTeam, privateWork:boolean) {
   readPlainObject(value,['options','cleanRoomRetries']);
   const options=teamOptions(value.options);
@@ -123,15 +142,18 @@ function checkedTeam(value:ProviderTeam, privateWork:boolean) {
 export function providerTeam(value:ProviderTeam) {
   return checkedTeam(value,false);
 }
+function practiceTeam(value:ProviderTeam) {
+  return checkedTeam(value,!!practicePython(value.options));
+}
 export function lockedPractice(practice:Practice) {
-  return Object.freeze({...practice,
+  return Object.freeze({...practice,...practicePython(practice),
     ...(practice.egress!==undefined && {egress:restrictions(practice.egress)}),
     ...(practice.study && {study:Object.freeze([...practice.study])}),
-    ...(practice.team!==undefined && {team:providerTeam(practice.team)})});
+    ...(practice.team!==undefined && {team:practiceTeam(practice.team)})});
 }
 export function teamOption(args:string[]) {
   const index=args.findIndex(s=>s.startsWith('--team='));
-  return index<0?undefined:providerTeam(JSON.parse(args.splice(index,1)[0]!.slice(7)));
+  return index<0?undefined:practiceTeam(JSON.parse(args.splice(index,1)[0]!.slice(7)));
 }
 export function installedTools(tools:string[],team?:ReturnType<typeof teamPolicy>) {
   return team?[...new Set(team.roles.flatMap(r=>r.tools))]:tools;
@@ -172,7 +194,7 @@ export const memoryInstructions = Object.freeze({
 });
 
 function policy(route: Route, material: boolean, structuredOutput: OutputExperiment = false, work = false, index = false,
-  personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false) {
+  personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false, python?:PracticePython) {
   if (typeof allowCompaction!=='boolean' || experiment?.allowCompaction!==undefined && typeof experiment.allowCompaction!=='boolean')
     throw new Error('Invalid compression grant');
   if(experiment?.showTime!==undefined && (experiment.showTime!==true && experiment.showTime!=='limits' || route!=='raccoon' ||
@@ -207,15 +229,19 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (memory.length && !contestMemory && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
       memory.some(p=>limits?.deny?.includes(p)) || memory.includes('organize') && (!allowCompaction || limits?.deny?.includes('compression'))))
     throw new Error('Unsupported synthetic memory study');
-  const privateWork=experiment?.privateWork===true;
+  const standalone=practicePython(python)??(!experiment?practicePython(collaboration?.options):undefined);
+  if(standalone && (experiment || !material || personalCapMicros!==undefined))
+    throw new Error('Unexpected practice Python environment');
+  const privateWork=experiment?.privateWork===true || !!standalone;
   const requested=collaboration===undefined?undefined:checkedTeam(collaboration,privateWork);
-  const pythonKits=experiment?.pythonKits && kitPolicy(experiment.pythonKits,experiment.kitMemoryMiB);
-  if (pythonKits && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
+  const selected=standalone??experiment;
+  const pythonKits=selected?.pythonKits && kitPolicy(selected.pythonKits,selected.kitMemoryMiB);
+  if (!standalone && pythonKits && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
         !benchmarkSource(experiment,route) || !maxSubmissions) ||
       requested && (requested.options.kitMemoryMiB!==pythonKits?.kitMemoryMiB ||
         digest(requested.options.pythonKits??[])!==digest(pythonKits?.initial??[])))
     throw new Error('Python environments require matching contest library permissions');
-  if (privateWork && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !material ||
+  if (privateWork && !standalone && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !material ||
       limits?.mode!=='task' || work || index || requested?.options.inheritWork || requested?.options.compute))
     throw new Error('privateWork requires a matching local Flash contest benchmark');
   if (limits?.minIntervalMs && requested && requested.options.requests!==1)
@@ -283,7 +309,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('materialReplayPages requires a serial local Flash contest with half or latest turnSpace');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
-  if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
+  if (promptOnly && (requested || privateWork || work || index || drafts || structuredOutput || memory.length))
     throw new Error('Prompt-only egress excludes additional tools');
   const config = resolveOptions({ maxOutputTokens,
     ...(memory.includes('organize') && {organize:true}), ...(memory.includes('semantic') && {semantic:true}),
@@ -346,7 +372,7 @@ export function isolation(test: boolean) {
 
 export async function policySpec(route: Route, capMicros: number, test = false, structuredOutput: OutputExperiment = false,
   experiment: boolean | 'blackbox' = false, selected?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress,
-  records?:ExperimentLimits, allowCompaction=false) {
+  records?:ExperimentLimits, allowCompaction=false, python?:PracticePython) {
   records=canonicalExperiment(records);
   if (allowCompaction && (records || experiment)) throw new Error('Unexpected compression grant');
   const study = normalizeStudy(selected);
@@ -360,7 +386,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   const trio = !!experiment;
   if (trio && (route !== 'sol' || capMicros !== (experiment === 'blackbox' ? 1000000 : 500000) || structuredOutput))
     throw new Error('Invalid work policy');
-  const base = policy(route, true, structuredOutput, trio, trio, trio ? capMicros : undefined, maxSubmissions, study,team,constraint,records,allowCompaction);
+  const base = policy(route, true, structuredOutput, trio, trio, trio ? capMicros : undefined, maxSubmissions, study,team,constraint,records,allowCompaction,python);
   const grant=grantFor(base.recipient,constraint);
   const {identity:installation,revision} = await buildIdentity(installedTools(base.declarations.map(t => t.name),base.team));
   // Probe outcomes are checked once. Only the reproducible platform proof
@@ -390,9 +416,10 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   return JSON.parse(JSON.stringify(spec)) as typeof spec;
 }
 
-export async function freezePractice(root: string, route: Route, capMicros: number, structuredOutput: OutputExperiment = false, study?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress, allowCompaction=false) {
-  const spec = await policySpec(route, capMicros, true, structuredOutput, false, study, maxSubmissions, team,egress,undefined,allowCompaction);
-  return { ...freezePolicy(root, spec), ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}), ...(spec.team && {team:spec.team,cleanRoomRetries:spec.config.cleanRoomRetries}), ...(maxSubmissions !== undefined && {maxSubmissions}), ...(spec.study && { study: spec.study }), model: spec.model.id, compaction:spec.compaction, tools: spec.declarations.map(t => t.name),
+export async function freezePractice(root: string, route: Route, capMicros: number, structuredOutput: OutputExperiment = false, study?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress, allowCompaction=false, python?:PracticePython) {
+  const spec = await policySpec(route, capMicros, true, structuredOutput, false, study, maxSubmissions, team,egress,undefined,allowCompaction,python);
+  if(spec.pythonKits)verifyKits(spec.pythonKits);
+  return { ...freezePolicy(root, spec), ...(spec.pythonKits && {pythonKits:spec.pythonKits,privateWork:spec.privateWork,workIndex:true}), ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}), ...(spec.team && {team:spec.team,cleanRoomRetries:spec.config.cleanRoomRetries}), ...(maxSubmissions !== undefined && {maxSubmissions}), ...(spec.study && { study: spec.study }), model: spec.model.id, compaction:spec.compaction, tools: spec.declarations.map(t => t.name),
     memoryAgent: spec.config.memoryAgent, intentView: spec.config.intentView, capMicros, currency: spec.currency,
     recipient:spec.recipient,purposes:spec.purposes,egress:spec.egress,...(spec.constraint && {constraint:spec.constraint}),
     localTrace:spec.localTrace, installation: spec.installation.digest, revision:spec.revision, outputView: spec.outputView, responseLimits: spec.responseLimits, isolation: spec.isolation, selection: spec.selection, sent: 0 };
@@ -431,9 +458,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'wordHits')) throw new Error('wordHits is a benchmark option');
   if (practice && Object.hasOwn(practice,'semanticHints')) throw new Error('semanticHints is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
-  if (practice && Object.hasOwn(practice,'pythonKits')) throw new Error('pythonKits is a benchmark option');
   if (practice && Object.hasOwn(practice,'compactReceipts')) throw new Error('compactReceipts is a benchmark option');
-  if (practice && Object.hasOwn(practice,'kitMemoryMiB')) throw new Error('kitMemoryMiB is a benchmark option');
   if (practice && Object.hasOwn(practice,'sharePublished') || records && Object.hasOwn(records,'sharePublished'))
     throw new Error('sharePublished is a team option');
   if (practice && Object.hasOwn(practice,'privateWork')) throw new Error('privateWork is a benchmark option');
@@ -478,7 +503,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('Invalid personal profile');
   const { memoryStudy, team:collaboration, privateWork, pythonKits, outputView, model, config, price, relay, responses, id, maxOutputTokens, multiplier, listPrice, baseUrl, declarations,recipient } =
     policy(route, !!practice, practice?.structuredOutput, trio || practice?.offlineWork, trio || practice?.workIndex,
-      personal || trio ? practice?.capMicros : undefined, practice?.maxSubmissions, study,practice?.team,constraint,records,practice?.allowCompaction);
+      personal || trio ? practice?.capMicros : undefined, practice?.maxSubmissions, study,practice?.team,constraint,records,practice?.allowCompaction,practice);
   if (practice?.workIndex && !practice.offlineWork) throw new Error("Work index requires offline work");
   const material = practice && originalMaterial(practice.directory, practice.root);
   if (memoryStudy && material?.task.source!==memoryStudy.source) throw new Error('Synthetic memory study requires a synthetic task');
@@ -576,6 +601,8 @@ export async function freeze({ preview }: Profile) {
 }
 export async function previewCheck(route: Route, practice?: Practice, root = 'data') {
   if (practice) practice=lockedPractice(practice);
-  if (practice?.policyId) verifyPolicy(root, practice.policyId, await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction));
-  return freeze(profile(route, practice));
+  if (practice?.policyId) verifyPolicy(root, practice.policyId, await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction,practice));
+  const plan=profile(route, practice);
+  if(plan.preview.pythonKits)verifyKits(plan.preview.pythonKits);
+  return freeze(plan);
 }

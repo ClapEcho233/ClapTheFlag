@@ -33,7 +33,8 @@ import { authorizeRelay, relayCap, type Lab, type RelayCase } from './relay.js';
 import { authorizeBlack, blackDir, blackCap, type BlackLab, type BlackCase } from './blackbox.js';
 import { authorizeStatusPair, pairDir, type PairCase, type Comparison } from './status-pair.js';
 import type { Exercise } from './synthetic-fixtures.js';
-import { freeze, policySpec, profile, installedTools, lockedPractice, type Practice, type Route } from './plan.js';
+import { freeze, policySpec, profile, installedTools, lockedPractice, practicePython, type Practice, type Route } from './plan.js';
+import {verifyKits} from '../runtime/python-kits.js';
 
 // A queued auxiliary may yield its slot before the transport is invoked.
 // Keep its release in billing and the trace, but it cannot have a response.
@@ -183,7 +184,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   if (practice) practice=lockedPractice(practice);
   if (practice?.offlineWork && !transport) throw new Error('Offline work requires a mock');
   if (practice && !transport && !practice.policyId) throw new Error('Freeze policy before selecting a public task');
-  const spec = practice?.policyId ? await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction) : undefined;
+  const spec = practice?.policyId ? await policySpec(route, practice.capMicros, false, practice.structuredOutput, false, practice.study, practice.maxSubmissions,practice.team,practice.egress,undefined,practice.allowCompaction,practice) : undefined;
   if (spec) verifyPolicy(root, practice!.policyId!, spec);
   const plan = experiment?.plan ?? personal?.plan ?? profile(route, practice);
   const preview = await freeze(plan);
@@ -192,18 +193,21 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const tools=installedTools(preview.tools,team);
   if (approval !== preview.approval || signal.aborted) throw new Error('Approval mismatch');
   const benchmark=experiment && 'familyId' in experiment;
-  const privateWork=preview.experiment?.privateWork===true;
-  if(digest(preview.experiment?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
-     preview.experiment?.kitMemoryMiB!==preview.pythonKits?.kitMemoryMiB ||
+  const standalone=practicePython(practice)??practicePython(practice?.team?.options);
+  const selected=standalone??preview.experiment;
+  const privateWork=!!standalone || preview.experiment?.privateWork===true;
+  if(digest(selected?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
+     selected?.kitMemoryMiB!==preview.pythonKits?.kitMemoryMiB ||
      preview.experiment?.compactReceipts!==undefined && (preview.experiment.compactReceipts!==true || !preview.pythonKits ||
        preview.experiment.paired!==true && !preview.experiment.developmentOf) ||
      preview.pythonKits && !privateWork) throw new Error('Invalid Python environment authorization');
-  if (privateWork!==(preview.privateWork!==undefined) || privateWork &&
-      (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
+  if (privateWork!==(preview.privateWork!==undefined) ||
+      privateWork && (preview.workIndex!==true || digest(preview.privateWork)!==digest(workLimits)) ||
+      privateWork && !standalone && (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
         experiment.row.setting!==(team?'collaboration':'baseline') || experiment.row.arm!==(team?'B':'A') ||
-        preview.experiment.arm!==experiment.row.arm || preview.workIndex!==true ||
-        digest(preview.privateWork)!==digest(workLimits)))
+        preview.experiment.arm!==experiment.row.arm))
     throw new Error('Invalid privateWork authorization');
+  if (standalone && preview.pythonKits) verifyKits(preview.pythonKits);
   const work = privateWork || (experiment ? !!team?.options.inheritWork :
     relay ? relay.work : !!personal || !!practice?.offlineWork || !!team?.options.inheritWork);
   const records = pair ? pairDir(root,pair.comparison) : black ? blackDir(root) : trio ? trioDir(root) : root;

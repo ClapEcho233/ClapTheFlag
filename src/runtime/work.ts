@@ -1,4 +1,4 @@
-import { assertKits, mountKits, selectKits, type KitMount } from './python-kits.js';
+import { assertKits, kitMemoryNote, mountKits, selectKits, type KitMount } from './python-kits.js';
 import {environment} from './environment.js';
 import type {ComputeRecord} from './compute.js';
 import { createHash } from 'node:crypto';
@@ -6,7 +6,7 @@ import { fileDisplay } from '../evidence/capture.js';
 import { byteSpan } from '../evidence/traces.js';
 import type { Binding, Ledger, WorkChange } from './ledger.js';
 import { digest } from './policy.js';
-import { workLimits as limits, type FileTool } from './work-policy.js';
+import { commandNames, workLimits as limits, type FileTool } from './work-policy.js';
 import { inspectWorkspace, snapshotBytes, validCommand, workCommand, type Workspace } from './workspace.js';
 
 type File = { path: string; version: string; sha256: string; action: string; incomplete: boolean;
@@ -200,8 +200,9 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
         ((offset || args.snapshot !== undefined) && args.snapshot !== state.head.base)) return denied('version_conflict');
     return reply({ files: [...files.values()].slice(offset).map(describe), offset, snapshot: state.head.base, limits, snapshots: state.count,
       remainingBytes: limits.historyBytes - state.used,environment:team?.environment?.view,
-      ...(python && {python:{versions:python.versions,libraries:python.initial,selection:python.selection,
-        wallSeconds:python.wallSeconds,network:false}}),compute:book.computeUsage(binding.job) });
+      ...(python && {python:{backend:python.backend,commands:commandNames,libraries:python.initial,selection:python.selection,
+        versions:{runtime:python.versions.runtime,...Object.fromEntries(python.initial.map(k=>[k,python.versions[k]]))},
+        wallSeconds:python.wallSeconds,network:false,memoryNote:kitMemoryNote(python)}}),compute:book.computeUsage(binding.job) });
   }
   if (name === 'run_command') {
     const { script, version, goal: _goal, writes = [],resources, ...command } = args;
@@ -234,8 +235,9 @@ export async function performWork(book: Ledger, binding: Binding, ws: Workspace,
     }
     if (Object.keys(data).length > limits.files || !validNames(Object.keys(data))) return denied('file_limit_or_path');
     if (paths.length && state.count >= limits.snapshots) return denied('history_limit');
-    const hold=metered && book.reserveCompute(binding,action,args);
-    if(hold?.stage==='rejected')return {...denied(hold.reason),compute:{record:hold,budget:book.computeUsage(binding.job)}};
+    const reservation=metered && book.reserveCompute(binding,action,args);
+    const hold=reservation?.record;
+    if(reservation && hold?.stage==='rejected')return {...denied(hold.reason),compute:reservation};
     let record:ComputeRecord|undefined;
     const run = await workCommand(ws, command as { command: string }, { files: data, writes: paths,...(kits && {kits}),
       ...(typeof script === 'string' && { script }) }, signal,hold?.stage==='held'?{
