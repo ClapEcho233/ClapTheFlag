@@ -1,5 +1,6 @@
 """Supervise one non-forking offline process. Only the supervisor is trusted."""
 import base64
+from contextlib import nullcontext
 import errno
 import re
 import hashlib
@@ -460,6 +461,36 @@ def program(root, spec, filters, work=None):
                   '--seccomp', str(filters.fileno()), executable, *argv]
 
 
+def stop_metered(child, info):
+    # Killing the monitor would orphan the job and lose its CPU usage. Only
+    # signal the PID supplied by bwrap, pinned and confirmed as its child.
+    # bwrap then waits for the job, so the kernel charges both just once.
+    end = time.monotonic() + 3
+    while child.poll() is None:
+        try:
+            pid = json.loads(os.pread(info.fileno(), 4096, 0))['child-pid']
+        except json.JSONDecodeError:
+            # Cancellation can arrive before the launch report is complete.
+            if time.monotonic() >= end:
+                raise RuntimeError('missing sandbox process receipt')
+            time.sleep(0.005)
+            continue
+        if type(pid) is not int or pid <= 1:
+            raise RuntimeError('invalid sandbox process receipt')
+        try:
+            fd = os.pidfd_open(pid)
+            try:
+                direct = Path('/proc/%d/task/%d/children' % (child.pid, child.pid))
+                if str(pid) in direct.read_text().split():
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, ProcessLookupError):
+            # Natural termination may race the controller.
+            pass
+        child.wait(timeout=max(0.01, end - time.monotonic()))
+
+
 def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on_spawn=None):
     if len(data) > INPUT_LIMIT:
         raise ValueError('input limit')
@@ -477,12 +508,19 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
         cpu, memory = limits['cpuSeconds'], limits['memoryBytes']
         if type(cpu) is not int or type(memory) is not int or not 1 <= cpu <= max_cpu or not 1 <= memory <= max_memory:
             raise ValueError('invalid resource limit')
-    with tempfile.TemporaryDirectory(prefix='ctf-run-') as tmp, tempfile.TemporaryFile() as filters:
+    report = tempfile.TemporaryFile() if metered and not DARWIN else nullcontext()
+    with report as info, tempfile.TemporaryDirectory(prefix='ctf-run-') as tmp, tempfile.TemporaryFile() as filters:
         root = Path(tmp).resolve()
         (root / 'input').write_bytes(data)
         (root / 'input').chmod(0o400)
         ids = stage(root, work) if work is not None else None
         cmd = program(root, spec, filters, work)
+        fds = () if DARWIN else (filters.fileno(),)
+        if info is not None:
+            # seccomp already prohibits spawning any descendants. An extra
+            # PID-1 reaper discards the actual job's wait accounting.
+            cmd[1:1] = ['--as-pid-1', '--info-fd', str(info.fileno())]
+            fds += (info.fileno(),)
         # Each framed command gets a fresh supervisor. Its sole child is
         # the backend, including any sandboxed process it reaps.
         if metered:
@@ -495,7 +533,7 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
         with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               env=KIT_ENV if packaged else ENV, cwd=str(root) if DARWIN else '/', close_fds=True,
                               preexec_fn=lambda: apply_limits(cpu, memory),
-                              pass_fds=() if DARWIN else (filters.fileno(),)) as child, selectors.DefaultSelector() as sel:
+                              pass_fds=fds) as child, selectors.DefaultSelector() as sel:
             sel.register(child.stdout, selectors.EVENT_READ)
             if control is not None:
                 sel.register(control, selectors.EVENT_READ)
@@ -534,9 +572,15 @@ def compute(data, spec, control=None, seconds=None, on_start=None, work=None, on
                         if child.stdout.fileno() not in sel.get_map():
                             break
             finally:
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=3)
+                try:
+                    if info is not None:
+                        stop_metered(child, info)
+                finally:
+                    # If the receipt cannot be validated, fail without a
+                    # measurement and let --die-with-parent stop the job.
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=3)
             result = dict(exit=child.returncode, reason=reason, output=bytes(output[:CAP]).decode('utf8', 'replace'))
             if packaged:
                 result['output'] = result['output'].replace(work['kits']['root'], '<python-kit>')
