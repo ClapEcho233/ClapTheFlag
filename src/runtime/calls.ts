@@ -299,7 +299,7 @@ export class Calls {
         const admission = book.reserve(binding, req, waitingId && requote ? { id: waitingId, requote } : undefined);
         if (!admission.ok) {
           if (admission.reason === 'waiting' || (admission.reason === 'contended' &&
-              (req.purpose === 'main' || req.requiredCompression && admission.id))) {
+              (req.purpose === 'main' || (req.requiredCompression || admission.waitForAdvice) && admission.id))) {
             if (admission.reason === 'contended' || admission.waitMs !== undefined) waitingId = admission.id;
             else retryId = admission.id;
             if (signal.aborted) throw new Refusal('aborted');

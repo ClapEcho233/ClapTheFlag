@@ -27,6 +27,7 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
+  waitForAdvice?: boolean;
   compactReceipts?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
@@ -34,7 +35,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -100,6 +101,12 @@ export function benchRecipe(input: BenchRecipe) {
        (!r.summarySpace || !r.pageFirst || !r.settings.every(s=>s==='collaboration')))
       throw new Error('turnSpace requires Flash collaboration, summarySpace and pageFirst');
     if(input.turnSpace)r.turnSpace=input.turnSpace;
+  }
+  if(fields.has('waitForAdvice')){
+    if(typeof input.waitForAdvice!=='boolean' || input.waitForAdvice &&
+       (r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000))
+      throw new Error('waitForAdvice requires serial Flash contest collaboration');
+    if(input.waitForAdvice)r.waitForAdvice=true;
   }
   if(fields.has('handoffHints')){
     if(typeof input.handoffHints!=='boolean' || input.handoffHints &&
@@ -213,10 +220,11 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:r.wordHits}),
+  ...(r.waitForAdvice && {waitForAdvice:true}),
   ...(r.waitForCompression && {waitForCompression:true}),
   ...(r.compactReceipts && {compactReceipts:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
-  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
+  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
@@ -224,7 +232,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:true}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -265,6 +273,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
        !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half'))
       throw new Error('Incompatible turnSpace');
+    if(spec.experiment?.waitForAdvice!==recipe.waitForAdvice) throw new Error('Incompatible waitForAdvice');
     if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||
        spec.compaction.windowCut?.waitForCompression!==recipe.waitForCompression)
       throw new Error('Incompatible waitForCompression');
@@ -287,6 +296,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
       throw new Error('Incompatible private workspace policy');
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
+        spec.team.options.waitForAdvice!==recipe.waitForAdvice ||
         spec.team.options.handoffHints!==recipe.handoffHints ||
         spec.team.options.sharePublished!==recipe.sharePublished || spec.team.options.privateWork!==recipe.privateWork || !isDeepStrictEqual(spec.team.work,spec.privateWork) ||
         !isDeepStrictEqual(spec.config,first.config) || !isDeepStrictEqual(spec.compaction,first.compaction) ||

@@ -24,16 +24,17 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;
+  waitForAdvice?:boolean;waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
   if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean' && records.wordHits!=='scoped') throw new Error('Invalid wordHits');
   if (Object.hasOwn(records,'pageFirst') && typeof records.pageFirst!=='boolean') throw new Error('Invalid pageFirst');
+  if (Object.hasOwn(records,'waitForAdvice') && typeof records.waitForAdvice!=='boolean') throw new Error('Invalid waitForAdvice');
   if (Object.hasOwn(records,'waitForCompression') && typeof records.waitForCompression!=='boolean') throw new Error('Invalid waitForCompression');
   if (records.privateWork!==undefined && typeof records.privateWork!=='boolean') throw new Error('Invalid privateWork');
   // Preserve the old approval bytes when off, and give the opt-in fields
@@ -41,6 +42,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   const copy={...records};
   delete copy.windowCut;
   delete copy.pageFirst;
+  delete copy.waitForAdvice;
   delete copy.waitForCompression;
   delete copy.paired;
   delete copy.wordHits;
@@ -61,6 +63,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   const libs=Object.hasOwn(records,'pythonKits')?kitNames(records.pythonKits):[];
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
   if (records.pageFirst) copy.pageFirst=true;
+  if (records.waitForAdvice) copy.waitForAdvice=true;
   if (records.waitForCompression) copy.waitForCompression=true;
   if (records.wordHits) copy.wordHits=records.wordHits;
   if (records.finishPair) copy.finishPair=true;
@@ -75,7 +78,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
     const mib=kitMemory(records.kitMemoryMiB,libs.length>0);
     if(mib)copy.kitMemoryMiB=mib;
   }
-  if ((copy.organize || copy.semantic || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
+  if ((copy.organize || copy.semantic || copy.waitForAdvice || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if(records.turnSpace)copy.turnSpace=records.turnSpace;
   if (records.privateWork) copy.privateWork=true;
@@ -207,6 +210,11 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.pageFirst!==undefined && (experiment.pageFirst!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('pageFirst requires paired Flash contest trials with windowCut');
+  if (requested && !!requested.options.waitForAdvice!==!!experiment?.waitForAdvice ||
+      experiment?.waitForAdvice && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
+      !benchmarkSource(experiment,route) || experiment.paired!==true && !experiment.developmentOf ||
+      !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
+    throw new Error('waitForAdvice requires serial Flash contest collaboration');
   if (experiment?.waitForCompression && (!experiment.pageFirst || !material || !maxSubmissions || limits?.mode!=='task' ||
       requested && (requested.options.requests!==1 || requested.options.solvers!==1 ||
         !requested.options.maxBranches || !requested.options.independent || !requested.options.planning)))
@@ -335,6 +343,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
   if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
+  if (practice && Object.hasOwn(practice,'waitForAdvice')) throw new Error('waitForAdvice is a benchmark option');
   if (practice && Object.hasOwn(practice,'waitForCompression')) throw new Error('waitForCompression is a benchmark option');
   if (practice && Object.hasOwn(practice,'briefSummary')) throw new Error('briefSummary is a benchmark option');
   if(practice && ['organize','semantic'].some(k=>Object.hasOwn(practice,k))) throw new Error('Memory option requires a frozen plan');
@@ -355,6 +364,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('Invalid development arm');
   if (records?.finishPair && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid finishPair arm');
   if ((records?.organize || records?.semantic) && records.arm!==(practice?.team?'B':'A'))throw new Error('Invalid memory arm');
+  if (records?.waitForAdvice && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid waitForAdvice arm');
   if (records?.wordHits && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid wordHits arm');
   if (records?.briefSummary && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid briefSummary arm');
   if (records?.pageFirst && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid pageFirst arm');

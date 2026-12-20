@@ -11,11 +11,11 @@ import {categories,roleFor} from '../src/runtime/policy.js';
 import {bindTeam,teamPolicy} from '../src/team/plan.js';
 import {check,lab,scope,usage} from './runtime-lab.js';
 
-function setup(t:TestContext,options:{paced?:boolean;cap?:number;off?:boolean}={}) {
+function setup(t:TestContext,options:{paced?:boolean;cap?:number;off?:boolean;advice?:boolean}={}) {
   const cfg=resolveOptions({cleanRoomRetries:0,memoryAgent:false,allowCompaction:true,maxOutputTokens:512,contextWindow:100000});
   const recipient=localFlash.baseUrl+'/chat/completions#'+localFlash.id;
   const policy=teamPolicy({management:true,planning:true,independent:true,pages:true,solvers:1,requests:1,
-    maxBranches:3,storageBytes:1_000_000,reviewSec:300,reviewMicros:100000,handoffSec:60},cfg,recipient);
+    ...(options.advice && {waitForAdvice:true}),maxBranches:3,storageBytes:1_000_000,reviewSec:300,reviewMicros:100000,handoffSec:60},cfg,recipient);
   const account={currency:'TOK' as const,capMicros:options.cap??700000};
   const limits=effectiveLimits(cfg);
   const team=bindTeam(policy,cfg,note,price,limits,1000,1200,account);
@@ -222,4 +222,100 @@ test('T07 T42 a full slot never lowers the ordinary auxiliary floor / '+cap,t=>{
   assert.equal(refused.reason,cap===2039?'exhausted':'contended');
   assert.equal(book.attempts(p.job).length,cap===2039?1:2);
   assert.equal(book.balance(p.job).tokens.available,cap-164);
+});
+
+for(const role of ['management','independent','planning'] as const)
+test('T07 T42 waitForAdvice keeps one authorized turn behind main / '+role,t=>{
+  const {book,peer,binding,p,clock,ask,main,send}=setup(t,{paced:true,advice:true});
+  const agent=role==='management'?ask.agent:{role,branch:role,session:role,worker:role};
+  if(role!=='management')peer.enterSession(binding,agent);
+  const req={...ask,agent,purpose:role,protectInput:1200};
+  const first=send(main);
+  const before=book.balance(p.job);
+  const queued=peer.reserve(binding,req);
+  assert.ok(!queued.ok && queued.reason==='contended' && queued.id);
+  const more={...main,action:'main/2'};
+  const priority=book.reserve(binding,more);
+  assert.ok(!priority.ok && priority.reason==='contended' && priority.id);
+  assert.deepEqual(peer.reserve(binding,req),queued);
+  assert.deepEqual(peer.reserve(binding,{...req,protectInput:1199}),{ok:false,reason:'conflict'});
+  assert.deepEqual(book.balance(p.job),before);
+  book.settle(p.job,first.id,usage(5),undefined,clock.now);
+  clock.now+=6000;
+  assert.deepEqual(peer.reserve(binding,req),queued);
+  const next=send(more);
+  assert.equal(next.id,priority.id);
+  book.settle(p.job,next.id,usage(7),undefined,clock.now);
+  assert.deepEqual(peer.reserve(binding,req),{ok:false,reason:'waiting',id:queued.id,waitMs:6000});
+  clock.now+=6000;
+  const actual=send(req);
+  assert.equal(actual.id,queued.id);
+  assert.equal(actual.index,0);
+  assert.equal(actual.waitedForSlot,undefined);
+  peer.settle(p.job,actual.id,usage(8),undefined,clock.now);
+  assert.equal(book.state(p.job).rounds,2);
+  assert.equal(book.attempts(p.job).length,3);
+  assert.equal(book.balance(p.job).micros.available,700000-20);
+  assert.deepEqual(peer.reserve(binding,req),{ok:false,reason:'replay'});
+});
+
+test('T07 waitForAdvice defaults off even with a pacing policy',t=>{
+  const {peer,binding,ask,main,send}=setup(t,{paced:true});
+  send(main);
+  assert.deepEqual(peer.reserve(binding,{...ask,protectInput:1200}),{ok:false,reason:'contended'});
+});
+
+for(const mode of ['abort','revoke','expired','handoff','control'] as const)
+test('T07 T42 waitForAdvice loses the slot cleanly / '+mode,t=>{
+  const {book,peer,binding,p,clock,ask,main,send}=setup(t,{paced:true,advice:true});
+  const first=send(main),req={...ask,protectInput:1200};
+  const pending=peer.reserve(binding,req);
+  assert.ok(!pending.ok && pending.id && pending.waitForAdvice);
+  assert.deepEqual(peer.reserve(binding,{...req,action:'duplicate'}),{ok:false,reason:'contended'});
+  book.settle(p.job,first.id,usage(5),undefined,clock.now);
+  if(mode==='abort')book.cancelWaiting(binding,pending.id);
+  if(mode==='revoke')peer.revoke(p.job,'management');
+  if(mode==='expired')clock.now=p.solveAt;
+  if(mode==='handoff')peer.leaveSession(binding,ask.agent,'paused');
+  if(mode==='control')peer.stop(p.job,'pausing',binding);
+  const again=peer.reserve(binding,req);
+  assert.equal(again.ok,false);
+  const last=book.attempts(p.job).at(-1)!;
+  assert.equal(last.id,pending.id);
+  assert.equal(last.stage,'released');
+  assert.ok(!last.submitted);
+  assert.equal(book.state(p.job).rounds,1);
+  assert.equal(book.balance(p.job).tokens.available,699995);
+});
+
+for(const cap of [100327,100328])
+test('T07 waitForAdvice protects one full window during overlap / '+cap,t=>{
+  const {book,binding,p,ask,main,send}=setup(t,{paced:true,advice:true,cap});
+  send(main);
+  const r=book.reserve(binding,{...ask,protectInput:1200});
+  assert.ok(!r.ok);
+  assert.equal(r.reason,cap===100327?'exhausted':'contended');
+  assert.equal(!!r.waitForAdvice,cap===100328);
+  assert.equal(book.balance(p.job).tokens.available,cap-164);
+});
+
+test('T07 waitForAdvice never delays an already waiting mandatory compression',t=>{
+  const {book,peer,binding,p,clock,ask,summary,send}=setup(t,{paced:true,advice:true});
+  const advisor={role:'planning' as const,branch:'other',session:'other',worker:'other'};
+  book.enterSession(binding,advisor);
+  const first=send({...ask,action:'plan',agent:advisor,purpose:advisor.role});
+  const req={...ask,protectInput:1200};
+  const delayed=peer.reserve(binding,req);
+  assert.ok(!delayed.ok && delayed.waitForAdvice);
+  const cut=book.reserve(binding,summary);
+  assert.ok(!cut.ok && cut.id);
+  book.settle(p.job,first.id,usage(5),undefined,clock.now);
+  clock.now+=6000;
+  assert.deepEqual(peer.reserve(binding,req),delayed);
+  const compression=send(summary);
+  assert.equal(compression.id,cut.id);
+  peer.settle(p.job,compression.id,usage(7),undefined,clock.now);
+  clock.now+=6000;
+  assert.equal(send(req).id,delayed.id);
+  assert.equal(book.state(p.job).rounds,0);
 });

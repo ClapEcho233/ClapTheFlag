@@ -23,7 +23,7 @@ import { advise } from './advisor.js';
 type ReadState={pendingReads?:[string,PresentedRef[]][]; retainedReads?:[string,Ref[]][]};
 type Solver=ReadState & { inherit?:Inheritance; snapshot?:string; agent:Agent; state:'running'|'paused'|'ended'; goal?:string; switch?:'pause'|'end';
   history?:Continuation; checksum?:string; started?:string; last?:string; pausedAt?:number };
-type Consultation={id:string; mode:'planning'|'independent'; question:string; evidence:Ref[];
+type Consultation={id:string; mode:'planning'|'independent'; question:string; evidence:Ref[]; contested?:Ref;
   status:'queued'|'running'|'answered'|'unavailable'; preliminary?:string; answer?:Ref; reason?:string; author:string};
 type Decision={inherit?:Inheritance;direct?:string;op:'start'|'pause'|'resume'|'end'|'wait'|'no_direction';session?:string;goal?:string;
   reason:string;subscribe?:string[];defer?:number[];afterSec?:number;afterMicros?:number};
@@ -297,13 +297,13 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       event({key:digest(ref),session,kind:'fact',object});
     }
   }
-  const queue=(author:string,mode:Consultation['mode'],question:string,evidence:Ref[])=>{
+  const queue=(author:string,mode:Consultation['mode'],question:string,evidence:Ref[],contested?:Ref)=>{
     const refs=[...new Map(evidence.map(r=>[digest(reference(r)),reference(r)])).values()]
       .sort((a,b)=>a.id.localeCompare(b.id)||a.rev-b.rev);
-    const id=digest([mode,question,refs]);
+    const id=digest([mode,question,refs,...(contested?[contested]:[])]);
     const prior=s.consultations.find(c=>c.id===id);
     if (prior) return prior;
-    const c:Consultation={id,author,mode,question,evidence:refs,status:'queued'};
+    const c:Consultation={id,author,mode,question,evidence:refs,status:'queued',...(contested && {contested})};
     if (!o[mode]) { c.status='unavailable'; c.reason='disabled'; }
     s.consultations.push(c);
     log('consultation',c);
@@ -479,7 +479,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           throw new Error('Missing evidence');
         const reason=readText(args.reason);
         const ref=board.record(v,'dispute',contested.title,reason,refs,target);
-        const request=queue(a.session,'independent',JSON.stringify([reference(target),reason]),refs);
+        const revision=reference(contested);
+        const request=queue(a.session,'independent',JSON.stringify([revision,reason]),refs,revision);
         emit('dispute',ref.id);
         return {ref,id:request.id,status:request.status};
       }
@@ -504,7 +505,12 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       }
       case 'advice': {
         if (!c || c.mode==='independent' && (!c.preliminary || t.compared===t.action())) throw new Error('Compare first');
-        c.answer=board.record(v,'advice',readText(args.finding),readText(args.verify),c.evidence);
+        // A review applies to the exact disputed revision. Keep that dependency
+        // separate from the counterevidence until the blind comparison is over.
+        const target=c.contested;
+        const basis=target && !c.evidence.some(r=>r.id===target.id && r.rev===target.rev)
+          ? [...c.evidence,target] : c.evidence;
+        c.answer=board.record(v,'advice',readText(args.finding),readText(args.verify),basis);
         c.status='answered';
         t.done=true;
         return c.answer;
@@ -746,7 +752,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         ...(o.handoffHints && {branchSlots:Math.max(0,branchSlots())}),
         solvers:s.solvers.map(x=>({session:x.agent.session,state:x.state,goal:x.goal,
           ...(o.handoffHints && {resumable:x.state==='paused' && !!x.history})})),
-        consultations:s.consultations,resources:{remaining:book.balance(job),solveAt:scope.solveAt,submissions:p.remaining()}},
+        // The question already names the disputed revision. The structured
+        // copy is only for checking dependencies when recording the reply.
+        consultations:s.consultations.map(({contested,...entry})=>entry),
+        resources:{remaining:book.balance(job),solveAt:scope.solveAt,submissions:p.remaining()}},
         deadline,s.history);
       const d=t.decision;
       finishWake(d,d?undefined:failure);

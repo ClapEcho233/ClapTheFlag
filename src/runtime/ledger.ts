@@ -68,6 +68,7 @@ export type Request = {
 export type Requote = (remaining: number) => Pick<Request, 'payload' | 'output'> | undefined;
 export type Attempt = Request & {
   waitedForSlot?: true;
+  waitedForAdvice?: true;
   id: string; job: string; epoch: number; branch: string; index: number; previous?: string;
   revision: string; upper: Amount; at: number; until: number; transportAt?: number; dispatchBoundAt?: number;
   stage: 'accepted' | 'reserved' | 'permitted' | 'sent' | 'pending_reconciliation' | 'released' | 'settled';
@@ -76,7 +77,7 @@ export type Attempt = Request & {
 };
 export type Denial = 'inactive' | 'deadline' | 'authorization' | 'price' | 'round_limit' | 'window' |
   'exhausted' | 'pending_reconciliation' | 'contended' | 'conflict' | 'replay' | 'exposed' | 'waiting';
-type Admission = { ok: true; request: Attempt } | { ok: false; reason: Denial; id?: string; waitMs?: number };
+type Admission = { ok: true; request: Attempt } | { ok: false; reason: Denial; id?: string; waitMs?: number; waitForAdvice?: true };
 export type WorkBase = { workspace: string; branch: string; base: string };
 export type PublishedFile = {branch:string;snapshot:string;path:string;version:string};
 export type WorkSettlement = {
@@ -135,6 +136,12 @@ function checkScope(p: Scope) {
     throw new Error('Invalid development scope');
   if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');
+  if (team?.options.waitForAdvice!==undefined && (team.options.waitForAdvice!==true || !benchmark ||
+      p.estimateCurrency!=='TOK' || p.recipient!==contestMemoryRecipient || !p.taskHash || !p.family ||
+      !p.family.freshOnly && !dev || (p.limits.minIntervalMs??0)<6000 || p.retry ||
+      team.options.requests!==1 || team.options.solvers!==1 || !team.options.maxBranches ||
+      !team.options.management || !team.options.independent || !team.options.planning))
+    throw new Error('Invalid waitForAdvice scope');
   if (p.waitForCompression!==undefined && (p.waitForCompression!==true || !p.pageFirst || p.team &&
       (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.maxBranches ||
        !p.team.options.independent || !p.team.options.planning)))
@@ -605,6 +612,9 @@ export class Ledger {
       const { plan } = w;
       const attempts = this.attempts(plan.job);
       const prior = attempts.findLast(a => a.action === req.action);
+      const mayWaitForAdvice = !!plan.team?.options.waitForAdvice && req.agent?.role===req.purpose &&
+        (req.purpose==='management' || req.purpose==='independent' || req.purpose==='planning') &&
+        req.protectInput!==undefined;
       const deny = (reason: Denial): Admission => {
         this.#log(w, 'denied', { action: req.action, purpose: req.purpose, reason });
         if (prior?.stage === 'accepted') {
@@ -616,7 +626,7 @@ export class Ledger {
       };
       if (!req.action || !req.payload || (prior && (digest(prior.agent ?? null) !== digest(req.agent ?? null) || prior.payload !== req.payload || prior.purpose !== req.purpose ||
           digest(prior.manifest) !== digest(req.manifest) || prior.input !== req.input || prior.output !== req.output ||
-          prior.requiredCompression !== req.requiredCompression || req.requiredCompression && prior.protectInput !== req.protectInput ||
+          prior.requiredCompression !== req.requiredCompression || (req.requiredCompression || mayWaitForAdvice || prior.waitedForAdvice) && prior.protectInput !== req.protectInput ||
           digest(prior.delivery?.inline ?? null) !== digest(req.delivery?.inline ?? null) ||
           prior.branch !== binding.branch))) return { ok: false, reason: 'conflict' };
       const gate = this.#gate(w, binding, req);
@@ -642,7 +652,7 @@ export class Ledger {
           max(json_extract(data,'$.stage') IN ('reserved','permitted','sent')) AS busy
         FROM rt_attempts WHERE global_id=?`).get(plan.global);
       let slotBusy = !!pace?.busy;
-      if (slotBusy && req.purpose !== 'main' && !req.requiredCompression) return deny('contended');
+      if (slotBusy && req.purpose !== 'main' && !req.requiredCompression && !mayWaitForAdvice) return deny('contended');
       if (plan.team) {
         const live = attempts.filter(a => ['reserved','permitted','sent'].includes(a.stage));
         const sameSession = !!req.agent && live.some(r => r.agent?.session === req.agent!.session);
@@ -654,13 +664,23 @@ export class Ledger {
           const waiting = attempts.filter(a => a.stage === 'accepted' && a.id!==prior?.id &&
             (a.purpose === 'main' || a.waitedForSlot) &&
             a.epoch === binding.epoch && a.branch === binding.branch);
-          if (req.requiredCompression ? sameSession || waiting.length>0 :
+          if (mayWaitForAdvice) {
+            // A waiting advisor has no priority over main or necessary compression.
+            // Never let another action from the same session line up behind it.
+            if (sameSession || attempts.some(a=>a.stage==='accepted' && a.id!==prior?.id &&
+                a.agent?.session===req.agent!.session && a.epoch===binding.epoch)) return deny('contended');
+            slotBusy ||= waiting.length>0;
+          } else if (req.requiredCompression ? sameSession || waiting.length>0 :
               slotBusy || live.length + waiting.length >= plan.team.options.requests) return deny('contended');
         }
       }
       if (req.purpose !== 'main' && (plan.team && req.purpose !== 'review' || req.protectInput!==undefined)) {
         if (w.rounds >= (plan.limits.maxRounds ?? Infinity)) return deny('round_limit');
-        const input = Math.max(plan.team?.prefix ?? 0, req.protectInput ?? plan.team!.first);
+        // During an overlap the current branch, its history or submission status
+        // can change. Protect one entire Solver window without reserving it.
+        const cover = mayWaitForAdvice && (slotBusy || prior?.waitedForAdvice)
+          ? plan.limits.contextWindow-plan.limits.maxOutputTokens : 0;
+        const input = Math.max(cover, plan.team?.prefix ?? 0, req.protectInput ?? plan.team!.first);
         const floor = upperBound(plan.price, input, !plan.team && plan.flexibleOutput ? 1 : plan.limits.maxOutputTokens);
         const balance = this.balance(plan.job);
         if (floor.tokens > plan.limits.contextWindow ||
@@ -695,6 +715,12 @@ export class Ledger {
         if (!(dimension === 'available' && slotBusy) && !keys.some(k => upper[k] > balance[k][dimension]!)) continue;
         if (reason === 'contended' && req.purpose === 'main') {
           if (r !== prior) this.#log(w, 'waiting', { id: r.id });
+        } else if (reason === 'contended' && mayWaitForAdvice && slotBusy) {
+          if (!r.waitedForAdvice) {
+            r.waitedForAdvice=true;
+            this.#save(w,r,'waiting');
+          }
+          return {ok:false,reason,id:r.id,waitForAdvice:true};
         } else if (reason === 'contended' && req.requiredCompression && slotBusy) {
           // The ordinary auxiliary floor and available balance passed above.
           // Persist one unreserved wait, including a race after pacing.

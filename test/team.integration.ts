@@ -195,6 +195,56 @@ test('E1 showAdvice checks the exact board dependency before delivery / revised=
   assert.equal(texts(contexts.at(-1)!).includes('advisory-check'),!revised);
 });
 
+for(const revised of [false,true])
+test('E1 showAdvice rechecks the contested revision separately from the counterexample / revised='+revised,async t=>{
+  let m=0,n=0,k=0,source:{id:string;rev:number},opinion:{id:string;rev:number};
+  const page=(id:string,previous:number)=>tool('page_write',{id,previous,title:'caption order',
+    paragraphs:[{text:previous?'updated order':'original order',basis:[]}],links:[],state:'active'});
+  const {r,requests,contexts,events}=await run(t,({request,context})=>{
+    if(request.purpose==='management'){
+      const input=JSON.parse(String(context.messages[1]!.content));
+      if(++m===1){
+        const {id,rev}=input.index[0];
+        source={id,rev};
+        return page('captions',0);
+      }
+      if(m===3){
+        opinion=input.consultations[0].answer;
+        return revised?page('captions',1):page('unrelated',0);
+      }
+      return command(m>4?'wait':'start');
+    }
+    if(request.purpose==='independent')return ++k===1?
+      tool('compare',{preliminary:'Check the source text'}):adviceReply();
+    switch(++n){
+      case 1:return answer('done');
+      case 2:return tool('board_read',{id:'page/captions'});
+      case 3:return {reply:fauxAssistantMessage([
+        fauxToolCall('dispute',{target:{id:'page/captions',rev:1},reason:'compare lines',evidence:[source]}),
+        fauxToolCall('signal',{kind:'end',reason:'done'})],{stopReason:'toolUse'})};
+      case 4:return tool('board_read',{id:opinion.id});
+      case 5:return tool('board_read',opinion);
+      default:return pass();
+    }
+  },{team:adviceTeam(true),now:()=>100});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(k,2);
+  const reads=contexts.filter((_,i)=>requests[i]!.purpose==='independent');
+  assert.doesNotMatch(texts(reads[0]!),/page\/captions|original order|compare lines/);
+  assert.match(texts(reads[1]!),/original order/);
+  assert.deepEqual(JSON.parse(lastTool(reads[1]!)).evidence,[source!]);
+  const main=contexts.filter((_,i)=>requests[i]!.purpose==='main');
+  assert.equal(main.length,6);
+  assert.equal(texts(main[3]!).includes('advisory-finding'),!revised);
+  assert.equal(texts(main[3]!).includes('advisory-check'),!revised);
+  assert.equal(events.filter(e=>e.type==='team_delivery'&&e.advice?.automatic).length,revised?0:1);
+  assert.equal(lastTool(main[4]!).includes('advisory-check'),!revised);
+  const [historical]=JSON.parse(lastTool(main[5]!));
+  assert.equal(historical.pending,revised);
+  assert.equal(historical.paragraphs[0].text,'advisory-check');
+  assert.deepEqual(historical.paragraphs[0].basis,[source!,{id:'page/captions',rev:1}]);
+});
+
 for(const full of [false,true])
 test('E1 showAdvice distinguishes an index from a full delivered read / full='+full,async t=>{
   let m=0,n=0,k=0,snapshot:()=>BoardState;

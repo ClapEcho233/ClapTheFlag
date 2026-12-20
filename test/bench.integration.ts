@@ -2614,3 +2614,75 @@ test('T07 T25 T31 compactReceipts freezes both arms and shortens only the succes
     }finally{book.close();store.close();}
   }
 });
+
+test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requested check',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,showAdvice:true};
+  assert.deepEqual(benchRecipe({...base,waitForAdvice:false}),benchRecipe(base));
+  for(const change of [{waitForAdvice:1},{waitForAdvice:null},{minIntervalMs:5999},
+      {settings:['management']},{dataset:'InterCode-CTF'}])
+    assert.throws(()=>benchRecipe({...base,waitForAdvice:true,...change} as BenchRecipe));
+  const frozen=await freezeBench({...base,waitForAdvice:true},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials[0]!.team,undefined);
+  assert.equal(preview.trials[1]!.team!.options.waitForAdvice,true);
+  const now=Date.now,orig=Ledger.prototype.reserve,starts:number[]=[];
+  const mainWaiting=Promise.withResolvers<void>(),managerWaiting=Promise.withResolvers<void>();
+  const queued=new Set<string>(),admitted=new Set<string>();
+  let elapsed=0,main=0,manager=0,planning=0,seen=false;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  t.mock.method(Ledger.prototype,'reserve',function(this:Ledger,...args:Parameters<typeof orig>){
+    const result=orig.apply(this,args);
+    const [binding,req]=args;
+    assert.ok(this.attempts(binding.job).filter(a=>['reserved','permitted','sent'].includes(a.stage)).length<=1);
+    if(!result.ok && result.reason==='contended' && result.id){
+      if(req.purpose==='main')mainWaiting.resolve();
+      if(req.purpose==='management' && result.waitForAdvice){
+        queued.add(result.id);
+        managerWaiting.resolve();
+      }
+    }
+    if(result.ok && result.request.waitedForAdvice)admitted.add(result.request.id);
+    return result;
+  });
+  for(const row of rows){
+    const r=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      starts.push(Date.now());
+      elapsed+=6100;
+      const wire=String(init!.body),{model,tools}=JSON.parse(wire);
+      assert.doesNotMatch(wire,/waitForAdvice|waitedForAdvice/);
+      const has=(key:string)=>tools.some((v:{function:{name:string}})=>v.function.name===key);
+      const send=(name:string,args:object)=>stream(model,false,{name,args},starts.length);
+      if(row.arm==='B'){
+        if(has('arrange')){
+          if(++manager===1){
+            await Promise.race([mainWaiting.promise,new Promise(r=>setTimeout(r,2500).unref())]);
+            return send('board_read',{});
+          }
+          if(manager===2)return send('consult',{mode:'planning',question:'suggest a check',evidence:[]});
+          return send('arrange',{op:'start',reason:'another direction'});
+        }
+        if(has('advice')){
+          planning++;
+          return send('advice',{finding:'fictional record',verify:'compare both labels'});
+        }
+        if(++main===1)return send('signal',{kind:'help',reason:'request feedback'});
+        if(main===2){
+          await Promise.race([managerWaiting.promise,new Promise(r=>setTimeout(r,2500).unref())]);
+          return send('signal',{kind:'end',reason:'finished this direction'});
+        }
+        seen=wire.includes('compare both labels');
+      }
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(r.accepted && r.independent,r.reason);
+    assert.equal(r.heldMicros+r.pending,0);
+    assert.equal(r.rounds,row.arm==='A'?1:3);
+  }
+  assert.equal(queued.size,1);
+  assert.deepEqual(queued,admitted);
+  assert.ok(starts.every((n,i)=>i===0||n-starts[i-1]!>=6100));
+  assert.deepEqual({manager,planning,seen},{manager:3,planning:1,seen:true});
+});
