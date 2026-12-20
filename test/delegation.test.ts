@@ -67,6 +67,22 @@ for(const order of ['BA','AB'] as const)test('T31 delegated '+order+' is one-use
   assert.throws(()=>verifiedDevelopment(root,recipe,plan.id));
 });
 
+for(const order of ['AB','BA'] as const)test('T31 solverRotation once respects the one-use '+order+' proof',t=>{
+  const {root,proof,recipe,pack,pin,freeze}=setup(t,order);
+  const e=benchRecipe({...recipe,solverRotation:'once',allowCompaction:true,windowCut:true,pageFirst:true,
+    privateWork:true,sharePublished:true,pythonKits:['misc','scientific'],kitMemoryMiB:256});
+  assert.equal(e.solverRotation,'once');
+  assert.equal(e.developmentProof,pin);
+  assert.throws(()=>verifiedDevelopment(root,e));
+  const view=acceptDevelopment(root,pack(),pin);
+  const plan=freezeDevelopment(root,e,freeze);
+  assert.deepEqual(verifiedDevelopment(root,e,plan.id),view);
+  assert.throws(()=>verifiedDevelopment(root,{...e,developmentOrder:order==='AB'?'BA':'AB'},plan.id));
+  assert.throws(()=>developmentItem(root,e,plan.id,'other-sketch'));
+  assert.equal(developmentItem(root,e,plan.id,proof.id).meta.sha256,proof.sha256);
+  assert.throws(()=>freezeDevelopment(root,{...e,solverRotation:true},freeze));
+});
+
 test('T25 T31 reject copied, changed, unsealed and mislabelled sources before transfer',t=>{
   const {root,proof,recipe,pack,pin,record}=setup(t);
   const other=setup(t);

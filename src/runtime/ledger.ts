@@ -1,5 +1,5 @@
 import {assertKits,kitResources,selectKits,type KitPolicy} from './python-kits.js';
-import { rotationDuration, solverRotation } from '../team/rotation.js';
+import { rotationDuration, rotationFor, solverRotation } from '../team/rotation.js';
 import type { Agent, TeamPlan } from '../team/plan.js';
 import { readText } from '../material.js';
 import {allocation,computePlan,computeSummary,finish,type ComputeRecord,type Reading} from './compute.js';
@@ -190,12 +190,12 @@ function checkScope(p: Scope) {
     const o=plan.options;
     const work=!!(o.inheritWork || o.privateWork);
     if(o.solverRotation!==undefined || plan.rotation!==undefined){
-      if(o.solverRotation!==true || o.management!==false || o.pages!==false || o.independent!==false ||
+      if(o.solverRotation!==true && o.solverRotation!=='once' || o.management!==false || o.pages!==false || o.independent!==false ||
          o.planning!==false || o.maxBranches!==solverRotation.branches || o.handoffSec!==solverRotation.windowSec || !o.privateWork || !o.sharePublished ||
          o.requests!==1 || o.solvers!==1 || plan.simulated || !benchmark || !p.family || !p.family.freshOnly && !dev ||
          !p.pageFirst || (p.limits.minIntervalMs??0)<6000 || p.estimateCurrency!=='TOK' ||
          p.recipient!==contestMemoryRecipient || p.limits.cleanRoomRetries!==0 || plan.config.maxDurationSec!==rotationDuration ||
-         !plan.rotation || digest(plan.rotation)!==digest(solverRotation) ||
+         !plan.rotation || digest(plan.rotation)!==digest(rotationFor(o.solverRotation)) ||
          plan.roles.length!==1 || plan.roles[0]?.purpose!=='main' || plan.roles[0].tools.some(name=>
            ['signal','explore','arrange','consult','advice','board_read','goal','publish','share_fact'].includes(name)))
         throw new Error('Invalid Solver rotation scope');

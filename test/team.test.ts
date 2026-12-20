@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fauxAssistantMessage, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { Board, emptyBoard, emptyInbox, Inbox, presented, type View } from '../src/team/board.js';
-import { bindTeam, initialTeam, perspectiveMaterials, previewTeam, teamPolicy, teamTools } from '../src/team/plan.js';
-import { rotationWindow } from '../src/team/rotation.js';
+import { bindTeam, declarations, initialTeam, perspectiveMaterials, previewTeam, teamPolicy, teamTools } from '../src/team/plan.js';
+import { rotationFor, rotationWindow } from '../src/team/rotation.js';
 import { PAGE_BYTES } from '../src/evidence/traces.js';
 import { note } from '../src/offline/fixtures.js';
 import { effectiveLimits, features, price } from '../src/offline/contract.js';
@@ -27,7 +27,17 @@ test('E0 solverRotation admits only a single main role and two private routes',(
   assert.deepEqual(d.roles.map(r=>r.purpose),['main']);
   assert.deepEqual(d.roles[0]!.tools.slice(-2),['publish_file','published_files']);
   assert.deepEqual(d.subscriptions,[]);
+  const e=teamPolicy({...rotation,solverRotation:'once'},settings,contestMemoryRecipient);
+  assert.deepEqual(d.rotation,{seconds:[300,600],windowSec:180,branches:2});
+  assert.deepEqual(e.rotation,{seconds:[300],windowSec:180,branches:2});
+  assert.deepEqual(e.options,{...d.options,solverRotation:'once'});
+  const tools=declarations(d.options,settings,'main',true);
+  const change='约 1/3 和 2/3 时换人、再回到原分支。';
+  assert.ok(tools.find(t=>t.name==='publish_file')!.description.includes(change));
+  assert.deepEqual(declarations(e.options,settings,'main',true),tools.map(t=>t.name==='publish_file'?
+    {...t,description:t.description.replace(change,'约 1/3 时换人。')}:t));
   assert.throws(()=>teamPolicy(rotation,settings,'faux/note@1'));
+  assert.throws(()=>teamPolicy({...rotation,solverRotation:'other'} as unknown as typeof rotation,settings,contestMemoryRecipient));
   for(const invalid of [{management:true},{independent:true},{planning:true},{pages:true},{handoffHints:true},
     {requests:2},{solvers:2},{maxBranches:1},{maxBranches:3},{handoffSec:300},{perspective:true},
     {privateWork:false},{sharePublished:false},{showAdvice:true},{shareFacts:true},{inheritWork:true}])
@@ -37,8 +47,12 @@ test('E0 solverRotation admits only a single main role and two private routes',(
 test('E0 solverRotation ignores late boundaries without moving the original clock',()=>{
   const start=1400000;
   const step=(ms:number)=>rotationWindow(start+900000,start+ms);
-  assert.deepEqual([0,299999,300000,479999,480000,599999,600000,779999,780000,900000,NaN].map(step),
+  const times=[0,299999,300000,479999,480000,599999,600000,779999,780000,900000,NaN];
+  assert.deepEqual(times.map(step),
     [undefined,undefined,'start','start',undefined,undefined,'resume','resume',undefined,undefined,undefined]);
+  assert.deepEqual(times.map(ms=>rotationWindow(start+900000,start+ms,rotationFor(true))),times.map(step));
+  assert.deepEqual(times.map(ms=>rotationWindow(start+900000,start+ms,rotationFor('once'))),
+    [undefined,undefined,'start','start',undefined,undefined,undefined,undefined,undefined,undefined,undefined]);
 });
 
 test('E0 perspective keeps the disabled plan intact and bounds the complete public text allowance',()=>{

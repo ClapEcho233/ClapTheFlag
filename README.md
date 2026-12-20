@@ -154,7 +154,7 @@ Linux 的 128 MiB 双库环境可以执行小型矩阵乘法，同时加载 Pill
 
 [一次独立意见](DESIGN.md#510-分歧与独立纠错)可在串行 Flash 赛事对照中用 `"perspective":true` 选择，默认关闭。与 `pageFirst`、`privateWork`、`showAdvice` 同开，省略 `reviewSec` 和所有管理、分支选项。B 保留一个 Solver，首个仍需继续的回合后可咨询一次只看原题及获准公开文本的顾问。
 
-[双 Solver 轮换](DESIGN.md#67-串行探索独立实验默认关闭)默认关闭。本机 Flash 赛事协作配对或已曝光开发题可在 `pageFirst`、`privateWork` 和 `sharePublished` 同开时选 `"solverRotation":true`。省略 `reviewSec`，关闭管理、顾问和单次独立意见，发送间隔至少 6,000 毫秒。协作侧在原 900 秒内尝试换到第二个会话再返回，始终只有一个会话推进。基线没有发布对象和发布工具。冻结条件和比较口径见[赛事对照](DESIGN.md#公开赛事静态题与自主协作对照)。
+[双 Solver 轮换](DESIGN.md#67-串行探索独立实验默认关闭)默认关闭。本机 Flash 赛事协作配对或已曝光开发题可在 `pageFirst`、`privateWork` 和 `sharePublished` 同开时选 `"solverRotation":true`（D）或 `"solverRotation":"once"`（E）。省略 `reviewSec`，关闭管理、顾问和单次独立意见，发送间隔至少 6,000 毫秒。两者均在原 900 秒内从第 300 秒起到第 480 秒前尝试换到第二个会话，只有 D 在第 600 秒起到第 780 秒前尝试返回。始终只有一个会话推进。基线没有发布对象和发布工具。冻结条件和比较口径见[赛事对照](DESIGN.md#公开赛事静态题与自主协作对照)。
 
 本机 Flash 赛事协作配对和开发计划可选 `"handoffHints":true`，管理者可见剩余分支名额和可恢复状态，工具说明标明目标编号、恢复和原文访问范围。只影响协作组，默认关闭。见[串行探索](DESIGN.md#67-串行探索独立实验默认关闭)。
 

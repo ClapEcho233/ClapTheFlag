@@ -17,10 +17,10 @@ import { MAX_FIELD_BYTES, publicResult } from '../evidence/capture.js';
 import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import { Board, emptyBoard, emptyInbox } from './board.js';
 
-import { rotationDuration, solverRotation } from './rotation.js';
+import { rotationDuration, rotationFor, solverRotation, type RotationMode } from './rotation.js';
 
 export type TeamOptions = {
-  solverRotation?:boolean;
+  solverRotation?:RotationMode;
   perspective?:boolean;
   sourcePages?:boolean;
   advicePages?:boolean;
@@ -113,8 +113,11 @@ export function teamTools(o:TeamOptions, role:Role,
   return names(o,role).map(name=>{
     let description=descriptions[name];
     let parameters:AgentTool['parameters']=schema[name];
-    if(o.solverRotation && name==='publish_file')
-      description+=' 同一题按原求解时钟在约 1/3 和 2/3 时换人、再回到原分支。两条路线共用所有限额。可发布可复核的中间成果供同伴选择使用，未发布内容只留本分支。';
+    if(o.solverRotation && name==='publish_file'){
+      description+=o.solverRotation==='once'?' 同一题按原求解时钟在约 1/3 时换人。':
+        ' 同一题按原求解时钟在约 1/3 和 2/3 时换人、再回到原分支。';
+      description+='两条路线共用所有限额。可发布可复核的中间成果供同伴选择使用，未发布内容只留本分支。';
+    }
     if (name==='published_files' && o.sharePublished) {
       description='列出同隔离组 Solver 显式发布且有效的文件，可按 branch、snapshot 筛选。传 branch、snapshot、version 读取最多 2000 字节，start/end 可选。另传 inherit=true 将指定的单个版本复制到尚未写入的本分支 work/，产生独立版本。';
       parameters=obj({branch:opt(text),snapshot:opt(text),version:opt(text),start:opt(natural),end:opt(positive),inherit:opt(bool())});
@@ -261,6 +264,7 @@ export function teamOptions(options:TeamOptions) {
   const o = Object.freeze(Object.fromEntries(fields) as TeamOptions);
   for (const k of switches) if (typeof o[k]!=='boolean') throw new Error('Invalid switch');
   for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean' &&
+      !(k==='solverRotation' && o[k]==='once') &&
       !(k==='passProposal' && o[k]==='direct') && !(k==='waitForAdvice' && o[k]==='measured') &&
       !(k==='signalProgress' && (o[k]==='reply' || o[k]==='command'))) throw new Error('Invalid collaboration switch');
   for (const k of numbers) integer(o[k],1);
@@ -346,7 +350,7 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
     ...(o.compute && {environment:environment()}),
     ...((o.inheritWork || o.privateWork) && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
     ...(o.perspective && {perspective:{after:'first continuing Solver turn',requests:1,publicTextBytes:PAGE_BYTES}}),
-    ...(o.solverRotation && {rotation:solverRotation}),
+    ...(o.solverRotation && {rotation:rotationFor(o.solverRotation)}),
     fallback:o.solverRotation?'continue current Solver if the next session cannot be started':o.perspective?'continue current Solver':'open exploration, then oldest paused',
     subscriptions:o.perspective || o.solverRotation?[]:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
     submissions:cfg.maxSubmissions??null, retry:false, reconciliation:'retain unknown usage' };

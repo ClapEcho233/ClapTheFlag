@@ -909,7 +909,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   // A missed or unaffordable turn is skipped. No timer, manager or new Pi loop
   // is started while a previous branch owns a live lease.
   function rotationDecision(x:Solver,direct:string):Decision|undefined {
-    const step=rotationWindow(scope.solveAt,Math.max(now(),state().at));
+    const step=rotationWindow(scope.solveAt,Math.max(now(),state().at),plan.rotation);
     const [original,alternate]=s.solvers;
     if(!step || !original || s.pending || s.gap || clean || !x.history || x.switch ||
         (step==='start' ? !!s.rotation || !!alternate || original!==x :
@@ -951,7 +951,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           d.op==='start' && (other || branchSlots()<=0) ||
           d.op==='resume' && !fallback && d.session!==first.agent.session)
         throw new Refusal('authorization');
-      if(!fallback && (rotationWindow(scope.solveAt,Math.max(now(),state().at))!==d.op ||
+      if(!fallback && (rotationWindow(scope.solveAt,Math.max(now(),state().at),plan.rotation)!==d.op ||
           d.op==='resume' && first.history && resumeBlock(first,false)))
         d={op:'resume',session:owner.agent.session,direct:d.direct,reason:'continue same route'};
     }

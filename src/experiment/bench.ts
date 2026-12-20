@@ -1,4 +1,4 @@
-import { solverRotation } from '../team/rotation.js';
+import { rotationFor, solverRotation, type RotationMode } from '../team/rotation.js';
 import {kitMemory, kitNames, verifyKits, type PythonKit} from '../runtime/python-kits.js';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -32,7 +32,7 @@ export type BenchRecipe = {
   developmentOrder?: 'AB'|'BA';
   developmentProof?: string;
   perspective?: boolean;
-  solverRotation?: boolean;
+  solverRotation?: RotationMode;
   waitForCompression?: boolean;
   directSummary?: boolean;
   lowEffort?: boolean;
@@ -257,13 +257,13 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.perspective)r.perspective=true;
   }
   if(fields.has('solverRotation')){
-    if(typeof input.solverRotation!=='boolean' || input.solverRotation && (r.route!=='raccoon' ||
+    if(typeof input.solverRotation!=='boolean' && input.solverRotation!=='once' || input.solverRotation && (r.route!=='raccoon' ||
        r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || !r.privateWork ||
        !r.sharePublished || !r.pageFirst || (r.minIntervalMs??0)<6000 || fields.has('reviewSec') ||
        r.showAdvice || r.perspective || r.handoffHints || r.waitForAdvice || r.sourcePages || r.advicePages ||
        r.passProposal || r.signalProgress || r.teamStatus))
       throw new Error('solverRotation requires serial Flash contest collaboration with two private workspaces');
-    if(input.solverRotation)r.solverRotation=true;
+    if(input.solverRotation)r.solverRotation=input.solverRotation;
   }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
@@ -327,7 +327,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   if (setting==='collaboration' && r.solverRotation) return {options:{
-    solverRotation:true,management:false,pages:false,planning:false,independent:false,solvers:1,requests:1,
+    solverRotation:r.solverRotation,management:false,pages:false,planning:false,independent:false,solvers:1,requests:1,
     handoffSec:solverRotation.windowSec,reviewSec:300,reviewMicros:r.capMicros,storageBytes:2000000,
     ...kitOptions(r),privateWork:true,sharePublished:true,maxBranches:solverRotation.branches},cleanRoomRetries:0};
   if (setting==='collaboration' && r.perspective) return {options:{
@@ -432,6 +432,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
         spec.team.options.solverRotation!==recipe.solverRotation ||
         recipe.solverRotation && (spec.team.roles.length!==1 || spec.team.roles[0]?.purpose!=='main' ||
+          !isDeepStrictEqual(spec.team.rotation,rotationFor(recipe.solverRotation)) ||
           !isDeepStrictEqual(spec.purposes,mainPurposes) || spec.team.options.maxBranches!==solverRotation.branches ||
           !isDeepStrictEqual(spec.declarations.slice(expected.length).map(t=>t.name),['publish_file','published_files'])) ||
         spec.team.options.perspective!==recipe.perspective ||
