@@ -1,4 +1,5 @@
 import {assertKits,kitResources,selectKits,type KitPolicy} from './python-kits.js';
+import { rotationDuration, solverRotation } from '../team/rotation.js';
 import type { Agent, TeamPlan } from '../team/plan.js';
 import { readText } from '../material.js';
 import {allocation,computePlan,computeSummary,finish,type ComputeRecord,type Reading} from './compute.js';
@@ -162,8 +163,9 @@ function checkScope(p: Scope) {
       !team.options.management || !team.options.independent || !team.options.planning))
     throw new Error('Invalid waitForAdvice scope');
   if (p.waitForCompression!==undefined && (p.waitForCompression!==true || !p.pageFirst || p.team &&
-      (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.independent ||
-       !p.team.options.perspective && (!p.team.options.maxBranches || !p.team.options.planning))))
+      (p.team.options.requests!==1 || p.team.options.solvers!==1 || !p.team.options.solverRotation &&
+       (!p.team.options.independent || !p.team.options.perspective &&
+        (!p.team.options.maxBranches || !p.team.options.planning)))))
     throw new Error('Invalid waitForCompression scope');
   if (p.compactReceipts!==undefined && (p.compactReceipts!==true || !p.pythonKits ||
       p.recipient!==contestMemoryRecipient || !p.taskHash || team && (team.options.solvers!==1 || team.options.requests!==1)))
@@ -186,6 +188,17 @@ function checkScope(p: Scope) {
     const { hash, ...plan } = p.team;
     const o=plan.options;
     const work=!!(o.inheritWork || o.privateWork);
+    if(o.solverRotation!==undefined || plan.rotation!==undefined){
+      if(o.solverRotation!==true || o.management!==false || o.pages!==false || o.independent!==false ||
+         o.planning!==false || o.maxBranches!==solverRotation.branches || o.handoffSec!==solverRotation.windowSec || !o.privateWork || !o.sharePublished ||
+         o.requests!==1 || o.solvers!==1 || plan.simulated || !benchmark || !p.family || !p.family.freshOnly && !dev ||
+         !p.pageFirst || (p.limits.minIntervalMs??0)<6000 || p.estimateCurrency!=='TOK' ||
+         p.recipient!==contestMemoryRecipient || p.limits.cleanRoomRetries!==0 || plan.config.maxDurationSec!==rotationDuration ||
+         !plan.rotation || digest(plan.rotation)!==digest(solverRotation) ||
+         plan.roles.length!==1 || plan.roles[0]?.purpose!=='main' || plan.roles[0].tools.some(name=>
+           ['signal','explore','arrange','consult','advice','board_read','goal','publish','share_fact'].includes(name)))
+        throw new Error('Invalid Solver rotation scope');
+    }
     if(o.perspective!==undefined && (o.perspective!==true || o.management!==false || o.pages!==false ||
         o.planning!==false || !o.independent || !o.showAdvice || o.requests!==1 || o.solvers!==1 ||
         o.inheritWork || o.sharePublished || o.maxBranches!==undefined && o.maxBranches!==1 ||
@@ -196,7 +209,7 @@ function checkScope(p: Scope) {
       throw new Error('Invalid independent perspective scope');
     if (o.sharePublished!==undefined && (o.sharePublished!==true || !o.privateWork)) throw new Error('Invalid sharing grant');
     if (o.privateWork!==undefined && (o.privateWork!==true || o.inheritWork || o.compute || plan.simulated ||
-        o.solvers!==1 || o.requests!==1 || !o.perspective && (o.management!==true || !Number.isSafeInteger(o.maxBranches) ||
+        o.solvers!==1 || o.requests!==1 || !o.perspective && !o.solverRotation && (o.management!==true || !Number.isSafeInteger(o.maxBranches) ||
           (o.maxBranches??0)<1 || !plan.roles.some(r=>r.purpose==='management')) ||
         p.offlineWork!==true || p.workIndex!==true ||
         !plan.roles.some(r=>r.purpose==='main') || plan.roles.some(r=>

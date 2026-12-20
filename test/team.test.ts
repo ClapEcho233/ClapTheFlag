@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { fauxAssistantMessage, fauxToolCall, type Message } from '@earendil-works/pi-ai';
 import { Board, emptyBoard, emptyInbox, Inbox, presented, type View } from '../src/team/board.js';
 import { bindTeam, initialTeam, perspectiveMaterials, previewTeam, teamPolicy, teamTools } from '../src/team/plan.js';
+import { rotationWindow } from '../src/team/rotation.js';
 import { PAGE_BYTES } from '../src/evidence/traces.js';
 import { note } from '../src/offline/fixtures.js';
 import { effectiveLimits, features, price } from '../src/offline/contract.js';
@@ -15,6 +16,30 @@ import { categories, contestMemoryRecipient, roleFor } from '../src/runtime/poli
 const view:View={agent:{branch:'b',session:'m',worker:'w',role:'management'},versions:['v']};
 const plan={management:true,pages:true,planning:true,independent:true,solvers:1,requests:2,
   storageBytes:1_000_000,reviewSec:5,reviewMicros:10,handoffSec:1};
+
+test('E0 solverRotation admits only a single main role and two private routes',()=>{
+  const settings=resolveOptions({cleanRoomRetries:0,maxSubmissions:3});
+  const rotation={...plan,solverRotation:true,management:false,independent:false,planning:false,pages:false,
+    privateWork:true,sharePublished:true as const,requests:1,maxBranches:2,handoffSec:180};
+  assert.deepEqual(teamPolicy({...plan,solverRotation:false},settings,contestMemoryRecipient),
+    teamPolicy(plan,settings,contestMemoryRecipient));
+  const d=teamPolicy(rotation,settings,contestMemoryRecipient);
+  assert.deepEqual(d.roles.map(r=>r.purpose),['main']);
+  assert.deepEqual(d.roles[0]!.tools.slice(-2),['publish_file','published_files']);
+  assert.deepEqual(d.subscriptions,[]);
+  assert.throws(()=>teamPolicy(rotation,settings,'faux/note@1'));
+  for(const invalid of [{management:true},{independent:true},{planning:true},{pages:true},{handoffHints:true},
+    {requests:2},{solvers:2},{maxBranches:1},{maxBranches:3},{handoffSec:300},{perspective:true},
+    {privateWork:false},{sharePublished:false},{showAdvice:true},{shareFacts:true},{inheritWork:true}])
+    assert.throws(()=>teamPolicy({...rotation,...invalid} as typeof rotation,settings,contestMemoryRecipient));
+});
+
+test('E0 solverRotation ignores late boundaries without moving the original clock',()=>{
+  const start=1400000;
+  const step=(ms:number)=>rotationWindow(start+900000,start+ms);
+  assert.deepEqual([0,299999,300000,479999,480000,599999,600000,779999,780000,900000,NaN].map(step),
+    [undefined,undefined,'start','start',undefined,undefined,'resume','resume',undefined,undefined,undefined]);
+});
 
 test('E0 perspective keeps the disabled plan intact and bounds the complete public text allowance',()=>{
   const settings={cleanRoomRetries:0};

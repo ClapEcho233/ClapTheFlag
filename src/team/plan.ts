@@ -17,7 +17,10 @@ import { MAX_FIELD_BYTES, publicResult } from '../evidence/capture.js';
 import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import { Board, emptyBoard, emptyInbox } from './board.js';
 
+import { rotationDuration, solverRotation } from './rotation.js';
+
 export type TeamOptions = {
+  solverRotation?:boolean;
   perspective?:boolean;
   sourcePages?:boolean;
   advicePages?:boolean;
@@ -82,6 +85,7 @@ const descriptions:Record<TeamTool,string> = {
   publish:'在本分支发布不可变文本成果，previous 为前版修订，新建为 0。from 可引用已发布版本独立复制。',
 };
 export function names(o:TeamOptions, role:Role):TeamTool[] {
+  if (o.solverRotation) return role==='main'?['publish_file','published_files']:[];
   if (o.perspective) return role==='independent'?['advice']:[];
   const list:TeamTool[] = [];
   if (!o.management) return list;
@@ -109,6 +113,8 @@ export function teamTools(o:TeamOptions, role:Role,
   return names(o,role).map(name=>{
     let description=descriptions[name];
     let parameters:AgentTool['parameters']=schema[name];
+    if(o.solverRotation && name==='publish_file')
+      description+=' 同一题按原求解时钟在约 1/3 和 2/3 时换人、再回到原分支。两条路线共用所有限额。可发布可复核的中间成果供同伴选择使用，未发布内容只留本分支。';
     if (name==='published_files' && o.sharePublished) {
       description='列出同隔离组 Solver 显式发布且有效的文件，可按 branch、snapshot 筛选。传 branch、snapshot、version 读取最多 2000 字节，start/end 可选。另传 inherit=true 将指定的单个版本复制到尚未写入的本分支 work/，产生独立版本。';
       parameters=obj({branch:opt(text),snapshot:opt(text),version:opt(text),start:opt(natural),end:opt(positive),inherit:opt(bool())});
@@ -223,10 +229,11 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','perspective'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','perspective','solverRotation'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
+  if (fields.get('solverRotation')===false) fields.delete('solverRotation');
   if (fields.get('perspective')===false) fields.delete('perspective');
   if (fields.get('sourcePages')===false) fields.delete('sourcePages');
   if (fields.get('teamStatus')===false) fields.delete('teamStatus');
@@ -259,10 +266,17 @@ export function teamOptions(options:TeamOptions) {
   for (const k of numbers) integer(o[k],1);
   if (fields.has('maxBranches')) {
     integer(o.maxBranches,1);
-    if (!o.management && !o.perspective || o.solvers!==1) throw new Error('Serial exploration requires one active Solver');
+    if (!o.management && !o.perspective && !o.solverRotation || o.solvers!==1) throw new Error('Serial exploration requires one active Solver');
   }
   integer(o.handoffSec*1000);
   integer(o.reviewSec*1000);
+  if(o.solverRotation){
+    if(o.management || o.pages || o.planning || o.independent || !o.privateWork || !o.sharePublished ||
+        o.solvers!==1 || o.requests!==1 || o.maxBranches!==solverRotation.branches ||
+        o.handoffSec!==solverRotation.windowSec || optional.some(k=>k!=='solverRotation' && k!=='privateWork' &&
+          k!=='sharePublished' && o[k]))throw new Error('Invalid serial Solver rotation');
+    return o;
+  }
   if(o.perspective){
     if(o.management || o.pages || o.planning || !o.independent || !o.showAdvice || o.solvers!==1 || o.requests!==1 ||
         o.maxBranches!==undefined && o.maxBranches!==1 || optional.some(k=>k!=='perspective' && k!=='showAdvice' &&
@@ -292,7 +306,9 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
   if ((o.signalProgress==='reply' || o.signalProgress==='command') && recipient!==contestMemoryRecipient) throw new Error('Unsupported reply recipient');
   if (o.advicePages && (recipient!==contestMemoryRecipient || !cfg.allowCompaction ||
       !cfg.maxSubmissions || String(cfg.maxSubmissions).length!==1)) throw new Error('Unsupported advicePages plan');
-  if (!o.management && !o.perspective) throw new Error("Disabled collaboration");
+  if (!o.management && !o.perspective && !o.solverRotation) throw new Error("Disabled collaboration");
+  if (o.solverRotation && (recipient!==contestMemoryRecipient || cfg.maxDurationSec!==rotationDuration ||
+      cfg.cleanRoomRetries!==0 || !cfg.maxSubmissions)) throw new Error('Unsupported rotation plan');
   const provider=recipient!==OFFLINE_MODEL;
   if(o.perspective && provider && (recipient!==contestMemoryRecipient || !o.privateWork))
     throw new Error('Unsupported perspective recipient');
@@ -330,8 +346,9 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
     ...(o.compute && {environment:environment()}),
     ...((o.inheritWork || o.privateWork) && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
     ...(o.perspective && {perspective:{after:'first continuing Solver turn',requests:1,publicTextBytes:PAGE_BYTES}}),
-    fallback:o.perspective?'continue current Solver':'open exploration, then oldest paused',
-    subscriptions:o.perspective?[]:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
+    ...(o.solverRotation && {rotation:solverRotation}),
+    fallback:o.solverRotation?'continue current Solver if the next session cannot be started':o.perspective?'continue current Solver':'open exploration, then oldest paused',
+    subscriptions:o.perspective || o.solverRotation?[]:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
     submissions:cfg.maxSubmissions??null, retry:false, reconciliation:'retain unknown usage' };
 }
 
@@ -352,6 +369,8 @@ export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, 
     account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
   if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
   if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
+  if(policy.options.solverRotation && (policy.simulated || task.source!=='Contest-CTF' || account?.currency!=='TOK'))
+    throw new Error('Invalid Solver rotation binding');
   if(policy.options.perspective && (policy.simulated?task.source!=='synthetic':
       task.source!=='Contest-CTF' || account?.currency!=='TOK'))throw new Error('Invalid perspective binding');
   if ((policy.options.signalProgress==='reply' || policy.options.signalProgress==='command') && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))

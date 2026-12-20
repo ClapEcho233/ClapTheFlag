@@ -52,7 +52,7 @@ export class TeamFiles {
       .sort((a,b)=>a.sequence-b.sequence);
   }
 
-  // Only a new Solver receives this optional directory. Re-evaluate all
+  // A new Solver or a returning rotation receives this directory. Recheck
   // source grants again if it subsequently reads or copies an entry.
   directory(a:Agent) {
     if (!this.explicit || a.role!=='main')return [];

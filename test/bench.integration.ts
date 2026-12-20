@@ -1880,6 +1880,307 @@ test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a
   }
 });
 
+for(const scenario of ['exchange','late','done','quota','late-return'] as const)
+test('T25 T28 T31 T49 solverRotation keeps two private histories and the original Job / '+scenario,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base:BenchRecipe={...options,minIntervalMs:6100,capMicros:4000000,totalMicros:8000000,
+    expires:Date.now()+3600000,maxSubmissions:3,privateWork:true,sharePublished:true,pageFirst:true,windowCut:true};
+  const spec:BenchRecipe={...base,solverRotation:true,showTime:'limits',briefSummary:true,summarySpace:true,
+    turnSpace:'latest',semantic:true,semanticHints:true,wordHits:'scoped',materialReplayPages:true,
+    waitForCompression:true,finishPair:true,lowEffort:true,directSummary:true,
+    ...(process.env.CTF_TEST_PYTHON_KITS==='1' && {pythonKits:['misc','scientific'],kitMemoryMiB:256,compactReceipts:true})};
+  assert.deepEqual(benchRecipe({...base,solverRotation:false}),benchRecipe(base));
+  for(const bad of [{solverRotation:'yes'},{solverRotation:null},{minIntervalMs:5999},{privateWork:false},
+    {reviewSec:30},{showAdvice:true},{perspective:true},{sharePublished:false},{pageFirst:false},
+    {sourcePages:true},{handoffHints:true},{settings:['management']}])
+    assert.throws(()=>benchRecipe({...spec,...bad} as BenchRecipe));
+  const f=await freezeBench(spec,root);
+  assert.deepEqual(f.arms[1]!.purposes,f.arms[0]!.purposes);
+  assert.deepEqual(f.arms[1]!.purposes,['main','compression','review','semantic']);
+  assert.deepEqual(f.arms[1]!.tools,[...f.arms[0]!.tools,'publish_file','published_files']);
+  assert.equal(f.network,false);
+  assert.equal(f.sent,0);
+  for(const arm of f.arms){
+    assert.equal(arm.maxDurationSec,900);
+    assert.equal(arm.reminders.rounds,60);
+    assert.ok(arm.memoryAgent && arm.intentView && !arm.technicalRetries && !arm.workspaceNetwork);
+    assert.equal(arm.cleanRoomRetries,0);
+  }
+  const {rows}=await selectBench(f.id,[doc.id],root);
+  const pr=await previewBench(f.id,root);
+  assert.equal(pr.recipe.solverRotation,true);
+  assert.equal(pr.sent,0);
+  assert.deepEqual([pr.recipe.minIntervalMs,pr.recipe.capMicros,pr.recipe.totalMicros,pr.recipe.maxSubmissions],
+    [6100,4000000,8000000,3]);
+  assert.equal(pr.trials[0]!.team,undefined);
+  const b=pr.trials[1]!;
+  for (const key of ['model','recipient','price','task','family','seconds','maxOutputTokens','privateWork','workIndex',
+      'memoryAgent','intentView','memoryStudy','pythonKits','compaction','reasoningEffort','compactReceipts'] as const)
+    assert.deepEqual(b[key],pr.trials[0]![key]);
+  assert.equal(b.team!.options.solverRotation,true);
+  assert.equal(b.team!.options.requests,1);
+  assert.equal(b.team!.options.solvers,1);
+  assert.deepEqual(b.team!.roles.map(x=>x.purpose),['main']);
+  assert.deepEqual(b.team!.rotation,{seconds:[300,600],windowSec:180,branches:2});
+  assert.deepEqual(f.arms[1]!.team!.rotation,b.team!.rotation);
+  assert.equal(b.reviewSec,undefined);
+  if(scenario==='exchange'){
+    const solo=await freezeBench({...spec,developmentOf:f.id,paired:false,finishPair:false,totalMicros:spec.capMicros},root);
+    assert.equal(solo.arms.length,1);
+    assert.deepEqual(solo.arms[0]!.purposes,f.arms[0]!.purposes);
+    assert.deepEqual(solo.arms[0]!.tools,f.arms[1]!.tools);
+  }
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const left='work/left.txt',right='work/right.txt',hidden='work/private.txt';
+  let previousDispatch=0,baselineTools:unknown;
+  for(const row of rows){
+    let n=0,error:unknown,fromLeft='',fromRight='',replayedId='';
+    const solved=await simulateBench(root,f.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const {model,tools,messages}=JSON.parse(String(init!.body));
+        if(row.arm==='A')baselineTools=tools;
+        else assert.deepEqual(tools.slice(0,-2),baselineTools);
+        const names=tools.map((x:{function:{name:string}})=>x.function.name);
+        assert.ok(names.includes('ctf_submit') && !names.includes('consult') && !names.includes('explore'));
+        for(const name of ['publish_file','published_files'])assert.equal(names.includes(name),row.arm==='B');
+        const wire=JSON.stringify(messages),last=messages.findLast((m:{role:string})=>m.role==='tool')?.content;
+        const send=(name:string,args:object)=>stream(model,false,{name,args},n);
+        const pass=()=>send('ctf_submit',{candidate:'example{made-up}'});
+        elapsed+=6100;
+        n++;
+        if(row.arm==='A')return pass();
+        if(scenario==='done'){elapsed+=300000;return pass();}
+        if(scenario==='quota' || scenario==='late-return'){
+          const status=messages.flatMap((m:{role:string;content:string})=>{
+            try{return JSON.parse(m.content)?.solverStatus??[];}catch{return [];}
+          });
+          assert.equal(status.length,1);
+          assert.deepEqual(status[0].submissions,{limit:3,remaining:4-n,pending:0});
+          if(n===1){
+            elapsed+=300000;
+            return send('ctf_submit',{candidate:'example{first-guess}'});
+          }
+          if(n===2){
+            assert.doesNotMatch(wire,/first-guess/);
+            assert.ok(status[0].secondsLeft<=600);
+            elapsed+=scenario==='quota'?300000:480000;
+            return send('ctf_submit',{candidate:'example{second-guess}'});
+          }
+          assert.equal(n,3);
+          assert.ok(status[0].secondsLeft<=(scenario==='quota'?300:120));
+          // Submission arguments are removed even on the author's own branch.
+          // Only that branch's call ID and public rejection may be replayed.
+          assert.doesNotMatch(wire,/first-guess|second-guess/);
+          const calls=messages.flatMap((m:{tool_calls?:unknown[]})=>m.tool_calls??[]);
+          assert.equal(calls.length,1);
+          replayedId=calls[0].id;
+          assert.equal(messages.find((m:{role:string})=>m.role==='tool').tool_call_id,replayedId);
+          assert.deepEqual(JSON.parse(calls[0].function.arguments),{});
+          assert.deepEqual(JSON.parse(last),{status:'rejected'});
+          return pass();
+        }
+        if(scenario==='late'){
+          if(n===1){elapsed+=605000;return send('ask_memory',{query:'late-original-only'});}
+          assert.equal(n,2);assert.ok(wire.includes('late-original-only'));
+          return pass();
+        }
+        const shared=(path:string,version:string)=>{
+          const entry=messages.filter((m:{role:string})=>m.role==='user').flatMap((m:{content:string})=>{
+            try{return JSON.parse(m.content)?.published_files??[];}catch{return [];}
+          }).find((m:{path:string})=>m.path===path);
+          assert.ok(entry);
+          assert.equal(entry.version,version);
+          return {branch:entry.branch,snapshot:entry.snapshot,version};
+        };
+        switch(n){
+          case 1:return send('write_file',{path:hidden,text:'first-private'});
+          case 2:return send('write_file',{path:left,text:'first-public'});
+          case 3:
+            fromLeft=JSON.parse(last).work.changes[0].version;
+            elapsed+=300000;
+            return send('publish_file',{path:left,version:fromLeft});
+          case 4:
+            assert.doesNotMatch(wire,/first-private|private\.txt|first-public/);
+            return send('published_files',shared(left,fromLeft));
+          case 5:
+            assert.equal(JSON.parse(last).text,'first-public');
+            return send('list_files',{});
+          case 6:
+            assert.deepEqual(JSON.parse(JSON.parse(last).result).files,[]);
+            return send('ask_memory',{query:'second-private'});
+          case 7:return send('write_file',{path:right,text:'second-public'});
+          case 8:
+            fromRight=JSON.parse(last).work.changes[0].version;
+            elapsed+=300000;
+            return send('publish_file',{path:right,version:fromRight});
+          case 9:
+            assert.match(wire,/first-private/);
+            assert.doesNotMatch(wire,/second-private|second-public/);
+            return send('published_files',shared(right,fromRight));
+          case 10:
+            assert.equal(JSON.parse(last).text,'second-public');
+            return send('list_files',{});
+          case 11:
+            assert.deepEqual(JSON.parse(JSON.parse(last).result).files.map((x:{path:string})=>x.path).sort(),[left,hidden].sort());
+            return pass();
+          default:throw new Error('Extra turn');
+        }
+      }catch(e){error=e;throw e;}
+    });
+    if(error)throw error;
+    assert.equal(solved.accepted,true,JSON.stringify({n,reason:solved.reason}));
+    assert.equal(solved.cleanup,'released');assert.equal(solved.pending+solved.heldMicros,0);
+    assert.equal(solved.requests,n);
+    assert.equal(solved.rounds,n);
+    assert.equal(solved.knownMicros,n*95);
+    assert.equal(n,row.arm==='A' || scenario==='done'?1:scenario==='late'?2:scenario==='exchange'?11:3);
+    assert.equal(solved.submissions,row.arm==='B' && (scenario==='quota' || scenario==='late-return')?3:1);
+    const file=join(root,'practice.sqlite');
+    const book=new Ledger(file,Date.now,true),store=new Evaluation(file,{readOnly:true});
+    try{
+      const job=store.worker(solved.trialId).jobId;
+      const {plan,collaboration}=book.state(job);
+      assert.deepEqual(plan.limits.job,{tokens:4000000,micros:4000000});
+      assert.deepEqual(plan.limits.global,{tokens:8000000,micros:8000000});
+      assert.equal(plan.limits.maxRounds,undefined);
+      assert.equal(plan.limits.minIntervalMs,6100);
+      const requests=book.attempts(job).filter(a=>a.submitted);
+      assert.equal(requests.length,n);
+      if(row.arm==='B' && (scenario==='quota' || scenario==='late-return'))
+        assert.equal(replayedId,requests[scenario==='quota'?0:1]!.id+'_0');
+      for(const r of requests){
+        assert.equal(r.purpose,'main');
+        assert.equal(r.stage,'settled');
+        assert.ok(r.transportAt && r.transportAt-previousDispatch>=6100 && r.transportAt<plan.solveAt);
+        previousDispatch=r.transportAt;
+      }
+      if(row.arm==='B'){
+        const transfers=scenario==='exchange' || scenario==='quota'?2:scenario==='late-return'?1:0;
+        assert.equal(solved.collaboration?.continued,transfers);
+        assert.equal(solved.collaboration?.resumes,Number(transfers===2));
+        assert.equal(solved.collaboration?.workers,1);
+        assert.equal(solved.collaboration?.managementWakes,0);
+        assert.equal(solved.collaboration?.consultations,0);
+        assert.equal(collaboration?.manager,undefined);
+        const leases=collaboration!.leases;
+        assert.ok(leases.every(l=>l.agent.role==='main' && l.phase!=='running'));
+        assert.equal(leases.length,transfers?2:1);
+        assert.equal(new Set(leases.map(l=>l.workspace)).size,leases.length);
+        const sessions=requests.map(r=>r.agent!.session);
+        assert.equal(new Set(sessions).size,leases.length);
+        assert.equal(sessions[0]===sessions.at(-1),transfers!==1);
+        assert.equal(book.balance(job).tokens.available,4000000-95*n);
+      }
+    }finally{book.close();store.close();}
+  }
+  assert.equal(benchReport(f.id,root).comparison?.both,1);
+  if(scenario!=='exchange' || !spec.pythonKits)return;
+  // Reverse a synthetic development pair. Run actual offline computations in
+  // both contexts, then resume the author without resetting the shared CPU.
+  const dev=await freezeBench({...spec,developmentOf:f.id,developmentOrder:'BA'},root);
+  const {rows:reverse}=await selectBench(dev.id,[doc.id],root);
+  assert.deepEqual(reverse.map(r=>r.arm),['B','A']);
+  for(const row of reverse){
+    let n=0,used=0,failure:unknown;
+    const run=await simulateBench(root,dev.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const {model,messages,tools}=JSON.parse(String(init!.body));
+        assert.deepEqual(row.arm==='A'?tools:tools.slice(0,-2),baselineTools);
+        const send=(name:string,args:object)=>stream(model,false,{name,args},n);
+        const wire=JSON.stringify(messages);
+        n++;
+        elapsed+=6100;
+        if(n===3)assert.doesNotMatch(wire,/first-result/);
+        if(n===5){assert.match(wire,/first-result/);assert.doesNotMatch(wire,/second-result/);}
+        if(n===1 || n===3 || n===5){
+          const label=n===3?'second-result':'first-result';
+          return send('run_command',{command:'python3',code:'import numpy as np\nfrom PIL import Image\nprint("'+
+            label+'",np.asarray(Image.new("L",(3,5),4)).sum())'});
+        }
+        const reply=JSON.parse(messages.findLast((m:{role:string})=>m.role==='tool').content);
+        assert.equal(reply.exit,0);
+        assert.equal(reply.result.trim(),(n===4?'second':'first')+'-result 60');
+        const {record,budget}=reply.compute;
+        assert.deepEqual(record.effective,{cpuSeconds:4,memoryBytes:256<<20});
+        assert.ok(record.reading.cpuMicros>0);
+        used+=record.reading.cpuMicros;
+        assert.equal(budget.remainingCpuMicros,900e6-used);
+        if(row.arm==='A' || n===6)return send('ctf_submit',{candidate:'example{made-up}'});
+        elapsed+=300000;
+        return send('list_files',{});
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.equal(n,row.arm==='A'?2:6);
+    assert.ok(run.accepted && run.independent);
+    assert.equal(run.compute?.settled,n/2);
+    assert.equal(run.compute?.usedCpuMicros,used);
+    assert.equal(run.pending+run.heldMicros,0);
+    assert.equal(run.cleanup,'released');
+  }
+  assert.equal(benchReport(dev.id,root).comparison?.both,1);
+});
+
+for(const cause of ['end','cancel','unknown','spent'] as const)
+test('T07 T28 T42 solverRotation does not start another Solver on stop / '+cause,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const f=await freezeBench({...options,solverRotation:true,privateWork:true,sharePublished:true,
+    windowCut:true,pageFirst:true,maxSubmissions:3,minIntervalMs:6100,capMicros:4000000,totalMicros:8000000,
+    expires:Date.now()+3600000},root);
+  const {rows}=await selectBench(f.id,[doc.id],root);
+  let elapsed=0,n=0;
+  const now=Date.now;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const a=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_,init)=>{
+    elapsed+=6100;
+    return stream(JSON.parse(String(init!.body)).model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1);
+  });
+  assert.equal(a.accepted,true);
+  const ctrl=new AbortController();
+  const b=await simulateBench(root,f.id,rows[1]!.approval,ctrl.signal,async(_,init)=>{
+    const {model}=JSON.parse(String(init!.body));
+    n++;
+    elapsed+=6100;
+    if(n===1 || cause==='spent' && n<=3){
+      // Two rejected submissions consume the remaining opportunities on the
+      // alternate route. The third reaches the nominal return window.
+      if(n!==2)elapsed+=300000;
+      return stream(model,false,{name:'ctf_submit',args:{candidate:'example{attempt-'+n+'}'}},n);
+    }
+    if(n>4)throw new Error('Unexpected continuation');
+    if(cause==='unknown')throw new Error('No synthetic receipt');
+    if(cause==='cancel')ctrl.abort();
+    if(cause!=='spent')elapsed+=300000;
+    const chunks=[
+      {choices:[{index:0,delta:{role:'assistant',content:'End of synthetic run.'},finish_reason:null}]},
+      {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+      {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+    return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'end',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.equal(n,cause==='spent'?4:2);
+  assert.equal(b.submissions,cause==='spent'?3:1);
+  assert.equal(b.accepted,false);
+  // A dispatch without confirmation opens a handoff but cannot count as a
+  // confirmed continuation. Its unresolved reservation must survive replay.
+  assert.equal(b.collaboration?.handoffs,1);
+  assert.equal(b.collaboration?.continued,cause==='cancel' || cause==='unknown'?0:1);
+  assert.equal(b.collaboration?.resumes,0);
+  assert.equal(b.outcome,cause==='cancel'?'cancelled':cause==='unknown'?'metering_error':'unsolved');
+  assert.equal(b.cleanup,'released');
+  if(cause==='unknown'){
+    assert.equal(b.knownMicros,95);
+    assert.equal(b.pending,1);
+    assert.ok(b.heldMicros>0 && b.knownMicros+b.heldMicros<=4000000);
+  }
+  const replay=await simulateBench(root,f.id,rows[1]!.approval,signal(),async()=>assert.fail('Unexpected replay'));
+  assert.equal(replay.trialId,b.trialId);
+  assert.equal(replay.heldMicros,b.heldMicros);
+  assert.equal(benchReport(f.id,root).nextApproval,null);
+});
+
 for(const combined of [false,true])
 test('T25 T28 T31 perspective admits one fresh Pi opinion, never opens management and returns the verification step / '+combined,async t=>{
   // A small mono WAV exercises the raw attachment path without relying on a real contest file.

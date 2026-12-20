@@ -116,6 +116,8 @@ npm run team -- rehearse clean
 
 [一次独立意见](DESIGN.md#510-分歧与独立纠错)可在串行 Flash 赛事对照中用 `"perspective":true` 选择，默认关闭。与 `pageFirst`、`privateWork`、`showAdvice` 同开，省略 `reviewSec` 和所有管理、分支选项。B 保留一个 Solver，首个仍需继续的回合后可咨询一次只看原题及获准公开文本的顾问。
 
+[双 Solver 轮换](DESIGN.md#67-串行探索独立实验默认关闭)默认关闭。本机 Flash 赛事协作配对或已曝光开发题可在 `pageFirst`、`privateWork` 和 `sharePublished` 同开时选 `"solverRotation":true`。省略 `reviewSec`，关闭管理、顾问和单次独立意见，发送间隔至少 6,000 毫秒。协作侧在原 900 秒内尝试换到第二个会话再返回，始终只有一个会话推进。基线没有发布对象和发布工具。冻结条件和比较口径见[赛事对照](DESIGN.md#公开赛事静态题与自主协作对照)。
+
 本机 Flash 赛事协作配对和开发计划可选 `"handoffHints":true`，管理者可见剩余分支名额和可恢复状态，工具说明标明目标编号、恢复和原文访问范围。只影响协作组，默认关闭。见[串行探索](DESIGN.md#67-串行探索独立实验默认关闭)。
 
 同一范围可选 `"waitForAdvice":true`，管理和顾问请求在原期限内[等待空闲名额](DESIGN.md#43-硬限制与结算)。启用 `handoffHints` 和 `showAdvice` 后，还可选 `"passProposal":true`，让管理者[向运行中的 Solver 转达已登记的提议](DESIGN.md#510-分歧与独立纠错)。`"passProposal":"direct"` 还允许一步登记并转达。`"sourcePages":true` 可让协作组按页读取黑板上的长附件。一步转达还可配合 `"signalProgress":true`，由 Solver 明确分享进度，管理者下次唤醒时可见。这些选项默认关闭。

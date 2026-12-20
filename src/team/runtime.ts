@@ -15,6 +15,7 @@ import { inspectWorkspace, type Workspace } from '../runtime/workspace.js';
 import { sessionTrace, type TraceWriter } from '../runtime/trace.js';
 import { Board, Inbox, emptyBoard, emptyInbox, reference, presented, type PresentedRef, type Ref, type Paragraph, type Change, type View } from './board.js';
 import type { BoardScope, Checkpoint } from '../runtime/context.js';
+import { rotationWindow, type RotationStep } from './rotation.js';
 import { initialTeam, perspectiveMaterials, teamTools, type Agent, type Role, type TeamPlan, type TeamTool } from './plan.js';
 import { advise } from './advisor.js';
 
@@ -28,6 +29,7 @@ type Consultation={id:string; mode:'planning'|'independent'; question:string; ev
 type Decision={inherit?:Inheritance;direct?:string;op:'start'|'pause'|'resume'|'end'|'wait'|'no_direction';session?:string;goal?:string;
   reason:string;subscribe?:string[];defer?:number[];afterSec?:number;afterMicros?:number};
 type TeamState=ReadState & {
+  rotation?:RotationStep;
   hash:string; root:string; solvers:Solver[]; manager:Agent; history:Message[]; checkpoint?:Checkpoint;
   board:ReturnType<typeof emptyBoard>; inbox:ReturnType<typeof emptyInbox>; consultations:Consultation[];
   gap?:{id:string;until:number;decided?:boolean;successor?:string}; pending?:Decision;
@@ -899,6 +901,25 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     });
   }
 
+  // The opportunity belongs to the original Job, never to a new session.
+  // A missed or unaffordable turn is skipped. No timer, manager or new Pi loop
+  // is started while a previous branch owns a live lease.
+  function rotationDecision(x:Solver,direct:string):Decision|undefined {
+    const step=rotationWindow(scope.solveAt,Math.max(now(),state().at));
+    const [original,alternate]=s.solvers;
+    if(!step || !original || s.pending || s.gap || clean || !x.history || x.switch ||
+        (step==='start' ? !!s.rotation || !!alternate || original!==x :
+          s.rotation!=='start' || alternate!==x))return;
+    s.rotation=step;
+    if(!available() || p.remaining()<=0 || now()+(scope.limits.minIntervalMs??0)>=scope.solveAt || openBlock() ||
+        book.effects(job).some(e=>e.state==='started') ||
+        attempts().some(a=>a.stage!=='settled' && a.stage!=='released'))return;
+    if(step==='start')return branchSlots()>0?{op:'start',direct,reason:'scheduled exploration'}:undefined;
+    if(original.state!=='paused' || !original.history || original.agent.worker!==x.agent.worker ||
+        digest(original.history)!==original.checksum || resumeBlock(original,false))return;
+    return {op:'resume',session:original.agent.session,direct,reason:'scheduled return'};
+  }
+
   function startNext() {
     if (!available() || ongoing().length>=o.solvers || p.remaining()<=0) return;
     const blocked=openBlock();
@@ -915,10 +936,30 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     }
     const gap=s.gap;
     if (gap?.successor) return;
+    if(o.solverRotation){
+      // Only a committed, single-use pause permits a change of route. If a
+      // checkpoint is restored after its window, resume the same author.
+      const [first,other]=s.solvers;
+      const fallback=d?.direct===gap?.id && gap?.decided && d?.session===other?.agent.session;
+      const owner=d?.op==='start'?first:other;
+      if(!gap || !d?.direct || !first || !owner || owner.state!=='paused' || !owner.history ||
+          owner.agent.worker!==first.agent.worker || !fallback && (d.direct!==owner.last || d.op!==s.rotation) ||
+          d.op==='start' && (other || branchSlots()<=0) ||
+          d.op==='resume' && !fallback && d.session!==first.agent.session)
+        throw new Refusal('authorization');
+      if(!fallback && (rotationWindow(scope.solveAt,Math.max(now(),state().at))!==d.op ||
+          d.op==='resume' && first.history && resumeBlock(first,false)))
+        d={op:'resume',session:owner.agent.session,direct:d.direct,reason:'continue same route'};
+    }
     let x=d?.op==='resume'?paused().find(y=>y.agent.session===d?.session):undefined;
+    if(o.solverRotation && d?.op==='resume' && !x)throw new Refusal('authorization');
     if (x && ongoing().some(y=>y.agent.worker===x!.agent.worker)) return;
     const full=branchSlots()<=0;
-    if (x && resumeBlock(x,full || !!d?.direct)) x=undefined;
+    if(x){
+      const denied=resumeBlock(x,full || !!d?.direct);
+      if(denied && o.solverRotation){stop(denied);return;}
+      if(denied)x=undefined;
+    }
     if (!x && full) {
       // Confirm a viable target before pinning the handoff to one session.
       let blocked:StopCause='branch_limit';
@@ -953,7 +994,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   }
 
   async function idle() {
-    if (!o.management || !available() || ongoing().length || !p.remaining()) return;
+    if (!o.management && !(o.solverRotation && s.pending?.direct) ||
+        !available() || ongoing().length || !p.remaining()) return;
     if (branchSlots()<=0 && !paused().length) {stop('branch_limit');return;}
     const blocked=openBlock();
     if (blocked) {stop(blocked);return;}
@@ -973,6 +1015,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   }
 
   async function solve(x:Solver) {
+    let transfer:Decision|undefined;
     const a=x.agent;
     const primary=a.branch===binding.branch;
     const workspace=primary || !plan.work ? p.workspace : book.workProof(binding,a.branch,a.worker)?
@@ -1025,6 +1068,12 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     };
     let issuedNotices:typeof s.board.notices=[];
     const tail=(messages:Message[])=>{
+      if (o.solverRotation) {
+        // Recheck publications on arrival, including when the original
+        // Solver returns. The private history only belongs to its author.
+        const directory=s.gap?.successor===a.session?shared?.directory(a):undefined;
+        return {required:'',optional:directory?.length?JSON.stringify({published_files:directory}):''};
+      }
       if (!o.management) return {required:'',optional:''};
       const notices=issuedNotices=board.notices(a.session,visibleReads(x,messages),view);
       const index=board.read(view).filter(r=>['artifact','dispute','attempt','fact'].includes(r.kind))
@@ -1107,7 +1156,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
                 if (r.toolName==='ctf_submit') event({key,session:a.session,kind:'judgment'});
               }
             }
+            if(o.solverRotation && history)transfer=rotationDecision(x,id);
+            // A crash before the pause commits keeps the original decision
+            // and consumes this opportunity, without a second live owner.
             save();
+            if(transfer)return true;
             if (history && !x.switch && perspective && available() && p.remaining()>0 && !openBlock(protectedInput())) {
               // Use this existing Pi boundary. The consultation cannot overlap
               // or replace the next Solver decision, or run again on recovery.
@@ -1132,7 +1185,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         const contextLimited=outcome.cause==='window_exhausted' || outcome.cause==='budget_exhausted';
         // A long transcript may no longer fit although the original task does.
         // Only a previously admitted exploration may relinquish its context.
-        if (!o.management || !contextLimited || !x.started || openBlock()) {
+        const returning=o.solverRotation && x===s.solvers[0] && s.rotation==='resume' && s.gap?.successor===a.session;
+        if (!o.management && !returning || !contextLimited || !x.started || openBlock()) {
           if (ongoing().length<=1 || !contextLimited && outcome.cause!=='round_limit') stop(outcome.cause);
           if (cause) return;
         }
@@ -1146,8 +1200,15 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           }
           delete s.gap.successor;
           s.gap.decided=true;
+          const alternate=s.solvers[1];
+          if(returning && alternate?.state==='paused' && alternate.history)
+            s.pending={op:'resume',direct:s.gap.id,session:alternate.agent.session,reason:'return unavailable'};
         }
         delete x.switch;
+      }
+      if(transfer && outcome.cause==='completed'){
+        s.pending=transfer;
+        x.switch='pause';
       }
       x.state=x.switch==='pause' && x.history?'paused':'ended';
       if(x.state==='paused')x.pausedAt=now();

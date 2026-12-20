@@ -178,7 +178,8 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       !benchmarkSource(experiment,route) || !maxSubmissions))throw new Error('Unexpected benchmark countdown');
   if(experiment?.showTime==='limits' && (experiment.dataset!=='Contest-CTF' || !material ||
       !experiment.paired && !experiment.developmentOf || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 ||
-      study.length || collaboration && !collaboration.options.planning && !collaboration.options.perspective))
+      study.length || collaboration && !collaboration.options.planning && !collaboration.options.perspective &&
+        !collaboration.options.solverRotation))
     throw new Error('Response limits require a serial Flash contest');
   if (experiment?.developmentOf!==undefined && (typeof experiment.developmentOf!=='string' ||
       !/^[a-f0-9]{64}$/.test(experiment.developmentOf) || !!experiment.paired!==!!experiment.developmentOrder ||
@@ -234,6 +235,11 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.pageFirst!==undefined && (experiment.pageFirst!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('pageFirst requires paired Flash contest trials with windowCut');
+  if (requested?.options.solverRotation && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
+      !experiment.pageFirst || !experiment.privateWork || !experiment.paired && !experiment.developmentOf ||
+      !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 ||
+      requested.cleanRoomRetries!==0))
+    throw new Error('solverRotation requires serial Flash contest collaboration');
   if (requested?.options.perspective && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !experiment.pageFirst || !experiment.privateWork || !experiment.paired && !experiment.developmentOf ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 ||
@@ -258,8 +264,8 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('waitForAdvice requires serial Flash contest collaboration');
   if (experiment?.waitForCompression && (!experiment.pageFirst || !material || !maxSubmissions || limits?.mode!=='task' ||
       requested && (requested.options.requests!==1 || requested.options.solvers!==1 ||
-        !requested.options.independent || !requested.options.perspective &&
-        (!requested.options.maxBranches || !requested.options.planning))))
+        !requested.options.solverRotation && (!requested.options.independent || !requested.options.perspective &&
+          (!requested.options.maxBranches || !requested.options.planning)))))
     throw new Error('waitForCompression requires serial Flash contest collaboration with pageFirst');
   if ((experiment?.directSummary || experiment?.lowEffort) && (!experiment.pageFirst || !material || !maxSubmissions ||
       limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || structuredOutput || study.length))
@@ -375,7 +381,9 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
     reminders: { rounds: 60, reviewFraction: 0.15 }, briefTokens: 1200,
     selection: base.memoryStudy?.source==='synthetic'?'One synthetic single-Solver memory exercise only':benchmark?'Selected static '+records!.dataset+' puzzles only':records?'Predeclared generated inputs only':'One previously unseen public CTF benchmark family, offline passive data or logic puzzle. Prefer difficult or high-point tasks with one original file up to 4 MiB.',
     metric: benchmark?'Independent local exact-match receipts by original task and setting':records?'Independent local exact-match receipt, paired by generated input':'one local exact-match trial, no reselection or generalization claim',
-    stop: base.team?.options.management ?
+    stop: base.team?.options.solverRotation ?
+      'accepted receipt, Pi end outside a scheduled handoff, shared budget, deadline, cancellation or unrecoverable error' :
+      base.team?.options.management ?
       'accepted receipt, no admissible successor, shared budget, deadline, cancellation or unrecoverable error' :
       'accepted receipt, Pi end, shared budget, deadline, cancellation or unrecoverable error' };
   return JSON.parse(JSON.stringify(spec)) as typeof spec;
@@ -401,6 +409,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('sourcePages is a team option');
   if (practice && Object.hasOwn(practice,'advicePages') || records && Object.hasOwn(records,'advicePages'))
     throw new Error('advicePages is a team option');
+  if (practice && Object.hasOwn(practice,'solverRotation') || records && Object.hasOwn(records,'solverRotation'))
+    throw new Error('solverRotation is a team option');
   if (practice && Object.hasOwn(practice,'perspective') || records && Object.hasOwn(records,'perspective'))
     throw new Error('perspective is a team option');
   if (practice && Object.hasOwn(practice,'teamStatus') || records && Object.hasOwn(records,'teamStatus'))
@@ -432,6 +442,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('Invalid development arm');
   if (records?.finishPair && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid finishPair arm');
   if ((records?.organize || records?.semantic) && records.arm!==(practice?.team?'B':'A'))throw new Error('Invalid memory arm');
+  if (practice?.team?.options.solverRotation && records?.arm!=='B') throw new Error('Invalid solverRotation arm');
   if (practice?.team?.options.perspective && records?.arm!=='B') throw new Error('Invalid perspective arm');
   if (practice?.team?.options.sourcePages && records?.arm!=='B') throw new Error('Invalid sourcePages arm');
   if (practice?.team?.options.advicePages && records?.arm!=='B') throw new Error('Invalid advicePages arm');
