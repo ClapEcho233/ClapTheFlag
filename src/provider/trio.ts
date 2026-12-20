@@ -121,7 +121,7 @@ async function prepareTrio(id: string, ids: string[], create: boolean, mockRoot?
   using db = new DatabaseSync(ledger, { timeout: 5000 });
   db.exec('BEGIN IMMEDIATE');
   const rows = cases.map(c => {
-    const family = registerFamily(db, c.plan.task, null);
+    const family = registerFamily(db, c.plan.task, null, c.plan.material?.raw);
     if (create && exposed(db, family.id)) throw new Error('Previously exposed family');
     const { prompt: _prompt, ...metadata } = c.meta;
     return { ...metadata, family: family.id, fingerprint: family.fingerprint, approval: c.preview.approval,

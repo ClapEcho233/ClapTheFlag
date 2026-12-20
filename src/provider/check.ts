@@ -225,7 +225,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   using lease=personal?undefined:beginCommand(directory,database,preview,identity.digest,!transport);
   const { trialId, family } = store.enroll(task, {
     ...(lease && {providerTrial:lease.trialId}),
-    ...(material && {original:{task:material.task,family:material.provenance.family}}),
+    ...(material && {original:{task:material.task,family:material.provenance.family,...(material.raw && {raw:material.raw})}}),
     ...(config.maxSubmissions !== undefined && {maxSubmissions:config.maxSubmissions}),
     model: preview.model, identity, tools, judge: judge.identity, timing: { maxDurationSec: seconds, totalSec: seconds },
   });
@@ -290,6 +290,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment}}:
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
+      ...(benchmark && preview.compaction.windowCut && {windowCut:true}),
       ...(work && { offlineWork: true }),
       ...((relay ? relay.index : personal || practice?.workIndex || team?.options.inheritWork) && { workIndex: true }),
       taskHash: digest(task), judgeHash: digest(judge.identity), recipient, identity: identity.digest,

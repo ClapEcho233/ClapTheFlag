@@ -33,7 +33,7 @@ function finishWithoutCandidate(model:string) {
   return new Response(events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),
     {headers:{'Content-Type':'text/event-stream'}});
 }
-function lab(t:TestContext) {
+function lab(t:TestContext,asset='record.bin') {
   const root=realpathSync(mkdtempSync(join(tmpdir(),'ctf-nyu-test-')));
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   const file=join(root,'practice.sqlite');
@@ -46,10 +46,10 @@ function lab(t:TestContext) {
     const path='test/'+id;
     mkdirSync(join(fixture,path),{recursive:true});
     const category=i===1?'forensics':'rev';
-    const meta={description:'What is the name of the imaginary city?',files:['record.bin'],
+    const meta={description:'What is the name of the imaginary city?',files:[asset],
       flag:'answer-for-tests-'+i,points:400,category};
     writeFileSync(join(fixture,path,'challenge.json'),JSON.stringify(meta));
-    writeFileSync(join(fixture,path,'record.bin'),Buffer.from([0xff,0xfe,i]));
+    writeFileSync(join(fixture,path,asset),Buffer.from([0xff,0xfe,i]));
     return [id,{path,category,event:'fixture',year:'2020'}];
   }));
   writeFileSync(join(fixture,'test_dataset.json'),JSON.stringify(index));
@@ -77,6 +77,111 @@ test('NYU comparison rejects overspend, empty changes, spoofed labs and related 
     writeFileSync(target,JSON.stringify({description:'Logic',flag:'answer-for-tests-0',files:['record.bin'],points:400,...replace}));
     assert.throws(()=>benchmarkTask('sample-orbit',fixture));
   }
+});
+
+test('T31 windowCut is an explicit Flash benchmark option frozen equally for both arms',async t=>{
+  const {profile,freeze}=await import('../src/provider/plan.js');
+  const {root,ids,recipe}=lab(t);
+  const base:BenchRecipe={...recipe,route:'raccoon',settings:['collaboration'],paired:true,
+    totalMicros:recipe.capMicros*2,allowCompaction:true};
+  assert.deepEqual(benchRecipe({...base,windowCut:false}),benchRecipe(base));
+  assert.throws(()=>benchRecipe({...recipe,allowCompaction:true,windowCut:true}),/windowCut/);
+  assert.throws(()=>benchRecipe({...base,allowCompaction:false,windowCut:true}),/windowCut/);
+  for(const windowCut of [1,null,'true'])assert.throws(()=>benchRecipe({...base,windowCut} as unknown as BenchRecipe));
+  const f=await freezeBench({...base,windowCut:true},root);
+  await selectBench(f.id,[ids[0]!],root);
+  const preview=await previewBench(f.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials.length,2);
+  for(const trial of preview.trials){
+    assert.deepEqual(trial.compaction,f.arms[0]!.compaction);
+    assert.equal(trial.compaction.windowCut?.purpose,'main');
+    assert.equal(trial.compaction.keepRecentTokens,20000);
+  }
+  const practice={root:join(root,'suite-'+f.id),directory:'0',policyId:f.id,capMicros:base.capMicros,
+    maxSubmissions:1,egress:{mode:'task' as const,expires:base.expires}};
+  const records={dataset:'NYU_CTF_Bench' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:base.totalMicros,
+    allowCompaction:true,ordinal:0,network:false,template:ids[0]!,repeat:0,arm:'A'};
+  const original=await freeze(profile('raccoon',practice,false,records));
+  assert.deepEqual(await freeze(profile('raccoon',practice,false,{...records,windowCut:false})),original);
+  assert.ok(!('windowCut' in original.compaction));
+  const enabled={...records,windowCut:true};
+  const changed=await freeze(profile('raccoon',practice,false,enabled));
+  assert.equal(changed.approval,preview.trials[0]!.approval);
+  assert.notEqual(changed.approval,original.approval);
+  assert.equal(changed.payload,original.payload);
+  assert.throws(()=>profile('sol',practice,false,enabled),/windowCut/);
+  assert.throws(()=>profile('raccoon',practice,false,{...enabled,allowCompaction:false}),/windowCut/);
+  assert.throws(()=>profile('raccoon',{...practice,egress:{...practice.egress,deny:['compression']}},false,enabled),/windowCut/);
+  const {dataset:_,...nonBench}=enabled;
+  assert.throws(()=>profile('raccoon',practice,false,nonBench),/windowCut/);
+});
+
+for(const mode of ['off','on','disabled','paged','single','oversize'] as const)
+test('T07 T42 windowCut on a short public transcript at the real wire boundary / '+mode,async t=>{
+  const asset=mode==='paged'?'item-"'.repeat(39)+'.bin':'record.bin';
+  const {root,ids,recipe}=lab(t,asset);
+  const r:BenchRecipe={...recipe,route:'raccoon',settings:['baseline'],paired:false,
+    totalMicros:recipe.capMicros,allowCompaction:mode!=='disabled',windowCut:mode!=='off' && mode!=='disabled'};
+  const f=await freezeBench(r,root);
+  const {rows}=await selectBench(f.id,[ids[0]!],root);
+  const main:string[]=[],summaries:string[]=[];
+  const result=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_,init)=>{
+    const wire=String(init!.body), {model,tools}=JSON.parse(wire);
+    if(!tools){
+      summaries.push(wire);
+      const chunks=[
+        {choices:[{index:0,delta:{role:'assistant',content:mode==='oversize'?'s'.repeat(58000):'Synthetic checkpoint'},finish_reason:null}]},
+        {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+        {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+      return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+        {headers:{'Content-Type':'text/event-stream'}});
+    }
+    main.push(wire);
+    if(main.length>2)return stream(model,false,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},main.length);
+    // The public calls and results are tiny. Opaque adapter-only padding
+    // makes the third request exceed the wire limit, even after paging.
+    const raw=await stream(model,false,{name:'ctf_material',args:{name:asset}},main.length).text();
+    const [head,...tail]=raw.split('\n');
+    const chunk=JSON.parse(head!.slice(6));
+    let bytes=mode==='single'?115200:57600;
+    if(mode==='paged' && main.length===2){
+      // The next call repeats the same envelope. Leave a small excess
+      // recoverable by paging the older result, with both pairs retained.
+      const brief=JSON.parse(wire).messages.find((m:{role:string;content:string})=>
+        m.role==='user' && m.content.includes('证据简报'));
+      const frame=Buffer.byteLength(wire)-Buffer.byteLength(main[0]!)-bytes-Buffer.byteLength(JSON.stringify(brief))-1;
+      bytes=128000-16384-Buffer.byteLength(wire)-frame+100;
+    }
+    chunk.choices[0].delta.reasoning_content=('opaque-'+main.length+'-').padEnd(bytes,'x');
+    return new Response('data: '+JSON.stringify(chunk)+'\n'+tail.join('\n'),
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  if(mode!=='single')assert.ok(main[1]!.includes('opaque-1-'));
+  for(const wire of [...main,...summaries])assert.ok(Buffer.byteLength(wire)+JSON.parse(wire).max_tokens<=128000);
+  assert.equal(result.requests,main.length+summaries.length);
+  assert.equal(result.knownMicros,95*result.requests);
+  assert.equal(result.heldMicros+result.pending,0);
+  assert.equal(result.rounds,main.length);
+  if(mode==='off'||mode==='disabled'||mode==='single'||mode==='oversize'){
+    assert.equal(result.reason,'window_exhausted');
+    assert.equal(main.length,mode==='single'?1:2);
+    assert.equal(summaries.length,mode==='oversize'?1:0);
+    return;
+  }
+  assert.equal(result.accepted,true,result.reason??'');
+  assert.equal(main.length,3);
+  const tools=JSON.parse(main[2]!).messages.filter((m:{role:string})=>m.role==='tool');
+  if(mode==='paged'){
+    assert.equal(summaries.length,0);
+    assert.equal(tools.length,2);
+    assert.ok(JSON.parse(tools[0].content).partial);
+    return;
+  }
+  assert.equal(summaries.length,1);
+  assert.ok(summaries[0]!.includes('ctf_material') && !summaries[0]!.includes('opaque-'));
+  assert.ok(main[2]!.includes('Synthetic checkpoint') && main[2]!.includes('opaque-2-') && !main[2]!.includes('opaque-1-'));
+  assert.equal(tools.length,1);
 });
 
 test('T31 collaboration is an explicit raccoon-only paired setting',async t=>{
@@ -593,6 +698,20 @@ function syntheticIndex(t:TestContext) {
   return {...base,recipe,store,rows};
 }
 
+test('T25 InterCode rejects separately named answer files without censoring original data',t=>{
+  const {fixture,store,rows}=syntheticIndex(t);
+  const value='Colour label: '+rows[0]!.gold, size=Buffer.byteLength(value);
+  const oid=createHash('sha1').update('blob '+size+'\0'+value).digest('hex');
+  const load=(name:string)=>{
+    store('assets.json',JSON.stringify([['data/ctf/task_assets/501/'+name,size,oid]]));
+    store('501.asset',value);
+    return intercodeTask('ic-501',fixture);
+  };
+  assert.equal(load('notes.txt').raw?.toString(),value);
+  for(const name of ['solution.txt','Solve.txt','write-up.txt','answers.txt','ANSWER.txt','private.txt','solution.en.txt'])
+    assert.throws(()=>load(name),/Unsupported InterCode attachment/);
+});
+
 test('T25 T31 InterCode keeps public data separate, including prompts without an attachment',async t=>{
   const {root,fixture,recipe,store}=syntheticIndex(t);
   assert.throws(()=>benchRecipe({...recipe,route:'sol'}));
@@ -674,6 +793,62 @@ function contestLab(t:TestContext) {
     settings:['collaboration'],paired:true,allowCompaction:true,totalMicros:2*recipe.capMicros};
   return {root,fixture,doc,put,raw,options};
 }
+
+for(const field of ['title','description']) {
+  test('T25 contest rejects a literal judge match in the '+field,t=>{
+    const {doc,put,fixture}=contestLab(t);
+    const text='Sample example{not-it} or example{made-up}.';
+    put({...doc,[field]:text});
+    assert.throws(()=>contestTask(doc.id,fixture),/Ineligible static contest record/);
+  });
+}
+
+test('T25 contest preserves nonmatching examples and original searchable data',t=>{
+  const {doc,put,fixture}=contestLab(t);
+  const raw=Buffer.from('Search the label: example{made-up}\n');
+  const description='Use the format example{...}, e.g. example{not-it}.';
+  put({...doc,description,bytes:raw.length,sha256:createHash('sha256').update(raw).digest('hex'),
+    assetGit:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex')},raw);
+  const item=contestTask(doc.id,fixture);
+  assert.equal(item.meta.prompt,doc.title+'\n'+description+'\nFlag format: example{...}');
+  assert.deepEqual(item.raw,raw);
+});
+
+test('T31 contest checks the original title across legacy sources at selection and dispatch',async t=>{
+  const {doc,put,options,root}=contestLab(t);
+  const title='Fictional Lantern 红 7';
+  put({...doc,title});
+  using db=new DatabaseSync(join(root,'claptheflag.db'));
+  db.exec("CREATE TABLE challenge_jobs(challenge_id);INSERT INTO challenge_jobs VALUES('old:event:Fictional-Lantern-红-7')");
+  const {id}=await freezeBench(options,root);
+  await assert.rejects(selectBench(id,[doc.id],root),/Prior benchmark exposure/);
+  db.exec("UPDATE challenge_jobs SET challenge_id='old:event:Fictional Lantern 蓝 7';"+
+    "INSERT INTO challenge_jobs VALUES('old:event:Fictional Lantern 红 8')");
+  const {rows}=await selectBench(id,[doc.id],root);
+  assert.equal(rows.length,2);
+  assert.ok(!JSON.stringify(rows).includes(title));
+  db.exec("INSERT INTO challenge_jobs VALUES('other/FICTIONAL LANTERN 红 ７')");
+  await assert.rejects(authorizeBench(id,rows[0]!.approval,root),/Prior benchmark exposure/);
+});
+
+test('T31 renamed contest mirrors cannot regain freshness across the text inline boundary',async t=>{
+  const {doc,fixture,options,root}=contestLab(t);
+  const records=['fictional-orbit','mirrored-orbit'].map((id,i)=>{
+    const raw=Buffer.from('x'.repeat(65_535)+(i?'\r\n':'\n'));
+    writeFileSync(join(fixture,id+'.asset'),raw,{mode:0o600});
+    return {...doc,id,metadata:id+'/chall.yaml',path:id+'/input.txt',bytes:raw.length,
+      sha256:createHash('sha256').update(raw).digest('hex'),
+      assetGit:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex')};
+  });
+  writeFileSync(join(fixture,'catalog.json'),JSON.stringify(records));
+  const recipe:BenchRecipe={...options,settings:['baseline'],paired:false,totalMicros:options.capMicros};
+  const a=await freezeBench(recipe,root), b=await freezeBench(recipe,root);
+  const {rows}=await selectBench(a.id,[records[0]!.id],root);
+  using db=new DatabaseSync(join(root,'practice.sqlite'));
+  db.prepare("INSERT INTO rt_family VALUES(?,?,?,'exposed')").run(rows[0]!.family,a.id,'synthetic-only');
+  await assert.rejects(selectBench(b.id,[records[1]!.id],root),/not fresh/);
+});
+
 test('T25 T31 contest pair uses identical uncoached statements and isolated original data',async t=>{
   const {root,doc,put,options}=contestLab(t);
   const {id}=await freezeBench(options,root);

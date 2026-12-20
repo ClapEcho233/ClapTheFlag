@@ -67,7 +67,7 @@ const descriptions:Record<TeamTool,string> = {
   consult:'就当前理解请求规划咨询，或请求先独立阅读原始依据再对照的复核。',
   compare:'记录独立初判后查看原解释和待复核的问题。',
   advice:'给出建议与验证条件，结束咨询。不能判分或修改事实。',
-  disposition:'记录采纳、推迟或拒绝建议的原因。',
+  disposition:'记录采纳、推迟或拒绝建议的原因。advice 填状态为 answered 的咨询单 id（consultations[].id）。',
   publish:'在本分支发布不可变文本成果，previous 为前版修订，新建为 0。from 可引用已发布版本独立复制。',
 };
 export function names(o:TeamOptions, role:Role):TeamTool[] {
@@ -105,6 +105,7 @@ export function teamTools(o:TeamOptions, role:Role,
     } else if (name==='dispute' && !o.independent) {
       description='针对修订登记异议和可核对的反证。';
     }
+    if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
     return {name,label:name,description,parameters,executionMode:'sequential',
       execute:(id,args,signal)=>run(name,id,args as Record<string,unknown>,signal)};
   });

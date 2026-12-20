@@ -51,6 +51,31 @@ test('T42 Pi usage plus trailing results, exact threshold, actual window and com
   assert.equal(cutHistory([...start,...turn('only',86000)],'s',1,true),undefined);
 });
 
+test('T42 windowCut tests only complete Pi suffixes, longest first, after the normal cut fails',()=>{
+  const rows=[...start,...turn('first',10),...turn('middle',10,2),...turn('last',10,2)];
+  const never=()=>assert.fail('Unexpected fallback');
+  assert.equal(cutHistory(rows,'s',128000,true),undefined);
+  assert.equal(cutHistory(rows,'s',128000,false,undefined,never),undefined);
+  assert.equal(cutHistory([...start,...turn('only',10)],'s',128000,true,undefined,never),undefined);
+  assert.deepEqual(cutHistory(large,'s',128000,true,undefined,never),cutHistory(large,'s',128000,true));
+  for(const max of [0,3,6]){
+    const sizes:number[]=[];
+    const cut=cutHistory(rows,'s',128000,true,undefined,kept=>{
+      sizes.push(kept.length);
+      assert.deepEqual(kept,rows.slice(-kept.length));
+      assert.equal(kept[0]!.role,'assistant');
+      return kept.length<=max;
+    });
+    assert.deepEqual(sizes,max===6?[6]:[6,3]);
+    if(!max){assert.equal(cut,undefined);continue;}
+    assert.ok(cut && cut.target && cut.target<20000);
+    assert.deepEqual(cut.kept,rows.slice(-max));
+    const entries:SessionMessageEntry[]=rows.slice(1).map((message,i)=>({
+      id:String(i),type:'message',parentId:null,message,timestamp:new Date(0).toISOString()}));
+    assert.equal(findCutPoint(entries,0,entries.length,cut.target).firstKeptEntryIndex,cut.offset);
+  }
+});
+
 test('P1 T42 split summary requests are sequential, separately charged and merged once',async t=>{
   const {book,reader,binding}=lab(t);
   const sent:Parameters<Supplier>[0][]=[];

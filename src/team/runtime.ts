@@ -214,10 +214,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     // underestimates the mandatory cost of resuming a paused transcript.
     return candidate ? Math.max(floor(),resumeInput(candidate)) : floor();
   }
-  function openBlock():StopCause|undefined {
+  function openBlock(input=floor()):StopCause|undefined {
     if (!scope.price) return 'metering_error';
     if (state().rounds>=(scope.limits.maxRounds??Infinity)) return 'round_limit';
-    const need=upperBound(scope.price,floor(),scope.flexibleOutput?1:scope.limits.maxOutputTokens);
+    const need=upperBound(scope.price,input,scope.flexibleOutput?1:scope.limits.maxOutputTokens);
     if (need.tokens>scope.limits.contextWindow) return 'window_exhausted';
     const balance=book.balance(job);
     for (const k of ['micros','tokens'] as const) {
@@ -225,6 +225,12 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       if (need[k]>balance[k].reconciled!) return 'metering_error';
     }
     // Temporary contention is resolved by Calls under the original deadline.
+  }
+  function resumeBlock(x:Solver,allowTrim=true) {
+    const blocked=openBlock(resumeInput(x));
+    // A continuation can still trim its brief or compact an oversized window.
+    // Leave that decision to Pi on paths which already allow it.
+    return allowTrim && blocked==='window_exhausted'?undefined:blocked;
   }
   const event=(change:Change)=>{
     const seq=inbox.push(change);
@@ -372,7 +378,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
             ...(point.goal && {goal:point.goal})};
         } else if (args.op==='return') {
           const target=ready.find(x=>x.agent.session===args.session);
-          if (!target || digest(target.history)!==target.checksum) throw new Error('Resume unavailable');
+          if (!target || digest(target.history)!==target.checksum || resumeBlock(target)) throw new Error('Resume unavailable');
           s.pending={op:'resume',direct:action,session:target.agent.session,reason:'return'};
         } else throw new Error('Unknown operation');
         solver.switch='pause';
@@ -723,16 +729,17 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     if (gap?.successor) return;
     let x=d?.op==='resume'?paused().find(y=>y.agent.session===d?.session):undefined;
     if (x && ongoing().some(y=>y.agent.worker===x!.agent.worker)) return;
-    if (x && x.history && branchSlots()>0 && !d?.direct) {
-      const size=resumeInput(x);
-      const amount=upperBound(scope.price!,size,scope.flexibleOutput?1:scope.limits.maxOutputTokens);
-      const balance=book.balance(job);
-      if (amount.tokens>scope.limits.contextWindow || amount.micros>balance.micros.reconciled! ||
-          amount.tokens>balance.tokens.reconciled!) x=undefined;
-    }
-    if (!x && branchSlots()<=0) {
-      x=paused()[0];
-      if (!x) {stop('branch_limit');return;}
+    const full=branchSlots()<=0;
+    if (x && resumeBlock(x,full || !!d?.direct)) x=undefined;
+    if (!x && full) {
+      // Confirm a viable target before pinning the handoff to one session.
+      let blocked:StopCause='branch_limit';
+      for (const candidate of paused()) {
+        const reason=resumeBlock(candidate);
+        if (!reason) {x=candidate;break;}
+        blocked=reason;
+      }
+      if (!x) {stop(blocked);return;}
       d={op:'resume',session:x.agent.session,reason:'oldest paused'};
     }
     if (x) {

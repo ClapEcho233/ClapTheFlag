@@ -9,9 +9,10 @@ import { Calls, Refusal, resultStream } from './calls.js';
 import { digest, planOutbound, type Item } from './policy.js';
 
 const settings = Object.freeze({ ...DEFAULT_COMPACTION_SETTINGS });
-export function compactionPolicy(contextWindow: number, authorized: boolean, model: string) {
+export function compactionPolicy(contextWindow: number, authorized: boolean, model: string, windowCut=false) {
   return { pi: PI_VERSION, model, contextWindow, authorized, reserveTokens: settings.reserveTokens,
     keepRecentTokens: settings.keepRecentTokens, maxRequests: 2,
+    ...(windowCut && authorized && { windowCut:{purpose:'main',when:'no-cut-after-paging',target:'longest-fitting-pi-suffix'} }),
     ...(contextWindow <= settings.reserveTokens + settings.keepRecentTokens &&
       { warning: 'Pi 触发余量与近期消息目标合计不小于窗口，可能没有可移出的完整历史。' }) };
 }
@@ -26,7 +27,7 @@ export type BoardScope = {
   select:(dropped:Message[])=>Ref[];
   current:(refs:Ref[])=>boolean;
 };
-export function summaryText(checkpoint: Checkpoint) {
+export function summaryText(checkpoint: Pick<Checkpoint,'summary'|'tokensBefore'>) {
   const { summary, tokensBefore } = checkpoint;
   const item = convertToLlm([{ role:'compactionSummary', summary, tokensBefore, timestamp:0 }])[0];
   const text = item?.role==='user' && Array.isArray(item.content) && item.content[0];
@@ -50,7 +51,8 @@ export function contextTokens(messages: Message[]) {
   return messages.slice(last+1).reduce((n,m)=>n+estimateTokens(m),usage ? calculateContextTokens(usage) : 0);
 }
 
-export function cutHistory(messages: Message[], session: string, window: number, overflow: boolean, previous?: Checkpoint) {
+export function cutHistory(messages: Message[], session: string, window: number, overflow: boolean, previous?: Checkpoint,
+  fitsSuffix?: (kept: Message[],tokensBefore: number)=>boolean) {
   if (previous && (previous.session!==session || messages[2]?.content!==summaryText(previous)))
     throw new Refusal('authorization');
   const tokensBefore = contextTokens(messages);
@@ -60,15 +62,39 @@ export function cutHistory(messages: Message[], session: string, window: number,
   const rows = entries(messages.slice(start), session, offset);
   if (previous && rows[0]?.id!==previous.firstKeptEntryId) throw new Refusal('authorization');
   if (!rows.length) return;
-  const {firstKeptEntryIndex:cut,turnStartIndex,isSplitTurn} = findCutPoint(rows,0,rows.length,settings.keepRecentTokens);
+  const earliest=rows.findIndex(e=>e.message.role==='assistant');
+  const useful=(i:number)=>earliest>=0 && i>earliest && !!rows[i] && rows[i]!.message.role!=='toolResult';
+  let point=findCutPoint(rows,0,rows.length,settings.keepRecentTokens);
+  let target:number|undefined;
+  if (overflow && fitsSuffix && !useful(point.firstKeptEntryIndex) && earliest>=0) {
+    // Try the public Pi suffix estimates from longest to shortest. Only Pi
+    // chooses the boundary. No monotonicity assumption about wire paging.
+    const costs=rows.map(e=>estimateTokens(e.message));
+    let recent=costs.reduce((n,c)=>n+c,0);
+    const seen=new Set<number>();
+    for (let i=1;i<rows.length;i++) {
+      recent-=costs[i-1]!;
+      if (!useful(i) || recent<1 || recent>=settings.keepRecentTokens) continue;
+      const candidate=findCutPoint(rows,0,rows.length,recent);
+      const index=candidate.firstKeptEntryIndex;
+      if (!useful(index) || seen.has(index)) continue;
+      seen.add(index);
+      if (!fitsSuffix(messages.slice(start+index),tokensBefore)) continue;
+      point=candidate;
+      target=recent;
+      break;
+    }
+  }
+  const {firstKeptEntryIndex:cut,turnStartIndex,isSplitTurn}=point;
   const first = rows[cut];
   // The fixed task by itself cannot free space. A tool result is never a boundary.
-  if (!first || first.message.role==='toolResult' || !rows.slice(0,cut).some(e=>e.message.role==='assistant')) return;
+  if (!first || !useful(cut)) return;
   const dropped = messages.slice(start,start+cut);
   const split = isSplitTurn ? turnStartIndex : cut;
   const action = digest(['pi-summary',session,previous?.action,first.id,rows.slice(0,cut).map(e=>e.id)]);
-  return { action, session, offset:offset+cut, dropped, kept:messages.slice(start+cut),
-    preparation: { firstKeptEntryId:first.id, tokensBefore, settings, ...(previous && {previousSummary:previous.summary}),
+  return { action, session, offset:offset+cut, dropped, kept:messages.slice(start+cut),...(target!==undefined && {target}),
+    preparation: { firstKeptEntryId:first.id, tokensBefore,
+      settings:target===undefined?settings:{...settings,keepRecentTokens:target}, ...(previous && {previousSummary:previous.summary}),
       messagesToSummarize:dropped.slice(0,split), turnPrefixMessages:dropped.slice(split), isSplitTurn,
       // No Pi filesystem tools are registered. Project file versions live in the evidence ledger.
       fileOps:{read:new Set<string>(), written:new Set<string>(), edited:new Set<string>()} } };
@@ -76,7 +102,7 @@ export function cutHistory(messages: Message[], session: string, window: number,
 type Cut = NonNullable<ReturnType<typeof cutHistory>>;
 type Input = {
   calls:Calls; messages:Message[]; previous?:Checkpoint | undefined; agent?:Agent;
-  board?:BoardScope;
+  board?:BoardScope; windowCut?:true;
   manifest:Item[]; overflow:boolean; enabled:boolean; signal:AbortSignal; protectInput:number;
   valid:()=>boolean; before?:(cut:Cut)=>Promise<void>;
   size:(messages:Message[])=>number;
@@ -101,13 +127,23 @@ export async function compactHistory(p:Input) {
   };
   calls.summary(previous && summaryText(previous));
   if (!p.enabled || !permitted() || !messages.some(m=>m.role==='assistant')) return;
-  const cut=cutHistory(messages,session,limits.contextWindow,p.overflow,previous);
+  const canCut=p.windowCut && scope().plan.windowCut && (!agent || agent.role==='main');
+  const cut=cutHistory(messages,session,limits.contextWindow,p.overflow,previous,canCut ? (kept,tokensBefore)=>{
+    // Local lower bound only. Never send or commit the placeholder. The actual
+    // returned summary, updated brief and retained history must fit again below.
+    const content=summaryText({summary:'x',tokensBefore});
+    calls.summary(content);
+    try {
+      return p.size([...messages.slice(0,2),{role:'user',content,timestamp:0},...kept])+limits.maxOutputTokens<=limits.contextWindow;
+    } finally { calls.summary(previous && summaryText(previous)); }
+  } : undefined);
   if (!cut) return;
   for (const r of p.board?.select(cut.dropped)??[]) refs.set(digest(r),r);
   if (!current()) return;
   const prefix='compression/'+cut.action+'/';
   if (book.attempts(binding.job).some(a=>a.action.startsWith(prefix))) return;
   const meta={session,action:cut.action,firstKeptEntryId:cut.preparation.firstKeptEntryId,
+    ...(cut.target!==undefined && {windowCut:true,keepRecentTokens:cut.target}),
     tokensBefore:cut.preparation.tokensBefore,removed:cut.offset-(previous?.offset??0),
     reason:p.overflow?'window':'threshold'};
   calls.trace?.write('compaction',meta);

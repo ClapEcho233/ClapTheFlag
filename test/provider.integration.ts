@@ -139,8 +139,8 @@ test('T07 T25 missing counters and unsupported routes fail closed', () => {
   }
 });
 
-function exercise(t: TestContext, input: string | Buffer | null = 'green\nblue\n', expected = 'fixture{pass}', prompt = '核对本地样本。') {
-  const dir = root(t), directory = 'fixture', asset = 'letters.txt';
+function exercise(t: TestContext, input: string | Buffer | null = 'green\nblue\n', expected = 'fixture{pass}', prompt = '核对本地样本。', asset = 'letters.txt') {
+  const dir = root(t), directory = 'fixture';
   const sha = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
   mkdirSync(join(dir, directory, 'private'), { recursive: true });
   writeFileSync(join(dir, directory, 'task.json'), JSON.stringify({ source: 'synthetic', id: 'text', prompt,
@@ -149,6 +149,27 @@ function exercise(t: TestContext, input: string | Buffer | null = 'green\nblue\n
   writeFileSync(join(dir, directory, 'private', 'expected.sha256'), sha(expected), { mode: 0o400 });
   return { directory, root: dir, capMicros: 500000 };
 }
+
+test('T31 standalone enrollment links normalized large text locally and preserves its existing family',async t=>{
+  const raw='e\u0301\r\n'.repeat(16_384);
+  const practice=exercise(t,raw), preview=await previewCheck('flash',practice);
+  assert.ok('sha256' in preview);
+  assert.equal(preview.sha256,createHash('sha256').update(raw).digest('hex'));
+  const normalized=payloadDigest(['material',payloadDigest('é\n'.repeat(16_384))]);
+  const descriptor=JSON.stringify({bytes:Buffer.byteLength(raw),sha256:preview.sha256});
+  const legacy=payloadDigest(['material',payloadDigest(descriptor)]);
+  const result=await simulateCheck(practice.root,'flash',preview.approval,new AbortController().signal,async(_,init)=>{
+    const body=String(init?.body);
+    assert.equal(payloadDigest(JSON.parse(body)),preview.payload);
+    assert.ok(!body.includes(normalized) && !body.includes('e\u0301') && !body.includes('é'));
+    return stream(preview.model,'fixture{pass}');
+  },practice);
+  assert.ok(result.ok);
+  using db=new PersonalDatabase(result.database,{readOnly:true});
+  const family=db.prepare('SELECT family FROM batch_alias WHERE alias=?');
+  assert.equal(family.get(legacy)?.family,legacy);
+  assert.equal(family.get(normalized)?.family,legacy);
+});
 
 function responseStream(model: string, name: string, args: unknown) {
   const item = { type: 'function_call', name, id: 'fc_1', call_id: 'call_1', arguments: JSON.stringify(args) };
@@ -923,6 +944,51 @@ for (const route of ['flash', 'sol'] as const) for (const structuredOutput of [f
     } finally { ledger.close(); db.close(); }
   });
 }
+
+for (const mode of ['fits','shrink','disabled','impossible'] as const)
+test('T07 T42 T45 reserve an abridged brief alongside a pageable tool result / '+mode, async t => {
+  // A synthetic binary yields a pageable metadata reply without running a
+  // command. Escaped fields make even that small result exceed the spare room.
+  const source=Buffer.from([0xff]), asset='item-"'.repeat(39)+'.bin';
+  const base=profile('raccoon',exercise(t,source,'fixture{pass}','base',asset));
+  const capacity=base.model.contextWindow-base.preview.maxOutputTokens;
+  // Each backslash in the prompt takes four bytes after both JSON encodings.
+  const room=mode==='fits'?14000:mode==='impossible'?250:1400;
+  const prompt='base'+'\\'.repeat(Math.floor((capacity-base.preview.firstInputCeiling-room)/4));
+  const practice={...exercise(t,source,'fixture{pass}',prompt,asset),allowCompaction:mode!=='disabled'};
+  const p=await previewCheck('raccoon',practice);
+  assert.ok(capacity-p.firstInputCeiling>=room && capacity-p.firstInputCeiling<room+4);
+  const sent:string[]=[];
+  const run=await simulateCheck(practice.root,'raccoon',p.approval,t.signal,async(_,init)=>{
+    sent.push(String(init!.body));
+    return sent.length===1 ? stream(p.model,'',undefined,true,'ctf_material',{name:asset}) :
+      stream(p.model,'fixture{pass}');
+  },practice);
+  assert.ok(run.observations.every(o=>o.purpose==='main'));
+  if(mode==='impossible'){
+    assert.equal(run.reason,'window_exhausted');
+    assert.equal(sent.length,1);
+    return;
+  }
+  assert.ok(run.ok,run.reason);
+  assert.equal(sent.length,2);
+  const wire=sent[1]!, messages=wireMessages(wire);
+  assert.equal(run.memory?.briefs,1);
+  assert.ok(Buffer.byteLength(wire)<=capacity);
+  assert.equal(JSON.parse(wire).max_tokens,p.maxOutputTokens);
+  assert.deepEqual(messages.map(m=>m.role),['system','user','assistant','tool','user']);
+  const tool=toolResult(wire);
+  assert.equal(tool.field,'result');
+  if(mode==='fits'){
+    assert.equal(JSON.parse(tool.result).name,asset);
+    assert.ok(messages.at(-1)!.content!.includes(asset));
+  } else {
+    assert.equal(tool.partial,true);
+    assert.equal(tool.read,'read_trace');
+    assert.ok(tool.head.text && tool.tail.text);
+    assert.match(messages.at(-1)!.content!,/另有 1 条记录因预算省略/);
+  }
+});
 
 test('T40 T46 unrestricted lookup of escaped history remains usable after command paging', async t => {
   const practice = exercise(t);

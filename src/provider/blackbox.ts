@@ -93,7 +93,7 @@ export async function authorizeBlack(id:string,lab?:BlackLab){
   localJudge('sol',plan.material.directory,choice.expected);
   using db=new DatabaseSync(ledger,{timeout:5000});
   db.exec('BEGIN IMMEDIATE');
-  const family=registerFamily(db,plan.task,null).id;
+  const family=registerFamily(db,plan.task,null,plan.material.raw).id;
   if(exposed(db,family))throw new Error('Prior exposure');
   bindSelection(dir,id,spec,{source:criteria.source,taskId:plan.task.id,family,taskHash:digest([choice,preview.approval])});
   db.exec('COMMIT');

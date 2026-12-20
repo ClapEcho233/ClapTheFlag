@@ -46,6 +46,15 @@ test('E0 collaboration exposes only the selected consultation modes and file per
     assert.equal(schema('arrange').includes('inherit'),inheritWork);
     assert.equal(schema('consult').includes('planning'),planning);
     assert.equal(schema('consult').includes('independent'),independent);
+    const consult=tools.find(t=>t.name==='consult');
+    const disposition=tools.find(t=>t.name==='disposition');
+    if(planning || independent) {
+      assert.match(consult!.description,/异步.*咨询单 id.*本次唤醒结束前不会收到新答复/);
+      assert.match(disposition!.description,/advice.*answered.*咨询单 id.*consultations\[\]\.id/);
+    } else {
+      assert.equal(consult,undefined);
+      assert.equal(disposition,undefined);
+    }
     assert.ok(!tools.some(t=>['write_file','ctf_submit','request_clean_room','run_command'].includes(t.name)));
   };
   declared(false,false,false);

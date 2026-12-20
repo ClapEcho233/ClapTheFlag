@@ -22,12 +22,13 @@ import { sessionStats } from './measure.js';
 type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
-  expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean; dataset?: typeof intercode.dataset | typeof contests.dataset;
+  expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
+  windowCut?: boolean; dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','dataset','minIntervalMs'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','dataset','minIntervalMs'].filter(k=>Object.hasOwn(input,k))]);
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
       [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
@@ -47,6 +48,11 @@ export function benchRecipe(input: BenchRecipe) {
   if (fields.has('allowCompaction')) {
     if (typeof input.allowCompaction !== 'boolean') throw new Error('Invalid compression grant');
     r.allowCompaction=input.allowCompaction;
+  }
+  if (fields.has('windowCut')) {
+    if (typeof input.windowCut !== 'boolean' || input.windowCut && (r.route!=='raccoon' || !r.allowCompaction))
+      throw new Error('windowCut requires local Flash and authorized compression');
+    if (input.windowCut) r.windowCut=true;
   }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
@@ -90,7 +96,7 @@ function source(recipe:BenchRecipe) {
   return {dataset,revision};
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
-  ...(r.allowCompaction && {allowCompaction:true})} as const);
+  ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
@@ -195,10 +201,15 @@ function checkHistory(local:Paths,ids:string[],recipe:BenchRecipe) {
   using db=new DatabaseSync(legacy,{readOnly:true});
   if(recipe.dataset===contests.dataset){
     const seen=db.prepare('SELECT DISTINCT challenge_id AS id FROM challenge_jobs').all();
-    const used=new Set(seen.flatMap(x=>[alias(String(x.id)),alias(String(x.id).split(/[:/]/).at(-1)!)]));
+    const names=seen.flatMap(x=>[String(x.id),String(x.id).split(/[:/]/).at(-1)!]);
+    const used=new Set(names.map(alias));
+    // An imported folder or ID can differ from the original title. Keep
+    // Unicode letters and numbers in titles, and leave them off the roster.
+    const titleKey=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
+    const titles=new Set(names.map(titleKey).filter(Boolean));
     for(const id of ids){
-      const meta=contestTask(id,local.fixture).meta;
-      if(used.has(alias(id)) || used.has(alias(meta.origin.split('/').at(-1)!)))
+      const {meta,title}=contestTask(id,local.fixture);
+      if(used.has(alias(id)) || used.has(alias(meta.origin.split('/').at(-1)!)) || titles.has(titleKey(title)))
         throw new Error('Prior benchmark exposure');
     }
     return;
@@ -247,6 +258,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
   const spec=p.policies.find(v=>v.setting===s.setting)!.spec;
   if(preview.installation!==spec.installation.digest || preview.recipient!==spec.recipient ||
       !isDeepStrictEqual(plan.config,spec.config) || !isDeepStrictEqual(preview.revision,spec.revision) ||
+      !isDeepStrictEqual(preview.compaction,spec.compaction) ||
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
       !isDeepStrictEqual(preview.team?.environment,spec.team?.environment) || preview.workspaceNetwork ||
@@ -274,7 +286,7 @@ export async function selectBench(id:string,ids:string[],lab?:string) {
   using db=new DatabaseSync(local.file,{timeout:5000});
   db.exec('BEGIN IMMEDIATE');
   const rows:Row[]=items.map(({row,material})=>{
-    const {id:family}=registerFamily(db,material.task,material.provenance.family);
+    const {id:family}=registerFamily(db,material.task,material.provenance.family,material.raw);
     if(exposed(db,family))throw new Error('Task family is not fresh');
     return {...row,family};
   });

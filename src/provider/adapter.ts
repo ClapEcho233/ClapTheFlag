@@ -551,14 +551,15 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     ...('constraint' in preview && preview.constraint?.mode==='prompt-only' && {submitOnly:true}),
     firstInput: preview.firstInputCeiling, direct,
     summary(text) {summary=text;},
-    inputSize(actual, paginate=true) {
+    inputSize(actual, paginate: boolean|'minimum'=true) {
       const appended:string[]=[];
       for (const m of actual.messages.slice(frame.context.messages.length+(summary?1:0)).reverse()) {
         if (m.role!=='user' || typeof m.content!=='string') break;
         appended.unshift(m.content);
         if (!preview.team) break;
       }
-      return measure(transcript(frame, actual, turns, outputs, appended, undefined, advisor?undefined:plan.initialStatus,undefined,summary,paginate));
+      return measure(transcript(frame, actual, turns, outputs, appended, undefined, advisor?undefined:plan.initialStatus,
+        undefined,summary,paginate!==false,paginate==='minimum'));
     },
     toolResult(id, text) {
       diagnostics?.result(id, text);

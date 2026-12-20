@@ -772,6 +772,42 @@ test('E1 C11 a serial solver forks from a selected immutable checkpoint and retu
   assert.ok(events.some(e=>e.type==='team_event' && e.kind==='state' && e.detail==='paused'));
 });
 
+for(const direct of [true,false])for(const tight of [true,false])
+test('E1 T07 return target / '+(direct?'explicit':'oldest')+' / '+(tight?'tight':'ample'),async t=>{
+  const serial={...team,requests:1,maxBranches:3,shareFacts:true,showResumption:true};
+  const cfg={...config,allowCompaction:true};
+  const text='x'.repeat(6000);
+  // Pay for the long history at the first fork. The remaining allowance
+  // fits the second session but cannot repeat the first session's history.
+  const maxTokens=2*(previewTeam(serial,cfg,note).first+text.length);
+  let n=0;
+  const {r,requests,state}=await run(t,({request,context})=>{
+    if(request.purpose==='management')return {...command('wait'),usage:usage(5)};
+    const step=()=>{
+      switch(++n){
+        case 1:return tool('publish',{name:'index',previous:0,content:text});
+        case 2:return tool('explore',{op:'checkpoint'});
+        case 3:return tool('explore',{op:'fork',checkpoint:JSON.parse(lastTool(context)).id});
+        case 4:return tool('explore',{op:direct?'list':'checkpoint'});
+        case 5:return direct?tool('explore',{op:'return',session:JSON.parse(lastTool(context)).paused[0].session}):
+          tool('explore',{op:'fork',checkpoint:JSON.parse(lastTool(context)).id});
+        case 6:return direct?pass():answer('finished this direction');
+        case 7:return pass();
+        default:throw new Error('Unexpected request');
+      }
+    };
+    return {...step(),usage:usage(n===3?request.input:5)};
+  },{now:()=>100,team:serial,config:{...cfg,...(tight && {maxTokens})}});
+  const main=requests.filter(q=>q.purpose==='main');
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(main.length,direct?6:7);
+  assert.notEqual(main[0]!.agent!.session,main[3]!.agent!.session);
+  assert.equal(main.at(-1)!.agent!.session,main[tight?3:0]!.agent!.session);
+  assert.equal(r.collaboration?.resumes,direct && tight?0:1);
+  assert.ok(state.collaboration!.handoffs.every(h=>h.request));
+  assert.equal(r.usage.pending,0);
+});
+
 for(const pause of [true,false])test('E1 C11 the frozen branch ceiling preserves an eligible paused solver / '+pause,async t=>{
   const serial={...team,maxBranches:1};
   let n=0;

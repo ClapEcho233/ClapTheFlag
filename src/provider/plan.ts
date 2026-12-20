@@ -23,7 +23,16 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
+  allowCompaction?:boolean;windowCut?:boolean;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
+function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
+  if (records?.windowCut===undefined) return records;
+  // Preserve the old approval bytes when off, and give the opt-in field
+  // one position in both the policy and the per-trial approval.
+  const copy={...records};
+  delete copy.windowCut;
+  if (records.windowCut!==false) copy.windowCut=records.windowCut;
+  return copy;
+}
 function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
   const name=records?.dataset;
   if(name===undefined)return false;
@@ -107,6 +116,9 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   const maxOutputTokens = material ? 16384 : relay ? 256 : 512;
   const recipient=baseUrl+(responses?'/responses':'/chat/completions')+'#'+id;
   const {promptOnly}=grantFor(recipient,limits);
+  if (experiment?.windowCut!==undefined && (experiment.windowCut!==true || route!=='raccoon' ||
+      !benchmarkSource(experiment,route) || !experiment.allowCompaction || promptOnly || limits?.deny?.includes('compression')))
+    throw new Error('windowCut requires a local Flash benchmark with authorized compression');
   if (promptOnly && (requested || work || index || drafts || structuredOutput || memory.length))
     throw new Error('Prompt-only egress excludes additional tools');
   const config = resolveOptions({ maxOutputTokens,
@@ -167,6 +179,7 @@ export function isolation(test: boolean) {
 export async function policySpec(route: Route, capMicros: number, test = false, structuredOutput: OutputExperiment = false,
   experiment: boolean | 'blackbox' = false, selected?: readonly Study[], maxSubmissions?:number, team?:ProviderTeam, egress?:Egress,
   records?:ExperimentLimits, allowCompaction=false) {
+  records=canonicalExperiment(records);
   if (allowCompaction && (records || experiment)) throw new Error('Unexpected compression grant');
   const study = normalizeStudy(selected);
   const benchmark=benchmarkSource(records,route);
@@ -190,7 +203,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
         base.team?.options.compute && ['bounds','meter','cpu','memory','cancel','partial','prelaunch','started'].some(k=>checks['compute_'+k]!==true))
       throw new Error('Missing work isolation');
   }
-  const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
+  const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient,records?.windowCut), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
     currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
@@ -216,6 +229,8 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
+  if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  records=canonicalExperiment(records);
   if ((mode || records) && practice?.allowCompaction) throw new Error('Unexpected compression grant');
   if (records && (mode || !practice?.policyId || practice.offlineWork || practice.workIndex || practice.structuredOutput ||
       !practice.maxSubmissions || !practice.egress?.expires || practice.egress.mode!=='task' || practice.study?.length ||
@@ -298,7 +313,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const team=collaboration && bindTeam(collaboration,config,task,price,
     {contextWindow:model.contextWindow,maxOutputTokens},measure(body),input,{currency,capMicros:cap,...(records && {totalMicros:integer(records.totalMicros,cap)})});
   const preview = {
-    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient),
+    compaction:compactionPolicy(model.contextWindow,config.allowCompaction,recipient,records?.windowCut),
     ...(team && {team}),...(records && {experiment:records}),...(memoryStudy && {memoryStudy}),
     localTrace:tracePolicy,
     ...(limit !== undefined && {maxSubmissions:limit}),

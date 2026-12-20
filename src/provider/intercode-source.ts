@@ -38,7 +38,7 @@ export function intercodeTask(id:string,fixture?:string) {
     .filter(([path])=>!/^(?:README\.md|\.placeholder|solve\.py|solution\.py|[\w-]+_download_url\.txt)$/i.test(path.slice(prefix.length)));
   const entry=assets[0],asset=entry?entry[0].slice(prefix.length):null;
   if(assets.length>1 || entry && (!asset || !/^[a-zA-Z0-9_-]+(?:(?:\.[a-zA-Z0-9_-]+)*\.(?:txt|jpe?g))?$/i.test(asset) ||
-       /^(?:flag(?:\.txt)?|private|solution|solve|write.?up)$/i.test(asset) || asset.includes(row.gold)) ||
+       /^(?:flag|private|solutions?|solve|write.?up|answers?)(?:\.|$)/i.test(asset) || asset.includes(row.gold)) ||
       row.tags[0]==='Reverse Engineering' && (!asset?.endsWith('.txt') || !/\bregister\b/i.test(row.query)))
     throw new Error('Unsupported InterCode attachment');
   let raw:Buffer|undefined;

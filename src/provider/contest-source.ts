@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { candidateDigest } from '../judging.js';
 import { readPlainObject, readText } from '../material.js';
 import { datasetFile } from './dataset-file.js';
 
@@ -57,11 +58,19 @@ export function contestTask(id:string,fixture?:string) {
       ![posix.dirname(metadata),posix.dirname(metadata)+'/dist'].includes(posix.dirname(path)) ||
       unsafe.test(title+'\n'+description) || [title,description,asset].some(s=>s.includes(expected)))
     throw new Error('Ineligible static contest record');
+  // The validated prefix is alphanumeric or "_". Check only literal examples
+  // in the statement. Looking for a label in the original data can be the task.
+  const literal=new RegExp(format+'\\{[^{}\\r\\n]*\\}','g');
+  for(const text of [title,description]) {
+    for(const [candidate] of text.matchAll(literal)) {
+      if(candidateDigest(candidate)===expected)throw new Error('Ineligible static contest record');
+    }
+  }
   const raw=datasetFile(directory,id+'.asset',contests.maximumBytes);
   if (raw.length!==fields.get('bytes') || hash(raw)!==sha256 ||
       createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex')!==field('assetGit') ||
       !passive(raw,asset)) throw new Error('Invalid contest attachment');
   return {meta:{id,split:'public',event,year,category,points,asset,bytes:raw.length,sha256,
       origin:repo+'/'+posix.dirname(metadata),commit,
-      prompt:title+'\n'+description+'\nFlag format: '+format+'{...}'},raw,expected};
+      prompt:title+'\n'+description+'\nFlag format: '+format+'{...}'},title,raw,expected};
 }

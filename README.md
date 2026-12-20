@@ -80,6 +80,10 @@ npm run team -- rehearse clean
 
 本机 `"dataset":"Contest-CTF"` 使用[官方赛事静态子集](DESIGN.md#公开赛事静态题与自主协作对照)。当前快照存放在 `benchmarks/contest-static-2f231e74c0/`，其中 `catalog.json` 含本机判据摘要，`<id>.asset` 是原始只读附件。目录权限 0700，文件 0400。不得将快照、凭据或试验记录提交到仓库。题面不附操作建议。
 
+可选的 `"windowCut":true` 仅用于本机 Flash 静态评测，依赖 `"allowCompaction":true`。仅在原有分页无法容纳、默认切点不能移出历史时，用 Pi 试选较短的保留后缀。配对两组共同冻结。新计划省略即可关闭，旧计划保持封存。
+
+换机时可用[离线导入器](scripts/contest-snapshot.mjs)核对同一题集。`node scripts/contest-snapshot.mjs list` 打印期望的本地文件名和固定提交的官方原件地址。将所列 20 份原件保存在仅所有者可读写的独立目录，文件权限 0400 或 0600。赛事元数据含本地判题信息，禁止外发给模型。`node scripts/contest-snapshot.mjs verify <目录>` 只读校验。目标目录尚不存在时，`node scripts/contest-snapshot.mjs prepare <目录>` 在项目已有的 `benchmarks/` 下创建快照。两个命令都不联网、不覆盖现有快照，使用锁文件已包含的 YAML 解析器。
+
 公开题要比较全套串行协作时，使用 `"route":"raccoon"`、`"paired":true` 并按题将 `settings` 全填为 `"collaboration"`。自动配对单 Solver，规划、独立顾问、页面、事实共享和分支只在 B 可用。两组均可显式启用 `"allowCompaction":true`。冻结并预览后按 `nextApproval` 逐项执行。具体限速、名额和测试口径见 [A.32](DESIGN.md#a32-公开赛事新题配对)。
 
 ## 合成任务与付费试验准备

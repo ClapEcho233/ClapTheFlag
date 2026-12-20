@@ -25,7 +25,7 @@ export type DiagnosticAdapter = {
   model: Model<'openai-completions'> | Model<'openai-responses'>; recipient: string; maxRounds: number | undefined;
   solver: boolean;
   firstInput: number;
-  inputSize(context: TranscriptContext, paginate?:boolean): number;
+  inputSize(context: TranscriptContext, paginate?:boolean|'minimum'): number;
   toolResult(id: string, text: string): void;
   brief(text: string, extra?:string[]): void;
   summary?(text:string|undefined):void;
@@ -115,7 +115,7 @@ export class Calls {
   get submitOnly() { return typeof this.supplier!=='function' && !!this.supplier.submitOnly; }
   get solver() { return typeof this.supplier !== 'function' && this.supplier.solver; }
   get firstInput() { return typeof this.supplier !== 'function' && this.supplier.solver ? this.supplier.firstInput : undefined; }
-  inputSize(context: TranscriptContext, paginate?:boolean) {
+  inputSize(context: TranscriptContext, paginate?:boolean|'minimum') {
     return typeof this.supplier !== 'function' && this.supplier.solver ?
       this.supplier.inputSize(context,paginate) : inputSize(context);
   }

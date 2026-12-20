@@ -19,7 +19,7 @@ import type { SignedReceipt } from './receipt.js';
 type Options = { now?: () => number; auditGrant?: symbol; readOnly?: boolean };
 type Enrollment = {
   providerTrial?:string;
-  original?:{task:import('./material.js').PublicTask;family:string|null};
+  original?:{task:import('./material.js').PublicTask;family:string|null;raw?:Buffer};
   identity: Identity; judge: Judge; timing?: Timing; blind?: boolean; tools?: readonly string[];
   batch?: BatchTrial; model?: string; maxSubmissions?:number;
 };
@@ -165,7 +165,7 @@ export class Evaluation {
       const now = this.#now();
       deadlines(now, now, plan.timing);
       const family = batch?.family ?? {
-        id: registerFamily(this.#db, original?.task??task, original?.family??null).id, plan: plan.evalRunId, freshOnly: false,
+        id: registerFamily(this.#db, original?.task??task, original?.family??null, original?.raw).id, plan: plan.evalRunId, freshOnly: false,
       };
       if (batch) {
         if (batch.contract) checkStart(this.#db, batch, now);

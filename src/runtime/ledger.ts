@@ -22,6 +22,7 @@ export type Scope = {
   // currency. It is not an invoice from the billing account.
   estimateCurrency?: 'CNY' | 'USD' | 'TOK';
   flexibleOutput?: boolean; offlineWork?: true; workIndex?: true;
+  windowCut?: true;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
     'allowCompaction' | 'completionReview' | 'questions' | 'references' | 'commander'>;
   identity: string; taskHash?: string; judgeHash?: string; recipient: string; limits: Limits; price?: Tariff; grants: Grant[];
@@ -94,6 +95,9 @@ function fileIdentity(path: string) {
 const same = (a: Binding, b: Binding) => a.job === b.job && a.worker === b.worker &&
   a.epoch === b.epoch && a.branch === b.branch;
 function checkScope(p: Scope) {
+  if (p.windowCut!==undefined && (p.windowCut!==true || p.estimateCurrency!=='TOK' ||
+      !p.features?.allowCompaction || !p.grants.some(g=>g.purpose==='compression')))
+    throw new Error('Invalid windowCut scope');
   if (p.team) {
     const { hash, ...plan } = p.team;
     if(plan.options.compute) {

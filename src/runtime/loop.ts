@@ -422,7 +422,9 @@ export async function executeBranch(params: BranchParams) {
     const { limits }=w.plan;
     if (!fits(context,calls) && brief.text) {
       const base=attach(messages,{...brief,text:''});
-      const remaining=limits.contextWindow-limits.maxOutputTokens-calls.inputSize(base);
+      // Normal paging fills spare bytes with tool text. Budget the brief against
+      // the smallest legal pages, then refit the complete outgoing transcript.
+      const remaining=limits.contextWindow-limits.maxOutputTokens-calls.inputSize(base,'minimum');
       if (remaining>0) {
         try {
           const small=memory.brief(invalid?'compaction':'main',Math.min(1200,Math.max(1,Math.floor(remaining/4))));
@@ -438,6 +440,7 @@ export async function executeBranch(params: BranchParams) {
     if (!invalid && !firstSubmission && config.allowCompaction) {
       const manifest=[...items,derived('history',[...inherited]),derived('output',[...inherited]),derived('brief',[...inherited])];
       const compacted=await compactHistory({calls,messages,previous:checkpoint,manifest,overflow,enabled:config.allowCompaction,
+        ...(w.plan.windowCut && overflow && !fits(context,calls) && { windowCut:true }),
         ...(session && {agent:session.agent,board:session.board}),signal:calls.signal,valid:ready,
         protectInput:overflow ? (calls.firstInput??calls.inputSize(normalizeContext({messages:messages.slice(0,2)}))) : calls.inputSize(context),
         before:async cut=>{
