@@ -10,7 +10,7 @@ import { normalizeContext, toToolDeclaration, type Model } from '@earendil-works
 import { buildIdentity } from '../identity.js';
 import { resolveOptions } from '../preview.js';
 import { initialMaterials, initialMessages } from '../runtime/initial.js';
-import { digest, firstTurnParts, integer, upperBound, type Tariff } from '../runtime/policy.js';
+import { digest, firstTurnParts, integer, upperBound, localFlash, type Tariff } from '../runtime/policy.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { freezePolicy, verifyPolicy } from './freeze.js';
@@ -21,14 +21,14 @@ import { readPlainObject } from '../material.js';
 import { bindTeam, declarations as teamDeclarations, teamOptions, teamPolicy, type TeamOptions } from '../team/plan.js';
 
 export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
-export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
+export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForCompression?:boolean;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean;organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -48,6 +48,11 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.briefSummary;
   delete copy.summarySpace;
   delete copy.turnSpace;
+  for(const purpose of ['organize','semantic'] as const){
+    if(Object.hasOwn(records,purpose) && typeof records[purpose]!=='boolean')throw new Error('Invalid memory option');
+    delete copy[purpose];
+    if(records[purpose])copy[purpose]=true;
+  }
   if(Object.hasOwn(records,'turnSpace') && typeof records.turnSpace!=='boolean')throw new Error('Invalid turnSpace');
   delete copy.privateWork;
   delete copy.pythonKits;
@@ -59,7 +64,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
-  if ((libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
+  if ((copy.organize || copy.semantic || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if(records.turnSpace)copy.turnSpace=true;
   if (records.privateWork) copy.privateWork=true;
@@ -151,8 +156,15 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
       limits?.mode!=='task' || !benchmarkSource(experiment,route)))
     throw new Error('wordHits requires a paired local Flash contest');
   const drafts=study.includes('drafts');
-  const memory=(['organize','semantic'] as const).filter(p=>study.includes(p));
-  if (memory.length && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
+  const features=['organize','semantic'] as const;
+  const contestMemory=!!(experiment?.organize || experiment?.semantic);
+  const memory=features.filter(p=>contestMemory?experiment?.[p]:study.includes(p));
+  if(contestMemory && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !benchmarkSource(experiment,route) ||
+     !experiment.paired && !experiment.developmentOf || !material || !maxSubmissions || work || index || study.length>0 ||
+     limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 || !!limits.deny?.includes('review') ||
+     memory.some(p=>limits.deny?.includes(p)) || experiment.organize && (!experiment.allowCompaction || limits.deny?.includes('compression'))))
+    throw new Error('Contest memory requires serial Flash trials with explicit grants');
+  if (memory.length && !contestMemory && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
       memory.some(p=>limits?.deny?.includes(p)) || memory.includes('organize') && (!allowCompaction || limits?.deny?.includes('compression'))))
     throw new Error('Unsupported synthetic memory study');
   const privateWork=experiment?.privateWork===true;
@@ -232,10 +244,10 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   const never = async () => { throw new Error('Preview only'); };
   const available = buildTools(config, never, material, work || privateWork, index || privateWork, drafts,undefined,pythonKits)
     .filter(t => material && !promptOnly || t.name === 'ctf_submit');
-  const team=requested && teamPolicy(requested.options,config,recipient);
+  const team=requested && teamPolicy(requested.options,config,recipient,contestMemory?true:undefined);
   const declarations = team ? teamDeclarations(team.options,config,'main',true) : available.map(toToolDeclaration);
   const outputView = material ? { mode: mode(structuredOutput), readBytes: PAGE_BYTES } as const : undefined;
-  const memoryStudy=memory.length ? {source:'synthetic' as const, purposes:memory,
+  const memoryStudy=memory.length ? {source:contestMemory?'Contest-CTF' as const:'synthetic' as const, purposes:memory,
     instructions:Object.fromEntries(memory.map(p=>[p,memoryInstructions[p]]))} : undefined;
   return { memoryStudy, ...(team && {team}), ...(outputView && { outputView }),
     ...(pythonKits && {pythonKits}),
@@ -291,7 +303,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
       .filter(p=>!constraint?.deny?.includes(p)), shared: true, egress:grant.categories,...(constraint && {constraint}),
     workspaceNetwork: false, externalSubmission: false, technicalRetries: 0, outputPolicy: 'largest-affordable',
     reminders: { rounds: 60, reviewFraction: 0.15 }, briefTokens: 1200,
-    selection: base.memoryStudy?'One synthetic single-Solver memory exercise only':benchmark?'Selected static '+records!.dataset+' puzzles only':records?'Predeclared generated inputs only':'One previously unseen public CTF benchmark family, offline passive data or logic puzzle. Prefer difficult or high-point tasks with one original file up to 4 MiB.',
+    selection: base.memoryStudy?.source==='synthetic'?'One synthetic single-Solver memory exercise only':benchmark?'Selected static '+records!.dataset+' puzzles only':records?'Predeclared generated inputs only':'One previously unseen public CTF benchmark family, offline passive data or logic puzzle. Prefer difficult or high-point tasks with one original file up to 4 MiB.',
     metric: benchmark?'Independent local exact-match receipts by original task and setting':records?'Independent local exact-match receipt, paired by generated input':'one local exact-match trial, no reselection or generalization claim',
     stop: base.team?.options.management ?
       'accepted receipt, no admissible successor, shared budget, deadline, cancellation or unrecoverable error' :
@@ -313,6 +325,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'pageFirst')) throw new Error('pageFirst is a benchmark option');
   if (practice && Object.hasOwn(practice,'waitForCompression')) throw new Error('waitForCompression is a benchmark option');
   if (practice && Object.hasOwn(practice,'briefSummary')) throw new Error('briefSummary is a benchmark option');
+  if(practice && ['organize','semantic'].some(k=>Object.hasOwn(practice,k))) throw new Error('Memory option requires a frozen plan');
   if (practice && Object.hasOwn(practice,'turnSpace')) throw new Error('turnSpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'summarySpace')) throw new Error('summarySpace is a benchmark option');
   if (practice && Object.hasOwn(practice,'developmentOf')) throw new Error('developmentOf is a benchmark option');
@@ -327,6 +340,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (records?.developmentOf && (records.arm!=='B' || !practice?.team || records.ordinal!==0 || records.repeat!==0))
     throw new Error('Invalid development arm');
   if (records?.finishPair && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid finishPair arm');
+  if ((records?.organize || records?.semantic) && records.arm!==(practice?.team?'B':'A'))throw new Error('Invalid memory arm');
   if (records?.wordHits && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid wordHits arm');
   if (records?.briefSummary && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid briefSummary arm');
   if (records?.pageFirst && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid pageFirst arm');
@@ -425,7 +439,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     requests: config.maxRounds ?? null, retries: 0, reasoning: model.reasoning,
     tools: declarations.map(t => t.name), payload: digest(withOutput(template, firstOutput)), simulatedJudge: true, externalSubmission: false,
     workspaceNetwork: false, privateOnly: relay || route==='raccoon',
-    collection: memoryStudy ? 'synthetic-memory' : records?.dataset==='InterCode-CTF' ? 'intercode-benchmark' :
+    collection: memoryStudy?.source==='synthetic' ? 'synthetic-memory' : records?.dataset==='InterCode-CTF' ? 'intercode-benchmark' :
       records?.dataset==='Contest-CTF' ? 'contest-benchmark' : benchmark ? 'nyu-benchmark' : records ? 'synthetic-experiment' :
       draftPair ? 'blackbox-draft-regression' : pair ? 'blackbox-status-regression' :
       blackBox ? 'public-blackbox' : trio ? 'personal-public-three' : personal ? 'personal-synthetic' :

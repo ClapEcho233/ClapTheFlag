@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage, normalizeContext,
   type AssistantMessage, type Model, type TranscriptContext } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
-import { digest, type Item, type Purpose, type UsageUpdate } from './policy.js';
+import { digest, isMemoryPurpose, localFlash, memoryPurposes, type Item, type Purpose, type UsageUpdate } from './policy.js';
 import { Ledger, type Attempt, type Binding, type Denial, type Request, type Requote, type VisibilityReceipt } from './ledger.js';
 import { publicBlocks, publicHistory, type TraceWriter } from './trace.js';
 import type { Agent } from '../team/plan.js';
@@ -20,6 +20,7 @@ export type Supplier = (packet: { context: TranscriptContext; request: Attempt; 
   Invoice | Promise<Invoice>;
 export type DiagnosticAdapter = {
   submitOnly?:boolean;
+  contestMemory?: true;
   memoryPurposes?: readonly ('organize'|'semantic')[];
   team?: {hash:string; agent?:Agent; advisorInput?:(value:string)=>void};
   model: Model<'openai-completions'> | Model<'openai-responses'>; recipient: string; maxRounds: number | undefined;
@@ -198,22 +199,28 @@ export class Calls {
     const { book, binding } = this;
     const { plan } = book.state(binding.job);
     const adapter = typeof this.supplier !== 'function' ? this.supplier : undefined;
+    const contestMemory=plan.contestMemory && isMemoryPurpose(packet.purpose);
     const allowed=(purpose:Purpose)=>purpose==='main' ||
       adapter?.solver && (plan.features?.allowCompaction && purpose==='compression' || plan.features?.memoryAgent && purpose==='review' ||
-        !plan.team && (purpose==='organize'||purpose==='semantic') && plan.features?.memoryAgent && plan.features[purpose] &&
+        (!plan.team || plan.contestMemory && plan.team.contestMemory) && isMemoryPurpose(purpose) && plan.features?.memoryAgent && plan.features[purpose] &&
           adapter.memoryPurposes?.includes(purpose) ||
         plan.team?.roles.some(r=>r.purpose===purpose && r.recipient===adapter.recipient));
     if (plan.recipient !== (adapter?.recipient ?? OFFLINE_MODEL) ||
       (adapter && (!allowed(packet.purpose) || plan.retry || !plan.estimateCurrency ||
+        adapter.contestMemory!==plan.contestMemory || plan.contestMemory &&
+          (adapter.model.id!==localFlash.id || adapter.model.baseUrl!==localFlash.baseUrl ||
+           adapter.model.provider!=='raccoon' || adapter.model.api!=='openai-completions' ||
+           adapter.memoryPurposes?.length!==memoryPurposes.filter(k=>plan.features?.[k]).length) ||
         plan.limits.maxRounds !== adapter.maxRounds || plan.limits.maxOutputTokens !== adapter.model.maxTokens ||
         adapter.team?.hash!==plan.team?.hash || plan.grants.some(g => !allowed(g.purpose)))))
       throw new Refusal('unverified_adapter');
     const context = normalizeContext({ messages: structuredClone(packet.context.messages) });
     if (packet.agent && (!plan.team || adapter && (!adapter.team?.agent ||
         digest(packet.agent)!==digest(adapter.team.agent)))) throw new Refusal('authorization');
+    if (contestMemory && plan.team && packet.agent?.role!=='main') throw new Refusal('authorization');
     if (packet.purpose==='compression' && context.messages.length===2) {
       if (context.messages[0]?.role!=='system' || context.messages[1]?.role!=='user') throw new Refusal('authorization');
-    } else if (!packet.agent && packet.purpose !== 'main' && (context.messages.length !== 1 || context.messages[0]?.role !== 'user')) {
+    } else if ((!packet.agent || contestMemory) && packet.purpose !== 'main' && (context.messages.length !== 1 || context.messages[0]?.role !== 'user')) {
       throw new Refusal('authorization');
     }
     const { input, output, payload, requote } = adapter?.authorize(context, book.balance(binding.job).micros.settled!, packet.purpose) ??
@@ -226,6 +233,7 @@ export class Calls {
       input, output, payload,
       ...(packet.delivery && { delivery: structuredClone(packet.delivery) }),
     };
+    if (contestMemory && adapter) req.protectInput=Math.max(req.protectInput??0,adapter.firstInput);
     if (req.purpose === 'review' || req.purpose === 'semantic') {
       // Assertions and queries are free text from the solver. A citation
       // narrows the evidence to check, never the material the author could
@@ -233,6 +241,10 @@ export class Calls {
       const readable = new Set<string>();
       for (const prior of book.attempts(binding.job)) {
         if (prior.purpose !== 'main' || !prior.submitted || prior.branch !== binding.branch) continue;
+        // Team attempts share a job root. Only the issuing Solver's history
+        // is a source for this question, including earlier resumed turns.
+        if (contestMemory && req.agent && (prior.agent?.session!==req.agent.session ||
+            prior.agent.branch!==req.agent.branch || prior.agent.worker!==req.agent.worker)) continue;
         for (const item of prior.manifest) {
           if (!item.versions) throw new Refusal('authorization');
           for (const version of item.versions) {

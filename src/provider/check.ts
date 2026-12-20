@@ -316,6 +316,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment && !developmentOf,...(developmentOf && {developmentOf})}}:
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
+      ...(benchmark && preview.memoryStudy?.source==='Contest-CTF' && {contestMemory:true}),
       ...(benchmark && preview.compaction.windowCut && {windowCut:true}),
       ...(benchmark && preview.compaction.windowCut?.focus && {briefSummary:true}),
       ...(benchmark && preview.compaction.windowCut?.pageFirst && {pageFirst:true}),

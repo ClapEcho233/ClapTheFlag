@@ -141,6 +141,11 @@ export async function executeBranch(params: BranchParams) {
   const current = () => book.state(binding.job);
   const w = current();
   if (!!session !== !!w.plan.team) throw new Refusal('authorization');
+  if ((w.plan.contestMemory || calls.diagnostic && task.source!=='synthetic' && (config.semantic || config.organize)) &&
+      (!w.plan.contestMemory || task.source!=='Contest-CTF' || w.plan.taskHash!==digest(task) ||
+       !calls.solver || !config.memoryAgent || config.semantic!==w.plan.features?.semantic ||
+       config.organize!==w.plan.features?.organize || config.allowCompaction!==w.plan.features?.allowCompaction))
+    throw new Refusal('authorization');
   const work = !!w.plan.offlineWork;
   if (work) {
     if (!book.verifyWork(binding) || !memory.reconcileWork) throw new Refusal('authorization');

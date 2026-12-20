@@ -27,13 +27,13 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
-  pythonKits?: PythonKit[]; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean; contestRevision?:string;
+  pythonKits?: PythonKit[]; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','privateWork','sharePublished','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','privateWork','sharePublished','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -104,6 +104,15 @@ export function benchRecipe(input: BenchRecipe) {
     if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
       throw new Error('showAdvice requires paired Flash collaboration');
     if(input.showAdvice)r.showAdvice=true;
+  }
+  for(const purpose of ['organize','semantic'] as const){
+    if(!fields.has(purpose))continue;
+    if(typeof input[purpose]!=='boolean' || input[purpose] &&
+      (r.dataset!==contests.dataset || r.route!=='raccoon' || (!r.paired && !dev) ||
+       !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000 ||
+       purpose==='organize' && !r.allowCompaction))
+      throw new Error('Memory features require an authorized serial Flash contest');
+    if(input[purpose])r[purpose]=true;
   }
   if (fields.has('privateWork')) {
     if (typeof input.privateWork!=='boolean' || input.privateWork && (r.dataset!==contests.dataset ||
@@ -185,10 +194,11 @@ function source(recipe:BenchRecipe) {
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
+  ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:true}),
   ...(r.waitForCompression && {waitForCompression:true}),
   ...(r.pythonKits && {pythonKits:r.pythonKits}),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
-  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits) && {paired:true as const}),
+  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:true}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
@@ -226,6 +236,13 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
   for(const {setting,spec} of policies) {
     if (spec.experiment?.finishPair!==recipe.finishPair || recipe.finishPair && spec.experiment?.paired!==true)
       throw new Error('Incompatible finishPair policy');
+    const memory=(['organize','semantic'] as const).filter(k=>recipe[k]);
+    if(!isDeepStrictEqual(spec.memoryStudy?.purposes??[],memory) ||
+        memory.length && (spec.memoryStudy?.source!==contests.dataset || !spec.config.memoryAgent) ||
+        (['organize','semantic'] as const).some(k=>spec.config[k]!==!!recipe[k] ||
+          spec.experiment?.[k]!==recipe[k] || spec.purposes.includes(k)!==!!recipe[k]) ||
+        !isDeepStrictEqual(first.memoryStudy,spec.memoryStudy))
+      throw new Error('Incompatible contest memory');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
        spec.compaction.windowCut?.turnSpace?.normalCut!==recipe.turnSpace)
       throw new Error('Incompatible turnSpace');
@@ -288,6 +305,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       revision:spec.revision,price:spec.price,tools:spec.declarations.map(t=>t.name),installation:spec.installation.digest,
       isolation:spec.isolation.policy,purposes:spec.purposes,maxDurationSec:spec.config.maxDurationSec,
       ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
+      ...(spec.memoryStudy && {memoryStudy:spec.memoryStudy}),
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...(spec.experiment?.wordHits && {wordHits:true}),...(spec.experiment?.finishPair && {finishPair:true}),
@@ -387,6 +405,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       preview.experiment?.wordHits!==spec.experiment?.wordHits || spec.experiment?.wordHits!==r.wordHits ||
       !isDeepStrictEqual(preview.compaction,spec.compaction) ||
       !isDeepStrictEqual(preview.tools,spec.declarations.map(t=>t.name)) || !isDeepStrictEqual(preview.price,spec.price) ||
+      !isDeepStrictEqual(preview.memoryStudy,spec.memoryStudy) ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
@@ -477,6 +496,7 @@ export async function previewBench(id:string,lab?:string) {
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries}=item.preview;
     const options=item.preview.team?.options;
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
+      ...(item.preview.memoryStudy && {memoryStudy:item.preview.memoryStudy}),
       ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),

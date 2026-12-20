@@ -92,6 +92,8 @@ npm run team -- rehearse clean
 
 `"wordHits":true` 在本机 Flash 赛事协作配对中为两组开启。普通连续短语没有可见结果时，可返回标明部分词命中的原文片段。详见[普通查询](DESIGN.md#52-原文断言意图与简报)。默认关闭。
 
+同一类配对或开发计划可单独或组合选择 `"semantic":true` 和 `"organize":true`。前者允许 Solver 显式按含义回查有依据的记录，后者只在压缩或交接会移出遗漏记录时按需整理，还需 `"allowCompaction":true`。两项默认关闭。共用本题限额、期限和串行通道，详见[记忆实验与结算](DESIGN.md#43-硬限制与结算)。
+
 [赛事调试与验收](DESIGN.md#106-专项能力评测)分开计分。`developmentOf` 绑定已结束且实际暴露的原配对计划，只调试一个协作组名额。开发题和新题配对可选 `briefSummary` 来缩短 Pi 摘要。只有新配对可选 `finishPair`，在本地到期、最后一笔全额冻结并确认安全结束后，允许同题另一侧首次尝试，随后停批。三个选项都默认关闭。
 
 `"showTime":true` 在本机 Flash 静态评测中把剩余求解秒数附到两组主请求的提交状态。`"showAdvice":true` 只在 `collaboration` 配对中向 B 组普通 Solver 请求附带可见且未读的顾问意见。两项相互独立，默认关闭。见[评测条件](DESIGN.md#公开赛事静态题与自主协作对照)。

@@ -117,7 +117,10 @@ export function buildTools(config: Resolved, run: Run, commands = false, work = 
       (config.intentView ? '可用 kind=intent、goal 和 basis 中的可见事实 id/rev 建立' +
         (work && index ? '本分支意图。' : '黑板目标。') : '') +
       (config.memoryAgent ? '核验有引文支持的推论可传 verify=true，独立审校按需执行。' : '') : label;
-    return { name, label, description, parameters: schema[name], executionMode: 'sequential',
+    const detail = name === 'ask_memory' && config.semantic && config.memoryAgent ? description +
+      '。query 传问题。普通回查在本地匹配。按含义归纳时显式传 semantic=true，建议用 id 指定 traceId，或用 name、version 限定材料。' +
+      '存在依据且本地未直接命中时才另计一次模型请求，归纳结果须核对引文。' : description;
+    return { name, label, description: detail, parameters: schema[name], executionMode: 'sequential',
       execute: (id, args, signal) => run(name, id, args as Record<string, unknown>, signal) };
   });
 }

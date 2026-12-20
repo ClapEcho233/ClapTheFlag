@@ -7,7 +7,7 @@ import { readPlainObject, type PublicTask } from '../material.js';
 import { resolveOptions, type Resolved, type RuntimeOptions } from '../preview.js';
 import { OFFLINE_MODEL, inputSize } from '../runtime/calls.js';
 import { initialMaterials, initialMessages, initialStatus } from '../runtime/initial.js';
-import { digest, firstTurnParts, integer, roleFor, type Tariff } from '../runtime/policy.js';
+import { contestMemoryRecipient, digest, firstTurnParts, integer, memoryPurposes, roleFor, type Tariff } from '../runtime/policy.js';
 import { computePlan, type ComputePlan } from '../runtime/compute.js';
 import { environment } from '../runtime/environment.js';
 import { workLimits } from '../runtime/work-policy.js';
@@ -188,20 +188,27 @@ export function teamOptions(options:TeamOptions) {
 }
 
 // Shared by the task-independent policy, the approval preview and the runtime.
-export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string) {
+export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, contestMemory?:true) {
   const o=teamOptions(options);
   if (!o.management) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
   if (o.privateWork && !provider) throw new Error('Private work requires a provider plan');
   if (o.compute && !provider) throw new Error('Resource requests require the command adapter');
+  if (contestMemory!==undefined || cfg.organize || cfg.semantic) {
+    if (contestMemory!==true || recipient!==contestMemoryRecipient || o.requests!==1 || o.solvers!==1 ||
+        !cfg.memoryAgent || !(cfg.organize || cfg.semantic) || cfg.organize && !cfg.allowCompaction ||
+        memoryPurposes.some(key=>cfg[key] && !cfg.explicit.includes(key)))
+      throw new Error('Unsupported contest memory plan');
+  }
   if (!cfg.explicit.includes('cleanRoomRetries') || cfg.references || cfg.questions ||
-      cfg.autoSwarm || cfg.organize || cfg.semantic || cfg.completionReview ||
+      cfg.autoSwarm || cfg.completionReview ||
       cfg.commander || cfg.conflicts.length) throw new Error('Unsupported collaboration plan');
   const roles:Role[] = ['main'];
   if (o.management) roles.push('management');
   if (o.planning) roles.push('planning');
   if (o.independent) roles.push('independent');
   return { options:o, pi:PI_VERSION, adapter:recipient, simulated:!provider,
+    ...(contestMemory && {contestMemory}),
     roles:roles.map(purpose=>{
       const tools=declarations(o,cfg,purpose,provider);
       return {purpose,role:roleFor[purpose],recipient,tools:tools.map(t=>t.name),schema:digest(tools),
@@ -236,6 +243,10 @@ export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, 
     account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
   if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
   if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
+  if ((policy.contestMemory || config.organize || config.semantic) &&
+      (task.source!=='Contest-CTF' || account?.currency!=='TOK' || !policy.contestMemory ||
+       digest(teamPolicy(policy.options,config,policy.adapter,true))!==digest(policy)))
+    throw new Error('Invalid contest memory binding');
   const {maxCostUsd: _offlineDefault,...settings}=config;
   const sources=firstTurnParts(task).map(p=>p.versions![0]!);
   // UUIDs and SHA-256 identifiers are fixed width. Include the first

@@ -208,7 +208,11 @@ function memoryBody(plan: Profile, actual: TranscriptContext, purpose:'review'|'
         !Array.isArray(snapshot.evidence) || !snapshot.evidence.length) throw new Refusal('authorization');
   } else {
     const {preview}=plan;
-    if (preview.collection!=='synthetic-memory' || !preview.memoryStudy?.purposes.includes(purpose) ||
+    const allowed=preview.collection==='synthetic-memory'?preview.memoryStudy?.source==='synthetic':
+      preview.collection==='contest-benchmark' && preview.route==='raccoon' && preview.memoryStudy?.source==='Contest-CTF' &&
+      preview.experiment?.[purpose]===true && preview.experiment.dataset==='Contest-CTF' &&
+      (preview.experiment.paired===true || !!preview.experiment.developmentOf) && (!preview.team || preview.team.contestMemory);
+    if (!allowed || !preview.memoryStudy?.purposes.includes(purpose) ||
         preview.memoryStudy.instructions[purpose]!==memoryInstructions[purpose] || !plan.config[purpose] ||
         !snapshot || Object.keys(snapshot).sort().join()!==(purpose==='semantic'?'entries,question,slices':'slices') ||
         !Array.isArray(snapshot.slices) || !snapshot.slices.length ||
@@ -599,6 +603,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
   };
   return {
     ...(preview.memoryStudy && {memoryPurposes:preview.memoryStudy.purposes}),
+    ...(preview.memoryStudy?.source==='Contest-CTF' && {contestMemory:true as const}),
     ...(preview.team && {team:{hash:preview.team.hash,...(agent && {agent}),
       ...(advisor && {advisorInput(value:string){frame=advisorFrame(plan,agent,value);}})}}),
     model, recipient: preview.recipient, maxRounds: plan.config.maxRounds, solver: !!material,

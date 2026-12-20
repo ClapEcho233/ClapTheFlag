@@ -5,6 +5,10 @@ export const purposes = ['main', 'review', 'organize', 'semantic', 'compression'
 export const teamPurposes = ['management', 'planning', 'independent'] as const;
 export const allPurposes = [...purposes, ...teamPurposes] as const;
 export type Purpose = typeof allPurposes[number];
+export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
+export const contestMemoryRecipient = localFlash.baseUrl + '/chat/completions#' + localFlash.id;
+export const memoryPurposes = ['organize','semantic'] as const;
+export const isMemoryPurpose = (p: Purpose) => p === 'organize' || p === 'semantic';
 export const categories = ['prompt', 'attachment', 'output', 'brief', 'metadata', 'history', 'reference'] as const;
 export type Category = typeof categories[number];
 export const roleFor = {

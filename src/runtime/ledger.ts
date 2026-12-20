@@ -9,7 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { StopCause } from '../judging.js';
-import { teamPurposes, charge, digest, integer, parseEgressGrant, planOutbound, provisional, upperBound, usageFields, type UsageUpdate,
+import { contestMemoryRecipient, isMemoryPurpose, memoryPurposes, teamPurposes, charge, digest, integer, parseEgressGrant, planOutbound, provisional, upperBound, usageFields, type UsageUpdate,
   type Amount, type Grant, type Item, type Purpose, type Quota, type Tariff, type Usage } from './policy.js';
 
 export type Limits = {
@@ -18,6 +18,7 @@ export type Limits = {
 };
 export type Scope = {
   team?: TeamPlan;
+  contestMemory?: true;
   trial: string; job: string; worker: string; batch: string; global: string;
   // A provider check holds the ceiling at the frozen tariff in the native
   // currency. It is not an invoice from the billing account.
@@ -109,6 +110,24 @@ function checkScope(p: Scope) {
       !p.features?.allowCompaction || !p.grants.some(g=>g.purpose==='compression')))
     throw new Error('Invalid windowCut scope');
   const dev=p.family?.developmentOf;
+  const {features:f,team}=p;
+  // A benchmark's exposure and spending accounts share the frozen plan ID.
+  // Standalone synthetic studies use their own evaluation ID for exposure.
+  const benchmark=p.estimateCurrency!==undefined && p.family?.plan===p.global;
+  if (p.contestMemory!==undefined || team?.contestMemory!==undefined ||
+      (team || benchmark) && (team?.config.organize || team?.config.semantic || f?.organize || f?.semantic ||
+        p.grants.some(g=>isMemoryPurpose(g.purpose)))) {
+    const grants=(purpose:Purpose)=>p.grants.some(g=>g.purpose===purpose && g.recipient===p.recipient);
+    if (p.contestMemory!==true || p.recipient!==contestMemoryRecipient || p.estimateCurrency!=='TOK' ||
+        !p.flexibleOutput || p.retry || !benchmark || !p.family || p.family.freshOnly!==true && !dev ||
+        !p.taskHash || (p.limits.minIntervalMs??0)<6000 || f?.memoryAgent!==true || !(f.organize || f.semantic) ||
+        !grants('main') || !grants('review') || f.organize && (!f.allowCompaction || !grants('compression')) ||
+        memoryPurposes.some(k=>f[k]!==grants(k) || team && team.config[k]!==f[k]) ||
+        team && (team.contestMemory!==true || !team.config.memoryAgent || !team.review ||
+          team.config.allowCompaction!==f.allowCompaction || team.options.solvers!==1 || team.options.requests!==1 ||
+          team.roles.some(r=>isMemoryPurpose(r.purpose))))
+      throw new Error('Invalid contest memory scope');
+  }
   if (dev!==undefined && (!p.family || p.family.freshOnly || p.family.plan!==p.global || dev===p.global ||
       !/^[a-f0-9]{64}$/.test(dev) || !p.team || p.team.options.requests!==1 ||
       p.team.options.solvers!==1 || p.estimateCurrency!=='TOK'))
@@ -154,7 +173,8 @@ function checkScope(p: Scope) {
         plan.account && levels.some(level=>p.limits[level].micros!==
           (level==='global'?plan.account!.totalMicros??plan.account!.capMicros:plan.account!.capMicros)) ||
         !plan.simulated && !p.flexibleOutput || plan.roles.some(r=>r.recipient!==p.recipient) ||
-        p.grants.some(g=>g.purpose==='review'?!plan.review:g.purpose==='compression'?!plan.config.allowCompaction:!plan.roles.some(r=>r.purpose===g.purpose)) ||
+        p.grants.some(g=>g.purpose==='review'?!plan.review:g.purpose==='compression'?!plan.config.allowCompaction:
+          isMemoryPurpose(g.purpose)?!plan.contestMemory || !plan.config[g.purpose]:!plan.roles.some(r=>r.purpose===g.purpose)) ||
         p.taskHash !== plan.task || p.limits.cleanRoomRetries!==plan.config.cleanRoomRetries ||
         !!p.offlineWork!==work || !!p.workIndex!==work || !!plan.work!==work ||
         work && digest(plan.work)!==digest(workLimits) ||
@@ -487,13 +507,29 @@ export class Ledger {
             !main || !planOutbound(req.manifest.map(item=>({...item,required:true})),main,
               w.plan.recipient,'main',w.at).ok) return { ok:false, reason:'authorization' };
       }
+      const memory=w.plan.contestMemory && isMemoryPurpose(req.purpose);
       if (team && req.purpose !== 'review') {
         const a = req.agent;
         const lease=w.collaboration?.leases.find(l=>l.agent.session===a?.session);
         if (!lease || lease.epoch!==binding.epoch || lease.phase!=='running' || digest(lease.agent)!==digest(a) ||
-            !a?.session || !a.worker || !a.branch || (req.purpose==='compression' ? !team.config.allowCompaction : a.role !== req.purpose) ||
+            !a?.session || !a.worker || !a.branch || (memory ? a.role!=='main' || lease.root!==binding.branch :
+              req.purpose==='compression' ? !team.config.allowCompaction : a.role !== req.purpose) ||
             !team.roles.some(r => r.purpose === a.role)) return { ok:false, reason:'authorization' };
       } else if (req.agent) return { ok:false, reason:'authorization' };
+      if (memory) {
+        // A memory packet cannot expose a new family or open a successor.
+        // Pause/resume may update a handoff ID, but never the Solver identity.
+        const a=req.agent;
+        const started=this.#db.prepare(`SELECT 1 FROM rt_attempts WHERE job=? AND json_extract(data,'$.branch')=?
+          AND json_extract(data,'$.purpose')='main' AND json_extract(data,'$.stage')='settled'
+          AND json_extract(data,'$.delivered')=1 AND json_extract(data,'$.agent.session') IS ?
+          AND json_extract(data,'$.agent.branch') IS ? AND json_extract(data,'$.agent.worker') IS ? LIMIT 1`)
+          .get(binding.job,binding.branch,a?.session??null,a?.branch??null,a?.worker??null);
+        const allows=(purpose:Purpose)=>planOutbound(req.manifest.map(i=>({...i,required:true})),
+          w.grants.find(g=>g.purpose===purpose),w.plan.recipient,purpose,w.at).ok;
+        if (!started || !allows('main') || req.purpose==='organize' && !allows('compression'))
+          return {ok:false,reason:'authorization'};
+      }
       const grant = w.grants.find(g => g.purpose === req.purpose);
       if (!grant || !req.manifest.some(item => item.category !== 'metadata') ||
           !planOutbound(req.manifest.map(item => ({ ...item, required: true })), grant,
@@ -768,7 +804,7 @@ export class Ledger {
         this.#save(w, r, 'transport_started');
         return { ok: true };
       }
-      if (w.collaboration && r.agent && r.purpose!=='compression') {
+      if (w.collaboration && r.agent && r.purpose!=='compression' && !isMemoryPurpose(r.purpose)) {
         const runtime=w.collaboration;
         // Confirmation may arrive after a slow response. Count only confirmed
         // starts, but use dispatch time for the admission and handoff metrics.

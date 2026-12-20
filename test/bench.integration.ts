@@ -1734,7 +1734,8 @@ test('T28 T31 developmentOf requires a stopped exposed original, keeps its score
   await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
   change.run('exposed',original.id);
   for(const i of [1,2]){
-    const id=i===1?dev.id:(await freezeBench({...variant,expires:variant.expires+1},root)).id;
+    const id=i===1?dev.id:(await freezeBench({...variant,organize:true,semantic:true,waitForCompression:true,
+      turnSpace:true,sharePublished:true,expires:variant.expires+1},root)).id;
     const {rows:[row]}=await selectBench(id,[doc.id],root);
     assert.equal(row!.family,rows[0]!.family);
     const pr=await previewBench(id,root);
@@ -2214,5 +2215,109 @@ test('T25 T49 W08 sharePublished filters current files for explicit reads and fr
     assert.equal(result.requests,n);
     assert.equal(result.pending+result.heldMicros,0);
     assert.equal(result.cleanup,'released');
+  }
+});
+
+test('T49 paired contest memory requires explicit grants and pins identical purposes per arm',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,minIntervalMs:6100};
+  assert.deepEqual(benchRecipe({...base,organize:false,semantic:false}),benchRecipe(base));
+  for(const patch of [{dataset:'InterCode-CTF'},{minIntervalMs:5999},{route:'sol'},
+     {paired:false},{settings:['management']},{semantic:null},{organize:undefined},{allowCompaction:false}])
+    assert.throws(()=>benchRecipe({...base,organize:true,semantic:true,...patch} as BenchRecipe));
+  const off=await freezeBench(base,root);
+  for(const a of off.arms)assert.ok(!Object.hasOwn(a,'memoryStudy')&&!a.purposes.includes('semantic'));
+  const both=await freezeBench({...base,semantic:true,organize:true},root);
+  await selectBench(both.id,[doc.id],root);
+  const preview=await previewBench(both.id,root);
+  for(const [i,a] of both.arms.entries()){
+    assert.deepEqual(a.memoryStudy?.purposes,['organize','semantic']);
+    assert.equal(a.memoryStudy.source,'Contest-CTF');
+    assert.ok(a.memoryAgent && a.intentView && !a.technicalRetries);
+    assert.deepEqual(preview.trials[i]!.memoryStudy,a.memoryStudy);
+    assert.deepEqual(a.tools,off.arms[i]!.tools);
+    assert.deepEqual(a.purposes.filter(k=>k==='semantic'||k==='organize'),['organize','semantic']);
+  }
+  assert.equal(preview.sent,0);
+});
+
+for(const mode of ['semantic','organize','combined'] as const)
+test('T47 T48 T50 paired contest memory sends only the selected snapshot under both grants / '+mode,async t=>{
+  const feature=mode==='combined'?'semantic':mode;
+  const {root,doc,options}=contestLab(t);
+  const recipe:BenchRecipe={...options,capMicros:3000000,totalMicros:6000000,minIntervalMs:6100,reviewSec:300,
+    [feature]:true,...(mode==='combined'&&{privateWork:true,sharePublished:true,showTime:true,showAdvice:true,
+      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:true,waitForCompression:true,wordHits:true,
+      briefSummary:true,organize:true,semantic:true,finishPair:true,
+      ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific']})})};
+  const p=await freezeBench(recipe,root);
+  const {rows}=await selectBench(p.id,[doc.id],root);
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    const aux:string[]=[],dispatch:number[]=[];
+    let round=0,failed:unknown;
+    const r=await simulateBench(root,p.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const wire=String(init!.body),{model,tools,response_format,messages}=JSON.parse(wire);
+        dispatch.push(Date.now());
+        elapsed+=6100;
+        assert.ok(!wire.includes(doc.expected)&&!wire.includes(doc.repo)&&!wire.includes('example{made-up}'));
+        if(!tools){
+          assert.deepEqual(messages.map((m:{role:string})=>m.role),['system','user']);
+          assert.doesNotMatch(wire,/synthetic-auth-sentinel|expected\.sha256/);
+          let content='Resume with the synthetic observation.';
+          if(response_format){
+            assert.equal(response_format.type,'json_object');
+            // A verified observation may name the tool in its topic.
+            assert.doesNotMatch(wire,/ctf_submit|private-source-label|reasoning_content|tool_calls/);
+            assert.ok(!Object.hasOwn(JSON.parse(wire),'tools'));
+            aux.push(wire);
+            const packet=JSON.parse(messages[1].content);
+            assert.ok(packet.slices.length);
+            if(feature==='semantic'){
+              assert.deepEqual(Object.keys(packet).sort(),['entries','question','slices']);
+              const ref=packet.slices.find((s:{quote:string})=>s.quote.includes('violet'));
+              assert.equal(ref.field,'result');
+              content=JSON.stringify({answers:[{text:'the last pigment',citations:[ref]}],conflict:false});
+            }else{
+              assert.deepEqual(Object.keys(packet).sort(),['slices','sources']);
+              content=JSON.stringify({observations:[0]});
+            }
+          }else assert.equal(feature,'organize');
+          const chunks=[
+            {choices:[{index:0,delta:{role:'assistant',content},finish_reason:null}]},
+            {choices:[{index:0,delta:{},finish_reason:'stop'}]},
+            {choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+          return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'mem',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+            {headers:{'Content-Type':'text/event-stream'}});
+        }
+        ++round;
+        const send=(name:string,args:object)=>stream(model,false,{name,args},round);
+        const last=()=>JSON.parse(messages.findLast((m:{role:string})=>m.role==='tool').content);
+        if(round===1){
+          assert.equal(JSON.stringify(tools).includes('"semantic"'),feature==='semantic');
+          assert.equal(JSON.stringify(tools).includes('semantic=true'),feature==='semantic');
+          return send('run_command',{command:'python3',code:'print("ochre\\nviolet") # private-source-label'});
+        }
+        if(feature==='semantic'){
+          if(round===2)return send('ask_memory',{query:'the last pigment',id:last().traceId,semantic:true});
+          assert.equal(round,3);
+          const answer=last().answers[0];
+          assert.equal(answer.status,'inferred');
+          assert.match(answer.citations[0].quote,/violet/);
+        }else if(round<=4)return send('run_command',{command:'python3',code:'print("y"*59000)'});
+        return send('ctf_submit',{candidate:'example{made-up}'});
+      }catch(e){failed=e;throw e;}
+    });
+    if(failed)throw failed;
+    assert.ok(r.accepted&&r.independent,r.reason);
+    assert.ok(aux.length>0 && (feature!=='semantic'||aux.length===1));
+    assert.equal(r.requests,dispatch.length);
+    assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=6100));
+    assert.equal(r.knownMicros,95*r.requests);
+    assert.equal(r.pending+r.heldMicros,0);
+    assert.equal(r.cleanup,'released');
   }
 });

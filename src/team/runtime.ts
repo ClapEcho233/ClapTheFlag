@@ -6,7 +6,7 @@ import type { StopCause } from '../judging.js';
 import { Calls, Refusal, type Supplier, type DiagnosticAdapter, type Probe } from '../runtime/calls.js';
 import { executeBranch, type BranchParams, type Continuation, type Resumption, type SessionPort } from '../runtime/loop.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
-import { derived, digest, integer, planOutbound, upperBound } from '../runtime/policy.js';
+import { derived, digest, integer, isMemoryPurpose, planOutbound, upperBound } from '../runtime/policy.js';
 import { TeamFiles, workReadable } from './work.js';
 import type { PublishedFile } from '../runtime/ledger.js';
 import type { Inheritance } from '../runtime/work.js';
@@ -89,6 +89,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   const scope=opened.plan;
   if (root.diagnostic!==!!p.provider || plan.simulated!==!!p.ask || !!p.provider===!!p.ask ||
       scope.team?.hash!==plan.hash || plan.task!==digest(task)) throw new Refusal('authorization');
+  if ((plan.contestMemory || scope.contestMemory || options.semantic || options.organize) &&
+      (!scope.contestMemory || !plan.contestMemory || !p.provider || task.source!=='Contest-CTF' ||
+       digest(scope.team)!==digest(plan) || !options.memoryAgent ||
+       options.semantic!==plan.config.semantic || options.organize!==plan.config.organize))
+    throw new Refusal('authorization');
   if ((o.privateWork || scope.team.options.privateWork) && (digest(scope.team)!==digest(plan) || !p.provider ||
       !plan.work || !scope.offlineWork || !scope.workIndex || options.work?.book!==book ||
       digest(options.work.binding)!==digest(binding))) throw new Refusal('authorization');
@@ -893,7 +898,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     // Bind even the primary reader to this session's authorization and trace.
     local.options.call=(purpose,action,value,refs,signal,limit)=>
       isolatedRequest(calls,purpose,action,value,refs.length?refs:plan.sources,signal,[],limit,
-        switching?floor():undefined);
+        switching?floor():undefined,isMemoryPurpose(purpose)?a:undefined);
     const adapter=sessions.get(a.session)?.adapter;
     if (adapter) local.options.queryRoom=adapter.queryRoom;
     let round='';

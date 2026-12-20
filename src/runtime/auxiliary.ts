@@ -1,8 +1,9 @@
 import { type TranscriptContext } from '@earendil-works/pi-ai';
 import type { ReviewLimit } from '../evidence/session.js';
 import type { ReviewPackage } from '../evidence/review.js';
+import type { Agent } from '../team/plan.js';
 import { Calls, inputSize, Refusal, snapshot, type Packet } from './calls.js';
-import { derived, digest, integer, upperBound, type Item } from './policy.js';
+import { derived, digest, integer, isMemoryPurpose, upperBound, type Item } from './policy.js';
 
 // The command must cover every retry permitted by the plan. The shared
 // accounts admit one attempt at a time, including each technical retry.
@@ -26,8 +27,12 @@ export function checkConflictReview(calls: Calls, preview: { pkg: ReviewPackage;
 
 export async function isolatedRequest(calls: Calls, purpose: 'review' | 'organize' | 'semantic' | 'compression' |
   'completion' | 'question', action: string, value: unknown, versions: string[], signal?: AbortSignal,
-  sources: readonly Item[] = [], limit?: ReviewLimit, protectInput?:number) {
+  sources: readonly Item[] = [], limit?: ReviewLimit, protectInput?:number, solver?:Agent) {
   const request = snapshot(purpose, purpose + '/' + action, value, [derived('brief', versions), ...sources]);
+  if (solver) {
+    if (solver.role!=='main' || !isMemoryPurpose(purpose)) throw new Refusal('authorization');
+    request.agent=solver;
+  }
   if (protectInput!==undefined) request.protectInput=protectInput;
   if (limit) {
     if (purpose !== 'review' || !limit.authorized()) throw new Refusal('authorization');
