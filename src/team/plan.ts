@@ -1,4 +1,4 @@
-import {kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
+import {kitMemory,kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
 import { toToolDeclaration, normalizeContext, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
 import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
 import { arr, bool, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
@@ -17,6 +17,7 @@ import { publicResult } from '../evidence/capture.js';
 import { Board, emptyBoard, emptyInbox } from './board.js';
 
 export type TeamOptions = {
+  kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
   storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; maxBranches?:number; compute?:ComputePlan;
@@ -153,7 +154,7 @@ export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessa
 const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
 export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
   const work=!!(o.inheritWork || o.privateWork);
-  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,o.pythonKits && kitPolicy(o.pythonKits)):[];
+  const main=role==='main'?buildTools(cfg,unused,provider,work,work,false,o.compute,o.pythonKits && kitPolicy(o.pythonKits,o.kitMemoryMiB)):[];
   return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
 }
 
@@ -162,7 +163,7 @@ export function teamOptions(options:TeamOptions) {
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
   const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
-    ...['maxBranches','compute','pythonKits'].filter(k=>Object.hasOwn(options,k))]);
+    ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('handoffHints')===false) fields.delete('handoffHints');
@@ -175,6 +176,8 @@ export function teamOptions(options:TeamOptions) {
     else if (!fields.get('privateWork') || fields.has('compute')) throw new Error('Python kits need an isolated private workspace');
     else fields.set('pythonKits',kits);
   }
+  if(fields.has('kitMemoryMiB') && !kitMemory(fields.get('kitMemoryMiB'),fields.has('pythonKits')))
+    fields.delete('kitMemoryMiB');
   if (fields.has('compute')) {
     if (fields.get('inheritWork')!==true) throw new Error('Execution quotas require a command workspace');
     fields.set('compute',computePlan(fields.get('compute') as ComputePlan));

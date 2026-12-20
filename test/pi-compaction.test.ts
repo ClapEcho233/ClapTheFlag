@@ -344,3 +344,34 @@ test('P1 T42 turnSpace prefers one extra output envelope and still checks actual
     assert.equal(book.state(binding.job).rounds,0);
   }
 });
+
+test('P1 T42 half input space can host another long exchange and falls back to the previous reserve',async t=>{
+  const rows=[...start,...turn('old',39000),...turn('wide',25000),...turn('tail',38000)];
+  for(const [mode,fixed,kept] of [[true,12000,4],['half',12000,2],['half',25500,2],['half',43000,4]] as const){
+    const p=scope();
+    p.features=resolveOptions({allowCompaction:true});
+    p.estimateCurrency='TOK';
+    p.grants=p.grants.filter(g=>g.purpose==='main'||g.purpose==='compression');
+    Object.assign(p.limits,{contextWindow:128000,maxOutputTokens:16384});
+    p.windowCut=p.summarySpace=p.pageFirst=true;
+    p.turnSpace=mode;
+    p.family={id:'family',plan:p.global,freshOnly:true};
+    const {book,binding}=lab(t,p);
+    let sends=0;
+    const calls=new Calls(book,binding,({request})=>{
+      assert.equal(request.output,p.limits.maxOutputTokens);
+      sends++;
+      return {reply:fauxAssistantMessage('compact'),usage:usage(5)};
+    });
+    const bytes=(m:typeof rows)=>size(m)+fixed;
+    const fits=(m:typeof rows)=>bytes(m)+p.limits.maxOutputTokens<=p.limits.contextWindow;
+    assert.equal(fits(rows),false);
+    const cut=await compactHistory({...options(calls,rows),windowCut:true,size:bytes,commit:()=>{}});
+    assert.equal(sends,1);
+    assert.ok(cut);
+    assert.deepEqual(cut.messages.slice(3),rows.slice(-kept));
+    assert.ok(fits(cut.messages));
+    if(fixed===12000)assert.equal(fits([...cut.messages,...turn('next',40000)]),mode==='half');
+    assert.equal(book.state(binding.job).rounds,0);
+  }
+});

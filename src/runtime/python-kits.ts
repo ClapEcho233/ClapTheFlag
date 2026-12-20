@@ -25,10 +25,18 @@ const MiB=1<<20;
 // The optional Python profile covers one serialized 900-second trial.
 // Standard-library commands keep their original lower ceiling.
 const compute:ComputePlan=Object.freeze({cpuSeconds:4,memoryBytes:128*MiB,maxCpuSeconds:8,maxMemoryBytes:256*MiB,totalCpuSeconds:900});
+// An explicit legacy default keeps the original policy and approval bytes.
+export function kitMemory(raw:unknown,enabled:boolean) {
+  if(!enabled || typeof raw!=='number' || !Number.isSafeInteger(raw) ||
+      raw<compute.memoryBytes/MiB || raw>compute.maxMemoryBytes/MiB)
+    throw new Error('Invalid kitMemoryMiB');
+  return raw===compute.memoryBytes/MiB?undefined:raw;
+}
 const root=fileURLToPath(new URL('../../../',import.meta.url));
 type Lock={id:string;versions:Record<'runtime'|PythonKit,string>;hashes:Record<'runtime'|PythonKit,string>};
-export function kitPolicy(enabled:readonly PythonKit[]){
+export function kitPolicy(enabled:readonly PythonKit[],memoryMiB=compute.memoryBytes/MiB){
   const initial=kitNames(enabled);
+  const kitMemoryMiB=kitMemory(memoryMiB,initial.length>0);
   if (process.platform!=='darwin' || process.arch!=='arm64' || !initial.length)
     throw new Error('Python kits require the verified macOS arm64 environment');
   const source=join(root,'scripts/python-kits.lock.json');
@@ -41,13 +49,15 @@ export function kitPolicy(enabled:readonly PythonKit[]){
       !/^0+$/.test(lock.hashes[k])))throw new Error('Invalid Python kit lock');
   const {id,versions,hashes}=lock;
   return {id,versions,hashes,initial,manifest:createHash('sha256').update(bytes).digest('hex'),
-    compute,wallSeconds:12,selection:'per-command',backend:'Seatbelt',offline:true,processes:1} as const;
+    ...(kitMemoryMiB && {kitMemoryMiB}),
+    compute:kitMemoryMiB?Object.freeze({...compute,memoryBytes:kitMemoryMiB*MiB}):compute,
+    wallSeconds:12,selection:'per-command',backend:'Seatbelt',offline:true,processes:1} as const;
 }
 export type KitPolicy=ReturnType<typeof kitPolicy>;
 export type KitMount={root:string;hashes:Lock['hashes'];use:PythonKit[]};
 
 export function assertKits(policy:KitPolicy) {
-  if (!isDeepStrictEqual(policy,kitPolicy(policy.initial))) throw new Error('Python environment changed');
+  if (!isDeepStrictEqual(policy,kitPolicy(policy.initial,policy.kitMemoryMiB))) throw new Error('Python environment changed');
 }
 export function selectKits(policy:KitPolicy,command:string,args:Record<string,unknown>) {
   if (command!=='python3' && Object.hasOwn(args,'libraries')) throw new Error('Python commands only');
@@ -78,7 +88,7 @@ import sys,json
 sys.path.insert(0,'.')
 import guardian as g
 for case in json.load(sys.stdin):
-    work=dict(files={},writes=[],kits=case['kits'],resources={'cpuSeconds':4,'memoryBytes':134217728})
+    work=dict(files={},writes=[],kits=case['kits'],resources=case['resources'])
     r=g.compute(b'',dict(command='python3',code=case['code']),work=work)
     if r.get('exit')!=0 or r.get('reason') or r.get('output')!='verified\n' or not r.get('compute'):
         raise RuntimeError('Python kit probe failed')
@@ -102,7 +112,8 @@ export function verifyKits(policy:KitPolicy) {
       use.length===2?"assert int(np.asarray(im).sum())==72":"",
       "print('verified')"
     ].join('\n');
-    return {kits:mountKits(policy,use),code};
+    const {cpuSeconds,memoryBytes}=policy.compute;
+    return {kits:mountKits(policy,use),code,resources:{cpuSeconds,memoryBytes}};
   });
   const proof=execFileSync('/usr/bin/python3',['-IBS','-c',probe],{cwd:join(root,'scripts/isolation'),
     env:{PATH:'/usr/bin:/bin',HOME:'/nonexistent'},input:JSON.stringify(cases),timeout:45000,encoding:'utf8',stdio:['pipe','pipe','pipe']});

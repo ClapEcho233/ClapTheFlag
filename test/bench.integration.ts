@@ -1735,7 +1735,7 @@ test('T28 T31 developmentOf requires a stopped exposed original, keeps its score
   change.run('exposed',original.id);
   for(const i of [1,2]){
     const id=i===1?dev.id:(await freezeBench({...variant,organize:true,semantic:true,handoffHints:true,waitForCompression:true,
-      turnSpace:true,sharePublished:true,expires:variant.expires+1},root)).id;
+      turnSpace:'half',sharePublished:true,expires:variant.expires+1},root)).id;
     const {rows:[row]}=await selectBench(id,[doc.id],root);
     assert.equal(row!.family,rows[0]!.family);
     const pr=await previewBench(id,root);
@@ -2025,14 +2025,122 @@ test('T07 T25 T31 native Python environments run isolated code under both grants
   assert.equal(benchReport(plan.id,root).comparison?.both,1);
 });
 
+test('T25 T31 kitMemoryMiB needs enabled libraries and preserves legacy recipes at 128',t=>{
+  const {options}=contestLab(t);
+  const base={...options,privateWork:true};
+  const full={...base,pythonKits:['misc'] as ['misc']};
+  assert.deepEqual(benchRecipe({...full,kitMemoryMiB:128}),benchRecipe(full));
+  for(const kitMemoryMiB of [129,192,256]){
+    const recipe={...full,kitMemoryMiB};
+    assert.deepEqual(benchRecipe(recipe),{...benchRecipe(full),kitMemoryMiB});
+  }
+  for(const kitMemoryMiB of [undefined,null,'256',true,127,128.5,257,Infinity])
+    assert.throws(()=>benchRecipe({...full,kitMemoryMiB} as BenchRecipe));
+  for(const kitMemoryMiB of [128,256])for(const patch of [{},{pythonKits:[]}]){
+    const recipe={...base,...patch,kitMemoryMiB};
+    assert.throws(()=>benchRecipe(recipe));
+  }
+});
+
+if(process.env.CTF_TEST_PYTHON_KITS==='1')
+for(const memory of [128,256])
+test('T07 T25 T31 kitMemoryMiB uses the frozen command default on A and B / '+memory,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const recipe:BenchRecipe={...options,privateWork:true,windowCut:true,pageFirst:true,waitForCompression:true,
+    pythonKits:['misc','scientific'],...(memory!==128 && {kitMemoryMiB:memory})};
+  const plan=await freezeBench(recipe,root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  assert.equal(rows.length,2);
+  assert.equal(plan.recipe.kitMemoryMiB,recipe.kitMemoryMiB);
+  assert.equal(plan.arms[1]!.team!.options.kitMemoryMiB,recipe.kitMemoryMiB);
+  const {profile,freeze}=await import('../src/provider/plan.js');
+  const practice={root:join(root,'suite-'+plan.id),directory:'0',policyId:plan.id,capMicros:recipe.capMicros,
+    maxSubmissions:recipe.maxSubmissions,egress:{mode:'task' as const,expires:recipe.expires}};
+  const records={dataset:'Contest-CTF' as const,maxDurationSec:900,cleanRoomRetries:0,totalMicros:recipe.totalMicros,
+    allowCompaction:true,windowCut:true,pageFirst:true,waitForCompression:true,privateWork:true as const,
+    pythonKits:recipe.pythonKits!,paired:true as const,ordinal:0,network:false,template:doc.id,repeat:0,arm:'A'};
+  const explicit=await freeze(profile('raccoon',practice,false,{...records,kitMemoryMiB:memory}));
+  assert.equal(explicit.approval,preview.trials[0]!.approval);
+  assert.throws(()=>profile('raccoon',{...practice,...{kitMemoryMiB:memory}}),/kitMemoryMiB/);
+  assert.throws(()=>profile('raccoon',{...practice,team:{options:plan.arms[1]!.team!.options,cleanRoomRetries:0}},
+    false,{...records,arm:'B',kitMemoryMiB:192}),/matching contest library/);
+  for(const [i,row] of rows.entries()){
+    const policy=plan.arms[i]!.pythonKits!;
+    assert.equal(policy.kitMemoryMiB,recipe.kitMemoryMiB);
+    assert.deepEqual(preview.trials[i]!.pythonKits,policy);
+    assert.deepEqual(policy.compute,{cpuSeconds:4,memoryBytes:memory<<20,maxCpuSeconds:8,maxMemoryBytes:256<<20,totalCpuSeconds:900});
+    assert.equal(policy.wallSeconds,12);
+    let n=0,failure:unknown;
+    const run=await simulateBench(root,plan.id,row.approval,signal(),async(_url,init)=>{
+      try{
+        const body=JSON.parse(String(init!.body));
+        const send=(name:string,args:object)=>stream(body.model,false,{name,args},n);
+        const py=(code:string,opts:object={})=>send('run_command',{command:'python3',code,...opts});
+        if(++n===1){
+          const tool=body.tools.find((t:{function:{name:string}})=>t.function.name==='run_command').function;
+          assert.ok(tool.description.includes('默认 4 CPU 秒、'+memory+' MiB'));
+          return py('import time\nx=bytearray(140<<20)\ntime.sleep(0.2)\nprint(len(x))');
+        }
+        const reply=JSON.parse(body.messages.findLast((m:{role:string})=>m.role==='tool').content);
+        if(n===6){
+          const budget=JSON.parse(reply.result).compute;
+          assert.deepEqual(budget.plan,policy.compute);
+          assert.equal(budget.settled,3);
+          assert.equal(budget.rejected,1);
+          assert.equal(budget.active+budget.heldCpuSeconds+budget.heldMemoryBytes,0);
+          return send('ctf_submit',{candidate:'example{made-up}'});
+        }
+        const {record,budget}=reply.compute;
+        assert.equal(budget.active+budget.heldMemoryBytes,0);
+        if(n===5){
+          assert.equal(record.stage,'rejected');
+          assert.equal(record.reason,'resource_limit');
+          return send('list_files',{});
+        }
+        assert.equal(record.stage,'settled');
+        if(n===2){
+          assert.deepEqual(record.effective,{cpuSeconds:4,memoryBytes:memory<<20});
+          if(memory===128)assert.equal(record.reading.reason,'memory_limit');
+          else {
+            assert.equal(reply.exit,0);
+            assert.equal(reply.result.trim(),String(140<<20));
+            assert.ok(record.reading.peakBytes>128<<20);
+          }
+          return py('print(2)',{libraries:['misc'],resources:{memoryBytes:96<<20}});
+        }
+        assert.equal(reply.exit,0);
+        if(n===3){
+          assert.deepEqual(record.effective,{cpuSeconds:4,memoryBytes:96<<20});
+          return py('print(3)',{libraries:[]});
+        }
+        assert.deepEqual(record.effective,{cpuSeconds:2,memoryBytes:64<<20});
+        return py('print(4)',{resources:{memoryBytes:(256<<20)+1}});
+      }catch(error){failure=error;throw error;}
+    });
+    if(failure)throw failure;
+    assert.ok(run.accepted && run.independent,run.reason);
+    assert.equal(run.requests,6);
+    assert.equal(run.pending+run.heldMicros,0);
+    assert.equal(run.cleanup,'released');
+  }
+});
+
 test('T42 turnSpace pins extra byte room on both arms without changing prompts or model limits',async t=>{
   const {root,options,doc}=contestLab(t);
   const base={...options,windowCut:true,pageFirst:true,summarySpace:true,briefSummary:true};
   assert.deepEqual(benchRecipe({...base,turnSpace:false}),benchRecipe(base));
-  for(const change of [{summarySpace:false},{pageFirst:false},{windowCut:false},{turnSpace:1},{turnSpace:undefined}])
+  for(const change of [{summarySpace:false},{pageFirst:false},{windowCut:false},{turnSpace:1},{turnSpace:'bad'},{turnSpace:undefined}])
     assert.throws(()=>benchRecipe({...base,turnSpace:true,...change} as BenchRecipe));
   const off=await freezeBench(base,root);
   const on=await freezeBench({...base,turnSpace:true},root);
+  const half=await freezeBench({...base,turnSpace:'half'},root);
+  assert.notEqual(on.id,half.id);
+  await selectBench(half.id,[doc.id],root);
+  for(const row of (await previewBench(half.id,root)).trials){
+    assert.equal(row.compaction.windowCut?.turnSpace?.preferHalfInput,true);
+    assert.equal(row.compaction.maxRequests,2);
+  }
   await selectBench(on.id,[doc.id],root);
   const pr=await previewBench(on.id,root);
   assert.equal(pr.trials.length,2);
@@ -2053,6 +2161,12 @@ test('T25 locked libraries require metering and exact resources, versions and li
   const {execFileSync}=await import('node:child_process');
   const {kitPolicy,mountKits,selectKits,assertKits}=await import('../src/runtime/python-kits.js');
   const single=kitPolicy(['misc']);
+  assert.deepEqual(kitPolicy(['misc'],128),single);
+  const raised=kitPolicy(['misc'],192);
+  assert.equal(raised.compute.memoryBytes,192<<20);
+  assert.throws(()=>kitPolicy(['misc'],257));
+  assert.throws(()=>assertKits({...single,compute:raised.compute}));
+  assert.throws(()=>assertKits({...raised,kitMemoryMiB:256}));
   assert.deepEqual(selectKits(single,'python3',{}),['misc']);
   assert.throws(()=>selectKits(single,'wc',{libraries:[]}));
   assert.throws(()=>selectKits(single,'python3',{libraries:['scientific']}));
@@ -2248,11 +2362,15 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
   const {root,doc,options}=contestLab(t);
   const recipe:BenchRecipe={...options,capMicros:3000000,totalMicros:6000000,minIntervalMs:6100,reviewSec:300,
     [feature]:true,...(mode==='combined'&&{privateWork:true,sharePublished:true,handoffHints:true,showTime:true,showAdvice:true,
-      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:true,waitForCompression:true,wordHits:true,
+      pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'half',waitForCompression:true,wordHits:true,
       briefSummary:true,organize:true,semantic:true,finishPair:true,
-      ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific']})})};
+      ...(process.env.CTF_TEST_PYTHON_KITS==='1'&&{pythonKits:['misc','scientific'] as ['misc','scientific'],kitMemoryMiB:256})})};
   const p=await freezeBench(recipe,root);
   const {rows}=await selectBench(p.id,[doc.id],root);
+  if(recipe.kitMemoryMiB){
+    const preview=await previewBench(p.id,root);
+    assert.deepEqual(preview.trials.map(t=>t.pythonKits?.compute.memoryBytes),[256<<20,256<<20]);
+  }
   const now=Date.now;
   let elapsed=0;
   t.mock.method(Date,'now',()=>now()+elapsed);
@@ -2303,6 +2421,7 @@ test('T47 T48 T50 paired contest memory sends only the selected snapshot under b
           return send('run_command',{command:'python3',code:'print("ochre\\nviolet") # private-source-label'});
         }
         if(feature==='semantic'){
+          if(round===2 && recipe.kitMemoryMiB)assert.equal(last().compute.record.effective.memoryBytes,256<<20);
           if(round===2)return send('ask_memory',{query:'the last pigment',id:last().traceId,semantic:true});
           assert.equal(round,3);
           const answer=last().answers[0];

@@ -1,4 +1,4 @@
-import {kitNames, verifyKits, type PythonKit} from '../runtime/python-kits.js';
+import {kitMemory, kitNames, verifyKits, type PythonKit} from '../runtime/python-kits.js';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -27,13 +27,13 @@ export type BenchRecipe = {
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
   waitForCompression?: boolean;
-  pythonKits?: PythonKit[]; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean; organize?:boolean; semantic?:boolean; contestRevision?:string;
+  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','privateWork','sharePublished','handoffHints','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','privateWork','sharePublished','handoffHints','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -95,10 +95,10 @@ export function benchRecipe(input: BenchRecipe) {
     if (input.summarySpace) r.summarySpace=true;
   }
   if(fields.has('turnSpace')){
-    if(typeof input.turnSpace!=='boolean' || input.turnSpace &&
+    if(typeof input.turnSpace!=='boolean' && input.turnSpace!=='half' || input.turnSpace &&
        (!r.summarySpace || !r.pageFirst || !r.settings.every(s=>s==='collaboration')))
       throw new Error('turnSpace requires Flash collaboration, summarySpace and pageFirst');
-    if(input.turnSpace)r.turnSpace=true;
+    if(input.turnSpace)r.turnSpace=input.turnSpace;
   }
   if(fields.has('handoffHints')){
     if(typeof input.handoffHints!=='boolean' || input.handoffHints &&
@@ -137,6 +137,10 @@ export function benchRecipe(input: BenchRecipe) {
       if (!r.privateWork) throw new Error('Python environments require private work');
       r.pythonKits=enabled;
     }
+  }
+  if(fields.has('kitMemoryMiB')) {
+    const mib=kitMemory(fields.get('kitMemoryMiB'),!!r.pythonKits);
+    if(mib)r.kitMemoryMiB=mib;
   }
   if (fields.has('finishPair')) {
     if (typeof input.finishPair!=='boolean' || input.finishPair && (r.route!=='raccoon' || r.dataset!==contests.dataset ||
@@ -198,21 +202,22 @@ function source(recipe:BenchRecipe) {
   const {dataset,revision}=catalog(recipe).selection;
   return {dataset,revision};
 }
+const kitOptions=(r:BenchRecipe)=>r.pythonKits && {pythonKits:r.pythonKits,...(r.kitMemoryMiB && {kitMemoryMiB:r.kitMemoryMiB})};
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
   ...(r.organize && {organize:true as const}),...(r.semantic && {semantic:true as const}),
   ...(r.pageFirst && {pageFirst:true}),...(r.wordHits && {wordHits:true}),
   ...(r.waitForCompression && {waitForCompression:true}),
-  ...(r.pythonKits && {pythonKits:r.pythonKits}),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
+  ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
-  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:true}),...(r.showTime && {showTime:true as const})} as const);
+  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.pythonKits && {pythonKits:r.pythonKits}),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.showAdvice && {showAdvice:true})})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -250,7 +255,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         !isDeepStrictEqual(first.memoryStudy,spec.memoryStudy))
       throw new Error('Incompatible contest memory');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
-       spec.compaction.windowCut?.turnSpace?.normalCut!==recipe.turnSpace)
+       !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
+       !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half'))
       throw new Error('Incompatible turnSpace');
     if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||
        spec.compaction.windowCut?.waitForCompression!==recipe.waitForCompression)
@@ -260,6 +266,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     const share=!!recipe.sharePublished && setting==='collaboration';
     const sharing=['published_files','publish_file'];
     if (!isDeepStrictEqual(spec.pythonKits?.initial,recipe.pythonKits) ||
+        spec.pythonKits?.kitMemoryMiB!==recipe.kitMemoryMiB || spec.experiment?.kitMemoryMiB!==recipe.kitMemoryMiB ||
         !isDeepStrictEqual(spec.pythonKits,first.pythonKits) ||
         spec.team && !isDeepStrictEqual(spec.team.options.pythonKits,recipe.pythonKits))
       throw new Error('Incompatible Python environment');

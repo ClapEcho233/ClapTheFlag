@@ -88,6 +88,8 @@ npm run team -- rehearse clean
 
 新赛事协作配对或开发计划同时启用 `pageFirst` 和 `summarySpace` 后可选 `"turnSpace":true`。连同 Pi 原切点预留压缩后下一轮的字节余量，提交前仍校验实际字节和额度。默认关闭。
 
+也可在同一条件下选 `"turnSpace":"half"`。本机 Flash 先试留 55,808 字节给摘要和下一步探索，不合适则回到 `true` 的选择。不会改变实际的输出上限和预算。
+
 `"waitForCompression":true` 允许主 Solver 在分页仍超窗、唯一请求槽暂被其他会话占用时等候原压缩请求，沿用原预算和期限。要求开启 `pageFirst`，默认关闭。参见[硬限制与结算](DESIGN.md#43-硬限制与结算)。
 
 `"wordHits":true` 在本机 Flash 赛事协作配对中为两组开启。普通连续短语没有可见结果时，可返回标明部分词命中的原文片段。详见[普通查询](DESIGN.md#52-原文断言意图与简报)。默认关闭。
@@ -105,6 +107,8 @@ npm run team -- rehearse clean
 本机 Flash 赛事协作配对和开发计划可选 `"handoffHints":true`，管理者可见剩余分支名额和可恢复状态，工具说明标明目标编号、恢复和原文访问范围。只影响协作组，默认关闭。见[串行探索](DESIGN.md#67-串行探索独立实验默认关闭)。
 
 macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits":["misc","scientific"]`。需要 Apple 命令行工具和 uv 已安装的 `cpython-3.13.12-macos-aarch64-none`。在受信工作区显式运行 `/usr/bin/python3 -IBS scripts/prepare-python-kits.py`，首次准备仅从锁定来源下载指定 wheel。加 `--verify` 离线复核。用 `npm run build && CTF_TEST_PYTHON_KITS=1 node --test --test-name-pattern='native Python environments' dist/test/bench.integration.js` 验证双臂实际运行。库版本与计算限额见[研究环境](DESIGN.md#35-研究环境的预览与冻结)。
+
+另加 `"kitMemoryMiB":256` 可将预装库命令的默认内存设为已有上限。接受 128 至 256 的整数，省略时仍为 128 MiB。基础环境仍为 64 MiB。
 
 换机时可用[离线导入器](scripts/contest-snapshot.mjs)核对同一题集。`node scripts/contest-snapshot.mjs list` 打印期望的本地文件名和固定提交的官方原件地址。将所列 20 份原件保存在仅所有者可读写的独立目录，文件权限 0400 或 0600。赛事元数据含本地判题信息，禁止外发给模型。`node scripts/contest-snapshot.mjs verify <目录>` 只读校验。目标目录尚不存在时，`node scripts/contest-snapshot.mjs prepare <目录>` 在项目已有的 `benchmarks/` 下创建快照。两个命令都不联网、不覆盖现有快照，使用锁文件已包含的 YAML 解析器。
 

@@ -28,7 +28,7 @@ export type Scope = {
   pageFirst?: true;
   waitForCompression?: true;
   summarySpace?: true;
-  turnSpace?:true;
+  turnSpace?:true|'half';
   briefSummary?: true;
   pythonKits?: KitPolicy;
   features?: Pick<import('../preview.js').Resolved, 'memoryAgent' | 'intentView' | 'organize' | 'semantic' |
@@ -142,12 +142,13 @@ function checkScope(p: Scope) {
     assertKits(p.pythonKits);
     if(!p.offlineWork || !p.workIndex || p.estimateCurrency!=='TOK' || p.team?.options.compute ||
        !p.family || p.family.plan!==p.global || !p.family.freshOnly && !dev ||
-       p.team && (!p.team.options.privateWork || digest(p.team.options.pythonKits??[])!==digest(p.pythonKits.initial)))
+       p.team && (!p.team.options.privateWork || p.team.options.kitMemoryMiB!==p.pythonKits.kitMemoryMiB ||
+         digest(p.team.options.pythonKits??[])!==digest(p.pythonKits.initial)))
       throw new Error('Invalid Python environment scope');
-  } else if (p.team?.options.pythonKits) throw new Error('Missing Python environment');
+  } else if (p.team?.options.pythonKits || p.team?.options.kitMemoryMiB!==undefined) throw new Error('Missing Python environment');
   if (p.briefSummary!==undefined && (p.briefSummary!==true || !p.windowCut))
     throw new Error('Invalid briefSummary scope');
-  if (p.turnSpace!==undefined && (p.turnSpace!==true || !p.pageFirst || !p.summarySpace))
+  if (p.turnSpace!==undefined && (p.turnSpace!==true && p.turnSpace!=='half' || !p.pageFirst || !p.summarySpace))
     throw new Error('Invalid turnSpace scope');
   if (p.summarySpace!==undefined && (p.summarySpace!==true || !p.windowCut))
     throw new Error('Invalid summarySpace scope');

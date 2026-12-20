@@ -1,4 +1,4 @@
-import {kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
+import {kitMemory,kitNames,kitPolicy,type PythonKit} from '../runtime/python-kits.js';
 import { compactionPolicy } from '../runtime/context.js';
 import { normalizeStudy, statusMessage, type SolverStatus, type Study } from './study.js';
 import { workLimits } from '../runtime/work-policy.js';
@@ -24,12 +24,12 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForCompression?:boolean;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean;organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
+  waitForCompression?:boolean;kitMemoryMiB?:number;
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean;developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (!records || !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
-      !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
+      !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
   if (Object.hasOwn(records,'wordHits') && typeof records.wordHits!=='boolean') throw new Error('Invalid wordHits');
@@ -53,9 +53,10 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
     delete copy[purpose];
     if(records[purpose])copy[purpose]=true;
   }
-  if(Object.hasOwn(records,'turnSpace') && typeof records.turnSpace!=='boolean')throw new Error('Invalid turnSpace');
+  if(Object.hasOwn(records,'turnSpace') && typeof records.turnSpace!=='boolean' && records.turnSpace!=='half')throw new Error('Invalid turnSpace');
   delete copy.privateWork;
   delete copy.pythonKits;
+  delete copy.kitMemoryMiB;
   const libs=Object.hasOwn(records,'pythonKits')?kitNames(records.pythonKits):[];
   if (records.windowCut!==undefined && records.windowCut!==false) copy.windowCut=records.windowCut;
   if (records.pageFirst) copy.pageFirst=true;
@@ -64,9 +65,13 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
+  if (Object.hasOwn(records,'kitMemoryMiB')) {
+    const mib=kitMemory(records.kitMemoryMiB,libs.length>0);
+    if(mib)copy.kitMemoryMiB=mib;
+  }
   if ((copy.organize || copy.semantic || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
-  if(records.turnSpace)copy.turnSpace=true;
+  if(records.turnSpace)copy.turnSpace=records.turnSpace;
   if (records.privateWork) copy.privateWork=true;
   return copy;
 }
@@ -169,10 +174,11 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
     throw new Error('Unsupported synthetic memory study');
   const privateWork=experiment?.privateWork===true;
   const requested=collaboration===undefined?undefined:checkedTeam(collaboration,privateWork);
-  const pythonKits=experiment?.pythonKits && kitPolicy(experiment.pythonKits);
+  const pythonKits=experiment?.pythonKits && kitPolicy(experiment.pythonKits,experiment.kitMemoryMiB);
   if (pythonKits && (!privateWork || !experiment?.paired && !experiment?.developmentOf ||
         !benchmarkSource(experiment,route) || !maxSubmissions) ||
-      requested && digest(requested.options.pythonKits??[])!==digest(pythonKits?.initial??[]))
+      requested && (requested.options.kitMemoryMiB!==pythonKits?.kitMemoryMiB ||
+        digest(requested.options.pythonKits??[])!==digest(pythonKits?.initial??[])))
     throw new Error('Python environments require matching contest library permissions');
   if (privateWork && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' || !material ||
       limits?.mode!=='task' || work || index || requested?.options.inheritWork || requested?.options.compute))
@@ -202,7 +208,7 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.briefSummary!==undefined && (experiment.briefSummary!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('briefSummary requires paired or development Flash contest trials with windowCut');
-  if (experiment?.turnSpace!==undefined && (experiment.turnSpace!==true || !experiment.summarySpace || !experiment.pageFirst))
+  if (experiment?.turnSpace!==undefined && (experiment.turnSpace!==true && experiment.turnSpace!=='half' || !experiment.summarySpace || !experiment.pageFirst))
     throw new Error('turnSpace requires summarySpace and pageFirst');
   if (experiment?.summarySpace!==undefined && (experiment.summarySpace!==true || !experiment.windowCut))
     throw new Error('summarySpace requires windowCut');
@@ -333,6 +339,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'wordHits')) throw new Error('wordHits is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
   if (practice && Object.hasOwn(practice,'pythonKits')) throw new Error('pythonKits is a benchmark option');
+  if (practice && Object.hasOwn(practice,'kitMemoryMiB')) throw new Error('kitMemoryMiB is a benchmark option');
   if (practice && Object.hasOwn(practice,'sharePublished') || records && Object.hasOwn(records,'sharePublished'))
     throw new Error('sharePublished is a team option');
   if (practice && Object.hasOwn(practice,'privateWork')) throw new Error('privateWork is a benchmark option');

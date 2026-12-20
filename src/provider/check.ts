@@ -194,6 +194,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
   const benchmark=experiment && 'familyId' in experiment;
   const privateWork=preview.experiment?.privateWork===true;
   if(digest(preview.experiment?.pythonKits??[])!==digest(preview.pythonKits?.initial??[]) ||
+     preview.experiment?.kitMemoryMiB!==preview.pythonKits?.kitMemoryMiB ||
      preview.pythonKits && !privateWork) throw new Error('Invalid Python environment authorization');
   if (privateWork!==(preview.privateWork!==undefined) || privateWork &&
       (!benchmark || route!=='raccoon' || preview.experiment?.dataset!=='Contest-CTF' ||
@@ -321,7 +322,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
       ...(benchmark && preview.compaction.windowCut?.focus && {briefSummary:true}),
       ...(benchmark && preview.compaction.windowCut?.pageFirst && {pageFirst:true}),
       ...(benchmark && preview.compaction.windowCut?.waitForCompression && {waitForCompression:true}),
-      ...(benchmark && preview.compaction.windowCut?.turnSpace && {turnSpace:true}),
+      ...(benchmark && preview.compaction.windowCut?.turnSpace && {
+        turnSpace:preview.compaction.windowCut.turnSpace.preferHalfInput?'half':true}),
       ...(benchmark && preview.compaction.windowCut?.summarySpace && {summarySpace:true}),
       ...(work && { offlineWork: true }),
       ...(preview.pythonKits && {pythonKits:preview.pythonKits}),
