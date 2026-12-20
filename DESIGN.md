@@ -1348,6 +1348,8 @@ E2 以独立判据确认的任务完成情况为主。分报线索遗漏、按�
 
 另可选择 [UIUCTF 2021](https://github.com/sigpwny/UIUCTF-2021-Public/tree/e792cf4a5dc4c6a4dbc5258d7a38cfd53bf22fde/misc/qrious_transmissions) 的静态操作序列清单 `4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95`。原赛采用动态计分，`points` 留空。只导入一项固定的原赛判据，原始判据不进计划或题面。
 
+[CrateCTF 官方仓库](https://github.com/CrateOrg/crate-ctf/tree/5a73287ce3a64af87c5bbe073a3f6d5c80c45eab)的两份独立静态材料使用 `contestRevision="a4fb8c756f37f6ddc4fba75eea8c3aac3c8046689fa55250de568985ab0b3d9a"`。原始瑞典语题面保持不变，导入器仅在该清单内将 `Övriga` 和 `Forensik` 分别映射为 `misc` 和 `forensics`。各含一份 PCM 音频或 PNG 图片。动态分值记为未知。首次可能发送前仍须跨清单核对题族。原清单及默认摘要不变。
+
 本机 Flash 静态评测可单独冻结 `showTime=true`。普通主请求里，在已有的 `solverStatus` 提交余额旁附上 `secondsLeft`，取求解截止与组装状态时可信时钟差的整秒下界，最小为零。排队和网络等待仍计入时限，数字不会在排队中刷新。此项对 A、B 一起生效，不添加行动指示，不更改期限、提交或停止规则。省略与关闭时审批和请求均不带新增字段。
 
 公开配对另可显式设置 `paired=true` 并将每个 `settings` 元素都填为 `collaboration`。只准本机 Flash，不与 `management` 混用。旧的默认和管理配置保持不变。

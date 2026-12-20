@@ -126,6 +126,8 @@ macOS 14+ arm64 上的配对或开发题可在 `privateWork` 下加 `"pythonKits
 
 UIUCTF 2021 静态操作序列使用完整摘要 `4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95`。同上选择和导入这一清单的 2 份原件，目标为 `benchmarks/contest-static-4bbb1de71d/`。只读公开数据，动态计分题不以起始分值标注难度。
 
+CrateCTF 公开静态音频和图片清单的摘要为 `a4fb8c756f37f6ddc4fba75eea8c3aac3c8046689fa55250de568985ab0b3d9a`。用相同方式检查和导入四份原件。目录为 `benchmarks/contest-static-a4fb8c756f/`。题面使用原文，静态清单不提供固定难度结论。
+
 公开题要比较全套串行协作时，使用 `"route":"raccoon"`、`"paired":true` 并按题将 `settings` 全填为 `"collaboration"`。自动配对单 Solver，规划、独立顾问、页面、事实共享和分支只在 B 可用。两组均可显式启用 `"allowCompaction":true`。冻结并预览后按 `nextApproval` 逐项执行。具体限速、名额和测试口径见 [A.32](DESIGN.md#a32-公开赛事新题配对)。
 
 ## 合成任务与付费试验准备

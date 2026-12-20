@@ -8,7 +8,11 @@ import { parse } from 'yaml';
 const original='2f231e74c0aa83c1b37713b2daacb7726e06f03bacda702d56ea3e6387c73b1e';
 const operations='4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95';
 const supplementary='104671dcffc7596978e2c239014d8fa2050adaff807dfb73f6721686a628fb9f';
+const crate='a4fb8c756f37f6ddc4fba75eea8c3aac3c8046689fa55250de568985ab0b3d9a';
+const crateEvent={event:'CrateCTF',format:'cratectf',repo:'CrateOrg/crate-ctf',commit:'5a73287ce3a64af87c5bbe073a3f6d5c80c45eab'};
 const events={
+  cr22:{...crateEvent,year:2022},
+  cr23:{...crateEvent,year:2023},
   ui21: {"event":"UIUCTF","year":2021,"format":"uiuctf","repo":"sigpwny/UIUCTF-2021-Public","commit":"e792cf4a5dc4c6a4dbc5258d7a38cfd53bf22fde"},
   tj22: {"event":"TJCTF","year":2022,"format":"tjctf","repo":"TJCSec/tjctf-2022-challenges","commit":"1d1cb3001bb6180c362541d9f36392febfddc4c4"},
   bc6: {"event":"BCACTF","year":2025,"format":"bcactf","repo":"BCACTF/bcactf-6.0","commit":"6033c02c623bab4f5231d1bf11905bd98f5a5b53"},
@@ -19,6 +23,10 @@ const events={
 };
 // ID, official metadata path and blob, original attachment path and blob, size.
 const releases=new Map([
+  [crate,[
+    ["cr22-corduroy","2022/misc/Corduroy/challenge.yml","d05316edbee9d9997a78558cfd1ffd7681b422e8","2022/misc/Corduroy/ljud.wav","02e45cb0f796d8fa03813b27fa432672597e8f52",540486],
+    ["cr23-testbild","2023/forensics/Testbild/challenge.yml","17a5ab804f9c2336f1fd17a24a40519ad8c436e5","2023/forensics/Testbild/challenge.png","a2c555fdd20b9b1c3bb1d88c315f43932d5990ab",16260]
+  ]],
   [operations,[
     ["ui21-qrious-transmissions","misc/qrious_transmissions/challenge.yml","3ecd923d43113b9efac564fb0f857b55706cb3e5","misc/qrious_transmissions/info.txt","9be4e3891b22d0041a23e6ba1bcc33c9191aac2c",41036]
   ]],
@@ -72,7 +80,9 @@ function build(dir,files,revision) {
     ensure(declared?.length===1&&path===posix.dirname(metadata)+'/'+(record.distribution?'dist/':'')+declared[0].replace(/^\.\//,''));
     ensure(raw.length===bytes&&typeof flag==='string'&&flag.startsWith(format+'{')&&flag.endsWith('}'));
     ensure(!raw.includes(flag)&&![title,description,posix.basename(path)].some(s=>s.includes(flag)));
-    const category=record.categories?.[0]?.replace(/^foren$/,'forensics')??record.category?.toLowerCase()??path.split('/')[0];
+    const originalCategory=record.categories?.[0]?.replace(/^foren$/,'forensics')??record.category?.toLowerCase()??path.split('/')[0];
+    const category=revision===crate ? new Map([['övriga','misc'],['forensik','forensics']]).get(originalCategory) : originalCategory;
+    ensure(category);
     rows.push({id,event,year,category,points:record.type==='dynamic'?null:record.value??null,title,description,format,repo,commit,
       metadata,metadataGit,path,assetGit,bytes,sha256:sha256(raw),expected:sha256(flag)});
     assets.set(id+'.asset',raw);

@@ -17,7 +17,8 @@ export const contests = {
 // catalog if this one is absent or does not contain the selected task.
 export const contestRevisions:readonly string[]=Object.freeze([contests.revision,
   '104671dcffc7596978e2c239014d8fa2050adaff807dfb73f6721686a628fb9f',
-  '4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95']);
+  '4bbb1de71d14acc17d8a4278e2efdc6d6d893f4f4b254aa4d661d2c28aac0d95',
+  'a4fb8c756f37f6ddc4fba75eea8c3aac3c8046689fa55250de568985ab0b3d9a']);
 export function contestSnapshot(revision:string=contests.revision) {
   if(!contestRevisions.includes(revision))throw new Error('Unknown contest revision');
   return {...contests,revision};
