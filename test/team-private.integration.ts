@@ -172,6 +172,35 @@ test('E1 a current board goal binds a branch-local action and remains a historic
   assert.deepEqual(store.workFor(memory.reader,goal!.id),[]);
 });
 
+test('E1 a resumed Solver can still associate work with its own current board goal',async t=>{
+  const {run,p,book}=setup(t);
+  let n=0,parent='',goal:{id:string;rev:number},lookup='';
+  const result=await run(({request,context})=>{
+    if(request.purpose!=='main')return tool('arrange',{op:'wait',reason:'fixture'});
+    switch(++n) {
+      case 1: parent=request.agent!.session;return tool('goal',{question:'Compare the captions',basis:[]});
+      case 2: goal=JSON.parse(lastTool(context));return tool('explore',{op:'checkpoint'});
+      case 3: return tool('explore',{op:'fork',checkpoint:JSON.parse(lastTool(context)).id});
+      case 4: return tool('write_file',{path:'work/peer',text:'unrelated',goal});
+      case 5: return tool('explore',{op:'return',session:parent});
+      case 6: return tool('write_file',{path:'work/captions',text:'two lines',goal});
+      case 7: return tool('ask_memory',{id:goal.id});
+      case 8: lookup=lastTool(context);return tool('ctf_submit',{candidate:'synthetic'});
+      default: throw new Error('Unexpected request');
+    }
+  });
+  assert.equal(n,8,result.cause);
+  const main=book.attempts(p.job).filter(q=>q.purpose==='main' && q.submitted);
+  assert.notEqual(main[3]!.agent!.session,parent);
+  assert.equal(main[5]!.agent!.session,parent);
+  assert.notEqual(main[5]!.agent!.handoff,main[0]!.agent!.handoff);
+  const writes=book.effects(p.job).filter(e=>e.kind==='write_file');
+  assert.equal(writes.length,1);
+  assert.equal(writes[0]!.agent!.session,parent);
+  assert.deepEqual(writes[0]!.work!.settlement!.index!.goal,goal!);
+  assert.deepEqual(JSON.parse(lookup).work.map((w:{action:string})=>w.action),[writes[0]!.id]);
+});
+
 test('E1 invalid board references cannot start an effect, including inherited parent goals',async t=>{
   const {run,p,book}=setup(t);
   let n=0, goal:{id:string;rev:number}, original:{id:string;rev:number}, parent='',point='';

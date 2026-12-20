@@ -921,8 +921,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       const item=board.get(view,ref.id);
       if (item?.kind!=='goal' || item.author!==a.session || !currentRefs(view,[ref])) return false;
       const receipt=digest(teamResult(reference(item)));
+      // A return changes the handoff ID, not the author of the settled goal.
       return book.effects(job).some(e=>e.kind==='goal' && e.state==='done' &&
-        e.result===receipt && e.agent && digest(e.agent)===digest(a));
+        e.result===receipt && e.agent?.role===a.role && e.agent.session===a.session &&
+        e.agent.worker===a.worker && e.agent.branch===a.branch);
     };
     // Project a reference, never the bytes or a success claim. Readers must
     // resolve the exact snapshot against current authorization on every read.
