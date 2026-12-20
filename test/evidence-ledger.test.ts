@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewPackage } from '../src/evidence/review.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { MemoryAgent, type ReviewPackage } from './evidence-legacy.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, TRIAL } from './evidence-lab.js';
 
 // Test-side rule: a claim about room X is supported only by a single cited line that confirms X.
@@ -217,6 +217,8 @@ test('T04 disguised hints, contested and tainted material stay out of unauthoriz
   assert.equal(store.entry(auditor, 'audit', hint.id), null);
 
   // A new workspace version retires branch-bound facts and notifies those who read them.
+  assert.deepEqual(store.notices(peer), [], 'a generated brief never submitted made no contact');
+  store.markBrief(TRIAL, store.issueBrief(peer, 'peer').id!, 'submitted');
   store.setWorkspace(TRIAL, 'b1', 'ws-1b');
   assert.deepEqual(store.facts(peer, 'peer'), []);
   assert.ok(store.notices(peer).some(n => n.entryId === confirmed.id && n.reason === 'workspace_changed'));
@@ -229,6 +231,7 @@ test('T04 brief budget drops whole low-priority records and never strips citatio
   const facts = Array.from({ length: 30 }, (_, i) => l.store.observe(TRIAL, l.cite(l.solver, traceId, 'result', `第 ${i} 行记录内容`)));
   l.store.propose(l.solver, { kind: 'note', topic: 'guess', assertion: '也许第 3 行最重要' });
   const shown = l.store.issueBrief(l.solver, 'compaction');
+  l.store.markBrief(TRIAL, shown.id!, 'submitted');
   l.store.contest(TRIAL, facts[0]!.id, { by: 'program', reason: 'synthetic conflict' });
   const brief = l.store.render(l.solver, 'compaction', { budget: 400 });
   assert.equal(shown.budget, 1200);

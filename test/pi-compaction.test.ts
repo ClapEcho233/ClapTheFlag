@@ -1,0 +1,171 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DEFAULT_COMPACTION_SETTINGS, findCutPoint, shouldCompact, type SessionMessageEntry} from '@earendil-works/pi-coding-agent';
+import {normalizeContext,fauxAssistantMessage, fauxToolCall} from '@earendil-works/pi-ai';
+import {Calls, type Supplier} from '../src/runtime/calls.js';
+import {compactHistory, contextTokens, cutHistory, summaryText} from '../src/runtime/context.js';
+import {preview, resolveOptions} from '../src/preview.js';
+import {check,lab, scope, usage} from './runtime-lab.js';
+import {digest} from '../src/runtime/policy.js';
+import {benchRecipe} from '../src/experiment/bench.js';
+import {localFlash,profile} from '../src/provider/plan.js';
+import {spawnSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {start,turn,large,split,options,user,size} from './compaction-crash.js';
+import {Ledger} from '../src/runtime/ledger.js';
+
+test('T42 Pi preview pins settings and old options cannot enable real sends',()=>{
+  assert.deepEqual(preview().compaction,{authorized:false,contextWindow:128000,model:'note@1',pi:'1.10.0',
+    reserveTokens:16384,keepRecentTokens:20000,maxRequests:2});
+  assert.ok(preview({contextWindow:16000,allowCompaction:true}).compaction.warning);
+  assert.throws(()=>resolveOptions({modelCompression:false}));
+  assert.throws(()=>benchRecipe({settings:['context'],route:'raccoon',paired:false,totalMicros:1,
+    capMicros:1,expires:2000000000000,maxSubmissions:1} as unknown as Parameters<typeof benchRecipe>[0]));
+  const plan=profile('raccoon');
+  assert.equal(plan.preview.model,'sn-deepseek-v4-1-flash-1214');
+  assert.equal(plan.preview.recipient,'http://127.0.0.1:7863/v1/chat/completions#sn-deepseek-v4-1-flash-1214');
+  assert.equal(plan.preview.recipient,localFlash.baseUrl+'/chat/completions#'+localFlash.id);
+  assert.equal(plan.preview.currency,'TOK');
+  assert.equal(plan.preview.reserve.micros,plan.preview.reserve.tokens);
+});
+
+test('T42 Pi usage plus trailing results, exact threshold, actual window and complete pairing',()=>{
+  const messages=structuredClone(large);
+  const assistant=messages.findLast(m=>m.role==='assistant')!;
+  assistant.usage.totalTokens=42000;
+  const tokens=contextTokens(messages);
+  assert.equal(tokens,42000+2*Math.ceil(('recent '.length+40200)/4));
+  const boundary=tokens+DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+  for(const delta of [-1,0,1]){
+    assert.equal(!!cutHistory(messages,'s',boundary+delta,false),
+      shouldCompact(tokens,boundary+delta,DEFAULT_COMPACTION_SETTINGS));
+  }
+  const cut=cutHistory(messages,'s',boundary,true)!;
+  const entries:SessionMessageEntry[]=messages.slice(1).map((message,i)=>({
+    id:digest(['s',i,message]),type:'message',parentId:null,message,timestamp:new Date(0).toISOString()}));
+  const ref=findCutPoint(entries,0,entries.length,20000);
+  assert.equal(cut.preparation.firstKeptEntryId,entries[ref.firstKeptEntryIndex]!.id);
+  assert.deepEqual(cut.kept,messages.slice(-3));
+  assert.deepEqual(cut.preparation.turnPrefixMessages,messages.slice(1,-3));
+  assert.equal(cutHistory(start,'s',1,true),undefined);
+  assert.equal(cutHistory([...start,...turn('only',86000)],'s',1,true),undefined);
+});
+
+test('P1 T42 split summary requests are sequential, separately charged and merged once',async t=>{
+  const {book,reader,binding}=lab(t);
+  const sent:Parameters<Supplier>[0][]=[];
+  const calls=new Calls(book,binding,p=>{
+    sent.push(p);
+    const rows=reader.attempts(binding.job);
+    assert.equal(rows.length,sent.length);
+    assert.equal(rows.at(-1)?.stage,'sent');
+    assert.ok(rows.slice(0,-1).every(r=>r.stage==='settled' && r.delivered));
+    return {reply:fauxAssistantMessage('checkpoint '+sent.length),usage:usage(10)};
+  });
+  const result=await compactHistory(options(calls,split));
+  assert.equal(sent.length,2);
+  assert.ok(result);
+  for (const {context,request} of sent) {
+    assert.deepEqual(context.messages.map(m=>m.role),['system','user']);
+    assert.equal(request.purpose,'compression');
+    assert.doesNotMatch(JSON.stringify(context),/recent|Fixed task constraints|toolsAdded/);
+  }
+  assert.match(JSON.stringify(sent[0]!.context),/early/);
+  assert.doesNotMatch(JSON.stringify(sent[0]!.context),/new question/);
+  assert.match(JSON.stringify(sent[1]!.context),/new question/);
+  assert.doesNotMatch(JSON.stringify(sent[1]!.context),/Original question/);
+  assert.match(result.checkpoint.summary,/checkpoint 1[\s\S]*Turn Context[\s\S]*checkpoint 2/);
+  assert.equal(result.messages[2]?.content,summaryText(result.checkpoint));
+  assert.deepEqual(result.messages.slice(3),split.slice(-3));
+  assert.equal(reader.state(binding.job).rounds,0);
+  assert.equal(reader.balance(binding.job).micros.settled,3500000-20);
+  assert.equal(await compactHistory(options(calls,split)),undefined);
+  assert.equal(sent.length,2);
+});
+
+test('T42 repeated compaction consumes the previous tail and summary, never a different session',async t=>{
+  const {book,binding}=lab(t);
+  const sent:string[]=[];
+  const calls=new Calls(book,binding,({context})=>{
+    sent.push(JSON.stringify(context));
+    return {reply:fauxAssistantMessage('proof '+sent.length),usage:usage(5)};
+  });
+  const first=await compactHistory(options(calls,large));
+  assert.ok(first);
+  const next=[...first.messages,...turn('another',40200,2)];
+  const second=await compactHistory(options(calls,next,first.checkpoint));
+  assert.ok(second);
+  assert.equal(sent.length,2);
+  assert.match(sent[1]!,/previous-summary/);
+  assert.match(sent[1]!,/proof 1/);
+  assert.match(sent[1]!,/recent/);
+  assert.doesNotMatch(sent[1]!,/another|early/);
+  assert.equal(second.messages[1]?.content,start[1]?.content);
+  assert.deepEqual(second.messages.slice(3),next.slice(-3));
+  assert.throws(()=>cutHistory(next,'wrong',100000,true,first.checkpoint),/authorization/);
+  const changed=structuredClone(next);
+  changed.splice(3,1);
+  assert.throws(()=>cutHistory(changed,binding.branch,100000,true,first.checkpoint),/authorization/);
+});
+
+for (const mode of ['off','denied','source','capped','cancel','revoked','blank','tool','too-big','unknown','no-saving','commit'] as const)
+test('P2 T42 incomplete summaries never advance the checkpoint / '+mode,async t=>{
+  const plan=scope();
+  if(mode==='denied')plan.grants=plan.grants.filter(g=>g.purpose!=='compression');
+  if(mode==='source')plan.grants.find(g=>g.purpose==='compression')!.versions=[];
+  if(mode==='capped')plan.limits.maxRounds=1;
+  const {book,binding}=lab(t,plan);
+  let sends=0,committed=false;
+  const calls=new Calls(book,binding,({request})=>{
+    if(request.purpose==='main')return {reply:fauxAssistantMessage('done'),usage:usage()};
+    sends++;
+    if(sends===2 && mode==='revoked')book.revoke(binding.job,'compression');
+    if(sends===2 && mode==='cancel')book.stop(binding.job,'cancelled');
+    if(sends===2 && mode==='tool')return {reply:fauxAssistantMessage(fauxToolCall('bad',{}),{stopReason:'toolUse'}),usage:usage()};
+    return {reply:fauxAssistantMessage(sends===2 && mode==='blank'?'   ':'draft'),usage:sends===2 && mode==='unknown'?null:usage(8)};
+  });
+  if (mode==='capped')await calls.call({purpose:'main',action:'paid',manifest:[{category:'prompt',versions:['v1']}],
+    context:normalizeContext({messages:[user('task')]})});
+  const run=()=>compactHistory({...options(calls,split),enabled:mode!=='off',
+    size:ms=>ms===split?size(ms):mode==='too-big'?100000:mode==='no-saving'?size(split):size(ms),
+    commit:()=>{if(mode==='commit')throw new Error('storage failure');committed=true;}});
+  if(mode==='cancel'||mode==='unknown'||mode==='commit')await assert.rejects(run());
+  else assert.equal(await run(),undefined);
+  assert.equal(committed,false);
+  assert.equal(sends,['off','denied','source','capped'].includes(mode)?0:2);
+  if(sends) {
+    assert.equal(book.attempts(binding.job)[0]?.actual?.micros,8);
+    if(mode==='unknown')assert.equal(book.attempts(binding.job)[1]?.stage,'pending_reconciliation');
+    assert.equal(await run(),undefined);
+    assert.equal(sends,2);
+  }
+});
+
+for (const at of ['first','in-flight','pre-commit','committed']) {
+  test('P2 T42 SIGKILL at split Pi summary / '+at,async t=>{
+    const {db,plan,binding}=lab(t);
+    const child=spawnSync(process.execPath,[fileURLToPath(new URL('./compaction-crash.js',import.meta.url)),db,plan.job,at],
+      {encoding:'utf8',timeout:15000});
+    assert.ifError(child.error);
+    assert.equal(child.signal,'SIGKILL',child.stderr);
+    const book=new Ledger(db,()=>102);
+    t.after(()=>book.close());
+    const resume=book.resume(plan.job,binding.epoch,check);
+    const rows=book.attempts(plan.job);
+    const pending=at==='in-flight';
+    assert.equal(resume.decision,pending?'reverify':'resume');
+    assert.equal(rows.length,at==='first'?1:2);
+    assert.ok(rows.every((a,i)=>a.purpose==='compression' && a.action.endsWith('/'+(i+1))));
+    assert.equal(rows[0]!.actual?.micros,10);
+    assert.equal(rows[0]!.delivered,true);
+    assert.equal(rows.at(-1)?.stage,pending?'pending_reconciliation':'settled');
+    assert.equal(book.balance(plan.job).micros.available,3500000-10-(pending?rows[1]!.upper.micros:rows.length===2?10:0));
+    const state=book.state(plan.job);
+    assert.equal(state.rounds,0);
+    assert.equal(!!state.checkpoint.history,at==='committed');
+    const refused=new Calls(book,resume.binding,()=>assert.fail('replayed part'),()=>102);
+    assert.equal(await compactHistory(options(refused,split)),undefined);
+    assert.equal(book.attempts(plan.job).length,rows.length);
+    assert.equal(book.state(plan.job).checkpoint.history,state.checkpoint.history);
+  });
+}

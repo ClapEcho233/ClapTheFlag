@@ -1,8 +1,25 @@
 import { createHash } from 'node:crypto';
-import type { SaturnPluginRegistrarV1, SettledToolExecution } from '@saturn-universe/plugin-sdk';
-import { withRecords } from '../records.js';
 
-// Plugin side: no evidence store, no SQLite. Only turns settled Host records into JSON payloads.
+export function publicResult(raw: string, tool = 'ctf_material') {
+  const field = archiveResult(tool, raw, MAX_FIELD_BYTES);
+  if (field.state !== 'stored') throw new Error('Unverified result');
+  return field.text;
+}
+
+// A settled record is supplied by the project's tool adapter. Its scope expires
+// at the end of the action. Long-term reads use only archived, permitted fields.
+export type SettledToolExecution = {
+  runId: string; agentSessionId: string; toolCallId: string; toolName: string;
+  position: string; role: string; memberId?: string; status: 'settled'; durationMs?: number;
+  arguments: { kind: 'json'; value: unknown } | { kind: 'invalid' };
+  result: {
+    effect: 'none' | 'applied' | 'unknown';
+    displayed?: string;
+    outcome: ({ status: 'success'; content: { type: 'text'; text: string }[] }
+      | { status: 'error' | 'denied' | 'cancelled'; error: { code: string; message: string; retryable?: boolean } }) &
+      { data?: unknown };
+  };
+};
 export type FieldName = 'arguments' | 'result';
 export type MissingReason =
   | 'candidate_plaintext_never_retained' | 'not_permitted_by_retention'
@@ -20,25 +37,17 @@ export type Snapshot = {
   exit: 'success' | 'error' | 'denied' | 'cancelled';
   effect: 'none' | 'applied' | 'unknown';
   errorCode: string | null;
-  durationMs: number | null; // settled pages carry no timing, so it stays unknown
+  durationMs: number | null;
   fields: { arguments: ArchivedField; result: ArchivedField };
 };
 export type Retention = Readonly<Record<string, readonly FieldName[]>>;
-export type CaptureResult =
-  | { status: 'captured'; snapshots: Snapshot[] }
-  | {
-      status: 'unavailable';
-      reason: 'query_api_missing' | 'cancelled' | 'invalid_scope' | 'cross_run' | 'callback_ended' | 'host_refused';
-    };
-
 export const SNAPSHOT_FORMAT = 'claptheflag.snapshot/1';
 export const SUBMIT_TOOL = 'ctf_submit';
+export const DRAFT_TOOL = 'ctf_draft';
 export const HOST_PLACEHOLDER = '[REDACTED]';
 export const MODE_PLACEHOLDER = '[MODE-REDACTED]';
 export const MAX_FIELD_BYTES = 64 * 1024;
 
-const PAGE_LIMIT = 50;
-const MAX_PAGES = 200;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const secretKeys = 'password|passwd|secret|token|api[_-]?key|private[_-]?key';
@@ -67,25 +76,86 @@ function validMaxBytes(max: number): number {
 
 // Mode rules run before truncation so no partial credential survives the cut.
 // Only exact Host or Mode placeholders are skipped; other '['-prefixed values are still redacted.
-export function redactForArchive(text: string) {
+// For file ranges collect the union of matches on the unmodified text.
+// In that mode every rule sees the same source offsets, even on overlaps.
+function applyRedaction(text: string, mark?: (start: number, end: number) => void) {
   let count = 0;
-  const hide = (prefix = '', suffix = '') => { count++; return prefix + MODE_PLACEHOLDER + suffix; };
+  const hide = (match: string, at: number, prefix = '', suffix = '') => {
+    count++;
+    if (mark) {
+      mark(at + prefix.length, at + match.length - suffix.length);
+      return match;
+    }
+    return prefix + MODE_PLACEHOLDER + suffix;
+  };
   const out = text
-    .replace(keyBlock, () => hide())
-    .replace(tokenSecret, () => hide())
+    .replace(keyBlock, (match, at: number) => hide(match, at))
+    .replace(tokenSecret, (match, at: number) => hide(match, at))
     .replace(authSecret, (match, scheme: string, space: string, value: string, offset: number, full: string) => {
       if (isPlaceholder(value) || secretLabel.test(value)) return match;
       let i = offset;
       while (i > 0 && (full[i - 1] === ' ' || full[i - 1] === '\t')) i--;
       const structured = i === 0 || /[\r\n:=,"'{(\[;]/.test(full[i - 1]!);
       if (!structured && plainWord.test(value)) return match;
-      return hide(scheme + space);
+      return hide(match, offset, scheme + space);
     })
-    .replace(jsonSecret, (match, prefix: string, value: string) =>
-      isPlaceholder(value) ? match : hide(prefix + '"', '"'))
-    .replace(pairSecret, (match, key: string, sep: string, value: string) =>
-      isPlaceholder(unquote(value)) ? match : hide(key + sep));
+    .replace(jsonSecret, (match, prefix: string, value: string, at: number) =>
+      isPlaceholder(value) ? match : hide(match, at, prefix + '"', '"'))
+    .replace(pairSecret, (match, key: string, sep: string, value: string, at: number) =>
+      isPlaceholder(unquote(value)) ? match : hide(match, at, key + sep));
   return { text: out, count };
+}
+
+export function redactForArchive(text: string) {
+  return applyRedaction(text);
+}
+
+// Scan before slicing. The caller supplies a validated UTF-8 span. For a
+// mixed binary file keep invalid bytes outside the span at their byte offsets.
+export function fileDisplay(bytes: Buffer, span: { start: number; end: number; text: string }) {
+  const { start, end } = span;
+  const decoded = bytes.toString('utf8');
+  const source = Buffer.from(decoded).equals(bytes) ? decoded : bytes.toString('latin1').replace(/[\x80-\xff]/g, '~');
+  const mask = new Uint8Array(source.length);
+  applyRedaction(source, (a, b) => mask.fill(1, a, b));
+  const redactions: [number, number][] = [];
+  let pos = 0, offset = 0, cursor = start, text = '';
+  while (pos < source.length) {
+    const left = mask.indexOf(1, pos);
+    if (left < 0) break;
+    const stop = mask.indexOf(0, left);
+    const right = stop < 0 ? source.length : stop;
+    offset += Buffer.byteLength(source.slice(pos, left));
+    const a = Math.max(start, offset);
+    offset += Buffer.byteLength(source.slice(left, right));
+    const b = Math.min(end, offset);
+    if (b > a) {
+      text += bytes.toString('utf8', cursor, a) + MODE_PLACEHOLDER;
+      redactions.push([a, b]);
+      cursor = b;
+    }
+    pos = right;
+  }
+  if (!redactions.length) return span;
+  text += bytes.toString('utf8', cursor, end);
+  return { start, end, text, displayBytes: Buffer.byteLength(text), redactions };
+}
+
+// File fields are strings before JSON escaping. A regex over the serialized
+// envelope can consume delimiters, backslashes or part of a sibling field.
+export function fileJSON(value: unknown, page = false) {
+  let count = 0;
+  const text = JSON.stringify(value, function (key, field) {
+    if (typeof field !== 'string') return field;
+    if (page && key === 'text' && this === value && Array.isArray(this.redactions)) {
+      count += this.redactions.length;
+      return field; // fileDisplay already projected the full-file mask.
+    }
+    const filtered = redactForArchive(field);
+    count += filtered.count;
+    return filtered.text;
+  });
+  return { text, count };
 }
 
 function truncate(text: string, max: number) {
@@ -98,9 +168,19 @@ function truncate(text: string, max: number) {
 }
 
 // Host-redacted text is kept as received; only the marker is recorded, never a guess at the original.
-function archive(raw: string, max: number): ArchivedField {
+export function archive(raw: string, max: number): ArchivedField {
+  return storedField(raw, max, redactForArchive(raw));
+}
+
+export function archiveResult(tool: string, raw: string, max: number): ArchivedField {
+  if (tool !== 'read_file') return archive(raw, max);
+  let page: unknown;
+  try { page = JSON.parse(raw); } catch { return archive(raw, max); }
+  return storedField(raw, max, fileJSON(page, true));
+}
+
+function storedField(raw: string, max: number, redacted: { text: string; count: number }): ArchivedField {
   const hostRedacted = raw.includes(HOST_PLACEHOLDER);
-  const redacted = redactForArchive(raw);
   const { text, truncated } = truncate(redacted.text, max);
   return {
     state: 'stored', text, sha256: createHash('sha256').update(text).digest('hex'),
@@ -110,18 +190,20 @@ function archive(raw: string, max: number): ArchivedField {
 }
 
 function archiveArguments(record: SettledToolExecution, allowed: readonly FieldName[], max: number): ArchivedField {
-  if (record.toolName === SUBMIT_TOOL) return { state: 'missing', reason: 'candidate_plaintext_never_retained' };
+  if (record.toolName === SUBMIT_TOOL || record.toolName === DRAFT_TOOL) return { state: 'missing', reason: 'candidate_plaintext_never_retained' };
   if (!allowed.includes('arguments')) return { state: 'missing', reason: 'not_permitted_by_retention' };
   if (record.arguments.kind !== 'json') return { state: 'missing', reason: 'host_reported_invalid_arguments' };
   const serialized = JSON.stringify(record.arguments.value);
+  if (serialized !== undefined && (record.toolName === 'write_file' || record.toolName === 'edit_file'))
+    return storedField(serialized, max, fileJSON(record.arguments.value));
   return serialized === undefined ? { state: 'missing', reason: 'arguments_value_missing' } : archive(serialized, max);
 }
 
 export function resultText(result: SettledToolExecution['result']) {
+  if (result.displayed !== undefined) return result.displayed;
   const { outcome } = result;
   const parts = outcome.status === 'success'
-    ? outcome.content.map(part => part.type === 'text' ? part.text
-      : part.type === 'file' ? `[file ${part.name}]` : `[image${part.alt ? ' ' + part.alt : ''}]`)
+    ? outcome.content.map(part => part.text)
     : [`${outcome.error.code}: ${outcome.error.message}`];
   if (outcome.data !== undefined) {
     const data = JSON.stringify(outcome.data);
@@ -140,93 +222,25 @@ export function toSnapshot(record: SettledToolExecution, allowed: readonly Field
     position: String(record.position), role: String(record.role), memberId: record.memberId ?? null,
     exit: outcome.status, effect: record.result.effect,
     errorCode: outcome.status === 'success' ? null : outcome.error.code,
-    durationMs: null,
+    durationMs: record.durationMs ?? null,
     fields: {
       arguments: archiveArguments(record, allowed, limit),
-      result: allowed.includes('result') ? archive(resultText(record.result), limit)
+      result: record.toolName === DRAFT_TOOL ? {state:'missing',reason:'candidate_plaintext_never_retained'} :
+        allowed.includes('result') ? archiveResult(record.toolName, resultText(record.result), limit)
         : { state: 'missing', reason: 'not_permitted_by_retention' },
     },
   };
 }
 
-function classify(error: unknown, signal: AbortSignal, hasApi: boolean): Extract<CaptureResult, { status: 'unavailable' }>['reason'] {
-  if (!hasApi) return 'query_api_missing';
-  if (signal.aborted) return 'cancelled';
-  const message = error instanceof Error ? error.message : '';
-  if (/Cross-run/.test(message)) return 'cross_run';
-  if (/Invalid record scope/.test(message)) return 'invalid_scope';
-  if (/callback ended/i.test(message)) return 'callback_ended';
-  return 'host_refused';
-}
-
-// Shared paged reader for captureSnapshots and the memory plugin: guards against cursor cycles,
-// page-cap truncation, mid-flight aborts and advancing past unsettled in-scope records.
-export async function readRecordPages(
-  api: Pick<SaturnPluginRegistrarV1, 'queryToolExecutions'>,
-  scope: {
-    runId: SettledToolExecution['runId'];
-    agentSessionId: SettledToolExecution['agentSessionId'];
-    signal: AbortSignal;
-    targetRunId?: SettledToolExecution['runId'];
-  },
-  allowedTools: readonly string[],
-  options: { after?: SettledToolExecution['position']; maxPages?: number } = {},
-): Promise<{ records: SettledToolExecution[]; last: SettledToolExecution['position'] | undefined }> {
-  const maxPages = options.maxPages ?? MAX_PAGES;
-  if (!Number.isSafeInteger(maxPages) || maxPages < 1) throw new RangeError('maxPages must be a positive safe integer');
-  return withRecords(api, {
-    runId: scope.runId, agentSessionId: scope.agentSessionId, signal: scope.signal, allowedTools,
-  }, async (_, page) => {
-    const target = scope.targetRunId ?? scope.runId;
-    const seen = new Set<string>();
-    const cursors = new Set<SettledToolExecution['position']>(options.after === undefined ? [] : [options.after]);
-    const records: SettledToolExecution[] = [];
-    let after = options.after;
-    let last = after;
-    let blocked = false;
-    for (let i = 0; i < maxPages; i++) {
-      scope.signal.throwIfAborted();
-      const next = await page(target, { ...(after === undefined ? {} : { after }), limit: PAGE_LIMIT });
-      for (const record of next.records) {
-        const id = String(record.toolCallId);
-        if (seen.has(id)) continue;
-        seen.add(id);
-        records.push(record);
-      }
-      if (!blocked) {
-        if (next.last !== undefined) last = next.last;
-        if (next.hasUnsettled) blocked = true;
-      }
-      if (next.nextAfter === undefined) return { records, last };
-      if (cursors.has(next.nextAfter)) throw new Error('Pagination cursor repeated');
-      cursors.add(next.nextAfter);
-      after = next.nextAfter;
-    }
-    throw new Error('Pagination limit exceeded');
-  });
-}
-
-// Call only while handling a Host callback for the same Run. Any failure yields no snapshot at all.
-export async function captureSnapshots(
-  api: Pick<SaturnPluginRegistrarV1, 'queryToolExecutions'>,
-  scope: {
-    runId: SettledToolExecution['runId'];
-    agentSessionId: SettledToolExecution['agentSessionId'];
-    signal: AbortSignal;
-    targetRunId?: SettledToolExecution['runId'];
-  },
-  retention: Retention,
-  options: { maxFieldBytes?: number } = {},
-): Promise<CaptureResult> {
-  const maxFieldBytes = validMaxBytes(options.maxFieldBytes ?? MAX_FIELD_BYTES);
-  const policy = new Map(Object.entries(retention));
+// A callback cannot retain a live reader or switch execution identities.
+export function withinCapture<T>(record: SettledToolExecution | undefined, active: () => boolean,
+  policy: Retention, use: (read: (run: string, session: string, action: string) => Snapshot | null) => T): T {
+  let open = true;
   try {
-    const { records } = await readRecordPages(api, scope, [...policy.keys()]);
-    return {
-      status: 'captured',
-      snapshots: records.map(record => toSnapshot(record, policy.get(record.toolName) ?? [], maxFieldBytes)),
-    };
-  } catch (error) {
-    return { status: 'unavailable', reason: classify(error, scope.signal, !!api.queryToolExecutions) };
-  }
+    return use((run, session, action) => {
+      if (!open || !active() || !record || record.status !== 'settled' || run !== record.runId ||
+          session !== record.agentSessionId || action !== record.toolCallId || !Object.hasOwn(policy, record.toolName)) return null;
+      return toSnapshot(record, policy[record.toolName]!);
+    });
+  } finally { open = false; }
 }

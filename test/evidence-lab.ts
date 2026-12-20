@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
-import type { SettledToolExecution } from '@saturn-universe/plugin-sdk';
+import type { SettledToolExecution } from '../src/evidence/capture.js';
 import { toSnapshot, type FieldName } from '../src/evidence/capture.js';
 import type { Reader } from '../src/evidence/ledger.js';
-import type { ReviewConfig, ReviewMeter, Usage } from '../src/evidence/review.js';
+import type { ReviewConfig, ReviewMeter, Usage } from './evidence-legacy.js';
 import { EvidenceStore } from '../src/evidence/store.js';
 
 export const TRIAL = 'trial-notes';

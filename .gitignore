@@ -51,3 +51,6 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+
+# Private, per-trial solver transcripts
+*.trace.jsonl

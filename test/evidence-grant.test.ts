@@ -6,9 +6,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { toSnapshot } from '../src/evidence/capture.js';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewPackage, type Reviewer } from '../src/evidence/review.js';
+import { MemoryAgent, type ReviewPackage, type Reviewer } from './evidence-legacy.js';
 import { EvidenceStore } from '../src/evidence/store.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, settled, TRIAL } from './evidence-lab.js';
 
 const supportsAll = [{ when: () => true, verdict: 'supported' as const, basis: 'synthetic rule' }];

@@ -3,9 +3,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { toSnapshot } from '../src/evidence/capture.js';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewPackage, type Reviewer } from '../src/evidence/review.js';
+import { MemoryAgent, type ReviewPackage, type Reviewer } from './evidence-legacy.js';
 import { sha256, type TraceCitation } from '../src/evidence/traces.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, settled, TRIAL } from './evidence-lab.js';
 
 // Synthetic material only. Each test names the defect it pins down; all fail on the pre-fix store.
@@ -482,7 +482,7 @@ test('T04 a COMMIT that fails and rolls back reports its own error, and the stor
 test('T04 compaction briefs carry only notices not yet confirmed delivered', t => {
   const l = noteLab(t);
   const fact = l.store.observe(TRIAL, l.second);
-  l.store.issueBrief(l.solver, 'compaction');
+  l.store.markBrief(TRIAL, l.store.issueBrief(l.solver, 'compaction').id!, 'submitted');
   l.store.contest(TRIAL, fact.id, { by: 'program', reason: 'synthetic revocation' });
   const first = l.store.issueBrief(l.solver, 'compaction');
   assert.equal(first.notices.length, 1);

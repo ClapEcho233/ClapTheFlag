@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { toSnapshot } from '../src/evidence/capture.js';
 import type { Entry, Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewPackage, type Reviewer } from '../src/evidence/review.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { MemoryAgent, type ReviewPackage, type Reviewer } from './evidence-legacy.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, settled, TRIAL } from './evidence-lab.js';
 
 // Final-review defects of the evidence core. Synthetic material only; each test fails on the pre-fix code.
@@ -292,4 +292,26 @@ test('A7 T17 T30 missing-field reasons are a fixed set and a submit snapshot mus
   const kept = put(note);
   assert.deepEqual(l.store.readTrace(l.solver, 'query', { traceId: kept.traceId, version: 1, field: 'arguments' }),
     { status: 'missing', reason: 'not_permitted_by_retention' });
+});
+
+test('T37 two team branches sharing Worker and workspace still require exact shared ranges',async t=>{
+  const l=noteLab(t);
+  l.store.saveTeam(TRIAL,0,'{}',Number.MAX_SAFE_INTEGER,64);
+  const old=l.store.propose(l.solver,{kind:'fact',topic:'room',assertion:'确认房间',citations:[l.second],scope:'worker'});
+  await verify(l,old.id);
+  const shared=l.store.share(TRIAL,l.store.observe(TRIAL,l.first).id,'test');
+  l.store.registerBranch({trialId:TRIAL,workerId:'w1',branchId:'next',workspace:'ws-1'});
+  const peer:Reader={...l.solver,branchId:'next',id:'next'};
+  assert.equal(l.store.entry(peer,'main',old.id),null);
+  assert.equal(l.store.entry(peer,'main',shared.id)?.id,shared.id);
+  assert.equal(l.store.locate(peer,'query',l.first).ok,true);
+  assert.equal(l.store.locate(peer,'query',l.second).ok,false);
+  assert.deepEqual(l.store.history(peer,{query:l.second.quote}).slices,[]);
+  const window=l.store.readTrace(peer,'query',l.first);
+  assert.ok(window.status==='ok' && window.text===l.first.quote && !window.after && !window.before);
+  const copy=l.store.propose(peer,{kind:'note',topic:'room',assertion:'曾拟用 A 室',citations:[l.first]});
+  l.store.contest(TRIAL,shared.id,{by:'program',reason:'synthetic revocation'});
+  assert.equal(l.store.entry(peer,'query',copy.id),null);
+  assert.equal(l.store.readTrace(peer,'query',l.first).status,'denied');
+  assert.equal(l.store.readTrace(l.solver,'query',l.first).status,'ok');
 });

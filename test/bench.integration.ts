@@ -1,0 +1,542 @@
+import { createHash } from 'node:crypto';
+import { intercodeTask } from '../src/provider/intercode-source.js';
+import { localFlash } from '../src/provider/plan.js';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test, type TestContext } from 'node:test';
+import { Evaluation } from '../src/evaluation.js';
+import { Ledger } from '../src/runtime/ledger.js';
+import { authorizeBench, benchRecipe, benchReport, freezeBench, previewBench, selectBench, stopBench,
+  type BenchRecipe } from '../src/experiment/bench.js';
+import { stream } from '../src/experiment/rehearse.js';
+import { simulateBench } from '../src/provider/check.js';
+import { publicRoot } from '../src/provider/trio.js';
+import { benchmarkTask, trioCatalog } from '../src/provider/trio-source.js';
+import { authorizeExperiment } from '../src/experiment/plan.js';
+
+const signal=()=>AbortSignal.timeout(60000);
+function finishWithoutCandidate(model:string) {
+  const text='No result.', id='fixture-end';
+  const message={id:'msg_end',type:'message',role:'assistant',content:[{type:'output_text',text,annotations:[]}]};
+  const events=[
+    {type:'response.created',response:{id,model,status:'in_progress'}},
+    {type:'response.output_item.added',output_index:0,item:{...message,content:[]}},
+    {type:'response.output_text.delta',item_id:message.id,output_index:0,content_index:0,delta:text},
+    {type:'response.output_item.done',output_index:0,item:message},
+    {type:'response.completed',response:{id,model,status:'completed',output:[message],
+      usage:{input_tokens:56,output_tokens:12,total_tokens:68}}}
+  ];
+  return new Response(events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),
+    {headers:{'Content-Type':'text/event-stream'}});
+}
+function lab(t:TestContext) {
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'ctf-nyu-test-')));
+  t.after(()=>rmSync(root,{recursive:true,force:true}));
+  const file=join(root,'practice.sqlite');
+  writeFileSync(file,'',{mode:0o600});
+  new Evaluation(file).close();
+  new Ledger(file).close();
+  const fixture=join(root,'fixtures');
+  const ids=['sample-orbit','sample-harbor'];
+  const index=Object.fromEntries([...ids,'sample-orbit2'].map((id,i)=>{
+    const path='test/'+id;
+    mkdirSync(join(fixture,path),{recursive:true});
+    const category=i===1?'forensics':'rev';
+    const meta={description:'What is the name of the imaginary city?',files:['record.bin'],
+      flag:'answer-for-tests-'+i,points:400,category};
+    writeFileSync(join(fixture,path,'challenge.json'),JSON.stringify(meta));
+    writeFileSync(join(fixture,path,'record.bin'),Buffer.from([0xff,0xfe,i]));
+    return [id,{path,category,event:'fixture',year:'2020'}];
+  }));
+  writeFileSync(join(fixture,'test_dataset.json'),JSON.stringify(index));
+  writeFileSync(join(fixture,'development_dataset.json'),'{}');
+  const recipe:BenchRecipe={route:'sol',settings:['management','management'],paired:true,capMicros:250000,
+    totalMicros:1000000,expires:Date.now()+600000,maxSubmissions:1};
+  return {root,file,fixture,ids,recipe};
+}
+
+test('NYU comparison rejects overspend, empty changes, spoofed labs and related tasks',async t=>{
+  const {root,recipe,fixture}=lab(t);
+  assert.throws(()=>benchRecipe({...recipe,totalMicros:999999}));
+  assert.throws(()=>benchRecipe({...recipe,settings:['baseline','management']}));
+  assert.throws(()=>benchRecipe({...recipe,settings:[]}));
+  assert.throws(()=>benchRecipe({...recipe,extra:true} as BenchRecipe));
+  assert.throws(()=>benchRecipe({...recipe,settings:['baseline','baseline'],paired:false,totalMicros:500000,reviewSec:1}),/requires management/);
+  for(const reviewSec of [0,-1,0.5,Number.MAX_SAFE_INTEGER,Infinity])assert.throws(()=>benchRecipe({...recipe,reviewSec}));
+  await assert.rejects(freezeBench(recipe,publicRoot),/Invalid benchmark root/);
+  assert.equal(trioCatalog(fixture).length,1);
+  const {id}=await freezeBench(recipe,root);
+  await assert.rejects(selectBench(id,['sample-orbit','sample-orbit2'],root),/distinct/);
+  const target=join(fixture,'test','sample-orbit','challenge.json');
+  for(const replace of [{compose:true},{files:['../sample-orbit/record.bin']},{description:'Connect to a service'},
+    {description:'Text answer-for-tests-0'},{description:'An encrypted string'},{points:100}]) {
+    writeFileSync(target,JSON.stringify({description:'Logic',flag:'answer-for-tests-0',files:['record.bin'],points:400,...replace}));
+    assert.throws(()=>benchmarkTask('sample-orbit',fixture));
+  }
+});
+
+test('NYU A/B reuses one family only within a predeclared comparison and withholds scores',async t=>{
+  const {root,file,ids,recipe}=lab(t);
+  // The ordinary data root may be readable. Its individual suites and ledgers are private.
+  chmodSync(root,0o755);
+  const f=await freezeBench(recipe,root);
+  const other=await freezeBench(recipe,root);
+  assert.equal(f.sent,0);
+  const {rows}=await selectBench(f.id,ids,root);
+  const folder=join(root,'suite-'+f.id);
+  chmodSync(folder,0o755);
+  assert.throws(()=>benchReport(f.id,root),/Untrusted benchmark directory/);
+  chmodSync(folder,0o700);
+  const concurrent=await selectBench(other.id,ids,root);
+  const preview=await previewBench(f.id,root);
+  const slot=await authorizeBench(f.id,rows[0]!.approval,root);
+  assert(!slot.replay);
+  assert.equal(slot.preview.collection,'nyu-benchmark');
+  assert.deepEqual(preview.trials.map(t=>t.reviewSec),[undefined,300,300,undefined]);
+  assert.deepEqual(rows.map(r=>r.arm),['A','B','B','A']);
+  assert.equal(rows[0]!.family,rows[1]!.family);
+  assert.notEqual(rows[0]!.family,rows[2]!.family);
+  assert.ok(preview.trials.every(t=>!t.workspaceNetwork && !t.externalSubmission && !t.retries));
+  assert.ok(preview.trials.every(t=>t.cleanRoomRetries===0 && t.seconds===900));
+  assert.ok(!JSON.stringify(preview).includes('answer-for-tests-'));
+  assert.ok(!JSON.stringify(preview).includes('imaginary city'));
+  assert.equal(benchReport(f.id,root).unclaimed,4);
+  await assert.rejects(authorizeBench(f.id,rows[1]!.approval,root),/incomplete/);
+  await assert.rejects(authorizeExperiment(root,f.id,rows[0]!.approval,false),/Unsafe experiment directory/);
+  chmodSync(root,0o700);
+  await assert.rejects(authorizeExperiment(root,f.id,rows[0]!.approval,false),/Not an experiment/);
+  chmodSync(root,0o755);
+  let calls=0;
+  for(const [i,row] of rows.entries()){
+    const before=benchReport(f.id,root);
+    assert.equal(before.nextApproval,row.approval);
+    assert.ok(before.trials.every(t=>!('outcome' in t)));
+    assert.ok(!('arms' in before));
+    const result=await simulateBench(root,f.id,row.approval,signal(),async (_url,opt)=>{
+      assert.equal(++calls,i+1,'Unexpected extra model request');
+      const body=JSON.parse(String(opt?.body));
+      const names=body.tools.map((x:{name:string})=>x.name);
+      assert.equal(names.includes('context_view'),false);
+      assert.equal(names.includes('signal'),i===1 || i===2);
+      assert.equal(String(opt?.body).includes('answer-for-tests-'),false);
+      assert.equal(String(opt?.body).includes('imaginary city'),true);
+      if(!i)return finishWithoutCandidate(body.model);
+      return stream(body.model,true,{name:'ctf_submit',args:{candidate:'answer-for-tests-'+row.pair}},calls);
+    });
+    assert.equal(result.cleanup,'released');
+    assert.equal(result.command.network,false);
+    assert.equal(result.accepted,i!==0,JSON.stringify({i,calls,phase:result.phase,reason:result.reason,outcome:result.outcome,
+      pending:result.pending,rounds:result.rounds,requests:result.requests}));
+    await assert.rejects(authorizeBench(other.id,concurrent.rows[0]!.approval,root),/another plan/);
+    const replay=await simulateBench(root,f.id,row.approval,signal(),async()=>assert.fail('Unexpected replay'));
+    assert.equal(result.trialId,replay.trialId);
+  }
+  assert.equal(calls,4);
+  const report=benchReport(f.id,root);
+  assert.equal(report.complete,true);
+  assert.equal(report.valid,4);
+  assert.equal(report.completed,3);
+  assert.equal(report.uniqueSolved,2);
+  assert.equal(report.missing,0);
+  assert.equal(report.nextApproval,null);
+  assert.deepEqual(report.pairs?.map(p=>p.result),['gain','both']);
+  assert.deepEqual(report.arms?.map(x=>[x.setting,x.valid,x.completed]),[['baseline',2,1],['management',2,2]]);
+  assert.equal(report.pending+report.heldMicros,0);
+  using db=new DatabaseSync(file,{readOnly:true});
+  const v=db.prepare('SELECT count(DISTINCT family) AS n,count(*) AS m FROM rt_family WHERE plan=? AND state=?').get(f.id,'exposed');
+  assert.equal(v?.n,2);assert.equal(v?.m,4);
+  const duplicate=await freezeBench(recipe,root);
+  await assert.rejects(selectBench(duplicate.id,ids,root),/not fresh/);
+});
+
+test('T31 benchmark scores stay hidden between the verdict and the end of cleanup',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const {id}=await freezeBench(recipe,root);
+  const {rows}=await selectBench(id,ids,root);
+  const seen:ReturnType<typeof benchReport>[]=[];
+  const cleanup=Evaluation.prototype.cleanup;
+  t.mock.method(Evaluation.prototype,'cleanup',function(this:Evaluation,...args:Parameters<typeof cleanup>){
+    seen.push(benchReport(id,root));
+    return cleanup.apply(this,args);
+  });
+  const done=await simulateBench(root,id,rows[0]!.approval,signal(),async(_url,init)=>
+    stream(JSON.parse(String(init!.body)).model,true,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},1));
+  assert.equal(done.accepted,true);
+  assert.deepEqual(seen.map(r=>r.trials[0]!.cleanup),['held','releasing']);
+  for(const report of seen){
+    assert.equal(report.trials[0]!.phase,'finished');
+    assert.equal(report.nextApproval,null);
+    assert.ok(!('completed' in report) && !('arms' in report));
+    assert.ok(report.trials.every(t=>!('outcome' in t) && !('valid' in t)));
+  }
+  const ready=benchReport(id,root);
+  assert.equal(ready.nextApproval,rows[1]!.approval);
+  assert.ok(!('completed' in ready));
+});
+
+test('T31 benchmark distinguishes a live claim from a terminal refusal before startup',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const {id}=await freezeBench(recipe,root);
+  const {rows}=await selectBench(id,ids,root);
+  const seen:ReturnType<typeof benchReport>[]=[];
+  const enroll=Evaluation.prototype.enroll;
+  t.mock.method(Evaluation.prototype,'enroll',function(this:Evaluation,...args:Parameters<typeof enroll>){
+    seen.push(benchReport(id,root));
+    const result=enroll.apply(this,args);
+    seen.push(benchReport(id,root));
+    this.stop(result.trialId,'permission_error');
+    return result;
+  });
+  await assert.rejects(simulateBench(root,id,rows[0]!.approval,signal(),async()=>assert.fail('Unexpected dispatch')),/already closed/);
+  assert.deepEqual(seen.map(r=>r.trials[0]!.phase),['claimed','planned']);
+  assert.ok(seen.every(r=>r.nextApproval===null && !('completed' in r) && !('outcome' in r.trials[0]!)));
+  const report=benchReport(id,root);
+  assert.equal(report.trials[0]!.phase,'not_started');
+  assert.equal(report.trials[0]!.reason,'permission_error');
+  assert.equal(report.nextApproval,null);
+  assert.equal(report.blockedBy,rows[0]!.approval);
+  assert.deepEqual([report.planned,report.missing,report.unclaimed,report.requests],[4,4,3,0]);
+  assert.deepEqual(report.pairs?.map(pair=>pair.result),['missing','missing']);
+});
+
+test('T31 benchmark distinguishes a provisional family claim from permanent exposure',async t=>{
+  const {root,file,ids,recipe}=lab(t);
+  const {id}=await freezeBench(recipe,root);
+  const {rows}=await selectBench(id,ids,root);
+  const {approval,family}=rows[0]!;
+  using db=new DatabaseSync(file);
+  db.prepare("INSERT INTO rt_family VALUES(?,?,?,'unknown')").run(family,'other-plan','maybe');
+  const pending=benchReport(id,root);
+  assert.equal(pending.familyConflict,'unknown');
+  assert.equal(pending.nextApproval,null);
+  assert.equal(pending.blockedBy,approval);
+  assert.ok(!('completed' in pending) && !('outcome' in pending.trials[0]!));
+  await assert.rejects(authorizeBench(id,approval,root),/another plan/);
+  db.exec("UPDATE rt_family SET state='unsent' WHERE request='maybe'");
+  const released=benchReport(id,root);
+  assert.equal(released.nextApproval,approval);
+  assert.equal(released.familyConflict,undefined);
+  assert.ok(!('completed' in released));
+  assert.equal((await authorizeBench(id,approval,root)).replay,false);
+  db.prepare("INSERT INTO rt_family VALUES(?,?,?,'exposed')").run(family,'other-plan','sent');
+  const lost=benchReport(id,root);
+  assert.equal(lost.familyConflict,'exposed');
+  assert.equal(lost.nextApproval,null);
+  assert.equal(lost.blockedBy,approval);
+  assert.equal(lost.missing,4);
+  assert.equal(lost.trials[0]!.reason,'exposed');
+  await assert.rejects(authorizeBench(id,approval,root),/another plan/);
+});
+
+test('NYU an immediate fake stream cannot starve cancellation after a rejected candidate',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const p=await freezeBench({...recipe,settings:['baseline'],paired:false,totalMicros:250000},root);
+  const {rows}=await selectBench(p.id,[ids[0]!],root);
+  const ctrl=new AbortController();
+  let calls=0;
+  const s=await simulateBench(root,p.id,rows[0]!.approval,ctrl.signal,async()=>{
+    if (++calls>1) throw new Error('unexpected additional fake send');
+    setImmediate(()=>ctrl.abort());
+    return stream('gpt-6.2-sol',true,{name:'ctf_submit',args:{candidate:'wrong'}},1);
+  });
+  assert.equal(calls,1);
+  assert.equal(s.outcome,'cancelled');
+  assert.equal(s.cleanup,'released');
+});
+
+test('NYU records interrupted coverage and rejects altered materials before dispatch',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const f=await freezeBench({...recipe,paired:false,totalMicros:500000},root);
+  const {rows}=await selectBench(f.id,ids,root);
+  const [first,second]=rows;
+  assert.equal(rows.length,2);
+  const file=join(root,'suite-'+f.id,'0','record.bin');
+  chmodSync(file,0o600);writeFileSync(file,'changed');
+  await assert.rejects(authorizeBench(f.id,first!.approval,root),/mismatch/);
+  writeFileSync(file,Buffer.from([0xff,0xfe,0]));chmodSync(file,0o400);
+  const s=await simulateBench(root,f.id,first!.approval,signal(),async()=>{throw new Error('mock transport down');});
+  assert.equal(s.pending,1);
+  assert.equal(s.outcome,'metering_error');
+  await assert.rejects(authorizeBench(f.id,second!.approval,root),/incomplete/);
+  stopBench(f.id,root);
+  const report=benchReport(f.id,root);
+  assert.equal(report.revoked,true);
+  assert.equal(report.missing,2);
+  assert.equal(report.nextApproval,null);
+  await assert.rejects(authorizeBench(f.id,second!.approval,root),/Inactive/);
+});
+
+test('NYU serial management leaves a slot for the Solver and can use its earlier read at handoff',async t=>{
+  const {root,file,ids,recipe}=lab(t);
+  const f=await freezeBench({...recipe,settings:['management'],paired:false,totalMicros:recipe.capMicros},root);
+  const {rows}=await selectBench(f.id,[ids[0]!],root);
+  const roles:string[]=[];
+  let paired=false;
+  const result=await simulateBench(root,f.id,rows[0]!.approval,signal(),async (_url,init)=>{
+    const body=JSON.parse(String(init?.body));
+    const manager=body.tools.some((t:{name:string})=>t.name==='arrange');
+    roles.push(manager?'management':'main');
+    switch(roles.length){
+      case 1:return stream(body.model,true,{name:'signal',args:{kind:'help',reason:'inspect index'}},1);
+      case 2:
+        await new Promise<void>(resolve=>setImmediate(resolve));
+        return stream(body.model,true,{name:'board_read',args:{}},2);
+      case 3:return stream(body.model,true,{name:'signal',args:{kind:'handoff',reason:'pause this attempt'}},3);
+      case 4:{
+        const items=body.input as {type:string;name?:string;call_id?:string}[];
+        const read=items.find(x=>x.type==='function_call' && x.name==='board_read');
+        paired=!!read?.call_id && items.some(x=>x.type==='function_call_output' && x.call_id===read.call_id);
+        return stream(body.model,true,{name:'arrange',args:{op:'start',reason:'start an open exploration'}},4);
+      }
+      case 5:return stream(body.model,true,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},5);
+      default:throw new Error('Unexpected additional send');
+    }
+  });
+  assert.deepEqual(roles,['main','management','main','management','main']);
+  assert.ok(paired);
+  assert.equal(result.accepted,true);
+  assert.equal(result.requests,5);
+  assert.equal(result.rounds,3);
+  assert.equal(result.pending+result.heldMicros,0);
+  assert.equal(result.responseFault,undefined);
+  assert.equal(result.cleanup,'released');
+  assert.equal(result.collaboration?.continued,1);
+  const book=new Ledger(file,Date.now,true);
+  const store=new Evaluation(file,{readOnly:true});
+  try {
+    const job=store.worker(result.trialId).jobId;
+    const waiting=book.events(job).filter(e=>e.name==='waiting');
+    assert.equal(waiting.length,1);
+    assert.equal(book.attempts(job).filter(q=>q.submitted).length,5);
+    assert.equal(book.effects(job).filter(e=>e.kind==='board_read').length,1);
+  } finally {book.close();store.close();}
+  assert.equal(benchReport(f.id,root).complete,true);
+});
+
+test('T07 T28 released auxiliary admissions leave a complete benchmark eligible',async t=>{
+  const {root,ids,recipe}=lab(t);
+  const f=await freezeBench({...recipe,route:'raccoon',settings:['management','baseline'],paired:false,
+    totalMicros:2*recipe.capMicros,minIntervalMs:500},root);
+  const {rows}=await selectBench(f.id,ids,root);
+  let sent=0;
+  const result=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_url,init)=>{
+    const model=JSON.parse(String(init!.body)).model;
+    if(++sent===1)return stream(model,false,{name:'signal',args:{kind:'help',reason:'additional review'}},sent);
+    return stream(model,false,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},sent);
+  });
+  assert.equal(result.requests,2);
+  assert.equal(result.accepted,true);
+  assert.equal(result.responseFault,undefined);
+  assert.equal(result.pending,0);
+  assert.equal(result.measured?.complete,true);
+  assert.equal(benchReport(f.id,root).nextApproval,rows[1]!.approval);
+});
+
+for (const mode of ['unsent','network'] as const) {
+  test('T07 T28 benchmark counts management observations at dispatch / '+mode,async t=>{
+    const {root,file,ids,recipe}=lab(t);
+    const f=await freezeBench({...recipe,route:'raccoon',settings:['management','baseline'],paired:false,
+      totalMicros:2*recipe.capMicros,minIntervalMs:1},root);
+    const {rows}=await selectBench(f.id,ids,root);
+    if (mode==='unsent') {
+      // Expire only the 60-second handoff while Pi is preparing the HTTP request.
+      const now=Date.now,mark=Ledger.prototype.markSent;
+      let offset=0;
+      t.mock.method(Date,'now',()=>now()+offset);
+      t.mock.method(Ledger.prototype,'markSent',function(this:Ledger,...args:Parameters<typeof mark>){
+        const gate=mark.apply(this,args);
+        if (gate.ok && this.attempts(args[0].job).some(a=>a.id===args[1] && a.purpose==='management'))
+          queueMicrotask(()=>{offset=61_000;});
+        return gate;
+      });
+    }
+    const sent:string[]=[];
+    const result=await simulateBench(root,f.id,rows[0]!.approval,signal(),async(_url,init)=>{
+      const body=JSON.parse(String(init!.body));
+      const manager=body.tools.some((tool:{function:{name:string}})=>tool.function.name==='arrange');
+      sent.push(manager?'management':'main');
+      if (manager) throw new Error('Transport failed immediately');
+      if (sent.length===1) return stream(body.model,false,{name:'signal',args:{kind:'end',reason:'done'}},1);
+      return stream(body.model,false,{name:'ctf_submit',args:{candidate:'answer-for-tests-0'}},sent.length);
+    });
+    const db=new Evaluation(file,{readOnly:true}),book=new Ledger(file,Date.now,true);
+    try {
+      const job=db.worker(result.trialId).jobId;
+      const manager=book.attempts(job).find(a=>a.purpose==='management')!;
+      assert.equal(manager.stage,mode==='unsent'?'released':'pending_reconciliation');
+      assert.equal(manager.transportAt===undefined,mode==='unsent');
+      const events=book.events(job);
+      assert.ok(events.some(e=>e.name==='permit' && (e.details as {id:string}).id===manager.id));
+      const details=events.find(e=>e.name==='provider_response')!.details as {observations:{purpose:string}[]};
+      assert.deepEqual(details.observations.map(o=>o.purpose),sent);
+    } finally {book.close();db.close();}
+    assert.equal(result.requests,2);
+    assert.equal(result.pending,mode==='unsent'?0:1);
+    assert.equal(result.accepted,mode==='unsent');
+    assert.equal(result.measured?.complete,mode==='unsent');
+    assert.equal(result.responseFault?.fault,mode==='unsent'?undefined:'network');
+    assert.equal(benchReport(f.id,root).nextApproval,mode==='unsent'?rows[1]!.approval:null);
+  });
+}
+
+for(const mode of ['unknown','metered','revoked'])test('NYU stops after a failed management stream / '+mode,async t=>{
+  const metered=mode==='metered';
+  const {root,file,ids,recipe}=lab(t);
+  const f=await freezeBench({...recipe,settings:['management','baseline'],paired:false,totalMicros:500000,reviewSec:15},root);
+  assert.deepEqual(f.arms.map(a=>a.reviewSec),[15,undefined]);
+  const {rows}=await selectBench(f.id,ids,root);
+  assert.deepEqual((await previewBench(f.id,root)).trials.map(t=>t.reviewSec),[15,undefined]);
+  const approval=rows[0]!.approval;
+  const roles:string[]=[];
+  const result=await simulateBench(root,f.id,approval,signal(),async (_url,init)=>{
+    const body=JSON.parse(String(init?.body));
+    const manager=body.tools.some((t:{name:string})=>t.name==='arrange');
+    roles.push(manager?'management':'main');
+    if(roles.length===1)return stream(body.model,true,{name:'signal',args:{kind:'handoff',reason:'pause this attempt'}},1);
+    if(roles.length===2 && manager)return stream(body.model,true,{name:'board_read',args:{}},2);
+    if(roles.length!==3 || !manager)throw new Error('Unexpected additional send');
+    if(mode==='revoked')stopBench(f.id,root);
+    const response={id:'interrupted',model:body.model};
+    const events=[
+      {type:'response.created',response:{...response,status:'in_progress'}},
+      {type:'response.output_item.added',output_index:0,item:{type:'function_call',name:'arrange',
+        id:'fc_fixture',call_id:'call_fixture',arguments:''}},
+      {type:'response.function_call_arguments.delta',output_index:0,item_id:'fc_fixture',delta:'{"op":"end"'},
+      {type:'response.failed',response:{...response,status:'failed',error:{code:'server_error',message:'fixture outage'},
+        ...(metered && {usage:{input_tokens:60,output_tokens:2,total_tokens:62}})}},
+    ];
+    return new Response(events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),
+      {headers:{'Content-Type':'text/event-stream'}});
+  });
+  const cause=mode==='revoked'?'permission_error':metered?'provider_error':'metering_error';
+  assert.deepEqual(roles,['main','management','management']);
+  assert.equal(result.pending,metered?0:1);
+  assert.equal(result.heldMicros>0,!metered);
+  assert.equal(result.outcome,cause);
+  assert.equal(result.cleanup,'released');
+  const book=new Ledger(file,Date.now,true);
+  const store=new Evaluation(file,{readOnly:true});
+  try {
+    const job=store.worker(result.trialId).jobId;
+    assert.equal(book.state(job).plan.team?.options.reviewSec,15);
+    if(mode!=='revoked')assert.equal(book.state(job).checkpoint.concluded,cause);
+    assert.equal(book.effects(job).filter(e=>e.kind==='arrange').length,0);
+  } finally {book.close();store.close();}
+  const report=benchReport(f.id,root);
+  assert.equal(report.valid,0);
+  assert.equal(report.blockedBy,approval);
+  assert.equal(report.nextApproval,null);
+  assert.equal(report.trials[0]?.collaboration?.managementWakes,1);
+  assert.equal(report.revoked,mode==='revoked');
+  // The Solver explicitly opened a handoff, but no successor was sent.
+  assert.equal(report.trials[0]?.collaboration?.handoffs,1);
+  assert.equal(report.trials[0]?.collaboration?.continued,0);
+  const fault=report.trials[0]?.responseFault;
+  assert.equal(fault?.purpose,'management');
+  assert.equal(fault?.status,200);
+  assert.equal(fault?.fault,'provider_error');
+  assert.equal(fault?.sseEvents,4);
+  assert.deepEqual(fault.streamError,{source:'response.failed',reason:'server_error',event:4,
+    partialTool:true,doneCalls:0,usage:metered?'confirmed':'missing'});
+  assert.ok(!JSON.stringify(report).includes('fixture outage'));
+  await assert.rejects(authorizeBench(f.id,rows[1]!.approval,root),mode==='revoked'?/Inactive/:/incomplete/);
+  const replay=await simulateBench(root,f.id,approval,signal(),async()=>assert.fail('Unexpected replay'));
+  assert.equal(replay.trialId,result.trialId);
+  assert.equal(replay.requests,3);
+});
+
+test('NYU checks legacy exposure and never consults an answer column',async t=>{
+  const {root,ids,recipe}=lab(t);
+  using db=new DatabaseSync(join(root,'claptheflag.db'));
+  db.exec("CREATE TABLE challenge_jobs(eval_run_id,challenge_id);CREATE TABLE eval_runs(id,source);"+
+    "INSERT INTO eval_runs VALUES(1,'nyuctf');INSERT INTO challenge_jobs VALUES(1,'nyuctf:2010:Final:rev:Sample Orbit');");
+  const f=await freezeBench({...recipe,settings:['baseline'],paired:false,totalMicros:250000},root);
+  await assert.rejects(selectBench(f.id,[ids[0]!],root),/Prior benchmark exposure/);
+  const {rows}=await selectBench(f.id,[ids[1]!],root);
+  assert.equal(rows.length,1);
+  db.exec("INSERT INTO challenge_jobs VALUES(1,'nyuctf:2010:Quals:rev:Sample-Harbor2');");
+  await assert.rejects(authorizeBench(f.id,rows[0]!.approval,root),/Prior benchmark exposure/);
+});
+
+function syntheticIndex(t:TestContext) {
+  const base=lab(t);
+  const store=(name:string,text:string)=>writeFileSync(join(base.fixture,name),text,{mode:0o600});
+  const value='colour: violet', size=Buffer.byteLength(value);
+  const oid=createHash('sha1').update('blob '+size+'\0'+value).digest('hex');
+  const rows=[501,502,503].map((task_id,i)=>({task_id,tags:['General Skills'],
+    source:'https://play.picoctf.org/practice/challenge/'+(i?i:1),
+    query:'What colour did the imaginary artist use? '+i,gold:'picoCTF{synthetic-only-'+i+'}'}));
+  store('ic_ctf.json',JSON.stringify(rows));
+  store('assets.json',JSON.stringify([['data/ctf/task_assets/501/notes.txt',size,oid],
+    ['data/ctf/task_assets/501/solution/README.md',45,'ignored']]));
+  store('501.asset',value);
+  const recipe:BenchRecipe={...base.recipe,route:'raccoon',dataset:'InterCode-CTF',
+    settings:['baseline','baseline'],paired:false,allowCompaction:true,totalMicros:500000};
+  return {...base,recipe,store,rows};
+}
+
+test('T25 T31 InterCode keeps public data separate, including prompts without an attachment',async t=>{
+  const {root,fixture,recipe,store}=syntheticIndex(t);
+  assert.throws(()=>benchRecipe({...recipe,route:'sol'}));
+  for (const allowCompaction of [null,1,'false'])assert.throws(()=>benchRecipe({...recipe,allowCompaction} as unknown as BenchRecipe));
+  assert.equal(intercodeTask('ic-503',fixture).raw,undefined);
+  const {id,arms}=await freezeBench(recipe,root);
+  assert.equal(arms[0]?.compaction.authorized,true);
+  const selected=await selectBench(id,['ic-501','ic-503'],root);
+  assert.deepEqual(selected.rows.map(r=>r.asset),['notes.txt',null]);
+  const preview=await previewBench(id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.dataset,'InterCode-CTF');
+  const slot=await authorizeBench(id,preview.trials[0]!.approval,root);
+  assert(!slot.replay);
+  assert.equal(slot.preview.collection,'intercode-benchmark');
+  assert.ok(!JSON.stringify(preview).includes('synthetic-only-'));
+  for(const row of preview.trials){
+    assert.equal(row.recipient,localFlash.baseUrl+'/chat/completions#'+localFlash.id);
+    assert.equal(row.workspaceNetwork,false);
+    assert.equal(row.externalSubmission,false);
+    const result=await simulateBench(root,id,row.approval,signal(),async(url,init)=>{
+      assert.equal(String(url),localFlash.baseUrl+'/chat/completions');
+      const body=JSON.parse(String(init?.body));
+      assert.ok(!/synthetic-only-|expected\.sha256|solution\/|play\.picoctf\.org/.test(String(init?.body)));
+      assert.equal(body.model,localFlash.id);
+      assert.match(String(init?.body),/imaginary artist/);
+      return stream(body.model,false,{name:'ctf_submit',args:{candidate:'picoCTF{synthetic-only-'+(row.ordinal*2)+'}'}},1);
+    });
+    assert.equal(result.cleanup,'released');
+    assert.equal(result.pending,0);
+    assert.equal(result.accepted,true,result.reason??'');
+  }
+  const report=benchReport(id,root);
+  assert.equal(report.currency,'TOK');
+  assert.equal(report.uniqueSolved,2);
+  assert.equal(report.requests,2);
+  assert.equal(report.knownMicros,2*95);
+  assert.equal(report.knownTokens,report.knownMicros);
+  assert.equal(report.arms?.[0]?.sessions.summaryRequests,0);
+  assert.equal(report.heldMicros,0);
+  const next=await freezeBench({...recipe,expires:recipe.expires+1},root);
+  await assert.rejects(selectBench(next.id,['ic-501','ic-503'],root),/not fresh/);
+  store('501.asset','corrupted');
+  await assert.rejects(previewBench(id,root),/mismatch/);
+  assert.equal(benchReport(id,root).uniqueSolved,2);
+});
+
+test('T25 T31 InterCode refuses duplicate source aliases, extra files and unsafe questions before dispatch',async t=>{
+  const {root,fixture,recipe,store,rows}=syntheticIndex(t);
+  const {id}=await freezeBench(recipe,root);
+  await assert.rejects(selectBench(id,['ic-501','ic-502'],root),/Related/);
+  for(const patch of [{query:rows[0]!.gold},{query:'connect to a service'},{tags:['not a passive category']}]){
+    store('ic_ctf.json',JSON.stringify([{...rows[0],...patch}]));
+    assert.throws(()=>intercodeTask('ic-501',fixture));
+  }
+  store('ic_ctf.json',JSON.stringify(rows));
+  for(const asset of ['../notes.txt','script.py','blob.zip','file.pcap','hidden/notes.txt','flag.txt']){
+    store('assets.json',JSON.stringify([['data/ctf/task_assets/501/'+asset,1,'invalid']]));
+    assert.throws(()=>intercodeTask('ic-501',fixture),/Unsupported/);
+  }
+  for(const id of ['501','../ic-501','ic-0501','ic-5010'])assert.throws(()=>intercodeTask(id,fixture));
+});

@@ -4,12 +4,9 @@ import { candidateDigest } from '../src/judging.js';
 import type { Reader } from '../src/evidence/ledger.js';
 import {
   MemoryAgent, type ReviewConfig, type ReviewMeter, type ReviewPackage, type ReviewReply, type Reviewer, type Usage,
-} from '../src/evidence/review.js';
-import { noteReviewer } from '../src/offline/evidence-scenario.js';
-import { OFFLINE_REVIEW } from '../src/offline/memory-bridge.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+} from './evidence-legacy.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, TRIAL } from './evidence-lab.js';
-import { HOST, memoryLab, text } from './memory-lab.js';
 
 const supportsAll = [{ when: () => true, verdict: 'supported' as const, basis: 'synthetic rule' }];
 const timeoutError = () => new DOMException('review deadline', 'TimeoutError');
@@ -328,7 +325,7 @@ test('T07 T23 revived skipped review uses a distinct meter callId per attempt', 
   assert.deepEqual(settledCalls, [{ id: reserved[2]!, usage: { input: 30, output: 10 } }]);
 });
 
-test('T19 T23 dispose aborts all in-flight reviews, settles meter, and bridge.close triggers it', async t => {
+test('T19 T23 dispose aborts all in-flight reviews, settles meter', async t => {
   const l = noteLab(t);
   const signals: AbortSignal[] = [];
   const reviewer = customReviewer(async (_pkg, signal) => {
@@ -359,36 +356,9 @@ test('T19 T23 dispose aborts all in-flight reviews, settles meter, and bridge.cl
   assert.deepEqual([res3.state, res3.reason, signals.length, m.reserved.length], ['failed', 'cancelled', 2, 2]);
   await agent.dispose();
 
-  // Memory bridge close() aborts and settles in-flight reviews without waiting for a 5s timer.
-  let bridgeSignal: AbortSignal | undefined;
-  const bridgeReviewer = customReviewer(async (_pkg, signal) => {
-    bridgeSignal = signal;
-    return await new Promise<ReviewReply>(() => {});
-  });
-  const ml = await memoryLab(t, { reviewer: bridgeReviewer });
-  ml.bind();
-  ml.host.add('c-note', 'ctf_material', { name: 'note.txt' }, NOTE);
-  await ml.host.within(HOST.runId, () => ml.host.collect());
-  const found = JSON.parse(text(await ml.host.within(HOST.runId, () => ml.host.invoke('ask_memory', { query: '确认改用 B 室' })))!);
-  const { before: _b, after: _a, ...ptr } = found.slices[0];
-  await ml.host.invoke('propose_note', {
-    kind: 'fact', topic: 'meeting-room', assertion: '关闭时在途的 B 室', citations: [ptr], verify: false,
-  });
-  const asked = JSON.parse(text(await ml.host.invoke('ask_memory', { query: '关闭时在途的 B 室' }))!);
-  assert.equal(asked.reviews.length, 1);
-  assert.equal(asked.reviews[0].state, 'reviewing');
-  assert.equal(bridgeSignal?.aborted, false);
-  await ml.bridge.close();
-  assert.equal(bridgeSignal?.aborted, true);
-  const report = ml.evaluation.report(ml.trialId);
-  assert.ok(!report.blind);
-  assert.deepEqual([report.usage.memoryReviews, report.usage.pending], [1, 1]);
-  const reviews = ml.evidence.reviews(ml.trialId);
-  assert.equal(reviews.length, 1);
-  assert.deepEqual([reviews[0]?.state, reviews[0]?.reason], ['failed', 'cancelled']);
 });
 
-test('T23 MemoryAgent.ask reviews only matched branch-local cited inferred entries, dedupes repeats, and respects gate', async t => {
+test('Historical control T23 pre-clipping MemoryAgent.ask reviews only matched branch-local cited inferred entries, dedupes repeats, and respects gate', async t => {
   const l = noteLab(t);
   const { store } = l;
   store.registerBranch({ trialId: TRIAL, workerId: 'w1', branchId: 'b1-clean', workspace: 'ws-1', parent: 'b1' });
@@ -485,58 +455,4 @@ test('T23 MemoryAgent.ask reviews only matched branch-local cited inferred entri
   // EvidenceStore.search remains strictly read-only (works on a read-only handle).
   const ro = l.reopen(true);
   assert.ok(ro.search(l.solver, '最后确认的是 B 室').entries.length >= 1);
-});
-
-test('T23 memory-bridge ask_memory triggers on-demand review for inferred notes and attaches review states', async t => {
-  const reviewer = noteReviewer();
-  const ml = await memoryLab(t, { reviewer });
-  ml.bind();
-  ml.host.add('c-note', 'ctf_material', { name: 'note.txt' }, NOTE);
-  await ml.host.within(HOST.runId, () => ml.host.collect());
-
-  // Ordinary query hitting only raw slice -> zero review calls and empty reviews array.
-  const rawAsk = JSON.parse(text(await ml.host.within(HOST.runId, () => ml.host.invoke('ask_memory', { query: '确认改用 B 室' })))!);
-  assert.deepEqual(rawAsk.reviews, []);
-  assert.equal(reviewer.calls, 0);
-  const { before: _b, after: _a, ...ptr } = rawAsk.slices[0];
-
-  // Propose without verify -> stays inferred, zero review calls so far.
-  const proposed = JSON.parse(text(await ml.host.invoke('propose_note', {
-    kind: 'fact', topic: 'meeting-room', assertion: '最后确认的是 B 室', citations: [ptr], verify: false,
-  }))!);
-  assert.equal(reviewer.calls, 0);
-
-  // Querying that inferred claim triggers on-demand review and returns review status.
-  const inferredAsk = JSON.parse(text(await ml.host.invoke('ask_memory', { query: '最后确认的是 B 室' }))!);
-  assert.equal(inferredAsk.reviews.length, 1);
-  assert.equal(inferredAsk.reviews[0].entryId, proposed.entryId);
-  assert.equal(inferredAsk.reviews[0].state, 'reviewing');
-  await ml.bridge.settled();
-  assert.equal(reviewer.calls, 1);
-  assert.equal(ml.evidence.entry(ml.bridge.reader, 'query', proposed.entryId)?.status, 'verified');
-  const report = ml.evaluation.report(ml.trialId);
-  assert.ok(!report.blind);
-  assert.equal(report.usage.memoryReviews, 1);
-
-  // Repeat ask after verification triggers no new review.
-  const repeatAsk = JSON.parse(text(await ml.host.invoke('ask_memory', { query: '最后确认的是 B 室' }))!);
-  assert.deepEqual(repeatAsk.reviews, []);
-  assert.equal(reviewer.calls, 1);
-
-  // Disabled Memory Agent via bridge: ask_memory reports skipped and makes zero calls.
-  const offReviewer = noteReviewer();
-  const off = await memoryLab(t, { review: { ...OFFLINE_REVIEW, memoryAgent: false }, reviewer: offReviewer });
-  off.bind();
-  off.host.add('c-note', 'ctf_material', { name: 'note.txt' }, NOTE);
-  await off.host.within(HOST.runId, () => off.host.collect());
-  const offRaw = JSON.parse(text(await off.host.within(HOST.runId, () => off.host.invoke('ask_memory', { query: '确认改用 B 室' })))!);
-  const { before: _b2, after: _a2, ...offPtr } = offRaw.slices[0];
-  await off.host.invoke('propose_note', {
-    kind: 'fact', topic: 'meeting-room', assertion: '最后确认的是 B 室', citations: [offPtr], verify: false,
-  });
-  const offAsk = JSON.parse(text(await off.host.invoke('ask_memory', { query: '最后确认的是 B 室' }))!);
-  assert.equal(offAsk.reviews.length, 1);
-  assert.deepEqual([offAsk.reviews[0].state, offAsk.reviews[0].reason], ['skipped', 'memory_agent_disabled']);
-  await off.bridge.settled();
-  assert.equal(offReviewer.calls, 0);
 });

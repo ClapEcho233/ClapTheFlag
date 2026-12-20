@@ -1,7 +1,19 @@
 import { DatabaseSync } from 'node:sqlite';
 import { traceKey, type Reader } from '../evidence/ledger.js';
 import { EvidenceStore } from '../evidence/store.js';
-import { AUDITOR } from './run.js';
+import { AUDITOR,evidencePath } from './run.js';
+import { Evaluation } from '../evaluation.js';
+import { OFFLINE_MODEL } from '../runtime/calls.js';
+import { inspectMetadata } from '../evidence/inspection.js';
+
+export function inspectOfflineTrial(database:string,id:string) {
+  const store=new Evaluation(database,{readOnly:true});
+  try {
+    const report=store.report(id);
+    if(report.blind || report.model!==OFFLINE_MODEL)throw new Error('Inspection unavailable');
+    return inspectMetadata(evidencePath(database),report);
+  } finally {store.close();}
+}
 
 const tally = (values: readonly string[]) =>
   Object.fromEntries([...new Set(values)].sort().map(v => [v, values.filter(x => x === v).length]));
@@ -50,16 +62,27 @@ export function inspectEvidence(filename: string, options: { now?: () => number 
         return {
           trialId, access: 'audit' as const, ledgerRev: brief.ledgerRev,
           traces: events.filter(e => e.name === 'trace_recorded').length,
+          inline: events.filter(e => e.name === 'inline_recorded').length,
+          outstandingRetention: store.outstandingRetention(trialId),
           entries: tally(entries.map(e => e.status)),
           kinds: tally(entries.map(e => `${e.status}:${e.kind}`)),
           citations: entries.flatMap(e => e.citations.map(c => {
-            const trace = store.trace(auditor, 'audit', c.traceId, c.version);
+            const trace = store.source(auditor, 'audit', c.traceId, c.version);
+            if (!trace) throw new Error('Source no longer authorized');
             const reason = trace?.risk.withdrawn ?? null;
             const retainUntil = trace?.retainUntil ?? null;
             const located = reason === null ? store.locate(auditor, 'audit', c) : null;
             const expired = reason === null && retainUntil !== null && located !== null && !located.ok && located.reason === 'review_restricted';
             return {
               entryId: e.id, rev: e.rev, status: e.status, ...c,
+              source: trace.source,
+              ...(trace.material && { material: {
+                name: trace.material.name, version: trace.material.version,
+                ...(trace.material.inline && { submitted: {
+                  start: trace.material.inline.start, end: trace.material.inline.end,
+                  fingerprint: trace.material.inline.fingerprint,
+                } }),
+              } }),
               ...(reason !== null || expired ? { quote: '' } : {}),
               check: located ? (located.ok ? 'ok' : located.reason) : 'review_restricted',
               ...(reason !== null ? { withdrawn: { reason, at: withdrawn.get(c.traceId) ?? null } } : {}),

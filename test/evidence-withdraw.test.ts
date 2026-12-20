@@ -8,11 +8,11 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { toSnapshot } from '../src/evidence/capture.js';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewPackage, type Reviewer } from '../src/evidence/review.js';
+import { MemoryAgent, type ReviewPackage, type Reviewer } from './evidence-legacy.js';
 import { sha256 } from '../src/evidence/traces.js';
 import { entryBlock } from '../src/evidence/views.js';
 import { inspectEvidence } from '../src/offline/inspect.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { AUDITOR } from '../src/offline/run.js';
 import { fullConfig, lab, meter, settled, TRIAL } from './evidence-lab.js';
 

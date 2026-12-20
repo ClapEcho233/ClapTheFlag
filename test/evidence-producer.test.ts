@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent } from '../src/evidence/review.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { MemoryAgent } from './evidence-legacy.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, TRIAL } from './evidence-lab.js';
 
 const supportsAll = [{ when: () => true, verdict: 'supported' as const, basis: 'synthetic rule' }];

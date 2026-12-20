@@ -1,16 +1,23 @@
+import type { Binding, Ledger, WorkSettlement } from '../runtime/ledger.js';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
+import { dirname, basename, resolve } from 'node:path';
+import { withdrawLocalTrace, type LocalTrace } from '../runtime/trace.js';
+import { intentBlock, intentFacts, proposeIntent, type Intent, type IntentRecord } from './intents.js';
+import { excerpt, matchesMaterial, segment, windows, type Material, type History, type HistoryFilter } from './materials.js';
+import type { ArchivedField } from './capture.js';
 import {
-  admit, CHANNEL_KINDS, isFact, isOperatorInfo, parseCitation, parseLocateCitation, parseProposal, restricted, traceKey,
-  type Branch, type Entry, type GateContext, type Purpose, type Reader, type TraceStatus,
+  admit, CHANNEL_KINDS, hasCitationSupport, isFact, isOperatorInfo, parseCitation, parseLocateCitation, parseProposal,
+  privateHistory, restricted, traceKey, type Branch, type Entry, type GateContext, type Purpose, type Reader, type TraceStatus,
 } from './ledger.js';
 import type { ReviewPackage, ReviewRequest, ReviewState, ReviewTrigger, Verdict } from './review.js';
 import {
-  contextAround, FIELD_NAMES, findRanges, parseSnapshot, sha256, sliceBytes, snapshotDigest,
+  contextAround, FIELD_NAMES, findRanges, parseSnapshot, sha256, snapshotDigest,
   type FieldName, type FieldMeta, type ToolTrace, type TraceCitation,
 } from './traces.js';
 import {
-  DEFAULT_BUDGET, entryBlock, fit, header, noticeBlock, priorityOf, TOKEN_METHOD,
+  DEFAULT_BUDGET, entryBlock, estimateTokens, fit, header, lookupHeading, noticeBlock, priorityOf, TOKEN_METHOD,
   type Block, type LivingBrief, type Notice, type Visibility,
 } from './views.js';
 
@@ -20,9 +27,11 @@ type Ctx = {
   trialId: string; jobId: string; now: number; ledgerRev: number; bumped: boolean;
   branches: Map<string, Branch>; traces: Map<string, TraceStatus>; entries: Entry[];
   origins: Map<string, TraceCitation>; isolating: Set<string>; useUntil: Map<string, number>;
+  organizerInputs: Map<string, TraceRef[]>;
 };
 type Draft = Omit<Entry, 'id' | 'rev' | 'trialId' | 'ledgerRev' | 'at'>;
 type Viewer = { reader: Reader; purpose: Purpose; gate: GateContext };
+type ConflictSnapshot = { reader: Reader; pkg: ReviewPackage; versions: string[] };
 type ScrubCause = 'withdrawn' | 'expired';
 type BriefSource = { traceId: string; version: number };
 type ScrubPlan = {
@@ -30,7 +39,7 @@ type ScrubPlan = {
   briefUpdates: { id: string; brief: LivingBrief }[];
 };
 type Located =
-  | { ok: true; trace: TraceStatus; text: string; slice: string }
+  | { ok: true; trace: TraceStatus; text: string; offset: number; slice: string }
   | { ok: false; reason: string };
 export type TraceRead =
   | {
@@ -42,7 +51,32 @@ export type SearchResult = {
   entries: Entry[];
   slices: { citation: TraceCitation; before: string; after: string }[];
 };
-export type TraceRef = { traceId: string; version: number; field: FieldName };
+export type TraceRef = {
+  traceId: string; version: number; field: FieldName; start?: number; end?: number; metadataOnly?: true;
+};
+export type Revision = { id: string; rev: number };
+type Sources = { entries: Revision[]; traces: TraceRef[] };
+type Organization = { entryId: string; traces: TraceRef[] };
+export type Receipt = Sources & {
+  name: string; review?: Revision[]; intents?: Revision[];
+  // null records a verified response whose answers were all clipped.
+  semantic?: Sources | null;
+};
+function pointers(sources: Sources) {
+  return {
+    entries: sources.entries.map(({ id, rev }) => ({ id, rev })),
+    traces: sources.traces.map(({ traceId, version, field, start, end, metadataOnly }) =>
+      ({ traceId, version, field, start, end, metadataOnly })),
+  };
+}
+function dependencies(reply: Receipt): Sources {
+  if (!reply.semantic) return reply;
+  return {
+    entries: [...reply.entries, ...reply.semantic.entries],
+    traces: [...reply.traces, ...reply.semantic.traces],
+  };
+}
+type BriefOptions = { workIndex?: boolean; budget?: number; only?: Revision[]; intentView?: boolean; sharedOnly?: boolean };
 export type IsolationRecord = {
   branchId: string; entryId: string | null; rev: number | null; trace: TraceRef | null; reason: string;
   requiredAt: number; confirmedAt: number | null; confirmedBy: string | null;
@@ -57,7 +91,8 @@ class CitationRejected extends Error {
 
 const CONTEXT_BYTES = 160;
 const VISIBILITY_STEPS: Record<Visibility, Visibility[]> = {
-  generated: ['submitted'], submitted: ['visible', 'unknown'], visible: [], unknown: [],
+  generated: ['submitted', 'uncertain', 'unsent'], submitted: ['visible', 'unknown'],
+  visible: [], unknown: ['visible'], uncertain: ['submitted', 'unsent'], unsent: [],
 };
 const noRelations = (): Entry['relations'] => ({
   reason: null, conflictsWith: [], supersededBy: null, restores: null, authorizedBy: null, submission: null,
@@ -77,6 +112,7 @@ function quotable(reader: Reader, purpose: Purpose, gate: GateContext, c: TraceC
 // Fixed raw-free replacement for a program-generated observation whose origin trace was withdrawn or expired.
 function scrubbedAssertion(origin: TraceCitation, trace: TraceStatus | undefined, cause: ScrubCause = 'withdrawn') {
   const reason = cause === 'expired' ? '已因留存到期清除' : '已因撤回留存授权清除';
+  if (trace?.material?.inline) return `材料 ${trace.material.name}@${trace.material.version} 含原文（${reason}）`;
   return origin.field === 'arguments'
     ? trace ? `调用 ${trace.tool}（${trace.callId}）的请求参数含原文（${reason}）`
       : `请求参数含原文（${reason}）`
@@ -136,12 +172,21 @@ const SCHEMA = `
     PRIMARY KEY(trace_id, version), FOREIGN KEY(trace_id, version) REFERENCES ev_traces(id, version));
   CREATE TABLE IF NOT EXISTS ev_brief_raw(brief_id TEXT PRIMARY KEY REFERENCES ev_briefs,
     sources TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS ev_notice_scope(seq INTEGER PRIMARY KEY REFERENCES ev_notices, branch_id TEXT);
+  CREATE TABLE IF NOT EXISTS ev_actions(
+    trial_id TEXT NOT NULL REFERENCES ev_trials, branch_id TEXT NOT NULL REFERENCES ev_branches,
+    reader_id TEXT NOT NULL, purpose TEXT NOT NULL, action TEXT NOT NULL, digest TEXT NOT NULL,
+    state TEXT NOT NULL, refs TEXT, PRIMARY KEY(trial_id,branch_id,purpose,action));
+  CREATE TABLE IF NOT EXISTS ev_intents(
+    id TEXT NOT NULL, rev INTEGER NOT NULL, trial_id TEXT NOT NULL REFERENCES ev_trials,
+    branch_id TEXT NOT NULL REFERENCES ev_branches, action TEXT NOT NULL, data TEXT NOT NULL, invalid TEXT,
+    PRIMARY KEY(id,rev), UNIQUE(trial_id,branch_id,action));
 `;
 // Any brief handed to a context, confirmed visible or not: that context may still hold the text.
-const SUBMITTED_UNCONFIRMED = `('submitted','visible','unknown')`;
+const SUBMITTED_UNCONFIRMED = `('submitted','visible','unknown','uncertain')`;
 
-// Evidence ledger for one or more Jobs. Separate from Saturn's store; may share a file with Evaluation
-// because every table is prefixed. Each change and its audit event commit in one transaction.
+// Each change and its audit event commit in one transaction. Tables are
+// prefixed so an Evaluation ledger can use the same SQLite file.
 export class EvidenceStore {
   readonly #db: DatabaseSync;
   readonly #now: () => number;
@@ -152,8 +197,17 @@ export class EvidenceStore {
   readonly #traceIsolation: boolean;
   readonly #traceUsage: boolean;
   readonly #briefRaw: boolean;
+  readonly #noticeScope: boolean;
+  readonly #hasIntents: boolean;
+  readonly #hasActions: boolean;
+
+  readonly #traceDir: string | undefined;
+  #local: LocalTrace | undefined;
+  #changes: object[] = [];
+  recordChanges(trace:LocalTrace) { this.#local=trace; }
 
   constructor(filename: string, options: Options = {}) {
+    this.#traceDir=basename(filename)==='evidence.sqlite' ? dirname(resolve(filename)) : undefined;
     this.#now = options.now ?? Date.now;
     this.#readOnly = options.readOnly ?? false;
     this.#db = new DatabaseSync(filename, { readOnly: this.#readOnly });
@@ -174,9 +228,113 @@ export class EvidenceStore {
     this.#traceIsolation = hasTable('ev_trace_isolation');
     this.#traceUsage = hasTable('ev_trace_usage');
     this.#briefRaw = hasTable('ev_brief_raw');
+    this.#noticeScope = hasTable('ev_notice_scope');
+    this.#hasIntents = hasTable('ev_intents');
+    this.#hasActions = hasTable('ev_actions');
   }
 
   close() { this.#db.close(); }
+
+  // Only opted-in collaboration trials create this projection. All free text
+  // inherits the full source set. Revocation invalidates the whole checkpoint.
+  teamCheckpoint(trialId:string) {
+    if (!this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_team'").get()) return;
+    const row=this.#db.prepare('SELECT revision,body,expires FROM ev_team WHERE trial_id=?').get(trialId);
+    if (!row) return;
+    if (!row.body || this.#now()>=Number(row.expires)) throw new Error('Collaboration checkpoint unavailable');
+    return {revision:Number(row.revision),body:String(row.body)};
+  }
+
+  hasTeamCheckpoint(trialId:string) {
+    if (!this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_team'").get()) return false;
+    return !!this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=? AND body IS NOT NULL AND expires>?')
+      .get(trialId,this.#now());
+  }
+
+  validTeam(trialId:string,revision:number) {
+    return !!this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=? AND revision=? AND body IS NOT NULL AND expires>?')
+      .get(trialId,revision,this.#now());
+  }
+
+  // The execution ledger commits the new binding before the evidence store
+  // installs its first clean snapshot. A crash here leaves only the previous
+  // revision, whose body may already have been withdrawn.
+  pendingTeamReset(trialId:string,previous?:number) {
+    return !!previous && !!this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=? AND revision=? AND expires>?')
+      .get(trialId,previous,this.#now());
+  }
+
+  // Only a committed change of root may replace a withdrawn checkpoint.
+  // Do not deserialize the old body, even when it is still retained.
+  startCleanTeam(book:Ledger,binding:Binding,body:string,expires:number,limit:number) {
+    const w=book.state(binding.job);
+    const previous=w.collaboration?.clean?.revision;
+    if (!previous || !w.parent || !book.active(binding).ok || !w.plan.team ||
+        w.plan.team.options.storageBytes!==limit || Buffer.byteLength(body)>limit ||
+        this.#now()>=expires || JSON.parse(body).root!==binding.branch) throw new Error('Invalid team reset');
+    return this.#tx(()=>{
+      const row=this.#db.prepare('UPDATE ev_team SET revision=revision+1, body=? WHERE trial_id=? AND revision=? AND expires=?')
+        .run(body,w.plan.trial,previous,expires);
+      if (row.changes!==1) throw new Error('Stale team reset');
+      return previous+1;
+    });
+  }
+
+  saveTeam(trialId:string,previous:number,body:string,expires:number,limit:number) {
+    if (Buffer.byteLength(body)>limit || this.#now()>=expires) throw new Error('Collaboration storage unavailable');
+    return this.#tx(()=>{
+      this.#db.exec('CREATE TABLE IF NOT EXISTS ev_team(trial_id TEXT PRIMARY KEY REFERENCES ev_trials,revision INTEGER NOT NULL,body TEXT,expires INTEGER NOT NULL)');
+      const result=previous===0 ?
+        this.#db.prepare('INSERT INTO ev_team VALUES(?,1,?,?)').run(trialId,body,expires) :
+        this.#db.prepare('UPDATE ev_team SET revision=revision+1,body=? WHERE trial_id=? AND revision=? AND body IS NOT NULL AND expires=?')
+          .run(body,trialId,previous,expires);
+      if (result.changes!==1) throw new Error('Stale collaboration checkpoint');
+      return previous+1;
+    });
+  }
+
+  // Synthetic offline sessions have a fixed retention grant. Stage the next
+  // sanitized continuation here, alongside its evidence, before changing the
+  // pointer in the execution ledger. Only that pointer can select a generation.
+  stageSolver(book:Ledger,binding:Binding,body:string,expires:number) {
+    const w=book.state(binding.job);
+    const trial=w.plan.trial;
+    if (w.plan.team || !book.active(binding).ok || !Number.isSafeInteger(expires) || expires<=this.#now())
+      throw new Error('Invalid solver checkpoint');
+    const checksum=sha256(body);
+    this.#tx(()=>{
+      if(!this.#db.prepare('SELECT 1 FROM ev_branches WHERE id=? AND trial_id=? AND worker_id=?')
+          .get(binding.branch,trial,binding.worker)) throw new Error('Missing solver branch');
+      this.#db.exec('CREATE TABLE IF NOT EXISTS ev_solver(trial_id TEXT NOT NULL REFERENCES ev_trials, branch_id TEXT NOT NULL REFERENCES ev_branches, checksum TEXT NOT NULL, body TEXT NOT NULL, expires INTEGER NOT NULL, PRIMARY KEY(trial_id,branch_id,checksum))');
+      // Keep the previous pointer valid if the process dies before commit.
+      this.#db.prepare('DELETE FROM ev_solver WHERE trial_id=? AND (branch_id<>? OR checksum<>?)')
+        .run(trial,binding.branch,w.checkpoint.history??'');
+      this.#db.prepare('INSERT OR IGNORE INTO ev_solver VALUES(?,?,?,?,?)').run(trial,binding.branch,checksum,body,expires);
+    });
+  }
+
+  solverCheckpoint(book:Ledger,binding:Binding) {
+    const w=book.state(binding.job);
+    if (w.plan.team || !w.checkpoint.history || w.active.branch!==binding.branch || w.active.epoch!==binding.epoch ||
+        w.active.worker!==binding.worker || !this.#hasSolver()) return;
+    const row=this.#db.prepare('SELECT body FROM ev_solver WHERE trial_id=? AND branch_id=? AND checksum=? AND expires>?')
+      .get(w.plan.trial,binding.branch,w.checkpoint.history,this.#now());
+    if (row && sha256(String(row.body))===w.checkpoint.history) return String(row.body);
+  }
+
+  #hasSolver() {
+    return !!this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_solver'").get();
+  }
+
+  clearSolver(trialId:string,now=Number.MAX_SAFE_INTEGER) {
+    if (this.#hasSolver()) this.#db.prepare('DELETE FROM ev_solver WHERE trial_id=? AND expires<=?').run(trialId,now);
+  }
+
+  #clearSessions(trialId:string,now?:number) {
+    this.clearSolver(trialId,now);
+    if (this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_team'").get())
+      this.#db.prepare('UPDATE ev_team SET body=NULL WHERE trial_id=? AND expires<=?').run(trialId,now??Number.MAX_SAFE_INTEGER);
+  }
 
   #tx<T>(fn: () => T, mode: 'write' | 'read' = 'write') {
     if (mode === 'write' && this.#readOnly) throw new Error('Read-only evidence store');
@@ -184,6 +342,8 @@ export class EvidenceStore {
     try {
       const value = fn();
       this.#db.exec('COMMIT');
+      // Never archive a revision or delivery that was rolled back.
+      for (const change of this.#changes) this.#local?.write('memory',change);
       return value;
     } catch (error) {
       // A failed COMMIT may already have rolled back; the original error is the one to report.
@@ -191,7 +351,7 @@ export class EvidenceStore {
         if (this.#db.isTransaction) this.#db.exec('ROLLBACK');
       } catch { /* keep the original error */ }
       throw error;
-    }
+    } finally { this.#changes.length=0; }
   }
 
   #write<T>(trialId: string, fn: (ctx: Ctx) => T) {
@@ -211,9 +371,11 @@ export class EvidenceStore {
       { op: error.op, reason: error.reason, traceId, version, field, start, end }));
   }
 
-  #event(ctx: Pick<Ctx, 'trialId' | 'now'>, name: string, details: object = {}) {
-    this.#db.prepare('INSERT INTO ev_events(trial_id,at,name,details) VALUES(?,?,?,?)')
+  #event(ctx: Pick<Ctx, 'trialId' | 'now'>, name: string, details: object = {}, value?:object) {
+    const row=this.#db.prepare('INSERT INTO ev_events(trial_id,at,name,details) VALUES(?,?,?,?)')
       .run(ctx.trialId, ctx.now, name, JSON.stringify(details));
+    if (this.#local?.trialId===ctx.trialId)
+      this.#changes.push({event:name,seq:Number(row.lastInsertRowid),details,value});
   }
 
   // Every ledger-visible change advances the revision once per transaction and drops cached briefs.
@@ -236,10 +398,15 @@ export class EvidenceStore {
       if (now < Number(trial.last_at)) throw new Error('Regressing clock');
       this.#db.prepare('UPDATE ev_trials SET last_at=? WHERE id=?').run(now, trialId);
     }
+    // The team row survives expiry and revocation with a null body. Neither
+    // event may broaden history access when this ledger is reopened.
+    const team = this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_team'").get() &&
+      this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=?').get(trialId);
     const branches = new Map<string, Branch>();
     for (const r of this.#db.prepare('SELECT id,worker_id,parent,workspace FROM ev_branches WHERE trial_id=?').all(trialId)) {
       branches.set(String(r.id), {
         id: String(r.id), trialId, workerId: String(r.worker_id), parent: nullable(r.parent), workspace: String(r.workspace),
+        ...(team && {team:true as const}),
       });
     }
     const traces = new Map<string, TraceStatus>();
@@ -250,7 +417,8 @@ export class EvidenceStore {
       traces.set(traceKey(String(r.id), Number(r.version)), {
         id: String(r.id), version: Number(r.version), trialId, branchId: String(r.branch_id),
         workerId: branches.get(String(r.branch_id))!.workerId, workspace: String(r.workspace),
-        tool: meta.toolName, callId: String(r.call_id), exit: meta.exit,
+        tool: meta.toolName ?? '', callId: String(r.call_id), exit: meta.exit ?? '',
+        ...(meta.material ? { material: meta.material } : {}),
         tainted: r.tainted !== null, withdrawn: r.withdrawn !== null,
         expired: r.retain_until !== null && now >= Number(r.retain_until),
         fields: { arguments: { ...blank }, result: { ...blank } },
@@ -273,6 +441,16 @@ export class EvidenceStore {
       const e = JSON.parse(String(r.data)) as Entry;
       if (e.author === 'program' && e.citations[0]) origins.set(e.id, e.citations[0]);
     }
+    const organizerInputs = new Map<string, TraceRef[]>();
+    if (this.#hasActions && entries.some(e => e.author === 'memory:organize')) {
+      // Old reservations stored only an array of ranges. Without an explicit
+      // link to a note we cannot infer which explanation used those ranges.
+      for (const row of this.#db.prepare(`SELECT refs FROM ev_actions WHERE trial_id=? AND purpose='organize'
+          AND state='applied' AND json_type(refs)='object'`).all(trialId)) {
+        const { entryId, traces } = JSON.parse(String(row.refs)) as Organization;
+        organizerInputs.set(entryId, traces);
+      }
+    }
     const isolating = new Set<string>([
       ...(!this.#isolation ? [] : this.#db.prepare(
         'SELECT DISTINCT branch_id FROM ev_isolation WHERE trial_id=? AND confirmed_at IS NULL').all(trialId).map(r => String(r.branch_id))),
@@ -282,12 +460,15 @@ export class EvidenceStore {
     const useUntil = new Map<string, number>();
     if (this.#traceUsage) {
       for (const r of this.#db.prepare('SELECT trace_id,version,use_until FROM ev_trace_usage WHERE trial_id=?').all(trialId)) {
-        useUntil.set(traceKey(String(r.trace_id), Number(r.version)), Number(r.use_until));
+        const key = traceKey(String(r.trace_id), Number(r.version));
+        useUntil.set(key, Number(r.use_until));
+        const trace = traces.get(key);
+        if (trace && now >= Number(r.use_until)) trace.usageExpired = true;
       }
     }
     return {
       trialId, jobId: String(trial.job_id), now, ledgerRev: Number(trial.ledger_rev), bumped: false,
-      branches, traces, entries, origins, isolating, useUntil,
+      branches, traces, entries, origins, isolating, useUntil, organizerInputs,
     };
   }
 
@@ -309,7 +490,7 @@ export class EvidenceStore {
       : branch && branch.workerId === reader.workerId ? 'worker' : null;
     return {
       trialId: ctx.trialId, branches: ctx.branches, traces: ctx.traces, access: { identity, raw }, isolating: ctx.isolating,
-      entries: ctx.entries, origins: ctx.origins,
+      entries: ctx.entries, origins: ctx.origins, organizerInputs: ctx.organizerInputs,
     };
   }
 
@@ -323,7 +504,7 @@ export class EvidenceStore {
       purpose: 'query',
       gate: {
         trialId: ctx.trialId, branches: ctx.branches, traces: ctx.traces, access: { identity: 'worker', raw: false },
-        isolating: ctx.isolating, entries: ctx.entries, origins: ctx.origins,
+        isolating: ctx.isolating, entries: ctx.entries, origins: ctx.origins, organizerInputs: ctx.organizerInputs,
       },
     };
   }
@@ -332,6 +513,24 @@ export class EvidenceStore {
     const row = this.#db.prepare('SELECT text FROM ev_fields WHERE trace_id=? AND version=? AND field=?')
       .get(trace.id, trace.version, field);
     return row?.text === null || row?.text === undefined ? null : String(row.text);
+  }
+
+  #windows(ctx: Ctx, v: Viewer, trace: TraceStatus, field: FieldName) {
+    if (!admit(v.reader, v.purpose, { type: 'trace', trace }, v.gate).ok ||
+        restricted(trace, field) || !trace.fields[field].stored) return [];
+    const text = this.#text(trace, field);
+    if (text === null) return [];
+    const branch = v.purpose === 'audit' ? undefined : ctx.branches.get(v.reader.branchId ?? '');
+    return windows(trace, field, text, branch, () => ctx.entries.filter(e =>
+      e.scope === 'shared_ground_truth' && admit(v.reader, v.purpose, { type: 'entry', entry: e }, v.gate).ok));
+  }
+
+  #validRange(ctx: Ctx, viewer: Viewer, ref: TraceRef) {
+    const trace = ctx.traces.get(traceKey(ref.traceId, ref.version));
+    if (!trace || restricted(trace, ref.field) || !admit(viewer.reader, viewer.purpose, { type: 'trace', trace }, viewer.gate).ok) return false;
+    const { start, end } = ref;
+    if (start === undefined || end === undefined) return true;
+    return this.#windows(ctx, viewer, trace, ref.field).some(w => segment(w, start, end) !== null);
   }
 
   // Step one of §5.2: trial, visibility, version, field, byte range and exact quote. 'owner' reads as
@@ -349,12 +548,15 @@ export class EvidenceStore {
     }
     if (!trace.fields[c.field].stored) return { ok: false, reason: 'field_missing' };
     if (restricted(trace, c.field)) return { ok: false, reason: 'review_restricted' };
-    const text = this.#text(trace, c.field);
-    if (text === null) return { ok: false, reason: 'review_restricted' };
-    const slice = sliceBytes(text, c.start, c.end);
-    if (slice === null) return { ok: false, reason: 'range_invalid' };
-    if (slice !== c.quote) return { ok: false, reason: 'quote_mismatch' };
-    return { ok: true, trace, text, slice };
+    const ranges = this.#windows(ctx, v, trace, c.field);
+    if (!ranges.length) return { ok: false, reason: 'review_restricted' };
+    for (const w of ranges) {
+      const slice = segment(w, c.start, c.end);
+      if (slice === null) continue;
+      if (slice !== c.quote) return { ok: false, reason: 'quote_mismatch' };
+      return { ok: true, trace, text: w.text, offset: w.start, slice };
+    }
+    return { ok: false, reason: 'range_invalid' };
   }
 
   #current(ctx: Ctx, entryId: string) {
@@ -368,10 +570,14 @@ export class EvidenceStore {
     return entry.author === 'program' ? ctx.origins.get(entry.id) ?? null : null;
   }
 
-  #dependsOnTrace(ctx: Ctx, entry: Entry, traceId: string, versions?: ReadonlySet<number>): boolean {
-    const match = (c: TraceCitation) => c.traceId === traceId && (versions === undefined || versions.has(c.version));
+  #sources(ctx: Ctx, entry: Entry): TraceRef[] {
     const origin = this.#origin(ctx, entry);
-    return entry.citations.some(match) || (origin !== null && match(origin));
+    const inputs = ctx.organizerInputs.get(entry.id);
+    return origin ? [...entry.citations, origin] : inputs ? [...entry.citations, ...inputs] : entry.citations;
+  }
+
+  #dependsOnTrace(ctx: Ctx, entry: Entry, traceId: string, versions?: ReadonlySet<number>): boolean {
+    return this.#sources(ctx, entry).some(c => c.traceId === traceId && (!versions || versions.has(c.version)));
   }
 
   // Entries leave the store as briefs show them: restricted quotes become empty, and a program
@@ -402,11 +608,10 @@ export class EvidenceStore {
   }
 
   #clean(ctx: Ctx, entry: Entry) {
-    const origin = this.#origin(ctx, entry);
-    const refs = origin ? [...entry.citations, origin] : entry.citations;
-    return refs.every(c => {
+    if (entry.author === 'memory:organize' && !ctx.organizerInputs.has(entry.id)) return false;
+    return this.#sources(ctx, entry).every(c => {
       const trace = ctx.traces.get(traceKey(c.traceId, c.version));
-      return trace && !trace.tainted && !trace.withdrawn && !trace.expired;
+      return trace && !trace.tainted && !trace.withdrawn && !trace.expired && !trace.usageExpired;
     });
   }
 
@@ -427,6 +632,7 @@ export class EvidenceStore {
     if ((entry.status === 'contested' || entry.status === 'superseded') && entry.status !== previous.status) {
       this.#notify(ctx, entry);
     }
+    this.#invalidateIntents(ctx);
     return entry;
   }
 
@@ -436,17 +642,27 @@ export class EvidenceStore {
     this.#event(ctx, 'entry_revised', {
       id: entry.id, rev: entry.rev, status: entry.status, kind: entry.kind, scope: entry.scope,
       reason: entry.relations.reason,
-    });
+    },entry);
   }
 
   // Everyone who was handed any earlier revision gets a revocation notice.
-  #notify(ctx: Ctx, entry: Entry) {
-    const readers = this.#db.prepare(`SELECT DISTINCT reader_id,worker_id FROM ev_consumption
-      WHERE trial_id=? AND entry_id=? AND rev<?`).all(ctx.trialId, entry.id, entry.rev);
+  #notify(ctx: Ctx, entry: Pick<Entry, 'id' | 'rev' | 'topic' | 'status' | 'relations'>, exact = false) {
+    const readers = this.#db.prepare(`SELECT DISTINCT c.reader_id,c.worker_id,s.branch_id FROM ev_consumption c
+      JOIN ev_briefs b ON b.id=c.brief_id LEFT JOIN ev_brief_scope s ON s.brief_id=b.id
+      WHERE c.trial_id=? AND c.entry_id=? AND c.rev${exact ? '=' : '<'}? AND (b.visibility IN ${SUBMITTED_UNCONFIRMED} OR b.id LIKE 'query:%')`)
+      .all(ctx.trialId, entry.id, entry.rev);
+    for (const { branch_id, reader_id, receipt } of this.#indirectContacts(ctx)) {
+      if ([...receipt.entries, ...receipt.intents ?? []].some(e => e.id === entry.id && (exact ? e.rev === entry.rev : e.rev < entry.rev)) &&
+          !readers.some(r => r.reader_id === reader_id && r.branch_id === branch_id)) {
+        readers.push({ reader_id, branch_id, worker_id: ctx.branches.get(branch_id)!.workerId });
+      }
+    }
     for (const r of readers) {
-      this.#db.prepare(`INSERT INTO ev_notices(trial_id,reader_id,worker_id,entry_id,rev,topic,reason,ledger_rev,delivered_in)
+      if (r.branch_id === null && readers.some(other => other.reader_id === r.reader_id && other.branch_id !== null)) continue;
+      const notice = this.#db.prepare(`INSERT INTO ev_notices(trial_id,reader_id,worker_id,entry_id,rev,topic,reason,ledger_rev,delivered_in)
         VALUES(?,?,?,?,?,?,?,?,NULL)`).run(ctx.trialId, String(r.reader_id), nullable(r.worker_id), entry.id, entry.rev,
         entry.topic, entry.relations.reason ?? entry.status, ctx.ledgerRev);
+      this.#db.prepare('INSERT INTO ev_notice_scope VALUES(?,?)').run(notice.lastInsertRowid, nullable(r.branch_id));
     }
     this.#event(ctx, 'revocation_notified', { entryId: entry.id, rev: entry.rev, recipients: readers.length });
   }
@@ -459,6 +675,91 @@ export class EvidenceStore {
       invalidated.push(this.#revise(ctx, entry, { status: 'contested', relations: { ...entry.relations, reason } }));
     }
     return invalidated;
+  }
+
+  #intentHistory(ctx: Ctx, branch?: string): IntentRecord[] {
+    if (!this.#hasIntents) return [];
+    return this.#db.prepare('SELECT data,invalid FROM ev_intents WHERE trial_id=? AND (? IS NULL OR branch_id=?) ORDER BY rowid')
+      .all(ctx.trialId, branch ?? null, branch ?? null).map(row => ({
+        ...JSON.parse(String(row.data)) as Intent, invalid: nullable(row.invalid),
+      }));
+  }
+
+  #intentInvalid(ctx: Ctx, intent: IntentRecord) {
+    if (intent.invalid) return intent.invalid;
+    if (ctx.branches.get(intent.branchId)?.workspace !== intent.workspace) return 'workspace_changed';
+    for (const ref of intentFacts(intent)) {
+      const e = ctx.entries.find(e => e.id === ref.id);
+      if (!e || e.rev !== ref.rev || !isFact(e)) return 'basis_revised';
+      if (!this.#clean(ctx, e)) return 'basis_restricted';
+    }
+    return null;
+  }
+
+  #invalidateIntents(ctx: Ctx) {
+    for (const intent of this.#intentHistory(ctx)) {
+      if (intent.invalid) continue;
+      const reason = this.#intentInvalid(ctx, intent);
+      if (!reason) continue;
+      this.#db.prepare('UPDATE ev_intents SET invalid=? WHERE id=? AND rev=? AND invalid IS NULL').run(reason, intent.id, intent.rev);
+      this.#bump(ctx);
+      this.#notify(ctx, {
+        id: intent.id, rev: intent.rev, topic: '意图', status: 'inferred',
+        relations: { ...noRelations(), reason: '依据失效' },
+      }, true);
+      this.#event(ctx, 'intent_invalidated', { id: intent.id, rev: intent.rev, reason });
+    }
+  }
+
+  #intents(ctx: Ctx, reader: Reader, purpose: Purpose, includePrevious = false): Intent[] {
+    if (!['main', 'compaction', 'query'].includes(purpose) || !reader.branchId) return [];
+    const gate = this.#gate(ctx, reader, 'query');
+    if (gate.access.identity !== 'worker' || ctx.isolating.has(reader.branchId)) return [];
+    const history = this.#intentHistory(ctx, reader.branchId);
+    const current = new Map(history.map(i => [i.id, i.rev]));
+    return history.flatMap(record => {
+      if (!includePrevious && current.get(record.id) !== record.rev || this.#intentInvalid(ctx, record)) return [];
+      if (!intentFacts(record).every(r => ctx.entries.some(e => e.id === r.id && e.rev === r.rev &&
+        admit(reader, 'query', { type: 'entry', entry: e }, gate).ok))) return [];
+      const { invalid: _, ...i } = record;
+      if (i.relation && !history.some(parent => parent.id === i.relation!.id && parent.rev === i.relation!.rev &&
+          !this.#intentInvalid(ctx, parent))) delete i.relation;
+      return [i];
+    });
+  }
+
+  intents(reader: Reader, purpose: Purpose = 'query', includePrevious = false) {
+    return this.#read(reader.trialId, ctx => this.#intents(ctx, reader, purpose, includePrevious));
+  }
+
+  // Only a tool action in progress can append an intent. It shares the
+  // transaction with its checked fact revisions, edit conflict and audit.
+  writeIntent(reader: Reader, action: string, input: Record<string, unknown>) {
+    return this.#write(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      const branch = ctx.branches.get(reader.branchId ?? '');
+      if (!branch || gate.access.identity !== 'worker' || ctx.isolating.has(branch.id)) throw new Error('Intent writer unavailable');
+      const claim = this.#db.prepare(`SELECT digest FROM ev_actions WHERE trial_id=? AND branch_id=? AND reader_id=?
+        AND purpose='tool' AND action=? AND state='started'`).get(ctx.trialId, branch.id, reader.id, action);
+      if (claim?.digest !== sha256(JSON.stringify(['propose_note', input]))) throw new Error('Unbound intent');
+      this.#invalidateIntents(ctx);
+      const visible = ctx.entries.filter(e => isFact(e) && (e.conditions.branchId === branch.id || e.scope === 'shared_ground_truth') &&
+        admit(reader, 'query', { type: 'entry', entry: e }, gate).ok);
+      const intent = proposeIntent(input, {
+        reader, workspace: branch.workspace, action, ledgerRev: this.#bump(ctx), visible,
+        history: this.#intentHistory(ctx, branch.id),
+        resultAction: ref => visible.some(e => e.id === ref.id && e.rev === ref.rev &&
+          e.conditions.branchId === branch.id && e.citations.some(c => {
+            const t = ctx.traces.get(traceKey(c.traceId, c.version));
+            return t?.branchId === branch.id && !!t.material && c.field === 'result' &&
+              this.#locate(ctx, c, { reader, purpose: 'query', gate }).ok;
+          })),
+      });
+      this.#db.prepare('INSERT INTO ev_intents VALUES(?,?,?,?,?,?,NULL)')
+        .run(intent.id, intent.rev, ctx.trialId, branch.id, action, JSON.stringify(intent));
+      this.#event(ctx, 'intent_revised', { id: intent.id, rev: intent.rev, action, state: intent.state },intent);
+      return intent;
+    });
   }
 
   // ---- identity and bindings -------------------------------------------------------------
@@ -485,7 +786,7 @@ export class EvidenceStore {
     this.#write(input.trialId, ctx => {
       const existing = ctx.branches.get(branchId);
       if (existing) {
-        if (existing.workerId !== workerId || existing.parent !== parent) throw new Error('Branch identity changed');
+        if (existing.workerId !== workerId || existing.parent !== parent || existing.workspace !== workspace) throw new Error('Branch identity changed');
         return;
       }
       if (this.#db.prepare('SELECT 1 FROM ev_branches WHERE id=?').get(branchId)) throw new Error('Branch belongs to another trial');
@@ -526,18 +827,80 @@ export class EvidenceStore {
       branch.workspace = workspace;
       for (const entry of [...ctx.entries]) {
         if (entry.conditions.branchId !== branchId || entry.conditions.workspace === workspace) continue;
-        if (entry.status === 'superseded' || !entry.citations.length) continue;
+        if (entry.status === 'superseded' || !entry.citations.length ||
+            entry.citations.every(c => ctx.traces.get(traceKey(c.traceId, c.version))?.material?.inline)) continue;
         this.#revise(ctx, entry, { status: 'superseded', relations: { ...entry.relations, reason: 'workspace_changed' } });
       }
+      this.#invalidateIntents(ctx);
     });
   }
 
   // ---- traces -------------------------------------------------------------------------------
 
+  // Inline material is a versioned source in the same archive. It has no
+  // tool invocation, tool status, execution record or trace_recorded event.
+  putInline(reader: Reader, material: Material, field: ArchivedField, options: { retainUntil?: number; useUntil?: number }) {
+    const origin = material.inline;
+    if (!origin) throw new Error('Expected an inline origin');
+    return this.#write(reader.trialId, ctx => {
+      const branch = ctx.branches.get(reader.branchId ?? '');
+      if (!branch || branch.workerId !== reader.workerId) throw new Error('Invalid reader');
+      const storageKey = 'inline:' + sha256(JSON.stringify([branch.id, origin.requestId, material.name, material.version]));
+      const digest = sha256(JSON.stringify([material, field]));
+      const retainUntil = options.retainUntil;
+      if (field.state === 'stored' && (!retainUntil || retainUntil <= ctx.now || origin.delivery !== 'submitted')) {
+        throw new Error('Missing inline retention or submission');
+      }
+      const old = this.#db.prepare('SELECT id,digest,retain_until FROM ev_traces WHERE trial_id=? AND call_id=?')
+        .get(ctx.trialId, storageKey);
+      if (old) {
+        const traceId = String(old.id);
+        if (old.digest === digest) return { traceId, version: 1 };
+        const key = traceKey(traceId, 1);
+        const stored = ctx.traces.get(key)!;
+        const expected = { ...material, inline: { ...origin, delivery: 'unknown' } };
+        if (stored.tainted || stored.withdrawn || stored.expired || stored.usageExpired ||
+            origin.delivery === 'unknown' || JSON.stringify(stored.material) !== JSON.stringify(expected) ||
+            old.retain_until !== (retainUntil ?? null) || ctx.useUntil.get(key) !== options.useUntil) {
+          throw new Error('Inline delivery changed');
+        }
+        this.#db.prepare('UPDATE ev_traces SET digest=?,meta=? WHERE id=? AND version=1')
+          .run(digest, JSON.stringify({ material }), traceId);
+        this.#db.prepare("DELETE FROM ev_fields WHERE trace_id=? AND version=1 AND field='result'").run(traceId);
+        this.#putField(traceId, 1, 'result', field);
+        this.#bump(ctx);
+        this.#event(ctx, 'inline_reconciled', { traceId, delivery: origin.delivery });
+        return { traceId, version: 1 };
+      }
+      const traceId = randomUUID();
+      this.#db.prepare('INSERT INTO ev_traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
+        traceId, 1, ctx.trialId, branch.id, storageKey, branch.workspace, digest, JSON.stringify({ material }),
+        ctx.now, retainUntil ?? null, null, null);
+      if (options.useUntil !== undefined) {
+        this.#db.prepare('INSERT INTO ev_trace_usage VALUES(?,?,?,?)').run(traceId, 1, ctx.trialId, options.useUntil);
+      }
+      this.#putField(traceId, 1, 'result', field);
+      this.#putField(traceId, 1, 'arguments', { state: 'missing', reason: 'not_permitted_by_retention' });
+      this.#bump(ctx);
+      this.#event(ctx, 'inline_recorded', { traceId, ...material });
+      return { traceId, version: 1 };
+    });
+  }
+
+  #putField(traceId: string, version: number, name: FieldName, f: ArchivedField, withdrawnAt?: number) {
+    this.#db.prepare('INSERT INTO ev_fields VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
+      traceId, version, name, f.state, f.state === 'stored' && withdrawnAt === undefined ? f.text : null,
+      f.state === 'stored' ? f.sha256 : null, f.state === 'stored' ? f.bytes : null,
+      f.state === 'stored' ? +f.truncated : 0, f.state === 'stored' ? +f.hostRedacted : 0,
+      f.state === 'stored' ? f.modeRedactions : 0, f.state === 'missing' ? f.reason : null,
+      f.state === 'stored' ? withdrawnAt ?? null : null);
+  }
+
   // Ownership comes from the caller's binding; the payload's own run and session must match it.
-  putSnapshot(binding: { trialId: string; branchId: string }, input: unknown, options: { retainUntil?: number; useUntil?: number } = {}) {
+  putSnapshot(binding: { trialId: string; branchId: string }, input: unknown, options: { retainUntil?: number; useUntil?: number; material?: Material } = {}) {
     const snapshot = parseSnapshot(input);
-    const digest = snapshotDigest(snapshot);
+    if (snapshot.callId.startsWith('inline:') || options.material?.inline) throw new Error('Invalid tool source');
+    const digest = options.material ? sha256(JSON.stringify([snapshot, options.material])) : snapshotDigest(snapshot);
     return this.#write(binding.trialId, ctx => {
       const branch = ctx.branches.get(binding.branchId);
       if (!branch) throw new Error('Unknown branch for this trial');
@@ -562,19 +925,13 @@ export class EvidenceStore {
       const version = rows.length + 1;
       const { fields, ...meta } = snapshot;
       this.#db.prepare('INSERT INTO ev_traces VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
-        traceId, version, ctx.trialId, branch.id, snapshot.callId, branch.workspace, digest, JSON.stringify(meta),
+        traceId, version, ctx.trialId, branch.id, snapshot.callId, branch.workspace, digest, JSON.stringify({ ...meta, material: options.material }),
         ctx.now, retainUntil, nullable(first?.tainted), nullable(first?.withdrawn));
       if (useUntil !== null) {
         this.#db.prepare('INSERT INTO ev_trace_usage VALUES(?,?,?,?)').run(traceId, version, ctx.trialId, useUntil);
       }
       for (const name of FIELD_NAMES) {
-        const f = fields[name];
-        const stored = f.state === 'stored' && first?.withdrawn == null;
-        this.#db.prepare('INSERT INTO ev_fields VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
-          traceId, version, name, f.state, stored ? f.text : null, f.state === 'stored' ? f.sha256 : null,
-          f.state === 'stored' ? f.bytes : null, f.state === 'stored' ? +f.truncated : 0,
-          f.state === 'stored' ? +f.hostRedacted : 0, f.state === 'stored' ? f.modeRedactions : 0,
-          f.state === 'missing' ? f.reason : null, f.state === 'stored' && !stored ? ctx.now : null);
+        this.#putField(traceId, version, name, fields[name], first?.withdrawn == null ? undefined : ctx.now);
       }
       this.#bump(ctx);
       this.#event(ctx, 'trace_recorded', { traceId, version, callId: snapshot.callId, tool: snapshot.toolName });
@@ -582,10 +939,98 @@ export class EvidenceStore {
     });
   }
 
+  // The snapshot digest stays immutable. Publish the separately verified
+  // receipt only after the runtime journal has committed the effect.
+  #publication(ctx: Ctx, trace: TraceStatus) {
+    const row = this.#db.prepare(`SELECT details FROM ev_events WHERE trial_id=? AND name='work_settled'
+      AND json_extract(details,'$.traceId')=? AND json_extract(details,'$.version')=? LIMIT 1`)
+      .get(ctx.trialId, trace.id, trace.version);
+    return row ? JSON.parse(String(row.details)) as WorkSettlement & { action: string; snapshot?: string } : undefined;
+  }
+
+  workReadable(reader: Reader, book: Ledger, binding: Binding) {
+    const branch=reader.branchId;
+    if (!branch || !reader.workerId || !book.active(binding).ok) return false;
+    const proof=book.workProof(binding,branch,reader.workerId);
+    if (!proof) return false;
+    const committed = book.effects(binding.job).filter(e => e.state === 'done' && e.work?.commit &&
+      e.work.branch === branch);
+    if (!committed.length) return true;
+    return this.#read(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      return ctx.jobId === binding.job && !ctx.isolating.has(branch) && committed.every(e => {
+        const ref = e.work!.settlement;
+        const t = ref && ctx.traces.get(traceKey(ref.traceId, ref.version));
+        return e.work!.workspace===proof && t && t.branchId === branch && t.callId === e.id && !restricted(t, 'result') &&
+          admit(reader, 'query', { type: 'trace', trace: t }, gate).ok;
+      });
+    });
+  }
+
+  reconcileWork(reader: Reader, book: Ledger, binding: Binding, only?: string) {
+    const w = book.state(binding.job);
+    const branch=reader.branchId;
+    const proof=branch && reader.workerId && book.workProof(binding,branch,reader.workerId);
+    if (!proof || !branch || w.plan.trial !== reader.trialId ||
+        !book.active(binding).ok || !book.verifyWork(binding)) throw new Error('Inactive work reconciliation');
+    const effects = book.effects(binding.job).filter(e => e.state === 'done' && e.work?.settlement &&
+      e.work.branch === branch && e.work.workspace === proof && (!only || e.id === only));
+    if (only && effects.length !== 1) throw new Error('Unknown work receipt');
+    if (!effects.length) return;
+    this.#write(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      for (const effect of effects) {
+        const { commit, settlement } = effect.work!;
+        const receipt = settlement!;
+        const status = ctx.traces.get(traceKey(receipt.traceId, receipt.version));
+        if (!status || restricted(status, 'result') || status.branchId !== branch || status.callId !== effect.id ||
+            status.tool !== effect.kind || ctx.jobId !== binding.job || gate.access.identity !== 'worker' ||
+            !admit(reader, 'query', { type: 'trace', trace: status }, gate).ok ||
+            (receipt.publication === 'committed') !== !!commit) throw new Error('Work receipt not admissible');
+        const previous = this.#publication(ctx, status);
+        const value = { ...receipt, action: effect.id, ...(commit && { snapshot: commit.hash }) };
+        if (previous) {
+          if (JSON.stringify(previous) !== JSON.stringify(value)) throw new Error('Work receipt mismatch');
+          continue;
+        }
+        this.#event(ctx, 'work_settled', value);
+        this.#bump(ctx);
+      }
+    });
+  }
+
+  // Rebuild from admitted, settled attempts. No second copy of paths, code or output.
+  #workIndex(ctx: Ctx, reader: Reader) {
+    const gate = this.#gate(ctx, reader, 'query');
+    if (!reader.branchId || gate.access.identity !== 'worker' || ctx.isolating.has(reader.branchId)) return [];
+    const goals = this.#intents(ctx, reader, 'query', true);
+    return this.#db.prepare(`SELECT details FROM ev_events WHERE trial_id=? AND name='work_settled'
+      ORDER BY seq DESC`).all(ctx.trialId).flatMap(row => {
+      const r = JSON.parse(String(row.details)) as WorkSettlement & { action: string; snapshot?: string };
+      const t = ctx.traces.get(traceKey(r.traceId, r.version));
+      if (!r.index || !t || t.branchId !== reader.branchId || t.callId !== r.action || t.tainted ||
+          t.usageExpired || restricted(t, 'result') || t.workspace !== ctx.branches.get(reader.branchId)?.workspace ||
+          !admit(reader, 'query', { type: 'trace', trace: t }, gate).ok) return [];
+      const { goal } = r.index;
+      if (goal && !goals.some(g => g.id === goal.id && g.rev === goal.rev)) return [];
+      return [{ ...r, tool: t.tool, inputs: t.material?.versions, historical: true }];
+    });
+  }
+
+  workFor(reader: Reader, id: string) {
+    return this.#read(reader.trialId, ctx => this.#workIndex(ctx, reader).filter(r =>
+      r.action === id || r.traceId === id || r.index?.goal?.id === id || r.index?.scriptVersion === id ||
+      r.index?.changes.some(c => c.version === id)));
+  }
+
   #toolTrace(ctx: Ctx, status: TraceStatus): ToolTrace {
     const row = this.#db.prepare('SELECT digest,meta,captured_at,retain_until,tainted,withdrawn FROM ev_traces WHERE id=? AND version=?')
       .get(status.id, status.version) as Row;
     const meta = JSON.parse(String(row.meta));
+    const receipt = restricted(status, 'result') || status.tainted || status.usageExpired ? undefined : this.#publication(ctx, status);
+    // Goal references need a separate same-branch admission, even on a raw grant.
+    const { index: _index, ...publication } = receipt ?? {};
+    const work = receipt && publication as Omit<typeof receipt, 'index'>;
     const fields = {} as Record<FieldName, FieldMeta>;
     for (const f of this.#db.prepare('SELECT * FROM ev_fields WHERE trace_id=? AND version=?').all(status.id, status.version)) {
       fields[String(f.field) as FieldName] = {
@@ -597,7 +1042,8 @@ export class EvidenceStore {
     return {
       id: status.id, version: status.version, trialId: ctx.trialId, jobId: ctx.jobId, workerId: status.workerId,
       branchId: status.branchId, workspace: status.workspace, callId: status.callId, tool: meta.toolName,
-      exit: meta.exit, effect: meta.effect, errorCode: meta.errorCode, durationMs: meta.durationMs,
+      exit: meta.exit, effect: work?.publication === 'committed' ? 'applied' : meta.effect,
+      ...(work && { work }), errorCode: meta.errorCode, durationMs: meta.durationMs,
       digest: String(row.digest), capturedAt: Number(row.captured_at),
       retainUntil: row.retain_until === null ? null : Number(row.retain_until), fields,
       risk: {
@@ -611,8 +1057,25 @@ export class EvidenceStore {
   trace(reader: Reader, purpose: 'query' | 'audit', traceId: string, version: number): ToolTrace | null {
     return this.#read(reader.trialId, ctx => {
       const status = ctx.traces.get(traceKey(traceId, version));
-      if (!status || !admit(reader, purpose, { type: 'trace', trace: status }, this.#gate(ctx, reader, purpose)).ok) return null;
+      if (!status || status.material?.inline ||
+          !admit(reader, purpose, { type: 'trace', trace: status }, this.#gate(ctx, reader, purpose)).ok) return null;
       return this.#toolTrace(ctx, status);
+    });
+  }
+
+  source(reader: Reader, purpose: 'query' | 'audit', traceId: string, version: number) {
+    return this.#read(reader.trialId, ctx => {
+      const status = ctx.traces.get(traceKey(traceId, version));
+      if (!status || !admit(reader, purpose, { type: 'trace', trace: status }, this.#gate(ctx, reader, purpose)).ok) return null;
+      const { branchId, capturedAt, digest, fields, retainUntil, risk } = this.#toolTrace(ctx, status);
+      const material = status.material;
+      return {
+        traceId, version, branchId, capturedAt, digest, retainUntil, risk,
+        useUntil: ctx.useUntil.get(traceKey(traceId, version)) ?? null,
+        ...(material?.inline ? { source: 'inline' as const, fields: { result: fields.result } } :
+          { source: 'tool' as const, fields, action: status.callId }),
+        ...(material && { material }),
+      };
     });
   }
 
@@ -622,21 +1085,25 @@ export class EvidenceStore {
     return this.#read(reader.trialId, ctx => {
       const status = ctx.traces.get(traceKey(ref.traceId, ref.version));
       if (!status) return { status: 'denied', reason: 'unknown_trace' };
-      const decision = admit(reader, purpose, { type: 'trace', trace: status }, this.#gate(ctx, reader, purpose));
+      const gate = this.#gate(ctx, reader, purpose);
+      const decision = admit(reader, purpose, { type: 'trace', trace: status }, gate);
       if (!decision.ok) return { status: 'denied', reason: decision.reason };
       const meta = this.#toolTrace(ctx, status).fields[ref.field];
       if (meta.state === 'missing') return { status: 'missing', reason: meta.reason ?? 'missing' };
       if (restricted(status, ref.field)) {
         return { status: 'restricted', reason: status.withdrawn ? 'access_withdrawn' : status.expired ? 'retention_expired' : 'purged' };
       }
-      const text = this.#text(status, ref.field);
-      if (text === null) return { status: 'restricted', reason: 'purged' };
+      const ranges = this.#windows(ctx, { reader, purpose, gate }, status, ref.field);
+      if (!ranges.length) return { status: 'denied', reason: 'range_invalid' };
       const base = { sha256: meta.sha256!, truncated: meta.truncated, hostRedacted: meta.hostRedacted, modeRedactions: meta.modeRedactions };
-      if (ref.start === undefined && ref.end === undefined) return { status: 'ok', text, before: null, after: null, ...base };
+      if (ref.start === undefined && ref.end === undefined) return { status: 'ok', text: ranges[0]!.text, before: null, after: null, ...base };
       if (ref.start === undefined || ref.end === undefined) return { status: 'denied', reason: 'range_invalid' };
-      const slice = sliceBytes(text, ref.start, ref.end);
-      if (slice === null) return { status: 'denied', reason: 'range_invalid' };
-      return { status: 'ok', text: slice, ...contextAround(text, ref.start, ref.end, CONTEXT_BYTES), ...base };
+      for (const w of ranges) {
+        const slice = segment(w, ref.start, ref.end);
+        if (slice !== null) return { status: 'ok', text: slice,
+          ...contextAround(w.text, ref.start - w.start, ref.end - w.start, CONTEXT_BYTES), ...base };
+      }
+      return { status: 'denied', reason: 'range_invalid' };
     });
   }
 
@@ -649,7 +1116,7 @@ export class EvidenceStore {
       }
       const located = this.#locate(ctx, citation, { reader, purpose, gate: this.#gate(ctx, reader, purpose) });
       if (!located.ok) return located;
-      return { ok: true as const, ...contextAround(located.text, citation.start, citation.end, CONTEXT_BYTES) };
+      return { ok: true as const, ...contextAround(located.text, citation.start - located.offset, citation.end - located.offset, CONTEXT_BYTES) };
     });
   }
 
@@ -657,10 +1124,9 @@ export class EvidenceStore {
   suggest(reader: Reader, purpose: 'query' | 'audit', ref: { traceId: string; version: number; field: FieldName }, quote: string) {
     return this.#read(reader.trialId, ctx => {
       const status = ctx.traces.get(traceKey(ref.traceId, ref.version));
-      if (!status || !admit(reader, purpose, { type: 'trace', trace: status }, this.#gate(ctx, reader, purpose)).ok) return [];
-      if (!status.fields[ref.field].stored || restricted(status, ref.field)) return [];
-      const text = this.#text(status, ref.field);
-      return text === null ? [] : findRanges(text, quote).map(r => ({ ...ref, start: r.start, end: r.end, quote: r.exact }));
+      if (!status) return [];
+      return this.#windows(ctx, { reader, purpose, gate: this.#gate(ctx, reader, purpose) }, status, ref.field).flatMap(w =>
+        findRanges(w.text, quote).map(r => ({ ...ref, start: w.start + r.start, end: w.start + r.end, quote: r.exact })));
     });
   }
 
@@ -686,12 +1152,14 @@ export class EvidenceStore {
       const same = ctx.entries.find(e => ids.has(e.id));
       if (same?.status === 'observed' && JSON.stringify(same.citations) === key) return same;
       if (same) throw new Error('Observation was revoked; restoring needs new evidence');
-      const assertion = citation.field === 'arguments'
+      const assertion = trace.material?.inline
+        ? `材料 ${trace.material.name}@${trace.material.version} 含原文「${citation.quote}」`
+        : citation.field === 'arguments'
         ? `调用 ${trace.tool}（${trace.callId}）的请求参数含原文「${citation.quote}」`
         : `调用 ${trace.tool}（${trace.callId}）以 ${trace.exit} 结束，返回含原文「${citation.quote}」`;
       return this.#create(ctx, {
         zone: 'ledger', scope: `branch:${trace.branchId}`, status: 'observed', kind: 'fact',
-        topic: `${trace.tool}/${citation.field}`, assertion, citations: [citation],
+        topic: trace.material?.inline ? trace.material.name : `${trace.tool}/${citation.field}`, assertion, citations: [citation],
         conditions: { branchId: trace.branchId, workspace: trace.workspace, appliesTo: null, reopenWhen: null },
         author: 'program', reviewer: null,
         verification: { method: 'program_quote', basis: 'exact quote of the archived field', requestId: null },
@@ -700,16 +1168,49 @@ export class EvidenceStore {
     });
   }
 
-  // propose_note: proposal zone only, always inferred, current branch or worker scope.
-  propose(reader: Reader, input: unknown): Entry {
+  // A reviewer may keep just part of the cited text. Compare to revision 1
+  // only for a direct proposal -> verification transition. A later contest,
+  // change of scope or restoration cannot make an earlier basis reusable.
+  #sameProposalBasis(entry: Entry, citations: TraceCitation[]) {
+    const wanted = JSON.stringify(citations);
+    if (JSON.stringify(entry.citations) === wanted) return true;
+    if (entry.rev !== 2 || entry.status !== 'verified' || !entry.verification?.requestId) return false;
+    const row = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=1').get(entry.id);
+    if (!row) return false;
+    const initial = JSON.parse(String(row.data)) as Entry;
+    return initial.status === 'inferred' && initial.scope === entry.scope && JSON.stringify(initial.citations) === wanted;
+  }
+
+  // New propose_note writes are always inferred, current branch or worker scope.
+  propose(reader: Reader, input: unknown, organizerAction?: string): Entry {
     const proposal = parseProposal(input);
     return this.#write(reader.trialId, ctx => {
       const gate = this.#gate(ctx, reader, 'query');
       const branch = ctx.branches.get(reader.branchId ?? '');
       if (gate.access.identity !== 'worker' || !branch) throw new Error('Only a registered worker can propose');
+      let inputs: TraceRef[] | undefined;
+      if (organizerAction !== undefined) {
+        const row = this.#db.prepare(`SELECT refs FROM ev_actions WHERE trial_id=? AND branch_id=? AND reader_id=?
+          AND purpose='organize' AND action=? AND state='started' AND json_type(refs)='array'`)
+          .get(ctx.trialId, branch.id, reader.id, organizerAction);
+        if (proposal.kind !== 'note' || proposal.scope !== 'branch' || !row) throw new Error('Invalid organizer proposal');
+        inputs = JSON.parse(String(row.refs)) as TraceRef[];
+        const viewer = this.#owner(ctx, branch.id);
+        if (!inputs.length || !inputs.every(c => this.#validRange(ctx, viewer, c))) throw new Error('Stale organizer input');
+      }
       for (const citation of proposal.citations) {
         const located = this.#locate(ctx, citation, { reader, purpose: 'query', gate });
         if (!located.ok) throw new CitationRejected('propose', located.reason, citation);
+      }
+      const scope: Entry['scope'] = proposal.scope === 'worker' ? `worker:${branch.workerId}` : `branch:${branch.id}`;
+      if (organizerAction === undefined) {
+        const existing = ctx.entries.find(e => e.conditions.branchId === branch.id && e.scope === scope &&
+          e.author === `worker:${branch.workerId}` && e.kind === proposal.kind && e.topic === proposal.topic &&
+          e.assertion === proposal.assertion && e.conditions.appliesTo === proposal.appliesTo &&
+          e.conditions.reopenWhen === proposal.reopenWhen &&
+          JSON.stringify(e.relations.submission) === JSON.stringify(proposal.submission) &&
+          admit(reader, 'query', { type: 'entry', entry: e }, gate).ok && this.#sameProposalBasis(e, proposal.citations));
+        if (existing) return this.#shown(ctx, reader, 'query', gate, existing);
       }
       // A retracted assertion returns only on evidence none of its revisions relied on, as restore requires.
       for (const old of ctx.entries) {
@@ -721,14 +1222,19 @@ export class EvidenceStore {
           throw new Error(`retracted_requires_new_evidence: entry ${old.id} was ${old.status}; cite evidence it has not used`);
         }
       }
-      return this.#create(ctx, {
-        zone: 'proposal', scope: proposal.scope === 'worker' ? `worker:${branch.workerId}` : `branch:${branch.id}`,
+      const entry = this.#create(ctx, {
+        zone: 'proposal', scope,
         status: 'inferred', kind: proposal.kind, topic: proposal.topic, assertion: proposal.assertion!,
         citations: proposal.citations,
         conditions: { branchId: branch.id, workspace: branch.workspace, appliesTo: proposal.appliesTo, reopenWhen: proposal.reopenWhen },
-        author: `worker:${branch.workerId}`, reviewer: null, verification: null,
+        author: organizerAction === undefined ? `worker:${branch.workerId}` : 'memory:organize', reviewer: null, verification: null,
         relations: { ...noRelations(), submission: proposal.submission },
       });
+      if (inputs && organizerAction !== undefined) {
+        this.#db.prepare(`UPDATE ev_actions SET refs=? WHERE trial_id=? AND branch_id=? AND purpose='organize' AND action=?`)
+          .run(JSON.stringify({ entryId: entry.id, traces: inputs }), ctx.trialId, branch.id, organizerAction);
+      }
+      return entry;
     });
   }
 
@@ -753,10 +1259,17 @@ export class EvidenceStore {
 
   // Only applicable facts whose every citation can still be re-checked are shared, and never from a
   // branch whose old context still awaits isolation.
-  share(trialId: string, entryId: string, by: string) {
+  share(trialId: string, entryId: string, by: string, proposal?:{reader:Reader;rev:number}) {
     if (!nonEmpty(by)) throw new Error('Invalid share');
     return this.#write(trialId, ctx => {
       const entry = this.#current(ctx, entryId);
+      if (proposal) {
+        const {reader,rev}=proposal;
+        if (entry.rev!==rev || reader.branchId!==entry.conditions.branchId ||
+            !admit(reader,'query',{type:'entry',entry},this.#gate(ctx,reader,'query')).ok) {
+          throw new Error('Stale or unauthorized fact');
+        }
+      }
       if (!isFact(entry) || !this.#clean(ctx, entry) || this.#basis(ctx, entry) !== null ||
           ctx.branches.get(entry.conditions.branchId)?.workspace !== entry.conditions.workspace) {
         throw new Error('Only applicable, untainted facts can be shared');
@@ -804,6 +1317,7 @@ export class EvidenceStore {
     return this.#write(trialId, ctx => {
       const entry = this.#current(ctx, entryId);
       if (entry.status !== 'superseded') throw new Error('Only superseded entries can be restored');
+      if (entry.author === 'memory:organize' && !this.#validOrganizer(ctx, entry)) throw new Error('Stale organizer input');
       const origin = this.#origin(ctx, entry);
       if (origin) {
         const originTrace = ctx.traces.get(traceKey(origin.traceId, origin.version));
@@ -835,6 +1349,7 @@ export class EvidenceStore {
     this.#write(trialId, ctx => {
       const versions = [...ctx.traces.values()].filter(t => t.id === traceId);
       if (!versions.length) throw new Error('Unknown trace for this trial');
+      this.#clearSessions(trialId);
       if (versions.every(t => t.tainted)) return;
       this.#db.prepare('UPDATE ev_traces SET tainted=? WHERE id=? AND trial_id=?').run(reason, traceId, ctx.trialId);
       for (const t of versions) t.tainted = true;
@@ -856,6 +1371,7 @@ export class EvidenceStore {
       if (ctx.now < Number(trial.last_at)) throw new Error('Regressing clock');
       const versions = [...ctx.traces.values()].filter(t => t.id === traceId);
       if (!versions.length) throw new Error('Unknown trace for this trial');
+      this.#clearSessions(trialId);
       const alreadyWithdrawn = versions.every(t => t.withdrawn);
       const hasRawFields = !!this.#db.prepare('SELECT 1 FROM ev_fields WHERE trace_id=? AND text IS NOT NULL LIMIT 1').get(traceId);
       const plan = this.#planScrub(ctx, traceId);
@@ -897,6 +1413,7 @@ export class EvidenceStore {
       this.#requireIsolation(ctx, 'basis_withdrawn', rev => this.#dependsOnTrace(ctx, rev, traceId), undefined, traceId);
       this.#isolateProducers(ctx, 'basis_withdrawn', traceId);
     });
+    if (this.#traceDir) withdrawLocalTrace(this.#traceDir,trialId);
   }
 
   // Compute which entry revisions and stored briefs still hold raw excerpts of traceId (optionally scoped by version).
@@ -911,7 +1428,7 @@ export class EvidenceStore {
       const replacement = originMatch
         ? scrubbedAssertion(origin, ctx.traces.get(traceKey(origin.traceId, origin.version)), cause)
         : undefined;
-      if (entry.citations.some(matches) || originMatch) legacyRevs.add(`${entry.id}#${entry.rev}`);
+      if (this.#dependsOnTrace(ctx, entry, traceId, versions)) legacyRevs.add(`${entry.id}#${entry.rev}`);
       const hasQuote = entry.citations.some(c => matches(c) && c.quote !== '');
       const rewriteAssertion = replacement !== undefined && entry.assertion !== replacement;
       if (!hasQuote && !rewriteAssertion) continue;
@@ -963,6 +1480,54 @@ export class EvidenceStore {
     });
   }
 
+  #retentionPlan(ctx: Ctx) {
+    const candidates = [...ctx.traces.values()].filter(t => t.expired && !t.withdrawn);
+
+    const hasRaw = this.#db.prepare('SELECT 1 FROM ev_fields WHERE trace_id=? AND version=? AND text IS NOT NULL LIMIT 1');
+    const hasProdIso = this.#traceIsolation && this.#db.prepare(
+      'SELECT 1 FROM ev_trace_isolation WHERE trial_id=? AND branch_id=? AND trace_id=? AND version=? AND reason=? LIMIT 1',
+    );
+    const usageIsoPending = (t: TraceStatus) => {
+      const deadline = ctx.useUntil.get(traceKey(t.id, t.version));
+      if (deadline === undefined || ctx.now < deadline || t.material?.inline?.delivery === 'unsent') return false;
+      if (!hasProdIso || !hasProdIso.get(ctx.trialId, t.branchId, t.id, t.version, 'usage_expired')) return true;
+      const single = new Set([t.version]);
+      return this.#isolationHits(
+        ctx, 'usage_expired', rev => this.#dependsOnTrace(ctx, rev, t.id, single), undefined, t.id, single,
+      ).size > 0;
+    };
+
+    const byTrace = new Map<string, { scrub: number[]; inv: number[]; usage: number[]; raw: number[] }>();
+    const outstanding: BriefSource[] = [];
+    for (const t of candidates) {
+      const single = new Set([t.version]);
+      const rawPending = !!hasRaw.get(t.id, t.version);
+      const plan = this.#planScrub(ctx, t.id, single, 'expired');
+      const scrubPending = plan.entryUpdates.length > 0 || plan.briefUpdates.length > 0;
+      const invPending = ctx.entries.some(e =>
+        e.status !== 'contested' && e.status !== 'superseded' && this.#dependsOnTrace(ctx, e, t.id, single));
+      const usePending = usageIsoPending(t);
+      if (!rawPending && !scrubPending && !invPending && !usePending) continue;
+      outstanding.push({ traceId: t.id, version: t.version });
+      let bucket = byTrace.get(t.id);
+      if (!bucket) {
+        bucket = { scrub: [], inv: [], usage: [], raw: [] };
+        byTrace.set(t.id, bucket);
+      }
+      if (rawPending) bucket.raw.push(t.version);
+      if (scrubPending) bucket.scrub.push(t.version);
+      if (invPending) bucket.inv.push(t.version);
+      if (usePending) bucket.usage.push(t.version);
+    }
+    return { byTrace, outstanding };
+  }
+
+  // Read-only diagnostics use the same plan as cleanup and contain no raw
+  // evidence. They remain available after a failed cleanup or a restart.
+  outstandingRetention(trialId: string) {
+    return this.#read(trialId, ctx => this.#retentionPlan(ctx).outstanding);
+  }
+
   // Purge expired versions: clear fields, scrub copies across revisions & briefs, contest dependents,
   // and isolate consumers & producers only when an explicit useUntil deadline has also elapsed.
   purgeExpired(trialId: string) {
@@ -970,45 +1535,12 @@ export class EvidenceStore {
       const ctx = this.#load(trialId, false);
       const trial = this.#db.prepare('SELECT last_at FROM ev_trials WHERE id=?').get(trialId) as Row;
       if (ctx.now < Number(trial.last_at)) throw new Error('Regressing clock');
-      const candidates = [...ctx.traces.values()].filter(t => t.expired && !t.withdrawn);
-      if (!candidates.length) return 0;
-
-      const hasRaw = this.#db.prepare('SELECT 1 FROM ev_fields WHERE trace_id=? AND version=? AND text IS NOT NULL LIMIT 1');
-      const hasProdIso = this.#db.prepare(
-        'SELECT 1 FROM ev_trace_isolation WHERE trial_id=? AND branch_id=? AND trace_id=? AND version=? AND reason=? LIMIT 1',
-      );
-      const usageIsoPending = (t: TraceStatus) => {
-        const deadline = ctx.useUntil.get(traceKey(t.id, t.version));
-        if (deadline === undefined || ctx.now < deadline) return false;
-        if (!hasProdIso.get(ctx.trialId, t.branchId, t.id, t.version, 'usage_expired')) return true;
-        const single = new Set([t.version]);
-        return this.#isolationHits(
-          ctx, 'usage_expired', rev => this.#dependsOnTrace(ctx, rev, t.id, single), undefined, t.id, single,
-        ).size > 0;
-      };
-
-      const byTrace = new Map<string, { scrub: number[]; inv: number[]; usage: number[]; raw: number[] }>();
-      let processed = 0;
-      for (const t of candidates) {
-        const single = new Set([t.version]);
-        const rawPending = !!hasRaw.get(t.id, t.version);
-        const plan = this.#planScrub(ctx, t.id, single, 'expired');
-        const scrubPending = plan.entryUpdates.length > 0 || plan.briefUpdates.length > 0;
-        const invPending = ctx.entries.some(e =>
-          e.status !== 'contested' && e.status !== 'superseded' && this.#dependsOnTrace(ctx, e, t.id, single));
-        const usePending = usageIsoPending(t);
-        if (!rawPending && !scrubPending && !invPending && !usePending) continue;
-        processed++;
-        let bucket = byTrace.get(t.id);
-        if (!bucket) {
-          bucket = { scrub: [], inv: [], usage: [], raw: [] };
-          byTrace.set(t.id, bucket);
-        }
-        if (rawPending) bucket.raw.push(t.version);
-        if (scrubPending) bucket.scrub.push(t.version);
-        if (invPending) bucket.inv.push(t.version);
-        if (usePending) bucket.usage.push(t.version);
-      }
+      this.#invalidateIntents(ctx);
+      if (ctx.bumped) this.#db.prepare('UPDATE ev_trials SET last_at=? WHERE id=?').run(ctx.now, trialId);
+      this.#clearSessions(trialId,ctx.now);
+      const { byTrace, outstanding } = this.#retentionPlan(ctx);
+      if (outstanding.length) this.#clearSessions(trialId);
+      const processed = outstanding.length;
       if (!processed) return 0;
 
       this.#db.prepare('UPDATE ev_trials SET last_at=? WHERE id=?').run(ctx.now, trialId);
@@ -1085,6 +1617,12 @@ export class EvidenceStore {
       FROM ev_consumption c JOIN ev_briefs b ON b.id=c.brief_id LEFT JOIN ev_brief_scope s ON s.brief_id=b.id
       WHERE c.trial_id=? AND b.visibility IN ${SUBMITTED_UNCONFIRMED}` + (grantId === undefined ? '' : ' AND s.grant_id=?'))
       .all(...(grantId === undefined ? [ctx.trialId] : [ctx.trialId, grantId]));
+    const pending = this.#indirectContacts(ctx).filter(item => !grantId || item.receipt.grantId === grantId);
+    for (const { branch_id, receipt } of pending) {
+      for (const { id, rev } of [...receipt.entries, ...receipt.intents ?? []]) {
+        if (!rows.some(r => r.branch_id === branch_id && r.entry_id === id && r.rev === rev)) rows.push({ branch_id, entry_id: id, rev });
+      }
+    }
     const hits = new Map<string, { entries: { id: string; rev: number }[]; traces: TraceRef[] }>();
     const hitOf = (branchId: string) => {
       let hit = hits.get(branchId);
@@ -1100,7 +1638,15 @@ export class EvidenceStore {
       const revNum = Number(r.rev);
       if (!branch || existingEntries?.has(`${branch.id}|${entryId}#${revNum}`)) continue;
       const data = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=?').get(entryId, revNum);
-      if (!data || !affects(JSON.parse(String(data.data)) as Entry, branch)) continue;
+      if (data) {
+        if (!affects(JSON.parse(String(data.data)) as Entry, branch)) continue;
+      } else {
+        const row = this.#db.prepare('SELECT data FROM ev_intents WHERE id=? AND rev=?').get(entryId, revNum);
+        if (!row || !intentFacts(JSON.parse(String(row.data)) as Intent).some(r => {
+          const dep = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=?').get(r.id, r.rev);
+          return dep && affects(JSON.parse(String(dep.data)) as Entry, branch);
+        })) continue;
+      }
       hitOf(branch.id).entries.push({ id: entryId, rev: revNum });
     }
     if (traceId !== undefined || (grantId !== undefined && this.#traceConsumptionGrant)) {
@@ -1109,6 +1655,14 @@ export class EvidenceStore {
             WHERE trial_id=? AND trace_id=? ORDER BY branch_id, version, field`).all(ctx.trialId, traceId!)
         : this.#db.prepare(`SELECT DISTINCT branch_id,trace_id,version,field FROM ev_trace_consumption
             WHERE trial_id=? AND grant_id=? ORDER BY branch_id, trace_id, version, field`).all(ctx.trialId, grantId);
+      for (const { branch_id, receipt } of pending) {
+        for (const t of receipt.traces) {
+          if (t.metadataOnly || traceId && t.traceId !== traceId) continue;
+          if (!traceRows.some(r => r.branch_id === branch_id && r.trace_id === t.traceId && r.version === t.version && r.field === t.field)) {
+            traceRows.push({ branch_id, trace_id: t.traceId, version: t.version, field: t.field });
+          }
+        }
+      }
       for (const r of traceRows) {
         const branch = ctx.branches.get(String(r.branch_id ?? ''));
         if (!branch) continue;
@@ -1161,7 +1715,7 @@ export class EvidenceStore {
       .filter(t => t.id === traceId && (allow === null || allow.has(t.version)))
       .sort((a, b) => a.branchId.localeCompare(b.branchId) || a.version - b.version);
     for (const t of targets) {
-      if (!ctx.branches.has(t.branchId)) continue;
+      if (!ctx.branches.has(t.branchId) || t.material?.inline?.delivery === 'unsent') continue;
       if (recorded.has(`${t.branchId}#${t.version}`)) continue;
       // Represent the whole tool call with one actually archived field (preferring result, which the Host
       // returned directly to the producing branch; fall back to result only if neither field was retained).
@@ -1212,6 +1766,20 @@ export class EvidenceStore {
 
   isolationPending(trialId: string, branchId: string) {
     return this.#read(trialId, ctx => ctx.isolating.has(branchId));
+  }
+
+  canRebuild(reader: Reader, versions: readonly string[]) {
+    return this.#read(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      if (!reader.branchId || gate.access.identity !== 'worker' || !versions.length) return false;
+      const submitted = [...ctx.traces.values()].filter(t => t.branchId === reader.branchId &&
+        t.material?.inline?.delivery === 'submitted');
+      return versions.every(version => {
+        const matches = submitted.filter(t => t.material!.version === version);
+        return matches.length > 0 && matches.every(t =>
+          !restricted(t, 'result') && admit(reader, 'query', { type: 'trace', trace: t }, gate).ok);
+      });
+    });
   }
 
   isolation(trialId: string): IsolationRecord[] {
@@ -1269,6 +1837,134 @@ export class EvidenceStore {
 
   facts(reader: Reader, purpose: Purpose) { return this.entries(reader, purpose).filter(isFact); }
 
+  // Distinguish a corrected conclusion from the loss of its source grant.
+  // Only metadata about an already readable shared revision can cross this
+  // boundary. A contaminated, expired or newly private basis still fences
+  // every transcript that may contain the original text.
+  sharedCorrection(reader:Reader,purpose:'cleanroom'|'peer',id:string,rev:number) {
+    return this.#read(reader.trialId,ctx=>{
+      const current=ctx.entries.find(e=>e.id===id);
+      if(!current || current.rev<=rev || current.scope!=='shared_ground_truth' ||
+          current.status!=='contested' && current.status!=='superseded')return;
+      const row=this.#db.prepare('SELECT data FROM ev_entries WHERE trial_id=? AND id=? AND rev=?')
+        .get(ctx.trialId,id,rev);
+      if (!row) return;
+      const prior=JSON.parse(String(row.data)) as Entry;
+      if(prior.scope!=='shared_ground_truth' || !isFact(prior) || !this.#clean(ctx,prior) ||
+          !admit(reader,purpose,{type:'entry',entry:prior},this.#gate(ctx,reader,purpose)).ok ||
+          this.#basis(ctx,prior)!==null)return;
+      return {id,rev:current.rev,status:current.status,previous:rev};
+    });
+  }
+
+  // The material index is rebuilt directly from the permitted archive. The
+  // index itself holds neither independent text nor stale access decisions.
+  history(reader: Reader, filter: HistoryFilter): History {
+    return this.#read(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      const fold = (s: string) => s.normalize('NFC').replace(/\s+/gu, ' ').trim().toLowerCase();
+      const query = fold(filter.query ?? '');
+      const selected = new Map([...ctx.traces].filter(([, trace]) =>
+        !trace.expired && !trace.withdrawn && admit(reader, 'query', { type: 'trace', trace }, gate).ok &&
+        matchesMaterial(trace, filter)));
+      const key = (c: BriefSource) => traceKey(c.traceId, c.version);
+      const entries = ctx.entries.filter(entry => admit(reader, 'query', { type: 'entry', entry }, gate).ok)
+        .map(e => this.#shown(ctx, reader, 'query', gate, e))
+        .filter(e => (!filter.topic || e.topic === filter.topic || e.topic.startsWith(filter.topic + '/')) &&
+          (!filter.id || e.id === filter.id || e.citations.some(c => c.traceId === filter.id)) &&
+          (!(filter.name || filter.version) || e.citations.some(c => selected.has(key(c)))) &&
+          (!query || fold([e.topic, e.assertion, ...e.citations.map(c => c.quote)].join(' ')).includes(query)));
+      const linked = new Set(entries.flatMap(e => e.citations.map(key)));
+      const result: History = { entries, attempts: [], slices: [] };
+      for (const [k, t] of selected) {
+        if ((filter.topic || filter.id && filter.id !== t.id) && !linked.has(k)) continue;
+        const start = result.slices.length;
+        for (const field of ['result', 'arguments'] as const) {
+          const ref = { traceId: t.id, version: t.version, field };
+          for (const w of this.#windows(ctx, { reader, purpose: 'query', gate }, t, field)) {
+            const prior = result.slices.length;
+            for (const slice of excerpt(ref, w)) {
+              if (!query || fold(slice.quote).includes(query)) result.slices.push(slice);
+            }
+            // A keyword can straddle two presentation slices. Locate it in
+            // this authorized window only, preserving the original bytes.
+            if (query && result.slices.length === prior && fold(w.text).includes(query)) {
+              const hit = findRanges(w.text, query, 1, true)[0];
+              if (hit && hit.exact.length <= 2000) result.slices.push({
+                ...ref, start: w.start + hit.start, end: w.start + hit.end, quote: hit.exact,
+              });
+            }
+          }
+        }
+        if (query && start === result.slices.length && !linked.has(k)) continue;
+        result.attempts.push({
+          traceId: t.id, version: t.version, name: t.material?.name ?? t.tool, materialVersion: t.material?.version ?? String(t.version),
+          source: t.material?.inline ? 'inline' : 'tool',
+          ...(!t.material?.inline && { action: t.callId, exit: t.exit }),
+          truncated: t.fields.result.truncated, captured: t.fields.result.stored && !restricted(t, 'result'),
+        });
+      }
+      return result;
+    });
+  }
+
+  // A visible assertion still inherits its source permissions if the reader
+  // can see only a citation pointer. Never widen that pointer to a raw grant.
+  #sourceVersions(ctx: Ctx, entries: Entry[]) {
+    const versions = new Set<string>();
+    for (const entry of entries) {
+      if (entry.author === 'memory:organize' && !ctx.organizerInputs.has(entry.id)) throw new Error('Stale organizer input');
+      for (const c of this.#sources(ctx, entry)) {
+        const t = ctx.traces.get(traceKey(c.traceId, c.version));
+        if (!t || t.tainted || t.withdrawn || t.expired || t.usageExpired) throw new Error('Stale evidence basis');
+        for (const version of t.material?.versions ?? []) versions.add(version);
+      }
+    }
+    return versions;
+  }
+
+  versions(reader: Reader, refs?: readonly BriefSource[], entries: readonly Revision[] = []): string[] {
+    return this.#read(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      const selected = refs ? new Set(refs.map(c => traceKey(c.traceId, c.version))) : undefined;
+      const versions = this.#sourceVersions(ctx, entries.map(ref => {
+        const entry = this.#current(ctx, ref.id);
+        if (entry.rev !== ref.rev || !admit(reader, 'query', { type: 'entry', entry }, gate).ok) {
+          throw new Error('Stale evidence revision');
+        }
+        return entry;
+      }));
+      for (const [key, trace] of ctx.traces) {
+        if (selected && !selected.has(key) || !trace.material || trace.withdrawn || trace.expired ||
+            !admit(reader, 'query', { type: 'trace', trace }, gate).ok) continue;
+        for (const version of trace.material.versions) versions.add(version);
+      }
+      return [...versions].sort();
+    });
+  }
+
+  // Direct inline citations are resolved only in the actual receiving
+  // branch, without relying on any previous material search or tool call.
+  inlineCitation(reader: Reader, name: string, version: string, range: unknown): TraceCitation {
+    return this.#read(reader.trialId, ctx => {
+      const viewer: Viewer = { reader, purpose: 'query', gate: this.#gate(ctx, reader, 'query') };
+      for (const trace of ctx.traces.values()) {
+        if (trace.branchId !== reader.branchId || !trace.material?.inline || !matchesMaterial(trace, { name, version })) continue;
+        const c = parseCitation({ ...range as object, traceId: trace.id, version: trace.version });
+        if (c.field === 'result' && this.#locate(ctx, c, viewer).ok) return c;
+      }
+      throw new Error('No submitted, retained inline source supports this citation');
+    });
+  }
+
+  nextExpiry(trialId: string) {
+    const now = this.#now();
+    const row = this.#db.prepare(`SELECT MIN(deadline) AS deadline FROM (
+      SELECT retain_until AS deadline FROM ev_traces WHERE trial_id=? AND withdrawn IS NULL
+      UNION ALL SELECT use_until FROM ev_trace_usage WHERE trial_id=?) WHERE deadline>?`).get(trialId, trialId, now);
+    return row?.deadline == null ? null : Number(row.deadline);
+  }
+
   // ask_memory core: visible entries and raw slices with pointers. Never triggers review.
   search(reader: Reader, query: string, options: { purpose?: 'query' | 'audit'; limit?: number } = {}): SearchResult {
     const purpose = options.purpose ?? 'query';
@@ -1294,13 +1990,14 @@ export class EvidenceStore {
         for (const field of FIELD_NAMES) {
           if (slices.length >= limit) break scan;
           if (!trace.fields[field].stored || restricted(trace, field)) continue;
-          const text = this.#text(trace, field);
-          if (text === null) continue;
-          for (const r of findRanges(text, query, limit - slices.length)) {
-            slices.push({
-              citation: { traceId: trace.id, version: trace.version, field, start: r.start, end: r.end, quote: r.exact },
-              ...contextAround(text, r.start, r.end, 64),
-            });
+          for (const w of this.#windows(ctx, { reader, purpose, gate }, trace, field)) {
+            if (slices.length >= limit) break scan;
+            for (const r of findRanges(w.text, query, limit - slices.length)) {
+              slices.push({
+                citation: { traceId: trace.id, version: trace.version, field, start: w.start + r.start, end: w.start + r.end, quote: r.exact },
+                ...contextAround(w.text, r.start, r.end, 64),
+              });
+            }
           }
         }
       }
@@ -1319,7 +2016,7 @@ export class EvidenceStore {
   #recordTraces(ctx: Ctx, reader: Reader, branch: Branch, grantId: string | null, refs: readonly TraceRef[], source: 'ask' | 'read_trace') {
     let added = 0;
     for (const ref of refs) {
-      if (!FIELD_NAMES.includes(ref.field)) continue;
+      if (ref.metadataOnly || !FIELD_NAMES.includes(ref.field)) continue;
       const trace = ctx.traces.get(traceKey(ref.traceId, ref.version));
       if (!trace || !trace.fields[ref.field].stored) continue;
       added += Number(this.#db.prepare(`INSERT OR IGNORE INTO ev_trace_consumption(
@@ -1338,37 +2035,40 @@ export class EvidenceStore {
     traces: readonly TraceRef[] = [], options: { purpose?: 'query' | 'audit' } = {},
   ) {
     if (options.purpose === 'audit') return 0;
-    return this.#write(reader.trialId, ctx => {
-      const gate = this.#gate(ctx, reader, 'query');
-      const branch = ctx.branches.get(reader.branchId ?? '');
-      if (gate.access.identity !== 'worker' || !branch) {
-        throw new Error('Unknown reader for this trial');
+    return this.#write(reader.trialId, ctx => this.#recordQuery(ctx, reader, refs, traces));
+  }
+
+  #recordQuery(ctx: Ctx, reader: Reader, refs: readonly Revision[], traces: readonly TraceRef[], intents: Revision[] = []) {
+    const gate = this.#gate(ctx, reader, 'query');
+    const branch = ctx.branches.get(reader.branchId ?? '');
+    if (gate.access.identity !== 'worker' || !branch) {
+      throw new Error('Unknown reader for this trial');
+    }
+    const grantId = gate.access.raw ? reader.grantId ?? null : null;
+    const valid = refs.filter(ref =>
+      this.#db.prepare('SELECT 1 FROM ev_entries WHERE id=? AND rev=? AND trial_id=?').get(ref.id, ref.rev, ctx.trialId));
+    valid.push(...intents);
+    let entriesAdded = 0;
+    let briefId: string | null = null;
+    if (valid.length) {
+      briefId = 'query:' + sha256(JSON.stringify([ctx.trialId, reader.id, branch.id, grantId]));
+      this.#db.prepare(`INSERT OR IGNORE INTO ev_briefs VALUES(?,?,?,NULL,'unknown',NULL)`).run(briefId, ctx.trialId, reader.id);
+      this.#db.prepare('INSERT OR IGNORE INTO ev_brief_scope VALUES(?,?,?)').run(briefId, branch.id, grantId);
+      for (const ref of valid) {
+        entriesAdded += Number(this.#db.prepare('INSERT OR IGNORE INTO ev_consumption VALUES(?,?,?,?,?,?)')
+          .run(ctx.trialId, reader.id, branch.workerId, ref.id, ref.rev, briefId).changes);
       }
-      const grantId = gate.access.raw ? reader.grantId ?? null : null;
-      const valid = refs.filter(ref =>
-        this.#db.prepare('SELECT 1 FROM ev_entries WHERE id=? AND rev=? AND trial_id=?').get(ref.id, ref.rev, ctx.trialId));
-      let entriesAdded = 0;
-      let briefId: string | null = null;
-      if (valid.length) {
-        briefId = 'query:' + sha256(JSON.stringify([ctx.trialId, reader.id, branch.id, grantId]));
-        this.#db.prepare(`INSERT OR IGNORE INTO ev_briefs VALUES(?,?,?,NULL,'unknown',NULL)`).run(briefId, ctx.trialId, reader.id);
-        this.#db.prepare('INSERT OR IGNORE INTO ev_brief_scope VALUES(?,?,?)').run(briefId, branch.id, grantId);
-        for (const ref of valid) {
-          entriesAdded += Number(this.#db.prepare('INSERT OR IGNORE INTO ev_consumption VALUES(?,?,?,?,?,?)')
-            .run(ctx.trialId, reader.id, branch.workerId, ref.id, ref.rev, briefId).changes);
-        }
-      }
-      const tracesAdded = this.#recordTraces(ctx, reader, branch, grantId, traces, 'ask');
-      if (entriesAdded || tracesAdded) {
-        this.#event(ctx, 'query_consumed', {
-          readerId: reader.id, branchId: branch.id,
-          ...(grantId ? { grantId } : {}),
-          ...(briefId && entriesAdded ? { briefId } : {}),
-          entries: entriesAdded, traces: tracesAdded,
-        });
-      }
-      return entriesAdded + tracesAdded;
-    });
+    }
+    const tracesAdded = this.#recordTraces(ctx, reader, branch, grantId, traces, 'ask');
+    if (entriesAdded || tracesAdded) {
+      this.#event(ctx, 'query_consumed', {
+        readerId: reader.id, branchId: branch.id,
+        ...(grantId ? { grantId } : {}),
+        ...(briefId && entriesAdded ? { briefId } : {}),
+        entries: entriesAdded, traces: tracesAdded,
+      });
+    }
+    return entriesAdded + tracesAdded;
   }
 
   // Records a successful read_trace reply so later taint, withdrawal or grant revocation isolates the reading branch.
@@ -1398,6 +2098,197 @@ export class EvidenceStore {
       .map(r => JSON.parse(String(r.data)) as ReviewRequest);
   }
 
+  // Ordinary confirmed reads live in ev_consumption. Derived dependencies
+  // and uncertain deliveries matter for revocation, never for read counts.
+  #indirectContacts(ctx: Ctx) {
+    if (!this.#hasActions) return [];
+    return this.#db.prepare(`SELECT branch_id,reader_id,refs,state FROM ev_actions
+      WHERE trial_id=? AND purpose='tool' AND (state IN ('unknown','registered') OR
+        state='delivered' AND json_type(refs,'$.semantic')='object')`).all(ctx.trialId).map(r => {
+      const receipt = JSON.parse(String(r.refs)) as Receipt & { grantId?: string };
+      const refs = r.state === 'delivered' ? receipt.semantic! : dependencies(receipt);
+      return { branch_id: String(r.branch_id), reader_id: String(r.reader_id),
+        receipt: { ...refs, intents: r.state === 'delivered' ? [] : receipt.intents, grantId: receipt.grantId } };
+    });
+  }
+
+  // Only digests and controlled references enter the action journal. A lost
+  // response cannot authorize a second side effect or auxiliary request.
+  claim(reader: Reader, purpose: 'tool' | 'organize' | 'semantic' | 'organized', action: string, input: unknown) {
+    if (!nonEmpty(action, 512)) throw new Error('Invalid action ID');
+    const digest = sha256(JSON.stringify(input));
+    return this.#write(reader.trialId, ctx => {
+      if (this.#gate(ctx, reader, 'query').access.identity !== 'worker') throw new Error('Invalid reader');
+      const branch = reader.branchId!;
+      const old = this.#db.prepare(`SELECT reader_id,digest,state,refs FROM ev_actions
+        WHERE trial_id=? AND branch_id=? AND purpose=? AND action=?`).get(ctx.trialId, branch, purpose, action);
+      if (old) {
+        if (old.reader_id !== reader.id || old.digest !== digest) throw new Error('Conflicting memory action replay');
+        return { fresh: false, state: String(old.state), refs: old.refs ? JSON.parse(String(old.refs)) as Receipt : null };
+      }
+      this.#db.prepare("INSERT INTO ev_actions VALUES(?,?,?,?,?,?,'started',NULL)")
+        .run(ctx.trialId, branch, reader.id, purpose, action, digest);
+      this.#event(ctx, 'memory_action', { purpose, action, branchId: branch, digest });
+      return { fresh: true, state: 'started', refs: null };
+    });
+  }
+
+  // Claim a single action and just the bounded, previously unprocessed
+  // ranges. Reservations for a lost send remain unresolved, never retried.
+  organizeOnce(reader: Reader, action: string, candidates: TraceCitation[]) {
+    return this.#write(reader.trialId, ctx => {
+      const branch = ctx.branches.get(reader.branchId ?? '');
+      if (!branch || branch.workerId !== reader.workerId || ctx.isolating.has(branch.id)) throw new Error('Unavailable branch');
+      const claim = this.#db.prepare(`INSERT OR IGNORE INTO ev_actions VALUES(?,?,?,?,?,?,'started',?)`);
+      const key = (c: TraceCitation) => sha256(JSON.stringify([c.traceId, c.version, c.field, c.start, c.end]));
+      if (this.#db.prepare(`SELECT 1 FROM ev_actions WHERE trial_id=? AND branch_id=? AND purpose='organize' AND action=?`)
+          .get(ctx.trialId, branch.id, action)) return [];
+      const fresh = candidates.filter(c => {
+        const trace = ctx.traces.get(traceKey(c.traceId, c.version));
+        return trace?.branchId === branch.id && !trace.material?.inline && this.#locate(ctx, c, 'owner').ok &&
+          !!claim.run(ctx.trialId, branch.id, reader.id, 'organized', key(c), sha256(c.quote), null).changes;
+      });
+      if (fresh.length) {
+        const refs = fresh.map(({ traceId, version, field, start, end }) => ({ traceId, version, field, start, end }));
+        claim.run(ctx.trialId, branch.id, reader.id, 'organize', action, sha256(JSON.stringify(refs)), JSON.stringify(refs));
+        this.#event(ctx, 'organize_reserved', { action, branchId: branch.id, refs });
+      }
+      return fresh;
+    });
+  }
+
+  finishAuxiliary(reader: Reader, purpose: 'organize' | 'semantic', action: string, state: 'applied' | 'invalid' | 'unavailable') {
+    this.#write(reader.trialId, ctx => {
+      const row = this.#db.prepare(`UPDATE ev_actions SET state=? WHERE trial_id=? AND branch_id=? AND action=? AND purpose=?
+        AND state='started' RETURNING refs`).get(state, ctx.trialId, reader.branchId!, action, purpose);
+      if (!row) return;
+      if (purpose === 'organize') {
+        const refs = JSON.parse(String(row.refs)) as TraceRef[] | Organization;
+        for (const c of Array.isArray(refs) ? refs : refs.traces) {
+          const key = sha256(JSON.stringify([c.traceId, c.version, c.field, c.start, c.end]));
+          this.#db.prepare(`UPDATE ev_actions SET state=? WHERE trial_id=? AND branch_id=? AND action=? AND purpose='organized'`)
+            .run(state, ctx.trialId, reader.branchId!, key);
+        }
+      }
+      this.#event(ctx, purpose + '_' + state, { action, branchId: reader.branchId });
+    });
+  }
+
+  registerReply(reader: Reader, action: string, refs: Receipt) {
+    return this.#write(reader.trialId, ctx => {
+      const gate = this.#gate(ctx, reader, 'query');
+      const inputs = dependencies(refs);
+      const valid = (!refs.intents || refs.intents.every(ref =>
+        this.#intents(ctx, reader, 'query', true).some(i => i.id === ref.id && i.rev === ref.rev))) &&
+        inputs.entries.every(ref => ctx.entries.some(e => e.id === ref.id && e.rev === ref.rev &&
+        admit(reader, 'query', { type: 'entry', entry: e }, gate).ok)) &&
+        (!refs.semantic || refs.semantic.traces.every(ref => this.#validRange(ctx, { reader, purpose: 'query', gate }, ref))) &&
+        refs.traces.every(ref => {
+          const trace = ctx.traces.get(traceKey(ref.traceId, ref.version));
+          return trace && !restricted(trace, ref.field) && admit(reader, 'query', { type: 'trace', trace }, gate).ok;
+        });
+      if (!valid || gate.access.identity !== 'worker' || ctx.isolating.has(reader.branchId!)) throw new Error('Memory evidence changed');
+      const payload = {
+        ...refs, ...pointers(refs),
+        ...(refs.semantic && { semantic: pointers(refs.semantic) }),
+        ...(gate.access.raw && { grantId: reader.grantId }),
+      };
+      const r = this.#db.prepare(`UPDATE ev_actions SET state='registered',refs=? WHERE trial_id=? AND branch_id=?
+        AND purpose='tool' AND action=? AND reader_id=? AND state='started'`)
+        .run(JSON.stringify(payload), ctx.trialId, reader.branchId!, action, reader.id);
+      if (!r.changes) throw new Error('Unbound memory reply');
+      this.#event(ctx, 'memory_registered', { action, readerId: reader.id, entries: refs.entries.length, traces: refs.traces.length });
+    });
+  }
+
+  settleReply(reader: Reader, action: string, state: 'delivered' | 'unknown' | 'unsent'): Revision[] {
+    return this.#write(reader.trialId, ctx => {
+      const branch = ctx.branches.get(reader.branchId ?? '');
+      if (!branch || branch.workerId !== reader.workerId) throw new Error('Unknown branch');
+      const row = this.#db.prepare(`SELECT state,refs FROM ev_actions WHERE trial_id=? AND branch_id=?
+        AND reader_id=? AND purpose='tool' AND action=?`).get(ctx.trialId, branch.id, reader.id, action);
+      if (!row || !row.refs || row.state === 'unsent') return [];
+      const refs = JSON.parse(String(row.refs)) as Receipt & { grantId?: string };
+      if (row.state === 'delivered') return state === 'delivered' ? refs.review ?? [] : [];
+      if (row.state === state) return [];
+      if (state === 'delivered') {
+        if (refs.name === 'read_trace') this.#recordTraces(ctx, reader, branch, refs.grantId ?? null, refs.traces, 'read_trace');
+        else this.#recordQuery(ctx, reader, refs.entries, refs.traces, refs.intents);
+        const gate = this.#gate(ctx, reader, 'query');
+        refs.review = refs.name === 'ask_memory' ? refs.entries.filter(({ id, rev }) => ctx.entries.some(e =>
+          e.id === id && e.rev === rev && e.conditions.branchId === branch.id && e.status === 'inferred' &&
+          !CHANNEL_KINDS.includes(e.kind) && e.citations.length && admit(reader, 'query', { type: 'entry', entry: e }, gate).ok &&
+          !this.#basis(ctx, e))) : [];
+      }
+      this.#db.prepare(`UPDATE ev_actions SET state=?,refs=? WHERE trial_id=? AND branch_id=? AND purpose='tool' AND action=?`)
+        .run(state, JSON.stringify(refs), ctx.trialId, branch.id, action);
+      this.#event(ctx, 'memory_' + state, { readerId: reader.id, action, review: refs.review });
+      return refs.review ?? [];
+    });
+  }
+
+  // Publication changes scope and revision, not what the originating branch
+  // already saw. It cannot make an old reference current for any new request.
+  #publishedByOwner(ctx:Ctx,reader:Reader,purpose:Purpose,gate:GateContext,current:Entry,rev:number) {
+    if(current.rev!==rev+1 || current.scope!=='shared_ground_truth' || current.conditions.branchId!==reader.branchId ||
+        !isFact(current) || !this.#clean(ctx,current) || this.#basis(ctx,current)!==null) return false;
+    const row=this.#db.prepare('SELECT data FROM ev_entries WHERE trial_id=? AND id=? AND rev=?')
+      .get(ctx.trialId,current.id,rev);
+    if (!row) return false;
+    const prior=JSON.parse(String(row.data)) as Entry;
+    return prior.scope!=='shared_ground_truth' && admit(reader,purpose,{type:'entry',entry:prior},gate).ok &&
+      isDeepStrictEqual(current,{...prior,scope:current.scope,rev:current.rev,ledgerRev:current.ledgerRev,at:current.at,
+        relations:{...prior.relations,reason:current.relations.reason}});
+  }
+
+  // A receipt is a dependency manifest, never a credential. Resolve against
+  // the current branch and archive immediately before reusing a tool result.
+  validOutput(reader: Reader, action: string) {
+    return this.#read(reader.trialId, ctx => {
+      const branch = reader.branchId;
+      const gate = this.#gate(ctx, reader, 'query');
+      if (!branch || gate.access.identity !== 'worker' || ctx.isolating.has(branch)) return false;
+      const row = this.#db.prepare(`SELECT state,refs FROM ev_actions WHERE trial_id=? AND branch_id=?
+        AND purpose='tool' AND action=? AND reader_id=?`).get(ctx.trialId, branch, action, reader.id);
+      if (!row) {
+        const matches = [...ctx.traces.values()].filter(t => t.branchId === branch && t.callId === action && !t.material?.inline);
+        const t = matches[0];
+        return matches.length === 1 && !!t && t.fields.result.stored && !restricted(t, 'result') &&
+          admit(reader, 'query', { type: 'trace', trace: t }, gate).ok;
+      }
+      if (!row.refs || row.state !== 'delivered') return false;
+      const refs = JSON.parse(String(row.refs)) as Receipt & { grantId?: string };
+      if (refs.grantId && (refs.grantId !== reader.grantId || !gate.access.raw)) return false;
+      if (refs.intents?.length) {
+        // A private revision receipt is historical. A later progress edit
+        // does not revoke the receipt unless its own basis became invalid.
+        const visible = this.#intents(ctx, reader, 'query', true);
+        if (!refs.intents.every(r => visible.some(i => i.id === r.id && i.rev === r.rev))) return false;
+      }
+      // Older successful semantic calls lack an input manifest. Their local
+      // evidence remains searchable, but their old model text cannot be reused.
+      if (refs.name === 'ask_memory' && refs.semantic === undefined &&
+          this.#db.prepare(`SELECT 1 FROM ev_actions WHERE trial_id=? AND branch_id=? AND action=?
+            AND purpose='semantic' AND state='applied'`).get(ctx.trialId, branch, action)) return false;
+      const inputs = dependencies(refs);
+      return inputs.entries.every(ref => {
+        const e = ctx.entries.find(entry => entry.id === ref.id);
+        if (!e || !admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) return false;
+        if (e.rev === ref.rev || this.#publishedByOwner(ctx,reader,'query',gate,e,ref.rev)) return true;
+        // A pending assertion can be verified immediately after delivery.
+        // Retain its historical receipt only for an unchanged basis and
+        // statement, and never across a contest, restore or scope change.
+        if (e.rev !== ref.rev + 1 || e.status !== 'verified') return false;
+        const row = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=?').get(e.id, ref.rev);
+        if (!row) return false;
+        const old = JSON.parse(String(row.data)) as Entry;
+        return old.status === 'inferred' && old.scope === e.scope && old.assertion === e.assertion &&
+          JSON.stringify(old.citations) === JSON.stringify(e.citations) &&
+          admit(reader, 'query', { type: 'entry', entry: old }, gate).ok;
+      }) && inputs.traces.every(ref => this.#validRange(ctx, { reader, purpose: 'query', gate }, ref));
+    });
+  }
+
   #notices(ctx: Ctx, reader: Reader, purpose: Purpose): Notice[] {
     // Main and compaction carry only notices not yet confirmed delivered, so old ones cannot crowd the budget.
     const where = purpose === 'main' || purpose === 'compaction' ? 'reader_id=? AND delivered_in IS NULL'
@@ -1406,25 +2297,45 @@ export class EvidenceStore {
     const key = purpose === 'cleanroom' ? reader.workerId ?? '' : reader.id;
     return this.#db.prepare(`SELECT seq,entry_id,rev,topic,reason FROM ev_notices WHERE trial_id=? AND ${where} ORDER BY seq`)
       .all(ctx.trialId, key)
-      .map(r => ({ seq: Number(r.seq), entryId: String(r.entry_id), rev: Number(r.rev), topic: String(r.topic), reason: String(r.reason) }));
+      .filter(r => purpose === 'cleanroom' ? ctx.entries.some(e => e.id === r.entry_id && e.scope === 'shared_ground_truth') :
+        this.#sameRecipient(reader, Number(r.seq)))
+      .map(r => ({ seq: Number(r.seq), entryId: String(r.entry_id), rev: Number(r.rev), topic: String(r.topic),
+        reason: purpose === 'cleanroom' ? '共享事实已撤销' : String(r.reason) }));
   }
 
-  #renderBrief(ctx: Ctx, reader: Reader, purpose: Purpose, options: { budget?: number; only?: { id: string; rev: number }[] }) {
+  #sameRecipient(reader: Reader, seq: number) {
+    if (!this.#noticeScope) return true;
+    const branch = this.#db.prepare('SELECT branch_id FROM ev_notice_scope WHERE seq=?').get(seq)?.branch_id;
+    return branch == null || branch === reader.branchId;
+  }
+
+  #renderBrief(ctx: Ctx, reader: Reader, purpose: Purpose, options: BriefOptions) {
     const budget = options.budget ?? DEFAULT_BUDGET;
     if (!Number.isSafeInteger(budget) || budget < 64 || budget > 100_000) throw new Error('Invalid brief budget');
     const gate = this.#gate(ctx, reader, purpose);
     if (gate.access.identity === null) throw new Error('Unknown reader for this trial');
     const branch = purpose === 'audit' ? null : ctx.branches.get(reader.branchId ?? '') ?? null;
     let pool = ctx.entries.filter(entry => admit(reader, purpose, { type: 'entry', entry }, gate).ok);
+    if (options.sharedOnly) pool = pool.filter(e => e.scope === 'shared_ground_truth');
+    const showIntents = !!options.intentView && (purpose === 'main' || purpose === 'compaction');
+    let intents = showIntents ? this.#intents(ctx, reader, purpose) : [];
     if (options.only) {
       const keep = new Set(options.only.map(r => `${r.id}#${r.rev}`));
       pool = pool.filter(e => keep.has(`${e.id}#${e.rev}`));
+      intents = intents.filter(e => keep.has(`${e.id}#${e.rev}`));
     } else if (purpose === 'main') {
+      const uncertain = this.#db.prepare(`SELECT 1 FROM ev_briefs b JOIN ev_brief_scope s ON s.brief_id=b.id
+        WHERE b.trial_id=? AND b.reader_id=? AND s.branch_id=? AND b.visibility='uncertain'`)
+        .get(ctx.trialId, reader.id, branch!.id);
+      if (uncertain) throw new Error('Brief submission requires reconciliation');
       // Delta: skip entry revisions already handed over in a submitted or visible brief.
       const seen = new Set(this.#db.prepare(`SELECT c.entry_id,c.rev FROM ev_consumption c JOIN ev_briefs b ON b.id=c.brief_id
-        WHERE c.trial_id=? AND c.reader_id=? AND b.visibility IN ('submitted','visible') AND b.id NOT LIKE 'query:%'`).all(ctx.trialId, reader.id)
+        LEFT JOIN ev_brief_scope s ON s.brief_id=b.id
+        WHERE c.trial_id=? AND c.reader_id=? AND COALESCE(s.branch_id,json_extract(b.data,'$.branchId'))=?
+        AND b.visibility IN ('submitted','visible','unknown') AND b.id NOT LIKE 'query:%'`).all(ctx.trialId, reader.id, branch!.id)
         .map(r => `${String(r.entry_id)}#${Number(r.rev)}`));
       pool = pool.filter(e => !seen.has(`${e.id}#${e.rev}`));
+      intents = intents.filter(e => !seen.has(`${e.id}#${e.rev}`));
     }
     const lookup = purpose === 'audit' ? 'audit' : 'query';
     const visibleIds = new Set(ctx.entries.filter(entry => admit(reader, lookup, { type: 'entry', entry }, gate).ok).map(e => e.id));
@@ -1433,6 +2344,19 @@ export class EvidenceStore {
     const notices = this.#notices(ctx, reader, purpose);
     const blocks: Block[] = notices.map(n => ({ priority: 0, text: noticeBlock(n), ref: null, notice: n.seq }));
     const blockSources = new Map<string, BriefSource[]>();
+    const anchored = new Set<string>();
+    for (const intent of intents) {
+      const text = intentBlock(intent);
+      if (!text) continue;
+      const sources = intentFacts(intent).flatMap(f => {
+        anchored.add(f.id);
+        const e = ctx.entries.find(e => e.id === f.id && e.rev === f.rev)!;
+        return e.citations.map(c => ({ traceId: c.traceId, version: c.version }));
+      });
+      blockSources.set(`${intent.id}#${intent.rev}`, sources);
+      blocks.push({ priority: 2, text, ref: { id: intent.id, rev: intent.rev }, notice: null, intent: true });
+    }
+    const anchors = new Set(pool.filter(e => e.status !== 'observed').flatMap(e => e.citations.map(c => JSON.stringify(c))));
     for (const raw of pool) {
       const entry = this.#shown(ctx, reader, purpose, gate, raw);
       const operator = isOperatorInfo(entry);
@@ -1445,6 +2369,7 @@ export class EvidenceStore {
         }
         return {
           citation,
+          ...(trace.material && { material: trace.material }),
           quote,
           restricted: restricted(trace, citation.field),
           truncated: trace.fields[citation.field].truncated,
@@ -1461,14 +2386,53 @@ export class EvidenceStore {
           sources.push({ traceId: origin.traceId, version: origin.version });
         }
       }
+      for (const c of ctx.organizerInputs.get(entry.id) ?? []) sources.push({ traceId: c.traceId, version: c.version });
       blockSources.set(`${entry.id}#${entry.rev}`, sources);
-      blocks.push({ priority: priorityOf(entry, operator), text: entryBlock(entry, citations, operator), ref: { id: entry.id, rev: entry.rev }, notice: null });
+      const supportsWork = anchored.has(entry.id) || entry.status === 'observed' && entry.citations.some(c => anchors.has(JSON.stringify(c)));
+      blocks.push({ priority: priorityOf(entry, operator, supportsWork), text: quotes => entryBlock(entry, citations, operator, quotes),
+        ref: { id: entry.id, rev: entry.rev }, notice: null });
     }
-    const fitted = fit(header(purpose, ctx.ledgerRev, pending), blocks, budget);
+    const queryable = (purpose === 'main' || purpose === 'compaction') && !options.sharedOnly
+      ? visibleIds : undefined;
+    if (queryable && intents.length) {
+      for (const intent of this.#intents(ctx, reader, 'query')) queryable.add(intent.id);
+    }
+    const heading = header(purpose, ctx.ledgerRev, pending);
+    const fitted = fit(heading, blocks, budget, queryable);
     const rawMap = new Map<string, BriefSource>();
-    for (const ref of fitted.entries) {
+    for (const ref of [...fitted.entries, ...fitted.intents]) {
       for (const s of blockSources.get(`${ref.id}#${ref.rev}`) ?? []) {
         rawMap.set(traceKey(s.traceId, s.version), s);
+      }
+    }
+    const workRefs: BriefSource[] = [];
+    if (purpose === 'compaction' && fitted.intents.length && options.workIndex) {
+      const attempts = this.#workIndex(ctx, reader);
+      for (const goal of fitted.intents) {
+        const last = attempts.find(r => r.index?.goal?.id === goal.id && r.index.goal.rev === goal.rev);
+        if (!last) continue;
+        const change = last.index!.changes.find(c => c.kind !== 'deleted');
+        const line = '历史尝试 ' + goal.id + ' ' + last.action + ' ' + last.tool +
+          ' exit=' + last.exit + ' ' + last.publication + ' ' + (last.publicationReason ?? last.reason ?? '') +
+          (change ? ' 文件版本 ' + change.version + (change.incomplete ? ' 可能不完整' : '') : '') +
+          '。用 ask_memory 查动作，list_files 核对现状。';
+        const text = fitted.text + '\n' + line;
+        if (estimateTokens(text) > budget) continue;
+        fitted.text = text;
+        fitted.tokens = estimateTokens(text);
+        const ref = { traceId: last.traceId, version: last.version };
+        workRefs.push(ref);
+        rawMap.set(traceKey(ref.traceId, ref.version), ref);
+      }
+    }
+    let hint: LivingBrief['lookup'];
+    if (fitted.candidate) {
+      const short = lookupHeading(purpose, ctx.ledgerRev, pending, fitted.candidate);
+      if (Buffer.byteLength(short) <= Buffer.byteLength(heading) &&
+          Buffer.byteLength(JSON.stringify(short)) <= Buffer.byteLength(JSON.stringify(heading))) {
+        hint = fitted.candidate;
+        fitted.text = short + fitted.text.slice(heading.length);
+        fitted.tokens = estimateTokens(fitted.text);
       }
     }
     const rawSources = [...rawMap.values()].sort((a, b) => a.traceId.localeCompare(b.traceId) || a.version - b.version);
@@ -1476,13 +2440,15 @@ export class EvidenceStore {
       brief: {
         trialId: ctx.trialId, readerId: reader.id, purpose, branchId: branch?.id ?? null, workspace: branch?.workspace ?? null,
         ledgerRev: ctx.ledgerRev, budget, tokens: fitted.tokens, tokenMethod: TOKEN_METHOD,
+        ...(hint && { lookup: hint }),
         entries: fitted.entries, notices: fitted.notices, pendingReviews: pending, omitted: fitted.omitted, text: fitted.text,
+        ...(showIntents && { intents: fitted.intents }), ...(workRefs.length && { workRefs }),
       },
       rawSources,
     };
   }
 
-  #brief(ctx: Ctx, reader: Reader, purpose: Purpose, options: { budget?: number; only?: { id: string; rev: number }[] }) {
+  #brief(ctx: Ctx, reader: Reader, purpose: Purpose, options: BriefOptions) {
     return this.#renderBrief(ctx, reader, purpose, options).brief;
   }
 
@@ -1494,11 +2460,11 @@ export class EvidenceStore {
   }
 
   // Render only. Same ledger revision and reader give the same text; usable on a read-only store.
-  render(reader: Reader, purpose: Purpose, options: { budget?: number } = {}): LivingBrief {
+  render(reader: Reader, purpose: Purpose, options: Omit<BriefOptions, 'only'> = {}): LivingBrief {
     return this.#read(reader.trialId, ctx => ({ id: null, ...this.#brief(ctx, reader, purpose, options), visibility: 'generated' }));
   }
 
-  issueBrief(reader: Reader, purpose: Purpose, options: { budget?: number } = {}): LivingBrief {
+  issueBrief(reader: Reader, purpose: Purpose, options: Omit<BriefOptions, 'only'> = {}): LivingBrief {
     return this.#write(reader.trialId, ctx => {
       const { brief: body, rawSources } = this.#renderBrief(ctx, reader, purpose, options);
       const brief: LivingBrief = { id: randomUUID(), ...body, visibility: 'generated' };
@@ -1508,7 +2474,7 @@ export class EvidenceStore {
       // Kept after deletion: a submitted brief may still sit in a context that later needs isolating.
       this.#db.prepare('INSERT INTO ev_brief_scope VALUES(?,?,?)')
         .run(brief.id, brief.branchId, gate.access.raw ? reader.grantId ?? null : null);
-      for (const ref of brief.entries) {
+      for (const ref of [...brief.entries, ...brief.intents ?? []]) {
         this.#db.prepare('INSERT INTO ev_consumption VALUES(?,?,?,?,?,?)')
           .run(ctx.trialId, reader.id, reader.workerId ?? null, ref.id, ref.rev, brief.id);
       }
@@ -1516,14 +2482,14 @@ export class EvidenceStore {
         .run(this.#cacheKey(ctx, reader, purpose, brief.budget, gate), ctx.trialId, reader.id, brief.id);
       this.#event(ctx, 'brief_generated', {
         briefId: brief.id, readerId: reader.id, purpose, ledgerRev: brief.ledgerRev, entries: brief.entries.length, omitted: brief.omitted,
-      });
+      },brief);
       return brief;
     });
   }
 
   // A hit must belong to this reader's branch and match exactly what the gate produces now: grants
   // and retention can expire without a ledger write, and that changes quotes and review limits.
-  cachedBrief(reader: Reader, purpose: Purpose, options: { budget?: number } = {}): LivingBrief | null {
+  cachedBrief(reader: Reader, purpose: Purpose, options: Omit<BriefOptions, 'only'> = {}): LivingBrief | null {
     return this.#read(reader.trialId, ctx => {
       const budget = options.budget ?? DEFAULT_BUDGET;
       const gate = this.#gate(ctx, reader, purpose);
@@ -1540,29 +2506,72 @@ export class EvidenceStore {
         const entry = current.get(ref.id);
         return entry?.rev === ref.rev && admit(reader, purpose, { type: 'entry', entry }, gate).ok;
       })) return null;
-      const now = this.#brief(ctx, reader, purpose, { budget });
-      return now.text === brief.text && JSON.stringify(now.entries) === JSON.stringify(brief.entries) ? brief : null;
+      const now = this.#brief(ctx, reader, purpose, { ...options, budget });
+      return now.text === brief.text && JSON.stringify(now.entries) === JSON.stringify(brief.entries) &&
+        JSON.stringify(now.intents) === JSON.stringify(brief.intents) ? brief : null;
     });
   }
 
   // Re-render a stored brief or compaction record against the current ledger; nothing invalid returns.
-  rerender(reader: Reader, briefId: string, options: { budget?: number } = {}) {
+  rerender(reader: Reader, briefId: string, options: Omit<BriefOptions, 'only'> = {}) {
     return this.#read(reader.trialId, ctx => {
       const row = this.#db.prepare('SELECT reader_id,data FROM ev_briefs WHERE id=? AND trial_id=?').get(briefId, ctx.trialId);
       if (!row || row.reader_id !== reader.id) throw new Error('Unknown brief for this reader');
       if (row.data === null) throw new Error('Brief deleted; render from the ledger instead');
       const stored = JSON.parse(String(row.data)) as LivingBrief;
-      const brief = this.#brief(ctx, reader, stored.purpose, { budget: options.budget ?? stored.budget, only: stored.entries });
-      return { id: null, ...brief, visibility: 'generated' as const, dropped: stored.entries.length - brief.entries.length };
+      if (stored.branchId !== (reader.branchId ?? null) && stored.purpose !== 'audit') throw new Error('Unknown brief for this branch');
+      const only = [...stored.entries, ...stored.intents ?? []];
+      const brief = this.#brief(ctx, reader, stored.purpose, { ...options, budget: options.budget ?? stored.budget, only });
+      return { id: null, ...brief, visibility: 'generated' as const, dropped: only.length - brief.entries.length - (brief.intents?.length ?? 0) };
+    });
+  }
+
+  validBrief(reader: Reader, id: string, historical = false) {
+    return this.#read(reader.trialId, ctx => {
+      const row = this.#db.prepare(`SELECT b.data,b.visibility,s.branch_id,s.grant_id FROM ev_briefs b
+        JOIN ev_brief_scope s ON s.brief_id=b.id WHERE b.id=? AND b.reader_id=? AND b.trial_id=?`)
+        .get(id, reader.id, ctx.trialId);
+      if (!row?.data || row.branch_id !== reader.branchId || ctx.isolating.has(reader.branchId!) ||
+          ['uncertain', 'unsent'].includes(String(row.visibility))) return false;
+      const b = JSON.parse(String(row.data)) as LivingBrief;
+      if (!b.text || b.workspace !== ctx.branches.get(reader.branchId!)?.workspace ||
+          !['main', 'compaction', 'cleanroom'].includes(b.purpose)) return false;
+      const gate = this.#gate(ctx, reader, b.purpose);
+      if (gate.access.identity !== 'worker' || row.grant_id &&
+          (row.grant_id !== reader.grantId || !gate.access.raw)) return false;
+      // A new notice must be carried by the next dispatch. Only changes to
+      // its actual basis invalidate a previous, already submitted turn.
+      if (historical ? !['submitted', 'visible', 'unknown'].includes(String(row.visibility)) :
+          this.#notices(ctx, reader, b.purpose).some(n => !b.notices.includes(n.seq))) return false;
+      if (b.lookup && b.purpose === 'cleanroom') return false;
+      if (b.workRefs?.length) {
+        const attempts = this.#workIndex(ctx, reader);
+        if (!b.workRefs.every(ref => attempts.some(r => r.traceId === ref.traceId && r.version === ref.version))) return false;
+      }
+      // A committed goal may advance during a tool call. Retain the old
+      // reference only while its original facts and scope are still valid.
+      const goals = b.lookup?.intent ? [...b.intents ?? [], b.lookup] : b.intents;
+      if (goals?.length) {
+        const intents = this.#intents(ctx, reader, b.purpose, row.visibility !== 'generated');
+        if (!goals.every(r => intents.some(i => i.id === r.id && i.rev === r.rev))) return false;
+      }
+      const entries = b.lookup && !b.lookup.intent ? [...b.entries, b.lookup] : b.entries;
+      return entries.every(r => ctx.entries.some(e => e.id === r.id &&
+        admit(reader, b.purpose, { type: 'entry', entry: e }, gate).ok &&
+        (r !== b.lookup || admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) &&
+        (e.rev===r.rev || historical && this.#publishedByOwner(ctx,reader,b.purpose,gate,e,r.rev))));
     });
   }
 
   // Submission is not proof of reading; visible and unknown are recorded separately.
-  markBrief(trialId: string, briefId: string, visibility: Exclude<Visibility, 'generated'>) {
+  markBrief(trialId: string, briefId: string, visibility: Exclude<Visibility, 'generated'>, reader?: Reader) {
     this.#write(trialId, ctx => {
-      const row = this.#db.prepare('SELECT reader_id,data,visibility FROM ev_briefs WHERE id=? AND trial_id=?').get(briefId, ctx.trialId);
-      if (!row) throw new Error('Unknown brief for this trial');
+      const row = this.#db.prepare(`SELECT b.reader_id,b.data,b.visibility,s.branch_id FROM ev_briefs b
+        LEFT JOIN ev_brief_scope s ON s.brief_id=b.id WHERE b.id=? AND b.trial_id=?`).get(briefId, ctx.trialId);
+      if (!row || reader && (reader.trialId !== trialId || reader.id !== row.reader_id || reader.branchId !== row.branch_id ||
+          this.#gate(ctx, reader, 'query').access.identity !== 'worker')) throw new Error('Unknown brief for this trial');
       const from = String(row.visibility) as Visibility;
+      if (visibility === 'unknown' && (from === 'generated' || from === 'uncertain')) visibility = 'uncertain';
       if (from === visibility) return;
       if (!VISIBILITY_STEPS[from].includes(visibility) || row.data === null) throw new Error('Invalid brief visibility change');
       this.#db.prepare('UPDATE ev_briefs SET visibility=? WHERE id=?').run(visibility, briefId);
@@ -1595,11 +2604,63 @@ export class EvidenceStore {
     return this.#read(reader.trialId, ctx => {
       if (this.#gate(ctx, reader, 'query').access.identity === null) throw new Error('Unknown reader for this trial');
       return this.#db.prepare('SELECT seq,entry_id,rev,topic,reason,delivered_in FROM ev_notices WHERE trial_id=? AND reader_id=? ORDER BY seq')
-        .all(ctx.trialId, reader.id).map(r => ({
+        .all(ctx.trialId, reader.id).filter(r => this.#sameRecipient(reader, Number(r.seq))).map(r => ({
           seq: Number(r.seq), entryId: String(r.entry_id), rev: Number(r.rev), topic: String(r.topic),
           reason: String(r.reason), delivered: r.delivered_in !== null,
         }));
     });
+  }
+
+  // Trusted local controller only. Count historical decisions once per
+  // event, independently of the number of recipients or affected records.
+  // Review requests and unresolved inferences instead reflect this read.
+  // A job operator can inspect how the board was used without receiving
+  // raw fields, assertion text, candidate values or reviewer reasoning.
+  activity(trialId: string, jobId: string) {
+    return this.#read(trialId, ctx => {
+      if (!jobId || jobId !== ctx.jobId) throw new Error('Evidence job mismatch');
+      const tally = (names: string[]) => Object.fromEntries(
+        Object.entries(Object.groupBy(names, n => n)).map(([k, v]) => [k, v!.length]));
+      const intents = new Map(this.#intentHistory(ctx).map(i => [i.id, i]));
+      return {
+        traces: tally([...ctx.traces.values()].map(t => t.material?.inline ? 'inline' : t.tool)),
+        entries: tally(ctx.entries.map(e => e.status)),
+        intents: tally([...intents.values()].map(i => this.#intentInvalid(ctx, i) ? 'invalid' : i.state)),
+        consumption: this.#db.prepare('SELECT COUNT(*) AS n FROM ev_consumption WHERE trial_id=?').get(trialId)!.n,
+        reviewsByState: tally(this.#reviewsOf(ctx).map(r => r.state)),
+        reviewsApplied: this.#reviewsOf(ctx).filter(r => r.outcome?.applied).length,
+      };
+    });
+  }
+
+  quality(trialId: string, jobId: string) {
+    return this.#tx(() => {
+      if (!nonEmpty(trialId) || !nonEmpty(jobId) ||
+          !this.#db.prepare('SELECT 1 FROM ev_trials WHERE id=? AND job_id=?').get(trialId, jobId)) {
+        throw new Error('Evidence trial/job binding mismatch');
+      }
+      const ctx = this.#load(trialId, false);
+      const counts = this.#db.prepare(`SELECT
+          COUNT(*) FILTER (WHERE name='citation_rejected') AS rejected,
+          COUNT(*) FILTER (WHERE name='entry_revised' AND json_extract(details,'$.status')='contested') AS contested,
+          COUNT(*) FILTER (WHERE name='revocation_notified') AS revoked,
+          COUNT(*) FILTER (WHERE name='isolation_required') AS isolation,
+          COUNT(*) FILTER (WHERE name='human_intervention') AS interventions,
+          COALESCE(MAX(seq),0) AS latest,
+          (SELECT COUNT(*) FROM ev_reviews WHERE trial_id=? AND json_extract(data,'$.state') IN ('pending','reviewing')) AS pending
+        FROM ev_events WHERE trial_id=?`).get(trialId, trialId)!;
+      const outstandingInferences = ctx.entries.filter(entry => {
+        const { branchId } = entry.conditions;
+        if (entry.status !== 'inferred' || CHANNEL_KINDS.includes(entry.kind) || ctx.isolating.has(branchId)) return false;
+        const owner = this.#owner(ctx, branchId);
+        return admit(owner.reader, owner.purpose, { type: 'entry', entry }, owner.gate).ok;
+      }).length;
+      return {
+        rejectedCitations: Number(counts.rejected), contested: Number(counts.contested), revocations: Number(counts.revoked),
+        pendingReviews: Number(counts.pending), outstandingInferences, isolationRequired: Number(counts.isolation),
+        interventions: Number(counts.interventions), lastEvent: Number(counts.latest),
+      };
+    }, 'read');
   }
 
   audit(reader: Reader) {
@@ -1608,6 +2669,7 @@ export class EvidenceStore {
       if (gate.access.identity !== 'auditor') throw new Error('Audit access denied');
       return {
         ledgerRev: ctx.ledgerRev,
+        intents: this.#intentHistory(ctx).map(i => ({ ...i, invalid: this.#intentInvalid(ctx, i) })),
         events: this.#db.prepare('SELECT at,name,details FROM ev_events WHERE trial_id=? ORDER BY seq').all(ctx.trialId)
           .map(r => ({ at: Number(r.at), name: String(r.name), details: JSON.parse(String(r.details)) })),
         revisions: this.#db.prepare('SELECT data FROM ev_entries WHERE trial_id=? ORDER BY ledger_rev, id, rev').all(ctx.trialId)
@@ -1642,21 +2704,81 @@ export class EvidenceStore {
   // the topic and entries named in conflictsWith. Never another Worker's private inference.
   #conflicts(ctx: Ctx, entry: Entry) {
     const branch = ctx.branches.get(entry.conditions.branchId)!;
+    const viewer = this.#owner(ctx, branch.id);
     const named = new Set(entry.relations.conflictsWith);
     const readable = (o: Entry) =>
       (o.scope === 'shared_ground_truth' || o.scope === `branch:${branch.id}` ||
-        (o.scope === `worker:${branch.workerId}` && (branch.parent === null || o.conditions.branchId === branch.id))) &&
+        (o.scope === `worker:${branch.workerId}` && (!privateHistory(branch) || o.conditions.branchId === branch.id))) &&
       (o.status !== 'inferred' || o.conditions.branchId === branch.id) &&
       (!ctx.isolating.has(o.conditions.branchId) || o.conditions.branchId === branch.id) &&
       (!o.citations.length || ctx.branches.get(o.conditions.branchId)?.workspace === o.conditions.workspace);
     return ctx.entries.filter(o => o.id !== entry.id && o.trialId === ctx.trialId && o.status !== 'superseded' &&
       o.kind !== 'candidate_flag' && this.#clean(ctx, o) && readable(o) &&
+      hasCitationSupport(viewer.reader, viewer.purpose, o, viewer.gate) &&
       (named.has(o.id) || (o.topic === entry.topic && (o.scope === entry.scope || (o.scope === 'shared_ground_truth' && isFact(o))))));
+  }
+
+  #conflictTarget(ctx: Ctx, reader: Reader, ref: Revision) {
+    const entry = ctx.entries.find(e => e.id === ref.id && e.rev === ref.rev);
+    if (!entry || entry.status !== 'contested' || CHANNEL_KINDS.includes(entry.kind) ||
+        entry.conditions.branchId !== reader.branchId || ctx.isolating.has(entry.conditions.branchId) ||
+        this.#gate(ctx, reader, 'query').access.identity !== 'worker' || this.#basis(ctx, entry)) return;
+    if (this.#conflicts(ctx, entry).some(e => !!e.citations.length && !this.#basis(ctx, e))) return entry;
+  }
+
+  reviewableConflict(reader: Reader, ref: Revision) {
+    return this.#read(reader.trialId, ctx => !!this.#conflictTarget(ctx, reader, ref));
+  }
+
+  // A newer contradiction may coexist with an old one. Only the revisions
+  // actually packaged for this request can keep that snapshot admissible.
+  #validConflict(ctx: Ctx, request: ReviewRequest, original: ConflictSnapshot) {
+    const { reader, pkg, versions } = original;
+    if (request.id !== pkg.requestId || request.requester !== reader.id || request.trigger !== 'conflict' ||
+        request.state !== 'reviewing' || ctx.now >= request.deadline) return false;
+    const entry = this.#conflictTarget(ctx, reader, { id: request.entryId, rev: request.rev });
+    if (!entry) return false;
+    const visible = new Map(this.#conflicts(ctx, entry).map(item => [item.id, item]));
+    const selected: Entry[] = [];
+    for (const ref of request.conflicts ?? []) {
+      const item = visible.get(ref.id);
+      if (!item || item.rev !== ref.rev) return false;
+      selected.push(item);
+    }
+    if (!selected.some(item => item.citations.length && !this.#basis(ctx, item))) return false;
+    const rebuilt = this.#reviewPacket(ctx, entry, request, selected);
+    return JSON.stringify([rebuilt.pkg, rebuilt.versions]) === JSON.stringify([pkg, versions]);
+  }
+
+  validConflict(original: ConflictSnapshot) {
+    return this.#read(original.reader.trialId, ctx =>
+      this.#validConflict(ctx, this.#loadReview(ctx, original.pkg.requestId), original));
+  }
+
+  // For the controller's local cost and permission checks only. A UUID of the
+  // same byte length stands in for a request that has not yet been created.
+  previewConflict(reader: Reader, ref: Revision) {
+    return this.#read(reader.trialId, ctx => {
+      const entry = this.#conflictTarget(ctx, reader, ref);
+      if (!entry || this.#reviewsOf(ctx).some(r => r.entryId === ref.id && r.rev === ref.rev &&
+          r.trigger === 'conflict' && r.state !== 'skipped')) return;
+      const { pkg, versions } = this.#reviewPacket(ctx, entry, {
+        id: '00000000-0000-0000-0000-000000000000', trigger: 'conflict',
+      });
+      return { pkg, versions };
+    });
+  }
+
+  #validOrganizer(ctx: Ctx, entry: Entry) {
+    const inputs = ctx.organizerInputs.get(entry.id);
+    const viewer = this.#owner(ctx, entry.conditions.branchId);
+    return !!inputs?.length && inputs.every(c => this.#validRange(ctx, viewer, c));
   }
 
   // Re-checks every citation (plus a program observation's origin trace) as the entry's branch sees it now.
   #basis(ctx: Ctx, entry: Entry) {
     if (!entry.citations.length) return 'basis_missing';
+    if (entry.author === 'memory:organize' && !this.#validOrganizer(ctx, entry)) return 'basis_restricted';
     const viewer = this.#owner(ctx, entry.conditions.branchId);
     for (const c of entry.citations) {
       const located = this.#locate(ctx, c, viewer);
@@ -1684,7 +2806,7 @@ export class EvidenceStore {
   #saveReview(ctx: Ctx, request: ReviewRequest, event: string) {
     this.#db.prepare('UPDATE ev_reviews SET data=? WHERE id=?').run(JSON.stringify(request), request.id);
     this.#bump(ctx);
-    this.#event(ctx, event, { requestId: request.id, state: request.state, reason: request.reason });
+    this.#event(ctx, event, { requestId: request.id, state: request.state, reason: request.reason },request);
     return request;
   }
 
@@ -1737,7 +2859,7 @@ export class EvidenceStore {
       };
       this.#db.prepare('INSERT INTO ev_reviews VALUES(?,?,?,?)').run(request.id, ctx.trialId, dedupe, JSON.stringify(request));
       this.#bump(ctx);
-      this.#event(ctx, reason ? 'review_skipped' : 'review_requested', { requestId: request.id, entryId: entry.id, rev: entry.rev, reason });
+      this.#event(ctx, reason ? 'review_skipped' : 'review_requested', { requestId: request.id, entryId: entry.id, rev: entry.rev, reason },request);
       return { request, fresh: true };
     });
   }
@@ -1754,44 +2876,58 @@ export class EvidenceStore {
   }
 
   // Builds the bounded package: target, exact slices with context, same-scope conflicts. Nothing else.
-  beginReview(trialId: string, id: string): { request: ReviewRequest; pkg: ReviewPackage | null } {
+  #reviewPacket(ctx: Ctx, entry: Entry, request: Pick<ReviewRequest, 'id' | 'trigger'>,
+    conflicts = this.#conflicts(ctx, entry)) {
+    const viewer = this.#owner(ctx, entry.conditions.branchId);
+    const versions = [...this.#sourceVersions(ctx, [entry, ...conflicts])].sort();
+    const evidence = entry.citations.map(citation => {
+      const located = this.#locate(ctx, citation, viewer) as Extract<Located, { ok: true }>;
+      const field = located.trace.fields[citation.field];
+      const material = located.trace.material;
+      return {
+        citation: { ...citation }, slice: located.slice,
+        ...(!material?.inline && { tool: located.trace.tool, exit: located.trace.exit }),
+        ...(material && { material: { name: material.name, version: material.version } }),
+        ...contextAround(located.text, citation.start - located.offset, citation.end - located.offset, CONTEXT_BYTES),
+        truncated: field.truncated, hostRedacted: field.hostRedacted,
+      };
+    });
+    const pkg: ReviewPackage = {
+      requestId: request.id, trigger: request.trigger,
+      target: { entryId: entry.id, rev: entry.rev, kind: entry.kind, topic: entry.topic, assertion: entry.assertion,
+        conditions: { ...entry.conditions } },
+      evidence,
+      conflicts: conflicts.map(item => {
+        const o = this.#shown(ctx, viewer.reader, viewer.purpose, viewer.gate, item);
+        return { entryId: o.id, rev: o.rev, status: o.status, assertion: o.assertion, citations: o.citations };
+      }),
+    };
+    return { pkg, versions, conflicts };
+  }
+
+  beginReview(trialId: string, id: string): { request: ReviewRequest; pkg: ReviewPackage | null; versions: string[] } {
     return this.#write(trialId, ctx => {
       const request = this.#loadReview(ctx, id);
       const stop = (state: ReviewState, reason: string) =>
-        ({ request: this.#saveReview(ctx, { ...request, state, reason, updatedAt: ctx.now }, 'review_' + state), pkg: null });
-      if (request.state !== 'pending') return { request, pkg: null };
+        ({ request: this.#saveReview(ctx, { ...request, state, reason, updatedAt: ctx.now }, 'review_' + state), pkg: null, versions: [] });
+      if (request.state !== 'pending') return { request, pkg: null, versions: [] };
       if (ctx.now >= request.deadline) return stop('timed_out', 'queue_timeout');
       const entry = this.#current(ctx, request.entryId);
       if (entry.rev !== request.rev) return stop('skipped', 'target_changed');
       const basis = this.#basis(ctx, entry);
       if (basis) return stop('skipped', basis);
-      const evidence = entry.citations.map(citation => {
-        const located = this.#locate(ctx, citation, this.#owner(ctx, entry.conditions.branchId)) as Extract<Located, { ok: true }>;
-        const field = located.trace.fields[citation.field];
-        return {
-          citation: { ...citation }, tool: located.trace.tool, exit: located.trace.exit, slice: located.slice,
-          ...contextAround(located.text, citation.start, citation.end, CONTEXT_BYTES),
-          truncated: field.truncated, hostRedacted: field.hostRedacted,
-        };
-      });
-      const pkg: ReviewPackage = {
-        requestId: request.id, trigger: request.trigger,
-        target: { entryId: entry.id, rev: entry.rev, kind: entry.kind, topic: entry.topic, assertion: entry.assertion,
-          conditions: { ...entry.conditions } },
-        evidence,
-        conflicts: this.#conflicts(ctx, entry).map(o => ({
-          entryId: o.id, rev: o.rev, status: o.status, assertion: o.assertion, citations: o.citations.map(c => ({ ...c })),
-        })),
-      };
-      this.#saveReview(ctx, { ...request, state: 'reviewing', updatedAt: ctx.now }, 'review_started');
-      return { request: { ...request, state: 'reviewing', updatedAt: ctx.now }, pkg };
+      const { pkg, versions, conflicts } = this.#reviewPacket(ctx, entry, request);
+      const started = this.#saveReview(ctx, {
+        ...request, state: 'reviewing', updatedAt: ctx.now, conflicts: conflicts.map(({ id, rev }) => ({ id, rev })),
+      }, 'review_started');
+      return { request: started, pkg, versions };
     });
   }
 
   // The program, not the reviewer, writes the revision, after re-checking target and citations.
   finishReview(trialId: string, id: string, reply: {
     reviewer: string; simulated: boolean; verdict: unknown; citations: unknown; basis: unknown;
-  }): ReviewRequest {
+  }, original?: ConflictSnapshot): ReviewRequest {
     return this.#write(trialId, ctx => {
       const request = this.#loadReview(ctx, id);
       const ignored = (why: string) => this.#event(ctx, 'review_result_ignored', { requestId: id, why, verdict: String(reply.verdict) });
@@ -1805,6 +2941,10 @@ export class EvidenceStore {
         ignored('late_result');
         return save({ state: 'timed_out', reason: 'late_result' }, 'review_timed_out');
       }
+      if (original && !this.#validConflict(ctx, request, original)) {
+        ignored('conflict_changed');
+        return save({ state: 'failed', reason: 'conflict_changed' }, 'review_failed');
+      }
       const verdict = reply.verdict as Verdict;
       if (reply.reviewer !== request.reviewer || !['supported', 'unsupported', 'contradicted'].includes(verdict) ||
           !nonEmpty(reply.basis, 2000)) {
@@ -1812,7 +2952,8 @@ export class EvidenceStore {
       }
       let citations: TraceCitation[];
       try {
-        citations = (Array.isArray(reply.citations) ? reply.citations : [null]).map(parseCitation);
+        citations = (Array.isArray(reply.citations) ? reply.citations : [null])
+          .map(verdict === 'contradicted' ? parseLocateCitation : parseCitation);
       } catch {
         return save({ state: 'failed', reason: 'invalid_citations' }, 'review_failed');
       }
@@ -1832,10 +2973,18 @@ export class EvidenceStore {
         return save({ state: 'reviewed', outcome: { verdict, applied: false, simulated, rev: null, ignored: lost } }, 'review_completed');
       }
       // Support may cite only the target's evidence; a contradiction may also cite the package's conflicts.
-      const sources = verdict === 'contradicted' ? [entry, ...this.#conflicts(ctx, entry)] : [entry];
-      const valid = (c: TraceCitation) => sources.some(s => s.citations.some(o => o.traceId === c.traceId &&
-        o.version === c.version && o.field === c.field && o.start <= c.start && c.end <= o.end) &&
-        this.#locate(ctx, c, this.#owner(ctx, s.conditions.branchId)).ok);
+      const viewer = this.#owner(ctx, entry.conditions.branchId);
+      const sources = verdict === 'contradicted' ? [entry, ...this.#conflicts(ctx, entry).filter(e =>
+        request.conflicts?.some(r => r.id === e.id && r.rev === e.rev))] : [entry];
+      const valid = (c: TraceCitation) => sources.some(s => s.citations.some(o => {
+        if (o.traceId !== c.traceId || o.version !== c.version || o.field !== c.field ||
+            o.start > c.start || c.end > o.end) return false;
+        if (quotable(viewer.reader, viewer.purpose, viewer.gate, o)) return this.#locate(ctx, c, viewer).ok;
+        // A reviewer can point at an independently shared fact by the
+        // exact pointer it received. Only its owner may re-check the bytes.
+        return !c.quote && s.id !== entry.id && isFact(s) && s.scope === 'shared_ground_truth' &&
+          o.start === c.start && c.end === o.end && this.#locate(ctx, o, this.#owner(ctx, s.conditions.branchId)).ok;
+      }));
       if (!citations.every(valid)) return save({ state: 'failed', reason: 'invalid_citations' }, 'review_failed');
       if (verdict !== 'unsupported' && !citations.length) return save({ state: 'failed', reason: 'no_basis' }, 'review_failed');
       const method = simulated ? 'simulated_review' as const : 'independent_review' as const;

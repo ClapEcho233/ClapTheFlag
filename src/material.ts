@@ -10,7 +10,7 @@ export type PublicTask = {
 const sha256Hex = (text: string): string =>
   createHash('sha256').update(text, 'utf8').digest('hex');
 
-function readPlainObject(value: unknown, keys: readonly string[]): Map<string, unknown> {
+export function readPlainObject(value: unknown, keys: readonly string[]): Map<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('Invalid object');
   const proto: unknown = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) throw new Error('Invalid prototype');
@@ -24,7 +24,7 @@ function readPlainObject(value: unknown, keys: readonly string[]): Map<string, u
   return out;
 }
 
-function readText(value: unknown): string {
+export function readText(value: unknown): string {
   if (typeof value !== 'string' || value.trim().length === 0 || !value.isWellFormed()) {
     throw new Error('Invalid string');
   }
@@ -51,7 +51,7 @@ export function prepareTask(input: unknown): {
   const prompt = readText(root.get('prompt'));
   const raw = root.get('materials');
   if (!Array.isArray(raw) || Object.getPrototypeOf(raw) !== Array.prototype) throw new Error('Invalid materials');
-  if (raw.length === 0 || Reflect.ownKeys(raw).length !== raw.length + 1) throw new Error('Invalid materials');
+  if (Reflect.ownKeys(raw).length !== raw.length + 1) throw new Error('Invalid materials');
   const materials: { name: string; text: string }[] = [];
   const manifest: { name: string; sha256: string }[] = [];
   const seen = new Set<string>();
@@ -62,7 +62,8 @@ export function prepareTask(input: unknown): {
     const name = readName(item.get('name'));
     if (seen.has(name)) throw new Error('Duplicate material name');
     seen.add(name);
-    const text = readText(item.get('text'));
+    const text = item.get('text');
+    if (typeof text !== 'string' || !text.isWellFormed()) throw new Error('Invalid material text');
     materials.push({ name, text });
     manifest.push({ name, sha256: sha256Hex(text) });
   }

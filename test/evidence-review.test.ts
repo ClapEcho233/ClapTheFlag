@@ -4,8 +4,8 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { test } from 'node:test';
 import { candidateDigest } from '../src/judging.js';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent, type ReviewConfig, type ReviewPackage } from '../src/evidence/review.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { MemoryAgent, type ReviewConfig } from './evidence-legacy.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, TRIAL } from './evidence-lab.js';
 
 const supportsAll = [{ when: () => true, verdict: 'supported' as const, basis: 'synthetic rule' }];

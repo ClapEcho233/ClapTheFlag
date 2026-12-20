@@ -1,3 +1,4 @@
+import type { Material } from './materials.js';
 import { FIELD_NAMES, type TraceCitation } from './traces.js';
 
 export const STATUSES = ['inferred', 'observed', 'verified', 'contested', 'superseded'] as const;
@@ -32,9 +33,14 @@ export type Entry = {
   };
 };
 
-export type Branch = { id: string; trialId: string; workerId: string; parent: string | null; workspace: string };
+export type Branch = { id: string; trialId: string; workerId: string; parent: string | null; workspace: string; team?: true };
+
+// A logical Worker can take another turn in a fresh team branch, even with
+// the same immutable materials. Only a private checkpoint resumes its history.
+export const privateHistory = (branch: Branch) => branch.parent !== null || !!branch.team;
 export type TraceStatus = {
   id: string; version: number; trialId: string; workerId: string; branchId: string; workspace: string;
+  material?: Material; usageExpired?: boolean;
   tool: string; callId: string; exit: string; tainted: boolean; withdrawn: boolean; expired: boolean;
   fields: Record<'arguments' | 'result', { stored: boolean; purged: boolean; truncated: boolean; hostRedacted: boolean }>;
 };
@@ -50,6 +56,8 @@ export type GateContext = {
   entries?: readonly Entry[];
   // Rev-1 origin citations of program observations, whose raw excerpt stays embedded in assertion across restores.
   origins?: ReadonlyMap<string, TraceCitation>;
+  // Full input of a model-written explanation. Separate from the citations displayed to a Solver.
+  organizerInputs?: ReadonlyMap<string, readonly Pick<TraceCitation, 'traceId' | 'version' | 'field'>[]>;
 };
 export type Item = { type: 'entry'; entry: Entry } | { type: 'trace'; trace: TraceStatus };
 export type Decision = { ok: true } | { ok: false; reason: string };
@@ -74,7 +82,7 @@ function inScope(reader: Reader, purpose: Purpose, entry: Entry, branch: Branch)
   // A clean room starts from shared facts and its own entries: nothing private from the old branch or worker.
   if (entry.scope !== `worker:${branch.workerId}`) return false;
   // A clean-room branch stays that way after the handoff, in main, compaction and query reads too.
-  return branch.parent !== null ? entry.conditions.branchId === branch.id : purpose !== 'cleanroom';
+  return privateHistory(branch) ? entry.conditions.branchId === branch.id : purpose !== 'cleanroom';
 }
 
 function statusAllowed(purpose: Purpose, entry: Entry, branch: Branch) {
@@ -94,37 +102,92 @@ function backsShared(reader: Reader, purpose: Purpose, trace: TraceStatus, ctx: 
     admit(reader, purpose, { type: 'entry', entry }, ctx).ok);
 }
 
+// A clean room can quote another branch only within shared evidence. Such
+// a quote remains dependent on that grant even if its own claim is verified
+// and shared. The same restriction applies to foreign inline material.
+function borrowed(entry: Entry, ctx: GateContext) {
+  const branch = ctx.branches.get(entry.conditions.branchId);
+  const origin = ctx.origins?.get(entry.id);
+  return (origin ? [...entry.citations, origin] : entry.citations).filter(c => {
+    const trace = ctx.traces.get(traceKey(c.traceId, c.version));
+    return trace && trace.branchId !== branch?.id && (!branch || privateHistory(branch) || trace.material?.inline);
+  });
+}
+
+export function hasCitationSupport(reader: Reader, purpose: Purpose, entry: Entry, ctx: GateContext) {
+  const needed = borrowed(entry, ctx);
+  if (!needed.length) return true;
+  const available: TraceCitation[] = [];
+  const covered = (c: TraceCitation) => available.some(s => s.traceId === c.traceId && s.version === c.version &&
+    s.field === c.field && s.start <= c.start && c.end <= s.end);
+  // Start with independent shares and add only claims already supported
+  // by those ranges. A cycle without an independent source grants nothing.
+  let pending = (ctx.entries ?? []).filter(e => e.id !== entry.id && e.scope === 'shared_ground_truth' &&
+    isFact(e) && baseAdmission(reader, purpose, { type: 'entry', entry: e }, ctx).ok)
+    .map(e => ({ citations: e.citations, requires: borrowed(e, ctx) }));
+  while (pending.length) {
+    const size = pending.length;
+    pending = pending.filter(({ citations, requires }) => {
+      if (!requires.every(covered)) return true;
+      available.push(...citations);
+      return false;
+    });
+    if (needed.every(covered)) return true;
+    if (pending.length === size) break;
+  }
+  return false;
+}
+
 // The single permission check behind every read path. Order: trial and provenance, reader,
 // scope, workspace version, source risk, then status and purpose. Ranking happens only afterwards.
 export function admit(reader: Reader, purpose: Purpose, item: Item, ctx: GateContext): Decision {
+  const access = baseAdmission(reader, purpose, item, ctx);
+  if (!access.ok || purpose === 'audit' || item.type === 'trace') return access;
+  return hasCitationSupport(reader, purpose, item.entry, ctx) ? access : { ok: false, reason: 'cleanroom_lineage' };
+}
+
+function baseAdmission(reader: Reader, purpose: Purpose, item: Item, ctx: GateContext): Decision {
   const deny = (reason: string): Decision => ({ ok: false, reason });
   const trial = item.type === 'entry' ? item.entry.trialId : item.trace.trialId;
   if (reader.trialId !== ctx.trialId || trial !== ctx.trialId) return deny('foreign_trial');
   const origin = item.type === 'entry' && item.entry.author === 'program' ? ctx.origins?.get(item.entry.id) : undefined;
+  const organized = item.type === 'entry' && item.entry.author === 'memory:organize';
+  const inputs = organized ? ctx.organizerInputs?.get(item.entry.id) : undefined;
+  if (organized && !inputs?.length && purpose !== 'audit') return deny('missing_organizer_input');
   const sources = item.type === 'entry'
     ? (origin ? [...item.entry.citations, origin] : item.entry.citations).map(c => ctx.traces.get(traceKey(c.traceId, c.version)))
     : [item.trace];
   if (sources.some(source => source?.trialId !== ctx.trialId)) return deny('foreign_source');
   if (purpose === 'audit') return ctx.access.identity === 'auditor' ? { ok: true } : deny('audit_grant_required');
+  if (inputs?.some(c => {
+    const t = ctx.traces.get(traceKey(c.traceId, c.version));
+    return !t || t.trialId !== ctx.trialId || t.tainted || t.usageExpired || restricted(t, c.field) ||
+      !t.fields[c.field].stored || item.type !== 'entry' || t.branchId !== item.entry.conditions.branchId ||
+      t.workspace !== item.entry.conditions.workspace;
+  })) return deny('tainted_source');
   const branch = ctx.branches.get(reader.branchId ?? '');
   if (ctx.access.identity !== 'worker' || !branch || branch.workerId !== reader.workerId) return deny('unknown_reader');
   if (item.type === 'trace') {
     if (item.trace.tainted) return deny('tainted');
+    if (item.trace.usageExpired && !item.trace.expired) return deny('usage_expired');
+    if (item.trace.material?.inline && item.trace.material.inline.delivery !== 'submitted') return deny('not_submitted');
+    if (ctx.isolating?.has(item.trace.branchId) && item.trace.branchId !== branch.id) return deny('isolation_pending');
     if (item.trace.workerId !== branch.workerId && !ctx.access.raw) return deny('raw_not_authorized');
-    if (branch.parent !== null && item.trace.branchId !== branch.id && !backsShared(reader, purpose, item.trace, ctx)) {
-      return deny('cleanroom_lineage');
+    if ((privateHistory(branch) || item.trace.material?.inline) && item.trace.branchId !== branch.id &&
+        !backsShared(reader, purpose, item.trace, ctx)) {
+      return deny(branch.team && !branch.parent ? 'raw_not_authorized' : 'cleanroom_lineage');
     }
-    return item.trace.workspace === branch.workspace ? { ok: true } : deny('stale_workspace');
+    return item.trace.material?.inline || item.trace.workspace === branch.workspace ? { ok: true } : deny('stale_workspace');
   }
   const { entry } = item;
   if (!inScope(reader, purpose, entry, branch)) return deny('out_of_scope');
   // Until isolation is confirmed nothing from that branch reaches any other branch, clean rooms included.
   if (ctx.isolating?.has(entry.conditions.branchId) && entry.conditions.branchId !== branch.id) return deny('isolation_pending');
   // Workspace versions bind trace evidence; entries citing nothing (human information) do not go stale.
-  const bound = entry.citations.length > 0;
+  const bound = sources.some(s => !s?.material?.inline);
   if (bound && ctx.branches.get(entry.conditions.branchId)?.workspace !== entry.conditions.workspace) return deny('stale_workspace');
   if (bound && purpose === 'cleanroom' && branch.workspace !== entry.conditions.workspace) return deny('stale_workspace');
-  if (sources.some(source => source!.tainted || source!.withdrawn || source!.expired)) return deny('tainted_source');
+  if (sources.some(source => source!.tainted || source!.withdrawn || source!.expired || source!.usageExpired)) return deny('tainted_source');
   return statusAllowed(purpose, entry, branch) ? { ok: true } : deny('status_not_allowed');
 }
 

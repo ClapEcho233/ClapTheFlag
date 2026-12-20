@@ -1,6 +1,12 @@
+import { DatabaseSync } from 'node:sqlite';
+import { Ledger } from '../src/runtime/ledger.js';
+import { completionCheck } from '../src/runtime/auxiliary.js';
+import { Calls } from '../src/runtime/calls.js';
+import { fauxAssistantMessage } from '@earendil-works/pi-ai';
+import { scope, usage } from './runtime-lab.js';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -20,7 +26,7 @@ const publicTask = {
 const candidate = 'synthetic-candidate-not-public';
 const host = { runId: 'run1', sessionId: 'session1', agentSessionId: 'agent1' };
 
-function fixture(t: TestContext, timing: Timing = {}, blind = false, prepare = true) {
+function fixture(t: TestContext, timing: Timing = {}, blind = false, prepare = true, maxSubmissions?:number) {
   const dir = mkdtempSync(join(tmpdir(), 'eval-'));
   const file = join(dir, 'trial.sqlite');
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -30,7 +36,7 @@ function fixture(t: TestContext, timing: Timing = {}, blind = false, prepare = t
   const options = { auditGrant, now: () => now };
   let db = new Evaluation(file, options);
   t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
-  const { trialId: id } = db.enroll(publicTask, { identity, judge, timing, blind });
+  const { trialId: id } = db.enroll(publicTask, { identity, judge, timing, blind, ...(maxSubmissions !== undefined && {maxSubmissions}) });
   if (prepare) {
     db.start(id);
     db.ready(id);
@@ -60,6 +66,19 @@ function fixture(t: TestContext, timing: Timing = {}, blind = false, prepare = t
       }, privateKey);
     },
   };
+}
+
+function reportFromCopy(f: ReturnType<typeof fixture>, sql: string) {
+  const file = f.file + '.copy';
+  copyFileSync(f.file, file);
+  const copy = new DatabaseSync(file);
+  try { copy.exec(sql); } finally { copy.close(); }
+  const reader = new Evaluation(file, { readOnly: true });
+  try {
+    const report = reader.report(f.id);
+    assert.equal(report.blind, false);
+    return report;
+  } finally { reader.close(); }
 }
 
 test('planned rows precede one job, preparation failure and non-start remain distinct', t => {
@@ -261,6 +280,93 @@ test('T33 unrevealed, standard and explicitly authorized audit views are separat
   assert.ok(!readFileSync(f.file).includes(candidate));
 });
 
+test('T26 T33 single-trial phase durations survive restart without exposing protected clocks', t => {
+  const f = fixture(t, {}, false, false);
+  assert.deepEqual(f.report().times, {});
+  f.at(11);
+  f.db.start(f.id);
+  assert.deepEqual(f.report().times, { queue: 11 });
+  f.at(28);
+  f.db.ready(f.id);
+  f.db.bind(f.id, host);
+  f.at(35);
+  const sub = f.submit().submission;
+  f.at(60);
+  f.db.finish(f.id, host.runId, 'completed');
+  const waiting = { queue: 11, preparation: 17, solving: 32 };
+  assert.deepEqual(f.report().times, waiting);
+  f.reopen();
+  f.at(79);
+  f.db.receive(f.id, f.sign(sub, 'accepted'));
+  f.at(90);
+  f.db.cleanup(f.id, 'outstanding');
+  assert.deepEqual(f.report().times, { ...waiting, judging: 19 });
+  f.at(115);
+  f.db.cleanup(f.id, 'released');
+  f.at(500);
+  f.db.cleanup(f.id, 'released');
+  f.db.tick(f.id);
+  const report = f.report();
+  assert.deepEqual(report.times, { ...waiting, judging: 19, cleanup: 36, total: 104 });
+  assert.deepEqual(report.completionCheck, { result: 'unknown', autoContinue: false });
+  for (const protectedField of [sub.digest, 'submittedAt', 'receivedAt', 'issuedAt', 'startedAt', 'stoppedAt', 'releasedAt']) {
+    assert.ok(!JSON.stringify(report).includes(protectedField));
+  }
+  const reader = new Evaluation(f.file, { readOnly: true });
+  try { assert.deepEqual(reader.reports(), [report]); } finally { reader.close(); }
+
+  // A legacy job can name its original stop cause without recording the
+  // boundary or when resources were released. Never substitute a later tick.
+  const old = reportFromCopy(f, `DELETE FROM events WHERE name IN ('planned','cleanup','solve_stopped');
+    UPDATE jobs SET data=json_remove(data,'$.stoppedAt')`);
+  assert.equal(old.outcome, 'solved');
+  assert.deepEqual(old.times, { preparation: 17 });
+  assert.deepEqual(old.completionCheck, { result: 'unknown', autoContinue: false });
+});
+
+test('T18 T33 completion checks expose only the current execution verdict and never restart or score', async t => {
+  const f = fixture(t);
+  const job = f.db.worker(f.id);
+  const gate = new Ledger(f.file, () => 0);
+  t.after(() => gate.close());
+  const b = gate.open({ ...scope(job.jobId), worker: job.workerId, trial: f.id }, 'original');
+  const calls = new Calls(gate, b, () => ({ reply: fauxAssistantMessage(JSON.stringify(candidate)), usage: usage(5) }));
+  await completionCheck(calls, false, ['v1'], 'completed');
+  assert.deepEqual(f.report().completionCheck, { result: 'disabled', autoContinue: false });
+  assert.equal(f.report().usage.requests, 0);
+  await completionCheck(calls, true, ['v1'], 'completed');
+  f.reopen();
+  assert.deepEqual(f.report().completionCheck, { result: 'warning', autoContinue: false });
+  assert.equal(f.report().usage.completionReviews, 1);
+  assert.equal(f.report().simulatedPasses, 0);
+  for (const result of ['ok', 'unavailable', 'skipped', candidate]) {
+    gate.notice(b, 'completion_check', { result, detail: candidate, autoContinue: false });
+    const report = f.report();
+    assert.deepEqual(report.completionCheck, { result: result === candidate ? 'unknown' : result, autoContinue: false });
+    assert.ok(!JSON.stringify(report).includes(candidate));
+  }
+  gate.notice(b, 'completion_check', { result: 'ok', autoContinue: true });
+  assert.deepEqual(f.report().completionCheck, { result: 'unknown', autoContinue: false });
+  gate.notice(b, 'completion_check', { result: 'ok', autoContinue: false });
+  assert.equal(gate.resume(job.jobId, b.epoch, {
+    stopped: true, authorized: true, isolated: true, workspace: 'original', identity: 'pinned',
+  }).decision, 'resume');
+  assert.deepEqual(f.report().completionCheck, { result: 'unknown', autoContinue: false });
+  assert.equal(f.report().usage.requests, 1);
+  await calls.retire();
+});
+
+test('T26 an interrupted legacy trial does not infer a stop or cleanup time from later detection', t => {
+  const f = fixture(t);
+  f.at(23);
+  f.db.stop(f.id, 'interrupted');
+  assert.deepEqual(f.report().times, { queue: 0, preparation: 0, solving: 23, judging: 0 });
+  const old = reportFromCopy(f, `DELETE FROM events WHERE name='solve_stopped';
+    UPDATE jobs SET data=json_remove(data,'$.stoppedAt','$.stopped')`);
+  assert.equal(old.outcome, 'interrupted');
+  assert.deepEqual(old.times, { queue: 0, preparation: 0 });
+});
+
 test('T26 acceptsRequests checks the current clock against solveAt without mutating trial state', t => {
   const unready = fixture(t, {}, false, false);
   assert.equal(unready.db.acceptsRequests(unready.id), false);
@@ -282,4 +388,212 @@ test('T26 acceptsRequests checks the current clock against solveAt without mutat
   stopped.submit();
   stopped.db.hostEnded(stopped.id, host.runId, 'completed');
   assert.equal(stopped.db.acceptsRequests(stopped.id), false);
+});
+
+test('T28 T42 stop the solver independently, keeping the original deadline and cause after restart', t => {
+  for (const failure of ['provider_error', 'permission_error', 'environment_error', 'metering_error',
+    'window_exhausted', 'budget_exhausted', 'round_limit'] as const) {
+    for (const verdict of ['accepted', 'rejected', 'no_response', 'cancelled', 'safety_stop'] as const) {
+      const f = fixture(t, { maxDurationSec: 5, judgeWaitSec: 2 });
+      const sub = f.submit().submission;
+      f.at(4_999);
+      f.db.finish(f.id, host.runId, failure);
+      assert.equal(f.db.acceptsRequests(f.id), false);
+      assert.equal(f.db.submit(f.id, host, { candidate: 'new' }).status, 'closed');
+      assert.equal(f.report().phase, 'waiting');
+      f.reopen();
+      f.at(6_999);
+      if (verdict === 'cancelled' || verdict === 'safety_stop') f.db.stop(f.id, verdict);
+      if (verdict !== 'no_response') f.db.receive(f.id, f.sign(sub, verdict === 'rejected' ? 'rejected' : 'accepted'));
+      f.at(7_000);
+      f.db.tick(f.id);
+      const exhausted = ['round_limit', 'budget_exhausted', 'window_exhausted'].includes(failure);
+      assert.equal(f.report().outcome, verdict === 'accepted' ? 'solved' : verdict === 'no_response' ? 'judge_error' :
+        verdict === 'rejected' ? (exhausted ? 'unsolved' : failure) : verdict);
+      assert.equal(f.report().valid, verdict === 'accepted' || verdict === 'rejected' && exhausted);
+      assert.equal(f.report().solvingStoppedBy, failure);
+      assert.equal(f.audit().events.filter(e => e.name === 'terminal').length, 1);
+      assert.equal(f.audit().receipts.filter(r => r.auditOnly).length, Number(['cancelled', 'safety_stop'].includes(verdict)));
+    }
+  }
+  const a = fixture(t), b = fixture(t);
+  a.db.finish(a.id, host.runId, 'window_initial');
+  b.db.finish(b.id, host.runId, 'window_exhausted');
+  assert.equal(a.report().valid, false);
+  assert.equal(b.report().valid, true);
+  assert.equal(a.report().reason, 'window_initial');
+  assert.equal(b.report().reason, 'window_exhausted');
+});
+
+test('T28 failing a later required permission does not discard an earlier submission', t => {
+  const f = fixture(t);
+  const sub = f.submit().submission;
+  assert.equal(f.db.submit(f.id, host, { candidate: 'next' }, false).status, 'blocked');
+  assert.equal(f.report().phase, 'waiting');
+  f.db.receive(f.id, f.sign(sub, 'accepted'));
+  assert.equal(f.report().outcome, 'solved');
+});
+
+test('T14 stale executions cannot finish or submit after a verified handover', t => {
+  const f = fixture(t);
+  const next = { ...host, runId: 'r2', agentSessionId: 'b2' };
+  f.db.rebind(f.id, host, next);
+  f.reopen();
+  assert.throws(() => f.db.rebind(f.id, host, { ...host, runId: 'r3' }));
+  assert.throws(() => f.db.finish(f.id, host.runId, 'completed'));
+  assert.equal(f.db.submit(f.id, host, { candidate }).status, 'blocked');
+  assert.equal(f.db.submit(f.id, next, { candidate }).status, 'submitted');
+  assert.equal(f.audit().job?.candidates.length, 1);
+});
+
+test('T15 T43 unknown costs stay open and purposes reconcile exactly once', t => {
+  const f = fixture(t);
+  f.db.recordUsage(f.id, { id: 'q', purpose: 'question', input: 10, output: 5, micros: null });
+  assert.equal(f.report().usage.costUsd, null);
+  assert.equal(f.report().usage.unconfirmedMicros, null);
+  f.db.recordUsage(f.id, { id: 'q', purpose: 'question', input: 10, output: 5, micros: 25 });
+  f.db.recordUsage(f.id, { id: 'q', purpose: 'question', input: 10, output: 5, micros: 25 });
+  f.db.recordUsage(f.id, { id: 's', purpose: 'semantic', input: 2, output: 3, micros: 5 });
+  assert.equal(f.report().usage.requests, 2);
+  assert.equal(f.report().usage.costUsd, 30e-6);
+  assert.equal(f.report().usage.memoryReviews, 0);
+  assert.throws(() => f.db.recordUsage(f.id, { id: 'q', purpose: 'question', input: 10, output: 5, micros: 26 }));
+});
+
+test('T07 T15 partial invoices report the known floor and only the remaining uncertainty', t => {
+  const f = fixture(t);
+  const { jobId: job, workerId: worker } = f.db.worker(f.id);
+  const gate = new Ledger(f.file, () => 0);
+  t.after(() => gate.close());
+  const config = { ...scope(job), worker, trial: f.id };
+  const bound = gate.open(config, 'one');
+  function request(action: string) {
+    const permit = gate.reserve(bound, { action, purpose: 'main', input: 52, output: 512,
+      manifest: [{ category: 'prompt', versions: ['v1'] }], payload: 'data' });
+    assert.ok(permit.ok);
+    const { id } = permit.request;
+    assert.ok(gate.markSent(bound, id, 'data').ok);
+    gate.submitted(job, id);
+    return id;
+  }
+  gate.settle(job, request('settled'), usage(7));
+  const id = request('partial');
+  gate.settle(job, id, { input: 4, output: 8 });
+  f.reopen();
+  const open = f.report().usage;
+  for (const row of [open, open.byPurpose[0]!]) {
+    assert.equal(row.pending, 1);
+    assert.equal(row.knownMicros, 7);
+    assert.equal(row.minimumMicros, 19);
+    assert.equal(row.heldMicros, 60);
+    assert.equal(row.unconfirmedMicros, 48);
+    assert.equal(row.heldTokens, 48);
+    assert.equal(row.minimumMicros + row.unconfirmedMicros, config.limits.job.micros! - gate.balance(job).micros.available!);
+  }
+  assert.equal(open.costUsd, null);
+  f.db.stop(f.id, 'cancelled');
+  for (let i = 0; i < 2; i++) gate.settle(job, id, { cacheRead: 2, cacheWrite: 0 });
+  const settled = f.report().usage;
+  assert.equal(settled.pending, 0);
+  assert.equal(settled.knownMicros, 21);
+  assert.equal(settled.minimumMicros, 21);
+  assert.equal(settled.unconfirmedMicros, 0);
+  assert.equal(settled.heldMicros, 0);
+  assert.equal(settled.costUsd, 21 / 1e6);
+  assert.equal(f.report().outcome, 'cancelled');
+});
+
+test('T08 T15 T28 stop closes model admission atomically and late estimates stay pending until settled', t => {
+  const f = fixture(t);
+  const job = f.db.worker(f.id);
+  const gate = new Ledger(f.file, () => 0);
+  t.after(() => gate.close());
+  const config = { ...scope(job.jobId), worker: job.workerId, trial: f.id, solveAt: 900000, judgeAt: 900000 };
+  const bound = gate.open(config, 'one');
+  const req = {
+    action: 'tool', purpose: 'main' as const, manifest: [{ category: 'prompt' as const, versions: ['v1'] }],
+    input: 100, output: 50, payload: 'data',
+  };
+  const permit = gate.reserve(bound, req);
+  assert.ok(permit.ok);
+  const id = permit.request.id;
+  assert.equal(gate.markSent(bound, id, 'data').ok, true);
+  gate.submitted(job.jobId, id);
+  const orphan = gate.reserve(bound, { ...req, action: 'later', purpose: 'review' });
+  assert.ok(orphan.ok);
+  assert.equal(f.report().usage.pending, 1);
+  f.db.stop(f.id, 'cancelled');
+  assert.equal(gate.active(bound).ok, false);
+  assert.equal(gate.attempts(job.jobId)[0]?.stage, 'pending_reconciliation');
+  assert.equal(gate.attempts(job.jobId)[1]?.stage, 'released');
+  assert.equal(f.report().usage.costUsd, null);
+  gate.settle(job.jobId, id, usage(17));
+  f.reopen();
+  assert.equal(f.report().usage.requests, 1);
+  assert.equal(f.report().usage.costUsd, 17 / 1e6);
+  assert.equal(f.report().outcome, 'cancelled');
+});
+
+test('T08 T33 runtime input cannot award a score, and a copy without a signed receipt fails closed', t => {
+  const f = fixture(t);
+  assert.throws(() => f.db.finish(f.id, host.runId, 'solved' as never), /unknown/i);
+  assert.throws(() => f.db.stop(f.id, 'solved' as never), /unknown/i);
+  assert.equal(f.report().phase, 'running');
+  const sub = f.submit().submission;
+  f.db.receive(f.id, f.sign(sub, 'accepted'));
+  assert.equal(f.report().simulatedPasses, 1);
+  const report = reportFromCopy(f, 'DELETE FROM receipts');
+  assert.equal(report.outcome, 'judge_error');
+  assert.equal(report.simulatedPasses, 0);
+  assert.equal(f.report().outcome, 'solved');
+});
+
+test('T08 T14 a takeover fences the prior execution before evaluation receives the new binding', t => {
+  const f = fixture(t, {}, false, false);
+  const gate = new Ledger(f.file, () => 0);
+  t.after(() => gate.close());
+  const job = f.db.start(f.id);
+  const worker = f.db.worker(f.id).workerId;
+  f.db.ready(f.id);
+  const binding = gate.open({ ...scope(job), worker, trial: f.id }, 'generation');
+  const old = { ...host, sessionId: binding.branch, agentSessionId: worker };
+  f.db.bind(f.id, old);
+  const next = { ...old, runId: 'replacement' };
+  assert.throws(() => f.db.rebind(f.id, old, next));
+  assert.equal(gate.resume(job, 1, {
+    stopped: true, authorized: true, isolated: true, workspace: 'generation', identity: 'pinned',
+  }).decision, 'resume');
+  f.reopen();
+  assert.equal(f.db.acceptsRequests(f.id), false);
+  assert.equal(f.db.submit(f.id, old, { candidate }).status, 'closed');
+  assert.throws(() => f.db.finish(f.id, old.runId, 'completed'));
+  assert.throws(() => f.db.rebind(f.id, old, { ...next, sessionId: 'wrong' }));
+  f.db.rebind(f.id, old, next);
+  assert.equal(f.db.acceptsRequests(f.id), true);
+  assert.equal(f.db.submit(f.id, old, { candidate }).status, 'blocked');
+  assert.equal(f.db.submit(f.id, next, { candidate }).status, 'submitted');
+  f.db.finish(f.id, next.runId, 'provider_error');
+  assert.equal(f.report().phase, 'waiting');
+});
+
+for (const cap of [undefined,1,0]) test('independent submission budget / '+cap,t=>{
+  const f=fixture(t,{},false,true,cap);
+  const act=(value:string)=>f.db.submit(f.id,host,{candidate:value});
+  assert.equal(act('  ').status,'blocked');
+  if (cap===0) {
+    assert.equal(act(candidate).status,'blocked');
+    assert.equal(f.report().submissions.length,0);
+  } else {
+    const first=f.submit();
+    f.reopen();
+    assert.equal(f.submit().fresh,false);
+    assert.equal(f.db.receive(f.id,f.sign(first.submission,'indeterminate')),'recorded');
+    assert.equal(act('next').status,cap===undefined?'submitted':'blocked');
+    f.db.receive(f.id,f.sign(first.submission,'rejected'));
+    f.reopen();
+    assert.equal(act('new').status,cap===undefined?'submitted':'blocked');
+    assert.equal(f.report().submissions.length,cap===undefined?3:1);
+  }
+  assert.ok(f.db.acceptsRequests(f.id));
+  assert.ok(!readFileSync(f.file).includes(candidate));
 });

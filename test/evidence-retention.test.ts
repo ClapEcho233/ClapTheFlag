@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Reader } from '../src/evidence/ledger.js';
-import { MemoryAgent } from '../src/evidence/review.js';
+import { MemoryAgent } from './evidence-legacy.js';
 import { sha256 } from '../src/evidence/traces.js';
-import { mockReviewer } from '../src/offline/reviewer.js';
+import { mockReviewer } from './evidence-reviewer.js';
 import { fullConfig, lab, meter, NOTE, TRIAL } from './evidence-lab.js';
 
 const supportsAll = [{ when: () => true, verdict: 'supported' as const, basis: 'synthetic rule' }];
@@ -36,7 +36,11 @@ test('T30 after the run, a read-only reopen verifies text, range and context and
   const rebuilt = ro.render(l.solver, 'compaction');
   assert.deepEqual([rebuilt.text, rebuilt.entries, rebuilt.ledgerRev, rebuilt.pendingReviews, rebuilt.tokens],
     [brief.text, brief.entries, brief.ledgerRev, brief.pendingReviews, brief.tokens]);
-  assert.match(rebuilt.text, /\[已核验\] fact · meeting-room：最后确认的是 B 室\n  引文 .*「确认改用 B 室」/);
+  const pointer = `  引文 ${traceId}@v1 result[${second.start},${second.end})`;
+  const source = rebuilt.text.indexOf(pointer + ' 「确认改用 B 室」');
+  const claimAt = rebuilt.text.indexOf('[已核验] fact · meeting-room：最后确认的是 B 室\n' + pointer + ' 见上\n  核验 ');
+  assert.ok(source >= 0 && source < claimAt);
+  assert.equal(rebuilt.text.split('「确认改用 B 室」').length - 1, 1);
 
   const raw = ro.readTrace(auditor, 'audit', { traceId, version: 1, field: 'result' });
   assert.ok(raw.status === 'ok' && raw.text === NOTE && raw.sha256 === sha256(NOTE));

@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import type { SaturnPluginRegistrarV1, SettledToolExecution } from '@saturn-universe/plugin-sdk';
+import type { SettledToolExecution } from '../src/evidence/capture.js';
 import {
-  captureSnapshots, HOST_PLACEHOLDER, MODE_PLACEHOLDER, redactForArchive, toSnapshot, type Retention,
+  withinCapture, HOST_PLACEHOLDER, MODE_PLACEHOLDER, redactForArchive, toSnapshot, type Retention,
 } from '../src/evidence/capture.js';
 import { lab, NOTE, settled, TRIAL } from './evidence-lab.js';
 
-type RunId = SettledToolExecution['runId'];
-type SessionId = SettledToolExecution['agentSessionId'];
-type Api = Pick<SaturnPluginRegistrarV1, 'queryToolExecutions'>;
-const runId = 'run-1' as RunId;
-const agentSessionId = 'session-1' as SessionId;
 const candidate = 'synthetic-candidate-not-public';
 const retention: Retention = { read_note: ['arguments', 'result'], list_dir: ['result'], ctf_submit: ['result'] };
 const records = [
@@ -24,37 +19,12 @@ const records = [
   settled('c-other-run', 'read_note', { path: 'x' }, 'other run', { runId: 'run-2', agentSessionId: 'session-1' }),
 ];
 
-// Mimics the Host scope check: queries succeed only inside an open callback for that Run.
-function fakeHost() {
-  let open: string | null = null;
-  let calls = 0;
-  const api: Api = {
-    async queryToolExecutions(query) {
-      calls++;
-      if (open === null || query?.runId !== open) {
-        throw Object.assign(new Error('Plugin run scope required'), { code: 'PLUGIN_RUN_SCOPE_REQUIRED' });
-      }
-      return { records };
-    },
-  };
-  return {
-    api,
-    get calls() { return calls; },
-    async callback<T>(run: string, fn: () => Promise<T>) {
-      open = run;
-      try { return await fn(); } finally { open = null; }
-    },
-  };
-}
-
-const scope = (signal = new AbortController().signal) => ({ runId, agentSessionId, signal });
-
-test('T17 the current callback captures permitted fields only, redacts credentials and never keeps candidates', async () => {
-  const host = fakeHost();
-  const result = await host.callback(runId, () => captureSnapshots(host.api, scope(), retention));
-  assert.equal(result.status, 'captured');
-  if (result.status !== 'captured') return;
-  const byCall = new Map(result.snapshots.map(s => [s.callId, s]));
+test('T17 a settled action captures permitted fields only, redacts credentials and never keeps candidates', () => {
+  const snapshots = records.flatMap(record => withinCapture(record, () => true, retention, read => {
+    const snapshot = read('run-1', 'session-1', record.toolCallId);
+    return snapshot ? [snapshot] : [];
+  }));
+  const byCall = new Map(snapshots.map(s => [s.callId, s]));
   assert.deepEqual([...byCall.keys()], ['c-note', 'c-secret', 'c-host', 'c-dir', 'c-submit']);
   const note = byCall.get('c-note')!;
   assert.deepEqual(note.fields.result.state === 'stored' && note.fields.result.text, NOTE);
@@ -68,27 +38,26 @@ test('T17 the current callback captures permitted fields only, redacts credentia
   assert.deepEqual(byCall.get('c-dir')!.fields.arguments, { state: 'missing', reason: 'not_permitted_by_retention' });
   const submit = byCall.get('c-submit')!;
   assert.deepEqual(submit.fields.arguments, { state: 'missing', reason: 'candidate_plaintext_never_retained' });
-  assert.ok(!JSON.stringify(result).includes(candidate));
+  assert.ok(!JSON.stringify(snapshots).includes(candidate));
   // Even a policy that names arguments cannot retain the candidate.
   const forced = toSnapshot(records[4]!, ['arguments', 'result']);
   assert.equal(forced.fields.arguments.state, 'missing');
 });
 
-test('T17 cross-run, ended callback, cancellation and a missing API yield no snapshot at all', async () => {
-  const host = fakeHost();
-  const cross = await host.callback(runId, () =>
-    captureSnapshots(host.api, { ...scope(), targetRunId: 'run-2' as RunId }, retention));
-  assert.deepEqual(cross, { status: 'unavailable', reason: 'cross_run' });
-  assert.equal(host.calls, 0);
-  assert.deepEqual(await captureSnapshots(host.api, scope(), retention), { status: 'unavailable', reason: 'host_refused' });
-  assert.deepEqual(await host.callback(runId, () => captureSnapshots(host.api, scope(AbortSignal.abort()), retention)),
-    { status: 'unavailable', reason: 'cancelled' });
-  const controller = new AbortController();
-  const hanging: Api = { queryToolExecutions: () => new Promise(() => {}) };
-  const pending = captureSnapshots(hanging, scope(controller.signal), retention);
-  controller.abort();
-  assert.deepEqual(await pending, { status: 'unavailable', reason: 'cancelled' });
-  assert.deepEqual(await captureSnapshots({}, scope(), retention), { status: 'unavailable', reason: 'query_api_missing' });
+test('T17 no cross-execution, expired, cancelled or missing live handle', () => {
+  let active = true;
+  const read = withinCapture(records[0], () => active, retention, get => {
+    assert.equal(get('wrong', 'session-1', 'c-note'), null);
+    assert.equal(get('run-1', 'wrong', 'c-note'), null);
+    assert.equal(get('run-1', 'session-1', 'other'), null);
+    assert.ok(get('run-1', 'session-1', 'c-note'));
+    active = false;
+    assert.equal(get('run-1', 'session-1', 'c-note'), null);
+    return get;
+  });
+  active = true;
+  assert.equal(read('run-1', 'session-1', 'c-note'), null);
+  withinCapture(undefined, () => true, retention, get => assert.equal(get('run-1', 'session-1', 'c-note'), null));
 });
 
 test('T17 the store trusts bindings, not payloads, keeps every version and stores Host redaction as received', t => {
@@ -120,110 +89,7 @@ test('T17 the store trusts bindings, not payloads, keeps every version and store
 test('T17 the capture module depends on no evidence store', () => {
   const source = readFileSync(new URL('../src/evidence/capture.js', import.meta.url), 'utf8');
   const imports = [...source.matchAll(/from '([^']+)'/g)].map(m => m[1]);
-  assert.deepEqual(imports.sort(), ['../records.js', 'node:crypto']);
-});
-
-test('T17 captureSnapshots pages through all 3 pages (105 records) with limit 50 and deduplicates by toolCallId', async () => {
-  type Position = SettledToolExecution['position'];
-  const queries: Array<{ after?: Position; limit?: number }> = [];
-  const make = (pos: number, id: string) => ({
-    ...settled(id, 'read_note', { n: pos }, `line-${pos}`),
-    position: String(pos) as Position,
-  });
-  // 105 raw records across 3 pages (50 + 50 + 5) with 5 duplicates spanning page boundaries.
-  const page1 = Array.from({ length: 50 }, (_, i) => make(i + 1, `c-${i + 1}`));
-  const page2 = [
-    make(51, 'c-1'),
-    make(52, 'c-50'),
-    ...Array.from({ length: 48 }, (_, i) => make(i + 53, `c-${i + 51}`)),
-  ];
-  const page3 = [
-    make(101, 'c-51'),
-    make(102, 'c-98'),
-    make(103, 'c-99'),
-    make(104, 'c-100'),
-    make(105, 'c-99'),
-  ];
-  const pages = [
-    { records: page1, nextAfter: '50' as Position },
-    { records: page2, nextAfter: '100' as Position },
-    { records: page3 },
-  ];
-  const api: Api = {
-    async queryToolExecutions(query) {
-      queries.push({
-        ...(query?.after === undefined ? {} : { after: query.after }),
-        ...(query?.limit === undefined ? {} : { limit: query.limit }),
-      });
-      const index = query?.after === undefined ? 0 : query.after === '50' ? 1 : 2;
-      return pages[index]!;
-    },
-  };
-  const result = await captureSnapshots(api, scope(), retention);
-  assert.equal(result.status, 'captured');
-  if (result.status !== 'captured') return;
-  assert.equal(result.snapshots.length, 100);
-  assert.deepEqual(result.snapshots.map(s => s.callId), Array.from({ length: 100 }, (_, i) => `c-${i + 1}`));
-  // First seen record wins on duplicate toolCallId.
-  const first = result.snapshots[0]!.fields.result;
-  assert.ok(first.state === 'stored' && first.text === 'line-1');
-  assert.deepEqual(queries, [
-    { limit: 50 },
-    { after: '50' as Position, limit: 50 },
-    { after: '100' as Position, limit: 50 },
-  ]);
-});
-
-test('T17 mid-pagination failure or abort yields unavailable with zero partial snapshots', async () => {
-  type Position = SettledToolExecution['position'];
-  const page1 = { records: [settled('c-1', 'read_note', { p: 1 }, 'ok')], nextAfter: '1' as Position };
-  let calls = 0;
-  const failing: Api = {
-    async queryToolExecutions(query) {
-      calls++;
-      if (query?.after === undefined) return page1;
-      throw new Error('Host page 2 failed');
-    },
-  };
-  assert.deepEqual(await captureSnapshots(failing, scope(), retention), { status: 'unavailable', reason: 'host_refused' });
-  assert.equal(calls, 2);
-
-  // Signal aborted after page 1 finishes: page 2 is never queried and no partial snapshots escape.
-  const controller = new AbortController();
-  let abortCalls = 0;
-  const aborting: Api = {
-    async queryToolExecutions() {
-      abortCalls++;
-      controller.abort();
-      return page1;
-    },
-  };
-  assert.deepEqual(await captureSnapshots(aborting, scope(controller.signal), retention),
-    { status: 'unavailable', reason: 'cancelled' });
-  assert.equal(abortCalls, 1);
-
-  // Signal aborted while page 2 is in flight: returns cancelled immediately with no partial snapshots.
-  const mid = new AbortController();
-  const inFlight: Api = {
-    queryToolExecutions(query) {
-      if (query?.after === undefined) return Promise.resolve(page1);
-      mid.abort();
-      return new Promise(() => {});
-    },
-  };
-  assert.deepEqual(await captureSnapshots(inFlight, scope(mid.signal), retention),
-    { status: 'unavailable', reason: 'cancelled' });
-
-  // Cyclic nextAfter fails cleanly instead of looping forever or returning partial results.
-  let cycleCalls = 0;
-  const cyclic: Api = {
-    async queryToolExecutions() {
-      cycleCalls++;
-      return page1;
-    },
-  };
-  assert.deepEqual(await captureSnapshots(cyclic, scope(), retention), { status: 'unavailable', reason: 'host_refused' });
-  assert.equal(cycleCalls, 2);
+  assert.deepEqual(imports.sort(), ['node:crypto']);
 });
 
 test('T17 redaction blocks bracket, case-insensitive auth and escaped-JSON bypasses while preserving exact placeholders and UTF-8 truncation', () => {
@@ -311,24 +177,10 @@ test('T17 maxFieldBytes accepts 0 as empty truncated text and rejects negative, 
   const emptyZero = toSnapshot(settled('c-empty', 'read_note', {}, ''), ['result'], 0);
   assert.ok(emptyZero.fields.result.state === 'stored' && emptyZero.fields.result.text === '' && !emptyZero.fields.result.truncated);
 
-  const host = fakeHost();
-  const capturedZero = await host.callback(runId, () => captureSnapshots(host.api, scope(), retention, { maxFieldBytes: 0 }));
-  assert.equal(capturedZero.status, 'captured');
-  if (capturedZero.status === 'captured') {
-    const first = capturedZero.snapshots[0]!.fields.result;
-    assert.ok(first.state === 'stored' && first.text === '' && first.bytes === 0 && first.truncated);
-  }
-
   const invalid = [-1, -100, 0.5, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1];
   for (const bad of invalid) {
     assert.throws(() => toSnapshot(records[0]!, ['result'], bad), RangeError);
     assert.throws(() => toSnapshot(records[0]!, [], bad), RangeError);
-    const before = host.calls;
-    await assert.rejects(
-      host.callback(runId, () => captureSnapshots(host.api, scope(), retention, { maxFieldBytes: bad })),
-      RangeError,
-    );
-    assert.equal(host.calls, before, 'invalid maxFieldBytes must be rejected before querying Host');
   }
 });
 
@@ -347,16 +199,37 @@ test('T17 arguments with kind json and value undefined become a missing field in
     assert.ok(s.fields.arguments.state === 'stored' && s.fields.arguments.text === JSON.stringify(falsy));
   }
 
-  // captureSnapshots succeeds (never misclassified as host_refused) and EvidenceStore accepts the snapshot.
-  const api: Api = { async queryToolExecutions() { return { records: [missingVal] }; } };
-  const captured = await captureSnapshots(api, scope(), retention);
-  assert.equal(captured.status, 'captured');
-  if (captured.status !== 'captured') return;
-  assert.deepEqual(captured.snapshots[0]!.fields.arguments, { state: 'missing', reason: 'arguments_value_missing' });
   const l = lab(t);
-  const stored = l.store.putSnapshot({ trialId: TRIAL, branchId: 'b1' }, captured.snapshots[0]!);
+  const stored = l.store.putSnapshot({ trialId: TRIAL, branchId: 'b1' }, snap);
   assert.deepEqual(
     l.store.readTrace(l.solver, 'query', { traceId: stored.traceId, version: stored.version, field: 'arguments' }),
     { status: 'missing', reason: 'arguments_value_missing' },
   );
+});
+
+test('draft storage is branch private and excluded from capture even under broad retention',async()=>{
+  const {Drafts}=await import('../src/runtime/drafts.js');
+  const {parseSnapshot}=await import('../src/evidence/traces.js');
+  const d=new Drafts();
+  const record=settled('draft','ctf_draft',{action:'save',candidate},candidate);
+  const snapshot=toSnapshot(record,['arguments','result']);
+  assert.doesNotMatch(JSON.stringify(snapshot),/synthetic-candidate/);
+  assert.doesNotThrow(()=>parseSnapshot(snapshot));
+  const unsafe=toSnapshot(settled('plain','ordinary',{},candidate),['result']);
+  assert.throws(()=>parseSnapshot({...snapshot,fields:{...snapshot.fields,result:unsafe.fields.result}}));
+  const saved=d.execute({action:'save',candidate,basis:'contains '+candidate,doubts:'token="secret-note"'});
+  const draftId=Reflect.get(saved,'draftId');
+  assert.ok(draftId);
+  const note=JSON.stringify(d.execute({action:'read',draftId}));
+  assert.ok(!note.includes(candidate)&&!note.includes('secret-note'));
+  assert.equal(d.execute({action:'discard',draftId}).status,'discarded');
+  assert.equal(d.resolve(draftId),undefined);
+  assert.equal(d.execute({action:'save',candidate:'a'.repeat(65536)}).status,'draft_storage_full');
+  assert.equal(d.execute({action:'save',candidate:'abc',basis:'例'.repeat(667)}).status,'invalid_draft');
+  for(let i=0;i<60;i++) d.execute({action:'save',candidate:String(i)});
+  const a=d.execute({action:'list'});
+  const b=d.execute({action:'list',offset:Reflect.get(a,'next')});
+  assert.equal(new Set([...Reflect.get(a,'ids'),...Reflect.get(b,'ids')]).size,60);
+  d[Symbol.dispose]();
+  assert.equal(d.resolve(Reflect.get(a,'ids')[0]),undefined);
 });

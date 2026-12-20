@@ -1,0 +1,235 @@
+import { toToolDeclaration, normalizeContext, type SystemMessage, type UserMessage } from '@earendil-works/pi-ai';
+import type { AgentTool, AgentToolResult } from '@earendil-works/pi-agent-core';
+import { arr, int, obj, oneOf, opt, str } from '@earendil-works/pi-schema';
+import { PI_VERSION } from '../identity.js';
+import { readPlainObject, type PublicTask } from '../material.js';
+import { resolveOptions, type Resolved, type RuntimeOptions } from '../preview.js';
+import { OFFLINE_MODEL, inputSize } from '../runtime/calls.js';
+import { initialMaterials, initialMessages, initialStatus } from '../runtime/initial.js';
+import { digest, firstTurnParts, integer, roleFor, type Tariff } from '../runtime/policy.js';
+import { computePlan, type ComputePlan } from '../runtime/compute.js';
+import { environment } from '../runtime/environment.js';
+import { workLimits } from '../runtime/work-policy.js';
+import { buildTools } from '../runtime/tools.js';
+import { effectiveLimits, price } from '../offline/contract.js';
+import { publicResult } from '../evidence/capture.js';
+import { Board, emptyBoard, emptyInbox } from './board.js';
+
+export type TeamOptions = {
+  pages: boolean; management: boolean; planning: boolean; independent: boolean;
+  solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
+  storageBytes: number; inheritWork?: boolean; shareFacts?:boolean; showResumption?:boolean; maxBranches?:number; compute?:ComputePlan;
+};
+export type Role = 'main' | 'management' | 'planning' | 'independent';
+export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
+const text = str({ minLength: 1 });
+const natural = int({ minimum: 0 });
+const positive = int({ minimum: 1 });
+const ref = obj({ id:text, rev:positive });
+const inherit = obj({ branch:text, snapshot:text, versions:opt(arr(text,{minItems:1,maxItems:workLimits.files})) });
+const consultation = (modes:['planning','independent'] | ['planning'|'independent']) =>
+  obj({mode:oneOf(modes), question:text, evidence:arr(ref)});
+const arrangement = {
+  op:oneOf(['start','pause','resume','end','wait','no_direction']), session:opt(text),
+  goal:opt(text), reason:text, subscribe:opt(arr(text)), defer:opt(arr(positive)),
+  afterSec:opt(positive), afterMicros:opt(positive),
+};
+const schema = {
+  board_read: obj({ id:opt(text), rev:opt(positive), query:opt(text) }),
+  share_fact: ref,
+  evidence_read: obj({id:text,rev:positive,citation:natural}),
+  explore: obj({op:oneOf(['list','checkpoint','fork','return']),checkpoint:opt(text),session:opt(text)}),
+  page_write: obj({ id:text, previous:natural, title:text, paragraphs:arr(obj({ text, basis:arr(ref) })),
+    links:arr(text), state:oneOf(['active','archived']) }),
+  goal: obj({ question:text, basis:arr(ref), related:opt(text) }),
+  signal: obj({ kind:oneOf(['help','handoff','end']), reason:text }),
+  dispute: obj({ target:ref, reason:text, evidence:arr(ref,{minItems:1}) }),
+  arrange: obj(arrangement),
+  published_files: obj({branch:opt(text), snapshot:opt(text), version:opt(text), start:opt(natural), end:opt(positive)}),
+  consult: consultation(['planning','independent']),
+  compare: obj({ preliminary:text }),
+  advice: obj({ finding:text, verify:text }),
+  disposition: obj({ advice:text, decision:oneOf(['adopt','defer','reject']), reason:text }),
+  publish: obj({ name:text, previous:natural, content:text, from:opt(ref) }),
+};
+export type TeamTool = keyof typeof schema;
+const descriptions:Record<TeamTool,string> = {
+  board_read:'列出获准材料、成果和协作记录，按 id、可选 rev 展开，或用 query 检索。意见不等于事实。',
+  share_fact:'按证据 id 和当前 rev 显式共享自己分支可核对的观察或已核验事实，供本题同伴及适用的净室读取。不会晋升推论。',
+  evidence_read:'按黑板 fact/ 编号 id、黑板修订 rev 和从 0 起算的 citation 序号核对共享事实的单条获准引文。不读取相邻内容。',
+  explore:'串行探索。list 查看可用检查点、暂停会话和剩余额度。checkpoint 固定当前已发布版本。fork 传 checkpoint 派生独立分支，return 传 session 返回暂停会话。切换在本轮结束后生效，保留原分支，不合并文件。',
+  page_write:'按前一修订写知识页面。逐段列出依据，links 引用当前页面。新建 previous=0。',
+  goal:'声明自己的目标或提出建议。可关联目标和依据，不改变事实等级。',
+  signal:'向长期记忆请求帮助、暂停交接或结束自己的探索。',
+  dispute:'针对修订登记异议和可核对的反证，独立复核无需管理者批准。',
+  arrange:'安排新探索、暂停、恢复或结束指定会话，也可等待或表示无方向。可订阅 goal、artifact、fact、state 或具体对象 ID。可另设新增秒数或用量（TOK 按整数 token，其余按货币单位的百万分之一），按事件序号推迟。',
+  published_files:'只读列出获准分支和已提交快照。传 branch、snapshot 查看当时的文件版本，另传 version 和可选字节范围精读文本，单次最多 2000 字节。生成状态不代表内容正确。',
+  consult:'就当前理解请求规划咨询，或请求先独立阅读原始依据再对照的复核。',
+  compare:'记录独立初判后查看原解释和待复核的问题。',
+  advice:'给出建议与验证条件，结束咨询。不能判分或修改事实。',
+  disposition:'记录采纳、推迟或拒绝建议的原因。',
+  publish:'在本分支发布不可变文本成果，previous 为前版修订，新建为 0。from 可引用已发布版本独立复制。',
+};
+export function names(o:TeamOptions, role:Role):TeamTool[] {
+  const list:TeamTool[] = [];
+  if (!o.management) return list;
+  list.push('board_read','goal');
+  if (o.shareFacts) {
+    if (role==='main') list.push('share_fact');
+    list.push('evidence_read');
+  }
+  if (o.inheritWork) list.push('published_files');
+  if (role==='main' && o.maxBranches!==undefined) list.push('explore');
+  if (role==='main') list.push('signal','dispute','publish');
+  else if (role==='management') {
+    list.push('arrange');
+    if (o.pages) list.push('page_write');
+    if (o.planning || o.independent) list.push('consult','disposition');
+  } else {
+    if (role==='independent') list.push('compare');
+    list.push('advice');
+  }
+  return list;
+}
+export function teamTools(o:TeamOptions, role:Role,
+  run:(name:TeamTool,id:string,args:Record<string,unknown>,signal?:AbortSignal)=>Promise<AgentToolResult>):AgentTool[] {
+  return names(o,role).map(name=>{
+    let description=descriptions[name];
+    let parameters:AgentTool['parameters']=schema[name];
+    if (name==='arrange' && o.inheritWork) {
+      description+=' 仅 start 可用 inherit={branch,snapshot,versions?} 独立复制已发布快照，省略 versions 复制全部当前文件。';
+      parameters=obj({...arrangement,inherit:opt(inherit)});
+    } else if (name==='consult' && (!o.planning || !o.independent)) {
+      description=o.planning?'就当前理解请求规划咨询。':'请求先独立阅读原始依据再对照的复核。';
+      parameters=consultation([o.planning?'planning':'independent']);
+    } else if (name==='dispute' && !o.independent) {
+      description='针对修订登记异议和可核对的反证。';
+    }
+    return {name,label:name,description,parameters,executionMode:'sequential',
+      execute:(id,args,signal)=>run(name,id,args as Record<string,unknown>,signal)};
+  });
+}
+
+export const advisorInstructions = (role:Role) => role==='management' ?
+  '维护全局目标和依据。仅通过获准工具安排会话，不能代替 Solver 提交或判定。' :
+  '只读咨询。区分观察、假设与验证建议。'+(role==='independent'?'独立复核先提交初判，再对照已有解释。':'');
+
+// Keep an attachment out of automatic advisor inputs. An authorized reader
+// can select its source record through board_read just as a Solver can.
+export function advisorTask(task:PublicTask) {
+  const {source,id,prompt,materials}=task;
+  return {source,id,prompt,materials:materials.map(({name,text})=>({name,version:digest([name,text])}))};
+}
+
+export function advisorMessages(role:Role,value:string):[SystemMessage,UserMessage] {
+  return [{role:'system',timestamp:0,content:advisorInstructions(role)},
+    {role:'user',timestamp:0,content:value}];
+}
+
+const unused = async ():Promise<never>=>{ throw new Error('Preview only'); };
+export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:boolean) {
+  const main=role==='main'?buildTools(cfg,unused,provider,!!o.inheritWork,!!o.inheritWork,false,o.compute):[];
+  return [...main,...teamTools(o,role,unused)].map(toToolDeclaration);
+}
+
+export function teamOptions(options:TeamOptions) {
+  const switches = ['pages','management','planning','independent'] as const;
+  const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
+  const optional=['inheritWork','shareFacts','showResumption'] as const;
+  const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
+    ...['maxBranches','compute'].filter(k=>Object.hasOwn(options,k))]);
+  // An explicitly disabled marker freezes exactly the original plan.
+  if (fields.get('showResumption')===false) fields.delete('showResumption');
+  if (fields.has('compute')) {
+    if (fields.get('inheritWork')!==true) throw new Error('Execution quotas require a command workspace');
+    fields.set('compute',computePlan(fields.get('compute') as ComputePlan));
+  }
+  const o = Object.freeze(Object.fromEntries(fields) as TeamOptions);
+  for (const k of switches) if (typeof o[k]!=='boolean') throw new Error('Invalid switch');
+  for (const k of optional) if (fields.has(k) && typeof o[k]!=='boolean') throw new Error('Invalid collaboration switch');
+  for (const k of numbers) integer(o[k],1);
+  if (fields.has('maxBranches')) {
+    integer(o.maxBranches,1);
+    if (!o.management || o.solvers!==1) throw new Error('Serial exploration requires one active Solver');
+  }
+  integer(o.handoffSec*1000);
+  integer(o.reviewSec*1000);
+  if (
+      !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
+      o.requests<o.solvers) throw new Error('Unsupported collaboration plan');
+  return o;
+}
+
+// Shared by the task-independent policy, the approval preview and the runtime.
+export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string) {
+  const o=teamOptions(options);
+  if (!o.management) throw new Error("Disabled collaboration");
+  const provider=recipient!==OFFLINE_MODEL;
+  if (o.compute && !provider) throw new Error('Resource requests require the command adapter');
+  if (!cfg.explicit.includes('cleanRoomRetries') || cfg.references || cfg.questions ||
+      cfg.autoSwarm || cfg.organize || cfg.semantic || cfg.completionReview ||
+      cfg.commander || cfg.conflicts.length) throw new Error('Unsupported collaboration plan');
+  const roles:Role[] = ['main'];
+  if (o.management) roles.push('management');
+  if (o.planning) roles.push('planning');
+  if (o.independent) roles.push('independent');
+  return { options:o, pi:PI_VERSION, adapter:recipient, simulated:!provider,
+    roles:roles.map(purpose=>{
+      const tools=declarations(o,cfg,purpose,provider);
+      return {purpose,role:roleFor[purpose],recipient,tools:tools.map(t=>t.name),schema:digest(tools),
+        ...(provider && purpose!=='main' && {instructions:advisorInstructions(purpose)})};
+    }),
+    review:cfg.memoryAgent, independence:provider?'separate contexts, same recipient':'separate faux contexts only',
+    share:provider?'authorized task and published records only':'published synthetic records only',
+    ...(o.shareFacts && {sharedFacts:'explicit same-branch facts and authorized citation ranges only'}),
+    workspace:o.inheritWork?'independent work, copy committed snapshots':'immutable input, branch-local text revisions',
+    ...(o.compute && {environment:environment()}),
+    ...(o.inheritWork && {work:workLimits}), ...(cfg.cleanRoomRetries && {cleanRoom:'job-wide, shared facts only'}),
+    fallback:'open exploration, then oldest paused',
+    subscriptions:['goal','artifact','fact','state','object id','afterSec','afterMicros'], localTrace:'owner',
+    submissions:cfg.maxSubmissions??null, retry:false, reconciliation:'retain unknown usage' };
+}
+
+export function initialTeam(task:PublicTask,plan:{sources:string[];hash:string;simulated:boolean;options:TeamOptions},
+    root:string,solver:Agent,manager:Agent,at:number) {
+  const board=new Board(emptyBoard());
+  if (plan.options.management) for(const part of firstTurnParts(task)) {
+    board.record({agent:manager,versions:plan.sources},'source',part.field,
+      !plan.simulated && part.category==='attachment'?publicResult(part.text):part.text);
+  }
+  return {hash:plan.hash,root,solvers:[{agent:solver,state:'running' as const}],
+    manager,history:[],board:board.state,inbox:emptyInbox(at),consultations:[]};
+}
+
+export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, task:PublicTask,
+    pricing:Tariff, limits:ReturnType<typeof effectiveLimits>, prefix:number, first:number,
+    account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
+  if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
+  if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
+  const {maxCostUsd: _offlineDefault,...settings}=config;
+  const sources=firstTurnParts(task).map(p=>p.versions![0]!);
+  // UUIDs and SHA-256 identifiers are fixed width. Include the first
+  // submission marker and reserve the largest supported clock encoding.
+  const uuid='0'.repeat(36),agent={worker:uuid,branch:uuid,session:uuid};
+  const initial=initialTeam(task,{...policy,sources,hash:'0'.repeat(64)},uuid,{...agent,role:'main'},
+    {...agent,role:'management'},Number.MAX_SAFE_INTEGER);
+  const initialStorageBytes=Buffer.byteLength(JSON.stringify({...initial,solvers:[{...initial.solvers[0],started:uuid}]}));
+  if(policy.options.storageBytes<initialStorageBytes)throw new Error('Insufficient initial collaboration storage');
+  const plan={...policy,price:pricing,limits,...(account && {account}),config:account?settings:config,task:digest(task),
+    sources,prefix,first,initialStorageBytes};
+  return {...plan,hash:digest(plan)};
+}
+
+export function previewTeam(options:TeamOptions, config:RuntimeOptions, task:PublicTask) {
+  if (task.source!=='synthetic') throw new Error('Synthetic fixtures only');
+  const cfg=resolveOptions(config);
+  const policy=teamPolicy(options,cfg,OFFLINE_MODEL);
+  const [system,user] = initialMessages(initialMaterials(firstTurnParts(task)));
+  const base = normalizeContext({messages:[{...system,toolsAdded:declarations(policy.options,cfg,'main',false)},user]});
+  const status = initialStatus(cfg.maxSubmissions);
+  const prefix = inputSize(base);
+  const first = status===undefined?prefix:inputSize(normalizeContext({messages:[...base.messages,
+    {role:'user',timestamp:0,content:status}]}));
+  return bindTeam(policy,cfg,task,price,effectiveLimits(cfg),prefix,first);
+}
+export type TeamPlan = ReturnType<typeof bindTeam>;

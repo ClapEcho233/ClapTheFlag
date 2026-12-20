@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  MAX_FIELD_BYTES, SNAPSHOT_FORMAT, SUBMIT_TOOL, type ArchivedField, type FieldName, type MissingReason, type Snapshot,
+  MAX_FIELD_BYTES, SNAPSHOT_FORMAT, SUBMIT_TOOL, DRAFT_TOOL, type ArchivedField, type FieldName, type MissingReason, type Snapshot,
 } from './capture.js';
 
 export type { FieldName, Snapshot };
@@ -20,6 +20,7 @@ export type FieldMeta = {
   truncated: boolean; hostRedacted: boolean; modeRedactions: number; reason: string | null;
 };
 export type ToolTrace = {
+  work?: import('../runtime/ledger.js').WorkSettlement & { action: string; snapshot?: string };
   id: string; version: number; trialId: string; jobId: string; workerId: string; branchId: string;
   workspace: string; callId: string; tool: string; exit: Snapshot['exit']; effect: Snapshot['effect'];
   errorCode: string | null; durationMs: number | null; digest: string;
@@ -59,8 +60,9 @@ export function contextAround(text: string, start: number, end: number, radius: 
 }
 
 // Normalization only proposes candidate ranges. Callers must cite the exact archived slice it returns.
-export function findRanges(text: string, quote: string, limit = 8) {
-  const needle = quote.normalize('NFC').replace(/\s+/gu, ' ').trim();
+export function findRanges(text: string, quote: string, limit = 8, ignoreCase = false) {
+  const normalize = (s: string) => ignoreCase ? s.normalize('NFC').toLowerCase() : s.normalize('NFC');
+  const needle = normalize(quote).replace(/\s+/gu, ' ').trim();
   if (!needle) return [];
   let hay = '';
   const from: number[] = [];
@@ -78,7 +80,7 @@ export function findRanges(text: string, quote: string, limit = 8) {
       }
       space = true;
     } else {
-      const unit = segment.normalize('NFC');
+      const unit = normalize(segment);
       for (let i = 0; i < unit.length; i++) {
         from.push(offset);
         to.push(offset + size);
@@ -148,10 +150,23 @@ export function parseSnapshot(input: unknown): Snapshot {
     fields: { arguments: parseField(fields.arguments, 'arguments'), result: parseField(fields.result, 'result') },
   };
   const args = parsed.fields.arguments;
-  if (toolName === SUBMIT_TOOL && (args.state !== 'missing' || args.reason !== 'candidate_plaintext_never_retained')) {
+  if ((toolName === SUBMIT_TOOL || toolName === DRAFT_TOOL) && (args.state !== 'missing' || args.reason !== 'candidate_plaintext_never_retained')) {
     throw new Error('Candidate plaintext cannot be retained');
   }
+  if (toolName === DRAFT_TOOL && (parsed.fields.result.state !== 'missing' ||
+      parsed.fields.result.reason !== 'candidate_plaintext_never_retained')) throw new Error('Draft result cannot be retained');
   return parsed;
 }
 
 export const snapshotDigest = (snapshot: Snapshot) => sha256(JSON.stringify(snapshot));
+
+// A page may start/end in a multibyte character. Move only inward and
+// report the actual offsets. Citations still require exact boundaries.
+export function byteSpan(bytes: Buffer, start: number, end: number) {
+  while (start < end && (bytes[start]! & 0xc0) === 0x80) start++;
+  while (end > start && end < bytes.length && (bytes[end]! & 0xc0) === 0x80) end--;
+  return { start, end, text: bytes.toString('utf8', start, end) };
+}
+
+// A page always fits a single 2,000 UTF-16 unit citation, even for ASCII.
+export const PAGE_BYTES = 2000;
