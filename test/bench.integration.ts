@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { contestTask } from '../src/provider/contest-source.js';
 import { intercodeTask } from '../src/provider/intercode-source.js';
 import { localFlash } from '../src/provider/plan.js';
 import assert from 'node:assert/strict';
@@ -76,6 +77,120 @@ test('NYU comparison rejects overspend, empty changes, spoofed labs and related 
     writeFileSync(target,JSON.stringify({description:'Logic',flag:'answer-for-tests-0',files:['record.bin'],points:400,...replace}));
     assert.throws(()=>benchmarkTask('sample-orbit',fixture));
   }
+});
+
+test('T31 collaboration is an explicit raccoon-only paired setting',async t=>{
+  const {recipe,root}=lab(t);
+  const setting='collaboration';
+  const r:BenchRecipe={...recipe,route:'raccoon',settings:[setting,setting],reviewSec:60,
+    allowCompaction:true,minIntervalMs:6000};
+  assert.throws(()=>benchRecipe({...r,route:'sol'}),/Invalid public comparison/);
+  assert.throws(()=>benchRecipe({...r,paired:false,totalMicros:2*r.capMicros}),/Invalid public comparison/);
+  for(const settings of [[setting,'management'],['management',setting],[setting,'baseline']] as const)
+    assert.throws(()=>benchRecipe({...r,settings:[...settings]}),/Invalid public comparison/);
+  assert.deepEqual(benchRecipe(r),r);
+  const frozen=await freezeBench(r,root);
+  assert.equal(frozen.sent,0);
+  assert.equal(frozen.recipe.minIntervalMs,6000);
+  assert.deepEqual(frozen.arms.map(a=>a.purposes),[
+    ['main','compression','review'],['main','compression','review','management','planning','independent']]);
+  assert.ok(frozen.arms.every(a=>a.memoryAgent && a.intentView && !a.workspaceNetwork && !a.externalSubmission));
+  assert.equal(frozen.arms[0]!.team,undefined);
+  const team=frozen.arms[1]!.team!;
+  assert.deepEqual(team.options,{management:true,pages:true,planning:true,independent:true,shareFacts:true,
+    showResumption:true,maxBranches:3,solvers:1,requests:1,handoffSec:180,reviewSec:60,
+    reviewMicros:r.capMicros,storageBytes:2000000});
+  const tools=(purpose:string)=>team.roles.find(a=>a.purpose===purpose)!.tools;
+  assert.deepEqual(tools('main'),frozen.arms[1]!.tools);
+  assert.ok(['share_fact','evidence_read','explore'].every(name=>tools('main').includes(name)));
+  assert.ok(['arrange','page_write','consult','disposition'].every(name=>tools('management').includes(name)));
+  assert.ok(tools('planning').includes('advice') && tools('independent').includes('compare'));
+  assert.ok(team.roles.filter(a=>a.purpose!=='main').every(a=>!a.tools.includes('ctf_submit') && !a.tools.includes('run_command')));
+  const original=await freezeBench({...r,settings:['management','management']},root);
+  assert.deepEqual(original.arms[1]!.purposes,['main','compression','review','management']);
+  assert.ok(original.arms.every(a=>!('team' in a) && !a.tools.includes('explore') && !a.tools.includes('share_fact')));
+});
+
+test('T07 T28 collaboration uses the same Solver inputs and meters only requested consultations',async t=>{
+  const {recipe,root,ids}=lab(t);
+  const frozen=await freezeBench({...recipe,route:'raccoon',settings:['collaboration','collaboration'],
+    reviewSec:60,allowCompaction:true,minIntervalMs:6000},root);
+  const {rows}=await selectBench(frozen.id,ids,root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.doesNotMatch(JSON.stringify([frozen,preview]),/imaginary city|answer-for-tests-|expected\.sha256/);
+  assert.deepEqual(rows.map(r=>r.arm),['A','B','B','A']);
+  for(const t of preview.trials){
+    const arm=frozen.arms.find(a=>a.setting===t.setting)!;
+    assert.deepEqual(t.team,arm.team);
+    assert.deepEqual(t.tools,arm.tools);
+    assert.deepEqual(t.price,frozen.arms[0]!.price);
+    assert.deepEqual(t.compaction,frozen.arms[0]!.compaction);
+    assert.equal(t.seconds,900);
+    assert.ok(t.memoryAgent && t.intentView && !t.workspaceNetwork && !t.externalSubmission);
+    assert.equal(t.task,rows[2*t.pair]!.task);
+    assert.equal(t.family,rows[2*t.pair]!.family);
+  }
+  // Only a simulated model decision requests consultation. The second pair
+  // solves immediately with no management, review or compression request.
+  const flow=[
+    ['main','signal',{kind:'end',reason:'end this direction'}],
+    ['management','consult',{mode:'planning',question:'suggest a check',evidence:[]}],
+    ['management','consult',{mode:'independent',question:'compare two readings',evidence:[]}],
+    ['management','arrange',{op:'start',reason:'check another direction'}],
+    ['planning','advice',{finding:'check spelling',verify:'read again'}],
+    ['independent','compare',{preliminary:'one reading'}],
+    ['independent','advice',{finding:'ambiguous',verify:'recheck'}],
+  ] as const;
+  // Simulate 5.9 seconds of service time per response. The shared pacing
+  // gate must still supply the remaining interval, including across Jobs.
+  const now=Date.now,settle=Ledger.prototype.settle;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  t.mock.method(Ledger.prototype,'settle',function(this:Ledger,...args:Parameters<typeof settle>){
+    elapsed+=5900;
+    return settle.apply(this,args);
+  });
+  const dispatch:number[]=[];
+  const initial:{messages:unknown;tools:{function:{name:string}}[]}[]=[];
+  for(const row of rows){
+    const expected=row.pair===0 && row.arm==='B'?flow:[];
+    const roles:string[]=[];
+    assert.equal(benchReport(frozen.id,root).nextApproval,row.approval);
+    const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_url,init)=>{
+      dispatch.push(Date.now());
+      const body=JSON.parse(String(init!.body));
+      const names=body.tools.map((t:{function:{name:string}})=>t.function.name);
+      if(!roles.length)initial.push({messages:body.messages,tools:body.tools});
+      const step=expected[roles.length];
+      roles.push(names.includes('arrange')?'management':names.includes('compare')?'independent':
+        names.includes('advice')?'planning':'main');
+      if(roles.length>expected.length+1)throw new Error('Unexpected additional request');
+      return stream(body.model,false,step?{name:step[1],args:step[2]}:
+        {name:'ctf_submit',args:{candidate:'answer-for-tests-'+row.pair}},roles.length);
+    });
+    assert.deepEqual(roles,[...expected.map(s=>s[0]),'main']);
+    assert.ok(result.accepted && result.independent && result.measured?.complete);
+    assert.equal(result.measured.counts.consultations,expected.length?2:0);
+    assert.equal(result.requests,roles.length);
+    assert.equal(result.knownMicros,95*roles.length);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+    assert.equal(result.responseFault,undefined);
+  }
+  assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=6000));
+  for(const [a,b] of [[0,1],[3,2]] as const){
+    const base=initial[a]!,team=initial[b]!;
+    assert.deepEqual(team.messages,base.messages);
+    assert.deepEqual(team.tools.slice(0,base.tools.length),base.tools);
+    assert.ok(!team.tools.some(t=>['write_file','edit_file','published_files'].includes(t.function.name)));
+  }
+  const report=benchReport(frozen.id,root);
+  assert.ok(report.complete);
+  assert.deepEqual(report.pairs?.map(p=>p.result),['both','both']);
+  assert.equal(report.knownTokens,95*(4+flow.length));
+  assert.equal(report.pending+report.heldMicros,0);
+  assert.deepEqual(report.arms?.map(a=>[a.setting,a.requests]),[['baseline',2],['collaboration',2+flow.length]]);
 });
 
 test('NYU A/B reuses one family only within a predeclared comparison and withholds scores',async t=>{
@@ -539,4 +654,84 @@ test('T25 T31 InterCode refuses duplicate source aliases, extra files and unsafe
     assert.throws(()=>intercodeTask('ic-501',fixture),/Unsupported/);
   }
   for(const id of ['501','../ic-501','ic-0501','ic-5010'])assert.throws(()=>intercodeTask(id,fixture));
+});
+
+function contestLab(t:TestContext) {
+  const {root,fixture,recipe}=lab(t);
+  const raw=Buffer.from('Two imaginary badges\n');
+  const doc={id:'fictional-badges',event:'Fictional',year:2024,category:'misc',points:225,
+    title:'Badges',description:'Which label is missing?',format:'example',repo:'example/fictional',
+    commit:'a'.repeat(40),metadata:'badges/chall.yaml',metadataGit:'b'.repeat(40),
+    path:'badges/badges.txt',assetGit:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex'),
+    bytes:raw.length,sha256:createHash('sha256').update(raw).digest('hex'),
+    expected:createHash('sha256').update('example{made-up}').digest('hex')};
+  const put=(row=doc,bytes=raw)=>{
+    writeFileSync(join(fixture,'catalog.json'),JSON.stringify([row]),{mode:0o600});
+    writeFileSync(join(fixture,doc.id+'.asset'),bytes,{mode:0o600});
+  };
+  put();
+  const options:BenchRecipe={...recipe,route:'raccoon',dataset:'Contest-CTF',
+    settings:['collaboration'],paired:true,allowCompaction:true,totalMicros:2*recipe.capMicros};
+  return {root,fixture,doc,put,raw,options};
+}
+test('T25 T31 contest pair uses identical uncoached statements and isolated original data',async t=>{
+  const {root,doc,put,options}=contestLab(t);
+  const {id}=await freezeBench(options,root);
+  const {rows}=await selectBench(id,[doc.id],root);
+  assert.equal(rows[0]!.task,rows[1]!.task);
+  const p=await previewBench(id,root);
+  assert.equal(p.sent,0);
+  assert.equal(p.dataset,'Contest-CTF');
+  assert.ok(!JSON.stringify(p).includes(doc.expected));
+  const inputs=[];
+  for(const trial of p.trials){
+    const slot=await authorizeBench(id,trial.approval,root);
+    assert.ok(!slot.replay);
+    assert.equal(slot.preview.collection,'contest-benchmark');
+    inputs.push(slot.plan.task.prompt);
+    assert.ok(slot.plan.task.prompt.startsWith(doc.title+'\n'+doc.description));
+    assert.doesNotMatch(slot.plan.task.prompt,/提议|复杂任务|ctf_submit|run_command|propose_note|ask_memory|board_read|consult|collaboration/);
+    assert.equal(slot.plan.task.materials[0]!.text,'Two imaginary badges\n');
+    const s=await simulateBench(root,id,trial.approval,signal(),async(_url,init)=>{
+      const wire=String(init?.body);
+      assert.ok(!wire.includes(doc.expected)&&!wire.includes(doc.repo)&&!wire.includes('made-up'));
+      assert.match(wire,/Which label is missing/);
+      return stream(localFlash.id,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},1);
+    });
+    assert.ok(s.accepted&&s.independent);
+  }
+  assert.equal(inputs[0],inputs[1]);
+  assert.equal(benchReport(id,root).pairs?.[0]?.result,'both');
+  const other=await freezeBench({...options,expires:options.expires+1},root);
+  await assert.rejects(selectBench(other.id,[doc.id],root),/not fresh/);
+  put({...doc,expected:'c'.repeat(64)});
+  await assert.rejects(previewBench(id,root),/Judge changed/);
+});
+
+test('T25 T31 contest sources bind a restricted catalog, a single Git object and local-only scoring',async t=>{
+  const {fixture,doc,put,options,root,raw}=contestLab(t);
+  assert.throws(()=>benchRecipe({...options,settings:['management'],route:'sol'}));
+  const item=contestTask(doc.id,fixture);
+  assert.equal(item.raw.toString(),raw.toString());
+  assert.ok(!JSON.stringify(item.meta).includes(doc.expected));
+  for(const change of [{path:'other/badges.txt'},{path:'badges/../badges.txt'},{path:'badges/flag.txt'},
+      {path:'badges/script.py'},{path:'badges/problem.zip'},{path:'badges/badges.png'},{path:'badges/input.wav'},
+      {category:'unknown'},{description:'connect to a service'},{title:doc.expected},{hints:['unlisted']},
+      {bytes:raw.length+1},{sha256:'2'.repeat(64)},{assetGit:'d'.repeat(40)}]){
+    put({...doc,...change});
+    assert.throws(()=>contestTask(doc.id,fixture));
+  }
+  for(const raw of [Buffer.from('import os\n'),Buffer.from('record\0'),Buffer.from('PK\x03\x04archive')]){
+    put({...doc,bytes:raw.length,assetGit:createHash('sha1').update('blob '+raw.length+'\0').update(raw).digest('hex'),
+      sha256:createHash('sha256').update(raw).digest('hex')},raw);
+    assert.throws(()=>contestTask(doc.id,fixture));
+  }
+  put();
+  for(const id of ['../badges', 'unknown-name','fictional-Badges'])assert.throws(()=>contestTask(id,fixture));
+  const p=await freezeBench(options,root);
+  writeFileSync(join(fixture,'catalog.json'),JSON.stringify([doc,doc]));
+  await assert.rejects(selectBench(p.id,[doc.id],root),/ambiguous/);
+  put();
+  chmodSync(join(fixture,'catalog.json'),0o644);
+  assert.throws(()=>contestTask(doc.id,fixture),/Untrusted/);
 });

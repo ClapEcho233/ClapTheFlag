@@ -5,7 +5,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { registerFamily } from '../batch/families.js';
 import { readPlainObject } from '../material.js';
 import { digest, integer } from '../runtime/policy.js';
-import { benchmarkTask, benchCategories, dataset, eligibility, revision } from '../provider/trio-source.js';
+import { benchmarkTask, benchCategories, dataset, eligibility } from '../provider/trio-source.js';
+import { contestTask,contests } from '../provider/contest-source.js';
 import { intercode,intercodeTask } from '../provider/intercode-source.js';
 import { exposed, publicRoot } from '../provider/trio.js';
 import { bindSelection, freezePolicy, priorSelection, readPolicy, verifyPolicy } from '../provider/freeze.js';
@@ -18,10 +19,10 @@ import { sessionStats } from './measure.js';
 
 // Each contrast belongs to one distinct task. A single observation and an A/B pair
 // have different denominators. No policy here can authorize an open-ended batch.
-type Setting = 'baseline' | 'management';
+type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
-  expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean; dataset?: typeof intercode.dataset;
+  expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean; dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
@@ -29,7 +30,9 @@ export function benchRecipe(input: BenchRecipe) {
     ...['reviewSec','allowCompaction','dataset','minIntervalMs'].filter(k=>Object.hasOwn(input,k))]);
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
-      [...input.settings].some(s => !['baseline','management'].includes(s) || input.paired && s === 'baseline'))
+      [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
+      input.settings.includes('collaboration') && (input.route!=='raccoon' || !input.paired ||
+        input.settings.some(s=>s!=='collaboration')))
     throw new Error('Invalid public comparison');
   const capMicros = integer(input.capMicros, 1);
   const count = input.settings.length * (input.paired ? 2 : 1);
@@ -38,7 +41,7 @@ export function benchRecipe(input: BenchRecipe) {
     totalMicros:input.totalMicros, expires:integer(input.expires,1), maxSubmissions:integer(input.maxSubmissions,1)};
   if (fields.has('minIntervalMs')) r.minIntervalMs=integer(input.minIntervalMs,1);
   if (fields.has('dataset')) {
-    if(input.dataset!==intercode.dataset || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
+    if((input.dataset!==intercode.dataset && input.dataset!==contests.dataset) || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
     r.dataset=input.dataset;
   }
   if (fields.has('allowCompaction')) {
@@ -46,7 +49,7 @@ export function benchRecipe(input: BenchRecipe) {
     r.allowCompaction=input.allowCompaction;
   }
   if(fields.has('reviewSec')){
-    if(!r.settings.includes('management'))throw new Error('Review interval requires management');
+    if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
     r.reviewSec=integer(fields.get('reviewSec'),1);
     integer(r.reviewSec*1000);
   }
@@ -76,15 +79,25 @@ function paths(lab?: string) {
 type Paths = ReturnType<typeof paths>;
 const opts = {mode:0o400,flag:'wx'};
 const grant = (r:BenchRecipe) => ({mode:'task' as const,expires:r.expires,...(r.minIntervalMs && {minIntervalMs:r.minIntervalMs})});
-const source=(r:BenchRecipe)=>r.dataset===intercode.dataset ?
-  {dataset:r.dataset,revision:intercode.revision} : {dataset,revision};
+function catalog(r:BenchRecipe) {
+  if(r.dataset===intercode.dataset) return {kind:'intercode-static',selection:intercode,load:intercodeTask};
+  if(r.dataset===contests.dataset) return {kind:'contest-static',selection:contests,load:contestTask};
+  if(r.dataset!==undefined) throw new Error('Unknown benchmark source');
+  return {kind:'nyu-static',selection:{...eligibility,categories:benchCategories},load:benchmarkTask};
+}
+function source(recipe:BenchRecipe) {
+  const {dataset,revision}=catalog(recipe).selection;
+  return {dataset,revision};
+}
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
   ...(r.allowCompaction && {allowCompaction:true})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
-  return {options:{management:setting==='management',pages:false,planning:false,
-    independent:false,solvers:1,requests:1,handoffSec:60,reviewSec:setting==='management'?r.reviewSec??300:300,
-    reviewMicros:r.capMicros,storageBytes:2000000},
+  const full=setting==='collaboration';
+  return {options:{management:true,pages:full,planning:full,
+    independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
+    reviewMicros:r.capMicros,storageBytes:2000000,
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -111,19 +124,33 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     spec:await policySpec(recipe.route,recipe.capMicros,probe && local.network && !i,false,false,[],
       recipe.maxSubmissions,team(setting,recipe),grant(recipe),limits(recipe))})));
   const first=policies[0]!.spec;
-  for(const {spec} of policies) {
+  for(const {setting,spec} of policies) {
+    // Only the coordination tools may extend the original Solver's capabilities.
+    if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
+        !isDeepStrictEqual(spec.config,first.config) || !isDeepStrictEqual(spec.compaction,first.compaction) ||
+        !isDeepStrictEqual(spec.declarations.slice(0,first.declarations.length),first.declarations)))
+      throw new Error('Incompatible collaboration baseline');
     if (spec.workspaceNetwork || spec.externalSubmission || spec.technicalRetries || spec.model.id!==(recipe.route==='raccoon'?localFlash.id:'gpt-6.2-sol') ||
         spec.recipient!==first.recipient || spec.config.cleanRoomRetries!==first.config.cleanRoomRetries ||
         !isDeepStrictEqual(spec.revision,first.revision) || !isDeepStrictEqual(spec.isolation,first.isolation) ||
         !isDeepStrictEqual(spec.price,first.price)) throw new Error('Incompatible policies');
   }
-  return {kind:recipe.dataset?'intercode-static':'nyu-static', recipe, network:local.network, ledger:local.ledger, policies,
-    selection:recipe.dataset?intercode:{...eligibility,categories:benchCategories}, concurrency:1, freshOnly:true,
+  return {kind:catalog(recipe).kind, recipe, network:local.network, ledger:local.ledger, policies,
+    selection:catalog(recipe).selection, concurrency:1, freshOnly:true,
     order:'one attempt per setting and task, alternating A/B then B/A',
     metric:'independent local exact-match acceptance per task and setting, no substitution',
     stop:'no retry, stop on incomplete accounting, infrastructure fault, revocation or expiry'};
 }
 type Plan=Awaited<ReturnType<typeof policy>>;
+
+// The task-bound team also contains source identifiers. Project only the
+// authorized options and tool names in both preflight views.
+function collaborationView(setting:Setting, team:Plan['policies'][number]['spec']['team']) {
+  if(setting!=='collaboration')return {};
+  if(!team)throw new Error('Missing collaboration policy');
+  return {team:{options:team.options,workspace:team.workspace,
+    roles:team.roles.map(({purpose,role,tools})=>({purpose,role,tools}))}};
+}
 
 export async function freezeBench(input:BenchRecipe,lab?:string) {
   const local=paths(lab);
@@ -133,6 +160,8 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
     arms:p.policies.map(({setting,spec})=>({setting,compaction:spec.compaction,model:spec.model.id,recipient:spec.recipient,
       revision:spec.revision,price:spec.price,tools:spec.declarations.map(t=>t.name),installation:spec.installation.digest,
       isolation:spec.isolation.policy,purposes:spec.purposes,maxDurationSec:spec.config.maxDurationSec,
+      ...(p.recipe.settings.includes('collaboration') && {memoryAgent:spec.config.memoryAgent,intentView:spec.config.intentView}),
+      ...collaborationView(setting,spec.team),
       ...(spec.team?.options.management && {reviewSec:spec.team.options.reviewSec}),
       cleanRoomRetries:spec.config.cleanRoomRetries,reminders:spec.reminders,workspaceNetwork:spec.workspaceNetwork,
       externalSubmission:spec.externalSubmission,technicalRetries:spec.technicalRetries})),sent:0};
@@ -140,7 +169,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
 
 function readPlan(id:string,local:Paths) {
   const p=readPolicy(local.root,id) as Plan;
-  if(p.kind!==(p.recipe?.dataset===intercode.dataset?'intercode-static':'nyu-static') || p.network!==local.network || p.ledger!==local.ledger)
+  if(p.kind!==catalog(p.recipe).kind || p.network!==local.network || p.ledger!==local.ledger)
     throw new Error('Wrong benchmark or ledger');
   // Reporting and cancellation must work on signed historical schedules,
   // including retired settings. Every fresh authorization rebuilds policy().
@@ -164,7 +193,17 @@ function checkHistory(local:Paths,ids:string[],recipe:BenchRecipe) {
   if (!local.network && !lstatSync(legacy,{throwIfNoEntry:false})) return;
   if(!lstatSync(legacy).isFile()) throw new Error('Missing historical task metadata');
   using db=new DatabaseSync(legacy,{readOnly:true});
-  if(recipe.dataset){
+  if(recipe.dataset===contests.dataset){
+    const seen=db.prepare('SELECT DISTINCT challenge_id AS id FROM challenge_jobs').all();
+    const used=new Set(seen.flatMap(x=>[alias(String(x.id)),alias(String(x.id).split(/[:/]/).at(-1)!)]));
+    for(const id of ids){
+      const meta=contestTask(id,local.fixture).meta;
+      if(used.has(alias(id)) || used.has(alias(meta.origin.split('/').at(-1)!)))
+        throw new Error('Prior benchmark exposure');
+    }
+    return;
+  }
+  if(recipe.dataset===intercode.dataset){
     const old=db.prepare("SELECT DISTINCT challenge_id AS id FROM challenge_jobs j JOIN eval_runs r ON r.id=j.eval_run_id WHERE lower(r.source) IN ('intercode-ctf','intercode','picoctf')").all();
     const numbers=new Set(old.map(x=>String(x.id).match(/\d+$/)?.[0]));
     if(ids.some(id=>numbers.has(id.slice(3)) || numbers.has(intercodeTask(id,local.fixture).meta.origin)))
@@ -179,7 +218,7 @@ function checkHistory(local:Paths,ids:string[],recipe:BenchRecipe) {
 type Slot=ReturnType<typeof schedule>[number];
 async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,create:boolean) {
   const {dataset,revision}=source(p.recipe);
-  const data=p.recipe.dataset?intercodeTask(taskId,local.fixture):benchmarkTask(taskId,local.fixture);
+  const data=catalog(p.recipe).load(taskId,local.fixture);
   const {meta,raw,expected}=data;
   const {prompt,...publicMeta}=meta;
   const manifest={source:dataset,id:meta.id,origin:revision,index:meta.split,category:meta.category,
@@ -279,6 +318,7 @@ export async function previewBench(id:string,lab?:string) {
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries}=item.preview;
     const options=item.preview.team?.options;
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
+      ...collaborationView(row.setting,item.preview.team),
       ...(options?.management && {reviewSec:options.reviewSec}),
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries});
   }

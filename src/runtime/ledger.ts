@@ -54,6 +54,7 @@ export type Request = {
   action: string; purpose: Purpose; manifest: Item[]; payload: string; input: number; output: number;
   delivery?: Submission;
 };
+export type Requote = (remaining: number) => Pick<Request, 'payload' | 'output'> | undefined;
 export type Attempt = Request & {
   id: string; job: string; epoch: number; branch: string; index: number; previous?: string;
   revision: string; upper: Amount; at: number; until: number; transportAt?: number; dispatchBoundAt?: number;
@@ -488,7 +489,7 @@ export class Ledger {
     return result;
   }
 
-  reserve(binding: Binding, req: Request): Admission {
+  reserve(binding: Binding, req: Request, waiting?: { id: string; requote: Requote }): Admission {
     const { delivery } = req;
     if (delivery && (req.purpose !== 'main' || delivery.brief !== undefined && !delivery.brief ||
       delivery.inline?.some(s => !s.fieldHash || !s.version || s.start !== 0 || integer(s.end, 1) <= s.start))) {
@@ -577,6 +578,18 @@ export class Ledger {
       };
       if (prior !== r) this.#save(w, r, 'authorized');
       const balance = this.balance(plan.job);
+      // A competing request may have settled during the wait. Reprice only
+      // the accepted Solver's output, never against a provisional hold.
+      let adjusted: ReturnType<Requote>;
+      if (waiting && prior === r && r.id === waiting.id && r.epoch === binding.epoch &&
+          plan.flexibleOutput && r.purpose === 'main' && upper.micros > balance.micros.settled!) {
+        adjusted = waiting.requote(balance.micros.settled!);
+        if (adjusted) {
+          if (!Number.isSafeInteger(adjusted.output) || adjusted.output < 1 || adjusted.output >= req.output ||
+              !adjusted.payload || adjusted.payload === req.payload) return deny('conflict');
+          upper = upperBound(plan.price, req.input, adjusted.output);
+        }
+      }
       for (const [dimension, reason] of [['settled', 'exhausted'], ['reconciled', 'pending_reconciliation'],
         ['available', 'contended']] as const) {
         if (!(dimension === 'available' && slotBusy) && !keys.some(k => upper[k] > balance[k][dimension]!)) continue;
@@ -613,6 +626,13 @@ export class Ledger {
           w.reminded = true;
           this.#log(w, 'round_reminder');
         }
+      }
+      // Keep the original fingerprint during further contention and pacing.
+      if (adjusted) {
+        this.#log(w, 'output_adjusted', { id: r.id, from: r.output, to: adjusted.output, previousPayload: r.payload });
+        r.output = adjusted.output;
+        r.payload = adjusted.payload;
+        r.upper = upper;
       }
       r.epoch = binding.epoch;
       r.stage = 'reserved';

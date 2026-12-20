@@ -23,7 +23,14 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'};
+  allowCompaction?:boolean;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
+function benchmarkSource(records:ExperimentLimits|undefined,route:Route) {
+  const name=records?.dataset;
+  if(name===undefined)return false;
+  if(name==='NYU_CTF_Bench' && (route==='sol'||route==='raccoon'))return true;
+  if((name==='InterCode-CTF'||name==='Contest-CTF')&&route==='raccoon')return true;
+  throw new Error('Unexpected benchmark route');
+}
 export type ExperimentSlot=ExperimentLimits & {ordinal:number;network:boolean;template:string;repeat:number;arm:string};
 export type Practice = { allowCompaction?:boolean; team?:ProviderTeam; egress?:Egress; maxSubmissions?:number; study?: readonly Study[]; directory: string; capMicros: number; root?: string; policyId?: string; structuredOutput?: OutputExperiment; offlineWork?: true; workIndex?: true };
 export function providerTeam(value:ProviderTeam) {
@@ -162,9 +169,7 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
   records?:ExperimentLimits, allowCompaction=false) {
   if (allowCompaction && (records || experiment)) throw new Error('Unexpected compression grant');
   const study = normalizeStudy(selected);
-  const benchmark=records?.dataset==='NYU_CTF_Bench'||records?.dataset==='InterCode-CTF';
-  if (records?.dataset==='InterCode-CTF' && route!=='raccoon') throw new Error('Unexpected InterCode route');
-  if(benchmark && route!=='sol' && route!=='raccoon')throw new Error('Unexpected benchmark route');
+  const benchmark=benchmarkSource(records,route);
   const constraint=egress===undefined?undefined:restrictions(egress);
   if (constraint && (experiment || constraint.mode==='prompt-only' && study.length)) throw new Error('Incompatible egress');
   if (team!==undefined && (experiment || study.length)) throw new Error('Incompatible collaboration study');
@@ -186,14 +191,14 @@ export async function policySpec(route: Route, capMicros: number, test = false, 
       throw new Error('Missing work isolation');
   }
   const spec = { ...base, compaction:compactionPolicy(base.model.contextWindow,base.config.allowCompaction,base.recipient), localTrace:tracePolicy, ...(study.length && { study }), responseLimits, route, installation, revision, isolation: proof, capMicros: integer(capMicros, 1),
-    currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && !benchmark?'':instructions,
+    currency: route==='raccoon' ? 'TOK' : base.relay ? 'USD' : 'CNY', instructions:grant.promptOnly || records && (!benchmark || records.dataset==='Contest-CTF')?'':instructions,
     ...(records && {experiment:records}),
     ...(base.config.memoryAgent && {reviewInstructions}), system: initialMessages([])[0].content,
     purposes: (['main', ...(base.config.allowCompaction?['compression']:[]), ...(base.config.memoryAgent?['review']:[]), ...(base.memoryStudy?.purposes??[]), ...(base.team?.roles.slice(1).map(r=>r.purpose)??[])] as import('../runtime/policy.js').Purpose[])
       .filter(p=>!constraint?.deny?.includes(p)), shared: true, egress:grant.categories,...(constraint && {constraint}),
     workspaceNetwork: false, externalSubmission: false, technicalRetries: 0, outputPolicy: 'largest-affordable',
     reminders: { rounds: 60, reviewFraction: 0.15 }, briefTokens: 1200,
-    selection: base.memoryStudy?'One synthetic single-Solver memory exercise only':benchmark?'Selected static '+records.dataset+' puzzles only':records?'Predeclared generated inputs only':'One previously unseen public CTF benchmark family, offline passive data or logic puzzle. Prefer difficult or high-point tasks with one original file up to 4 MiB.',
+    selection: base.memoryStudy?'One synthetic single-Solver memory exercise only':benchmark?'Selected static '+records!.dataset+' puzzles only':records?'Predeclared generated inputs only':'One previously unseen public CTF benchmark family, offline passive data or logic puzzle. Prefer difficult or high-point tasks with one original file up to 4 MiB.',
     metric: benchmark?'Independent local exact-match receipts by original task and setting':records?'Independent local exact-match receipt, paired by generated input':'one local exact-match trial, no reselection or generalization claim',
     stop: base.team?.options.management ?
       'accepted receipt, no admissible successor, shared budget, deadline, cancellation or unrecoverable error' :
@@ -240,9 +245,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice?.workIndex && !practice.offlineWork) throw new Error("Work index requires offline work");
   const material = practice && originalMaterial(practice.directory, practice.root);
   if (memoryStudy && material?.task.source!==memoryStudy.source) throw new Error('Synthetic memory study requires a synthetic task');
-  const benchmark=records?.dataset==='NYU_CTF_Bench'||records?.dataset==='InterCode-CTF';
-  if (records?.dataset==='InterCode-CTF' && route!=='raccoon') throw new Error('Unexpected InterCode route');
-  if(records && (benchmark ? (route!=='sol' && route!=='raccoon') || material?.task.source!==records.dataset || material?.task.id!==records.template :
+  const benchmark=benchmarkSource(records,route);
+  if(records && (benchmark ? material?.task.source!==records.dataset || material?.task.id!==records.template :
     material?.task.source!=='synthetic'))throw new Error('Unexpected experiment source');
   const grant=grantFor(recipient,constraint,material?.hash);
   const omitted=!!material?.task.materials.length && !grant.attachment;
@@ -250,7 +254,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('Work requires an offline synthetic fixture');
   const allowed=omitted?[]:material?.task.materials??[];
   const task = material ? { ...material.task,materials:allowed,prompt: material.task.prompt + (grant.promptOnly?'':(
-    (personal || records && !benchmark ? '' : '\n' + instructions) + '\n附件清单 ' + JSON.stringify(allowed.map(m =>
+    (personal || records && (!benchmark || records.dataset==='Contest-CTF') ? '' : '\n' + instructions) + '\n附件清单 ' + JSON.stringify(allowed.map(m =>
       ({ name: m.name, path: 'input', bytes: material.bytes, sha256: material.hash }))))) } : {
     source: 'synthetic', id: 'ordering-' + route,
     prompt: '请按线索确定唯一排列。只调用一次 ctf_submit，candidate 填从左到右的大写字母串，不加空格或解释。',
@@ -307,7 +311,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     tools: declarations.map(t => t.name), payload: digest(withOutput(template, firstOutput)), simulatedJudge: true, externalSubmission: false,
     workspaceNetwork: false, privateOnly: relay || route==='raccoon',
     collection: memoryStudy ? 'synthetic-memory' : records?.dataset==='InterCode-CTF' ? 'intercode-benchmark' :
-      benchmark ? 'nyu-benchmark' : records ? 'synthetic-experiment' :
+      records?.dataset==='Contest-CTF' ? 'contest-benchmark' : benchmark ? 'nyu-benchmark' : records ? 'synthetic-experiment' :
       draftPair ? 'blackbox-draft-regression' : pair ? 'blackbox-status-regression' :
       blackBox ? 'public-blackbox' : trio ? 'personal-public-three' : personal ? 'personal-synthetic' :
       material ? 'public-practice' : 'synthetic-only',

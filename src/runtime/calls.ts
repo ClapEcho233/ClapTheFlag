@@ -3,7 +3,7 @@ import { createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage
   type AssistantMessage, type Model, type TranscriptContext } from '@earendil-works/pi-ai';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import { digest, type Item, type Purpose, type UsageUpdate } from './policy.js';
-import { Ledger, type Attempt, type Binding, type Denial, type Request, type VisibilityReceipt } from './ledger.js';
+import { Ledger, type Attempt, type Binding, type Denial, type Request, type Requote, type VisibilityReceipt } from './ledger.js';
 import { publicBlocks, publicHistory, type TraceWriter } from './trace.js';
 import type { Agent } from '../team/plan.js';
 
@@ -29,7 +29,8 @@ export type DiagnosticAdapter = {
   toolResult(id: string, text: string): void;
   brief(text: string, extra?:string[]): void;
   summary?(text:string|undefined):void;
-  authorize(context: TranscriptContext, remaining: number, purpose: Purpose): { payload: string; input: number; output: number };
+  authorize(context: TranscriptContext, remaining: number, purpose: Purpose):
+    { payload: string; input: number; output: number; requote?: Requote };
   send(context: TranscriptContext, request: Attempt, signal: AbortSignal, dispatch: () => void,
     afterDispatch?: () => void): Promise<Invoice>;
 };
@@ -214,12 +215,13 @@ export class Calls {
     } else if (!packet.agent && packet.purpose !== 'main' && (context.messages.length !== 1 || context.messages[0]?.role !== 'user')) {
       throw new Refusal('authorization');
     }
+    const { input, output, payload, requote } = adapter?.authorize(context, book.balance(binding.job).micros.settled!, packet.purpose) ??
+      { input: inputSize(context), payload: digest(context), output: plan.limits.maxOutputTokens };
     const req: Request = {
       ...(packet.agent && {agent:structuredClone(packet.agent)}),
       ...(packet.protectInput !== undefined && {protectInput:packet.protectInput}),
       action: packet.action, purpose: packet.purpose, manifest: structuredClone(packet.manifest),
-      ...adapter?.authorize(context, book.balance(binding.job).micros.settled!, packet.purpose) ??
-        { input: inputSize(context), payload: digest(context), output: plan.limits.maxOutputTokens },
+      input, output, payload,
       ...(packet.delivery && { delivery: structuredClone(packet.delivery) }),
     };
     if (req.purpose === 'review' || req.purpose === 'semantic') {
@@ -254,7 +256,7 @@ export class Calls {
       }
     }
     req.manifest.push({ category: 'metadata', versions: [] });
-    return { context, req, paced:plan.limits.minIntervalMs !== undefined };
+    return { context, req, requote, paced:plan.limits.minIntervalMs !== undefined };
   }
 
   // No reservations or changes to the branch's origin map during approval.
@@ -266,7 +268,7 @@ export class Calls {
 
   async #send(packet: Packet, external?: AbortSignal, authorized?: () => boolean): Promise<AssistantMessage> {
     const { book, binding } = this;
-    const { context, req, paced } = this.#assemble(packet, this.#origins);
+    const { context, req, requote, paced } = this.#assemble(packet, this.#origins);
     const expiry = new AbortController();
     const signals = [this.signal, expiry.signal, ...(external ? [external] : [])];
     const signal = AbortSignal.any(signals);
@@ -280,7 +282,7 @@ export class Calls {
       for (;;) {
         if (signal.aborted) throw new Refusal('aborted');
         if (!this.#valid(authorized)) throw new Refusal('authorization');
-        const admission = book.reserve(binding, req);
+        const admission = book.reserve(binding, req, waitingId && requote ? { id: waitingId, requote } : undefined);
         if (!admission.ok) {
           if (admission.reason === 'waiting' || (admission.reason === 'contended' && req.purpose === 'main')) {
             if (admission.reason === 'contended' || admission.waitMs !== undefined) waitingId = admission.id;
@@ -296,10 +298,11 @@ export class Calls {
         current = admission.request;
         lastRequest=current.id;
         const request = current;
+        const payload = request.payload;
         this.probe?.('reserved', request);
         if (signal.aborted) throw new Refusal('aborted');
         if (!this.#valid(authorized)) throw new Refusal('authorization');
-        const permit = book.markSent(binding, request.id, req.payload);
+        const permit = book.markSent(binding, request.id, payload);
         if (!permit.ok) throw new Refusal(permit.reason);
         this.probe?.('permitted', request);
         const refusal = blocked();

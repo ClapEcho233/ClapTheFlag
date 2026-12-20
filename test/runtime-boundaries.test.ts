@@ -120,6 +120,48 @@ test('T07 paced admission covers a second Job and auxiliary calls without chargi
   assert.equal(book.attempts('peer').length,1);
 });
 
+for (const mode of ['fixed','immutable','pending','pacing','stale'] as const)
+test('T07 only a waiting flexible request can shrink before reservation / '+mode,t=>{
+  const plan=scope();
+  plan.limits.job.micros=50;
+  plan.limits.minIntervalMs=60;
+  plan.flexibleOutput=mode!=='fixed';
+  const {book,binding,clock}=lab(t,plan);
+  const req={action:'solve',purpose:'main' as const,manifest:packet('main').manifest,input:35,output:15,payload:'full'};
+  const first=book.reserve(binding,{...req,purpose:'review',action:'review',input:10,output:1});
+  assert.ok(first.ok);
+  assert.ok(book.markSent(binding,first.request.id,'full').ok);
+  assert.ok(book.submitted(plan.job,first.request.id,binding).ok);
+  const waiting=book.reserve(binding,req);
+  assert.ok(!waiting.ok && waiting.reason==='contended' && waiting.id);
+  const original=book.attempts(plan.job)[1]!;
+  clock.now+=10;
+  book.settle(plan.job,first.request.id,mode==='pending'?null:usage(5),undefined,first.request.at);
+  const adjustment={id:waiting.id,requote:(remaining:number)=>{
+    assert.ok(mode==='pacing'||mode==='stale');
+    assert.equal(remaining,45);
+    return {output:10,payload:mode==='stale'?'full':'smaller'};
+  }};
+  const next=book.reserve(binding,req,mode==='immutable'?undefined:adjustment);
+  assert.ok(!next.ok);
+  assert.equal(book.state(plan.job).rounds,0);
+  if(mode!=='pacing'){
+    assert.equal(next.reason,mode==='pending'?'pending_reconciliation':mode==='stale'?'conflict':'exhausted');
+    assert.equal(book.attempts(plan.job)[1]!.stage,'released');
+    return;
+  }
+  assert.equal(next.reason,'waiting');
+  assert.equal(next.waitMs,50);
+  assert.deepEqual(book.attempts(plan.job)[1],original);
+  assert.equal(book.balance(plan.job).micros.available,45);
+  clock.now+=50;
+  const ready=book.reserve(binding,req,adjustment);
+  assert.ok(ready.ok && ready.request.id===waiting.id && ready.request.payload==='smaller');
+  assert.equal(book.balance(plan.job).micros.available,0);
+  assert.equal(book.state(plan.job).rounds,1);
+  assert.deepEqual(book.markSent(binding,ready.request.id,'full'),{ok:false,reason:'conflict'});
+});
+
 for (const paced of [true,false])
 test('T07 transport pacing excludes pre-send delay and includes the next Job / '+paced,async t=>{
   const plan=scope();

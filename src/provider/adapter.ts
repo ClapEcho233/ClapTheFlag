@@ -589,7 +589,15 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
       const output = material ? outputAllowance(preview.price, input, preview.maxOutputTokens, remaining) :
         preview.maxOutputTokens;
       if (!output) throw new Refusal('exhausted');
-      return { payload: digest(withOutput(template, output)), input, output };
+      const payload = digest(withOutput(template, output));
+      return { payload, input, output, ...(material && purpose === 'main' && {
+        // Preserve the original status snapshot, history, tools and inputs.
+        requote(remaining: number) {
+          if (digest(withOutput(template, output)) !== payload) throw new Refusal('authorization');
+          const limit = outputAllowance(preview.price, input, output, remaining);
+          return limit ? { payload: digest(withOutput(template, limit)), output: limit } : undefined;
+        },
+      }) };
     },
     async send(actual, request, signal, dispatch, afterDispatch) {
       if (sent.has(request.id)) throw new Refusal('replay');

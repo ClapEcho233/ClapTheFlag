@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { constants, closeSync, fstatSync, openSync, readFileSync, realpathSync } from 'node:fs';
-import { join,resolve } from 'node:path';
+import { datasetFile as file } from './dataset-file.js';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { candidateDigest } from '../judging.js';
 
@@ -17,20 +17,6 @@ const root=fileURLToPath(new URL('../../../benchmarks/intercode-ctf-c3e46d8/stat
 const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 type RecordRow={task_id:number;query:string;source:string;tags:string[];gold:string};
 type Asset=[path:string,bytes:number,oid:string];
-
-function file(dir:string,name:string,max:number) {
-  const path=join(dir,name);
-  if(realpathSync(path)!==path)throw new Error('Indirect dataset path');
-  const fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
-  try {
-    const st=fstatSync(fd);
-    if (!st.isFile() || st.nlink!==1 || st.size<1 || st.size>max || st.uid!==process.getuid?.() || st.mode & 0o077)
-      throw new Error('Untrusted dataset file');
-    const bytes=readFileSync(fd);
-    if(bytes.length!==st.size)throw new Error('Changed dataset file');
-    return bytes;
-  }finally{closeSync(fd);}
-}
 
 // Only the isolated mock ledger can supply a fixture directory.
 export function intercodeTask(id:string,fixture?:string) {

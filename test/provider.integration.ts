@@ -3148,6 +3148,93 @@ for (const route of ['sol','flash'] as const) test('local JSONL preserves public
 
 const providerCollaboration = { options:{management:true,pages:true,planning:true,independent:true,
   solvers:1,requests:2,handoffSec:10,reviewSec:300,reviewMicros:300000,storageBytes:2_000_000},cleanRoomRetries:0 };
+
+for (const mode of ['settled-first','waiting','spare','exhausted','revoked','expired'] as const)
+test('P1 T07 largest affordable output after management settlement / '+mode,{timeout:10000},async t=>{
+  const {diagnosticAdapter}=await import('../src/provider/adapter.js');
+  const {Calls}=await import('../src/runtime/calls.js');
+  const {categories,digest,roleFor}=await import('../src/runtime/policy.js');
+  const {lab,scope,usage}=await import('./runtime-lab.js');
+  const cap=100000, input=83000, spent=mode==='spare'?100:mode==='exhausted'?17000:4000;
+  const plan=profile('raccoon',{...exercise(t,null),capMicros:cap,maxSubmissions:1,
+    team:{...providerCollaboration,options:{...providerCollaboration.options,requests:1}}});
+  const {team,price,recipient,maxOutputTokens}=plan.preview;
+  assert.ok(team);
+  const p=scope(), quota={micros:cap,tokens:cap};
+  p.team=team; p.taskHash=team.task; p.price=price; p.recipient=recipient;
+  p.flexibleOutput=true; p.estimateCurrency='TOK';
+  p.limits={job:quota,batch:quota,global:quota,contextWindow:plan.model.contextWindow,
+    maxOutputTokens,cleanRoomRetries:0,minIntervalMs:6000};
+  p.grants=team.roles.map(({purpose})=>({purpose,role:roleFor[purpose],categories:[...categories],
+    recipient,versions:team.sources,revision:'r',expires:p.solveAt}));
+  const {book,binding,clock}=lab(t,p);
+  const manager={role:'management' as const,session:'m',worker:'manager',branch:'m'};
+  const solver={role:'main' as const,session:'s',worker:binding.worker,branch:binding.branch};
+  book.enterSession(binding,manager);
+  book.enterSession(binding,solver);
+  const manifest=[{category:'prompt' as const,versions:team.sources}];
+  const first=book.reserve(binding,{agent:manager,purpose:manager.role,manifest,action:'manage',
+    payload:'first',input:20000,output:maxOutputTokens});
+  assert.ok(first.ok);
+  assert.ok(book.markSent(binding,first.request.id,first.request.payload).ok);
+  assert.ok(book.submitted(p.job,first.request.id,binding).ok);
+  const settle=()=>{
+    clock.now+=6000;
+    book.settle(p.job,first.request.id,usage(spent),undefined,first.request.at);
+  };
+  const wires:Record<string,unknown>[]=[];
+  let snapshots=0;
+  const adapter=diagnosticAdapter(plan,key,[],async(_,init)=>{
+    wires.push(JSON.parse(String(init!.body)));
+    return stream(plan.preview.model,'fixture{pass}');
+  },()=>{snapshots++;return plan.initialStatus!;},undefined,undefined,solver);
+  const calls=new Calls(book,binding,adapter,()=>clock.now);
+  const context=structuredClone(plan.context);
+  const tail={role:'user' as const,content:'x',timestamp:0};
+  context.messages.push(tail);
+  tail.content+='x'.repeat(input-adapter.inputSize(context));
+  calls.brief(tail.content);
+  if(mode==='settled-first')settle();
+  const result=calls.call({agent:solver,action:'solve',purpose:'main',context,manifest},t.signal);
+  const initial=book.attempts(p.job)[1]!;
+  if(mode!=='settled-first'){
+    assert.equal(initial.stage,'accepted');
+    assert.equal(initial.output,maxOutputTokens);
+    assert.equal(book.state(p.job).rounds,0);
+    settle();
+    if(mode==='revoked')book.revoke(p.job,'main');
+    if(mode==='expired')clock.now=p.solveAt;
+  }
+  if(mode==='exhausted'||mode==='revoked'||mode==='expired'){
+    await assert.rejects(result,mode==='expired'?/deadline/:mode==='revoked'?/authorization/:/exhausted/);
+    assert.equal(wires.length,0);
+    assert.equal(book.state(p.job).rounds,0);
+    assert.equal(book.attempts(p.job)[1]!.stage,'released');
+    return;
+  }
+  await result;
+  const attempts=book.attempts(p.job), row=attempts[1]!;
+  const output=Math.min(maxOutputTokens,cap-spent-input);
+  assert.equal(attempts.length,2);
+  assert.equal(row.id,initial.id);
+  assert.equal(row.index,0);
+  assert.equal(row.at,initial.at);
+  assert.equal(row.until,initial.until);
+  assert.equal(row.transportAt,first.request.at+6000);
+  assert.equal(row.revision,initial.revision);
+  assert.equal(row.input,input);
+  assert.equal(row.output,output);
+  assert.equal(row.upper.micros,input+output);
+  assert.equal(wires.length,1);
+  assert.equal(wires[0]!.max_tokens,output);
+  assert.equal(row.payload,digest(wires[0]));
+  assert.equal(initial.payload,digest({...wires[0],max_tokens:initial.output}));
+  assert.equal(snapshots,1);
+  assert.equal(book.state(p.job).rounds,1);
+  assert.equal(book.events(p.job).filter(e=>e.name==='output_adjusted').length,mode==='waiting'?1:0);
+  assert.equal(book.balance(p.job).micros.available,cap-spent-95);
+});
+
 test('T25 local-only, the wrong recipient and expiry block preparation',async t=>{
   const base=exercise(t);
   for(const egress of [{mode:'local-only'},{mode:'task',recipient:'other'},{mode:'task',expires:Date.now()-1}] as const){

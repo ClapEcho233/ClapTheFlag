@@ -78,6 +78,10 @@ npm run team -- rehearse clean
 
 中止时对照试验终态 `outcome` 和首次响应故障 `responseFault`。当中转在流内报错时，`responseFault.streamError` 给出错误来源、可识别的原因、未完成的工具项和用量状态。旧记录缺字段时保留未知。遇到 `aborted` 时还应核对本地取消与截止时间。不能凭 HTTP 200 或日汇总解除预留。
 
+本机 `"dataset":"Contest-CTF"` 使用[官方赛事静态子集](DESIGN.md#公开赛事静态题与自主协作对照)。当前快照存放在 `benchmarks/contest-static-2f231e74c0/`，其中 `catalog.json` 含本机判据摘要，`<id>.asset` 是原始只读附件。目录权限 0700，文件 0400。不得将快照、凭据或试验记录提交到仓库。题面不附操作建议。
+
+公开题要比较全套串行协作时，使用 `"route":"raccoon"`、`"paired":true` 并按题将 `settings` 全填为 `"collaboration"`。自动配对单 Solver，规划、独立顾问、页面、事实共享和分支只在 B 可用。两组均可显式启用 `"allowCompaction":true`。冻结并预览后按 `nextApproval` 逐项执行。具体限速、名额和测试口径见 [A.32](DESIGN.md#a32-公开赛事新题配对)。
+
 ## 合成任务与付费试验准备
 
 [专项试验](DESIGN.md#106-专项能力评测)涵盖 C01 至 C12。[两组真实模型对照](DESIGN.md#a27-自主上下文与串行交接的模型对照)记录了在合成输入上观察到的工具使用、独立回执和费用。下面用四项任务比较有无串行管理，两组均允许 Pi 压缩。两组均使用本地脚本模拟供应商响应，实际运行 Pi、隔离的 Python 命令和独立判题器。无需密钥，不发送给供应商。
