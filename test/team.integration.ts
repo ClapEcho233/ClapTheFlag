@@ -1789,3 +1789,55 @@ test('T28 a busy Solver slot cannot acknowledge a lost arrangement / '+op+'/'+ha
   assert.equal(texts(inputs[returning?1:0]!).replaceAll('\\','').includes('"solverSlots":0'),handoffHints);
   if(returning)assert.equal(texts(inputs[0]!).replaceAll('\\','').includes('"solverSlots":1'),handoffHints);
 });
+
+for(const mode of ['off','on','manual','wrong-session','old-revision','untargeted','other-session'] as const)
+test('T25 T28 passProposal offers only the selected manager question to the running session / '+mode,async t=>{
+  let m=0,n=0,ref:{id:string;rev:number}|undefined,session='';
+  const question='Would two labels describe the same fictional item?';
+  const page=(previous:number)=>tool('page_write',{id:'sample',title:'context',previous,state:'active',
+    paragraphs:[{text:'quoted note',basis:[]}],links:[]});
+  const {r,requests,contexts,events}=await run(t,({request:q,context})=>{
+    if(q.purpose==='management'){
+      ++m;
+      if(m===1)return page(0);
+      if(m===2)return tool('goal',{question,basis:[{id:'page/sample',rev:1}]});
+      if(m===3){
+        const last=context.messages.findLast(x=>x.role==='toolResult') as {content:{text:string}[]};
+        ref=JSON.parse(last.content[0]!.text);
+        assert.ok(ref!.id.startsWith('proposal/'));
+        return command('start');
+      }
+      if(m===4 && mode==='old-revision')return page(1);
+      if(m===4 && mode!=='untargeted')
+        return tool('arrange',{op:'wait',reason:'keep working',goal:ref!.id,...(mode==='wrong-session' && {session:'absent'})});
+      if(m===5 && mode==='other-session')return command('start');
+      return command('wait');
+    }
+    ++n;
+    if(n===1)return tool('signal',{kind:'end',reason:'done'});
+    if(n===2 && mode==='manual')return tool('board_read',{id:ref!.id});
+    if(n===(mode==='manual'?3:2)){
+      session=q.agent!.session;
+      return tool('signal',{kind:'help',reason:'ask for a different perspective'});
+    }
+    if(n===3 && mode==='other-session')return tool('signal',{kind:'end',reason:'done'});
+    return n<6?tool('explore',{op:'list'}):pass();
+  },{team:{...adviceTeam(true),handoffHints:true,...(mode!=='off' && {passProposal:true})},now:()=>100});
+  assert.equal(r.outcome,'solved',r.reason);
+  const delivered=events.filter(e=>e.type==='team_delivery' && e.advice?.proposal);
+  const seen=contexts.flatMap((ctx,i)=>requests[i]?.purpose==='main' ?
+    ctx.messages.flatMap(v=>{
+      if(v.role!=='user' || typeof v.content!=='string')return [];
+      let parsed;
+      try{parsed=JSON.parse(v.content);}catch{return [];}
+      return parsed?.proposal?[{session:requests[i]!.agent!.session,value:parsed.proposal}]:[];
+    }):[]);
+  const expected=mode==='on';
+  assert.equal(seen.length,expected?1:0);
+  assert.equal(delivered.length,seen.length);
+  if(expected)assert.deepEqual(seen,[{session,value:{...ref,classification:'author_opinion',author:'management',question,
+    basis:[{id:'page/sample',rev:1}]}}]);
+  assert.ok(requests.every(q=>q.purpose==='main' || q.purpose==='management'));
+  assert.ok(!events.some(e=>e.type==='team_delivery' && e.advice?.automatic));
+  assert.equal(n,6);
+});

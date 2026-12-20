@@ -20,7 +20,7 @@ export type TeamOptions = {
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; privateWork?:boolean; sharePublished?:true; pythonKits?:PythonKit[]; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; handoffHints?:boolean; waitForAdvice?:boolean; passProposal?:boolean; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -120,6 +120,10 @@ export function teamTools(o:TeamOptions, role:Role,
       description='针对修订登记异议和可核对的反证。';
     }
     if (name==='consult') description+='咨询异步处理，返回咨询单 id 和状态。本次唤醒结束前不会收到新答复。';
+    if (o.passProposal && role==='management') {
+      if (name==='arrange') description+=' 有 Solver 在运行时，可用 wait 加 goal 传递自己已登记的 proposal/ 编号。该问题仅作为建议，保留当前会话和目标。';
+      if (name==='goal') description+=' 只登记提议。向当前 Solver 转达须用 arrange 的 wait 和返回的 id。';
+    }
     if (o.handoffHints) {
       if (name==='arrange') description+=' 可省略 goal。若指定，仅填当前黑板 goal/ 或 proposal/ 的完整 id。'+
         '新目标先用 goal 登记，说明写 reason。solverSlots 是空闲 Solver 数，start、resume 均需空位。start 还需剩余新建名额 branchSlots。'+
@@ -165,11 +169,12 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
+  if (fields.get('passProposal')===false) fields.delete('passProposal');
   if (fields.get('waitForAdvice')===false) fields.delete('waitForAdvice');
   if (fields.get('handoffHints')===false) fields.delete('handoffHints');
   if (fields.get('showAdvice')===false) fields.delete('showAdvice');
@@ -201,6 +206,7 @@ export function teamOptions(options:TeamOptions) {
       o.sharePublished && !o.privateWork ||
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
+      o.passProposal && (!o.handoffHints || !o.showAdvice) ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
@@ -214,6 +220,7 @@ export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, 
   if (o.waitForAdvice && recipient!==contestMemoryRecipient) throw new Error('Unsupported advisor wait');
   if (!o.management) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
+  if (o.passProposal && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported proposal recipient');
   if (o.privateWork && !provider) throw new Error('Private work requires a provider plan');
   if (o.compute && !provider) throw new Error('Resource requests require the command adapter');
   if (contestMemory!==undefined || cfg.organize || cfg.semantic) {

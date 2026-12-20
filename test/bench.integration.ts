@@ -2692,3 +2692,68 @@ test('T07 T28 T42 waitForAdvice finishes a busy manager turn and delivers a requ
   assert.equal(rejected,busyStart);
   assert.deepEqual({manager,planning,seen},{manager:3,planning:1,seen:true});
 });
+
+for(const passProposal of [false,true])
+test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solver delivery / '+passProposal,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,
+    showAdvice:true,handoffHints:true,waitForAdvice:true};
+  assert.deepEqual(benchRecipe({...base,passProposal:false}),benchRecipe(base));
+  for(const bad of [{passProposal:1},{passProposal:null},{passProposal:undefined},
+      {showAdvice:false},{handoffHints:false},{dataset:'InterCode-CTF'},{minIntervalMs:2500}])
+    assert.throws(()=>benchRecipe({...base,passProposal:true,...bad} as BenchRecipe));
+  const frozen=await freezeBench({...base,passProposal},root);
+  const {rows}=await selectBench(frozen.id,[doc.id],root);
+  const preview=await previewBench(frozen.id,root);
+  assert.equal(preview.sent,0);
+  assert.equal(preview.trials[0]!.team,undefined);
+  assert.equal(preview.trials[1]!.team!.options.passProposal,passProposal||undefined);
+  assert.equal(frozen.arms[1]!.team!.options.passProposal,passProposal||undefined);
+  const now=Date.now,question='Can both fictional badge labels be checked?';
+  let elapsed=0,managers=0,mains=0,goal='',issued=0,seen=0,described=false;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    const r=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),{model,tools,messages}=JSON.parse(wire);
+      elapsed+=6100;
+      const send=(name:string,args:object)=>stream(model,false,{name,args},++issued);
+      const manage=tools.find((q:{function:{name:string}})=>q.function.name==='arrange');
+      if(manage){
+        described=manage.function.description.includes('保留当前会话');
+        if(++managers===1)return send('goal',{question,basis:[]});
+        if(managers===2){
+          const message=messages.findLast((m:{role:string})=>m.role==='tool');
+          goal=JSON.parse(message.content).id;
+          return send('arrange',{op:'start',reason:'continue'});
+        }
+        return send('arrange',{op:'wait',goal,reason:'deliver a question'});
+      }
+      assert.doesNotMatch(wire,/passProposal|保留当前会话和目标/);
+      for(const m of messages){
+        if(m.role!=='user'||typeof m.content!=='string')continue;
+        let value;
+        try{value=JSON.parse(m.content);}catch{continue;}
+        if(value?.proposal){
+          assert.equal(row.arm,'B');
+          assert.deepEqual(value.proposal,{id:goal,rev:1,classification:'author_opinion',
+            author:'management',question,basis:[]});
+          seen++;
+        }
+      }
+      if(row.arm==='B'){
+        if(++mains===1)return send('signal',{kind:'end',reason:'finished'});
+        if(mains===2)return send('signal',{kind:'help',reason:'other perspective'});
+        if(mains<6)return send('explore',{op:'list'});
+      }
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(r.accepted && r.independent,r.reason);
+    assert.equal(r.pending+r.heldMicros,0);
+    if(row.arm==='B'){
+      assert.deepEqual(r.measured?.adviceDelivery,{automatic:0,manual:0,index:0});
+      assert.equal(r.measured?.counts.consultations,0);
+    }
+  }
+  assert.match(goal,/^proposal\//);
+  assert.deepEqual({managers,mains,issued,seen,described},{managers:3,mains:6,issued:10,seen:Number(passProposal),described:passProposal});
+});

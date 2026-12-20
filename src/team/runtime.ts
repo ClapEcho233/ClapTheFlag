@@ -21,7 +21,7 @@ import { advise } from './advisor.js';
 // Keep references, never a duplicate of the returned text, with the owning
 // Solver or manager checkpoint until that session actually sends the pair.
 type ReadState={pendingReads?:[string,PresentedRef[]][]; retainedReads?:[string,Ref[]][]};
-type Solver=ReadState & { inherit?:Inheritance; snapshot?:string; agent:Agent; state:'running'|'paused'|'ended'; goal?:string; switch?:'pause'|'end';
+type Solver=ReadState & { proposal?:Ref; inherit?:Inheritance; snapshot?:string; agent:Agent; state:'running'|'paused'|'ended'; goal?:string; switch?:'pause'|'end';
   history?:Continuation; checksum?:string; started?:string; last?:string; pausedAt?:number };
 type Consultation={id:string; mode:'planning'|'independent'; question:string; evidence:Ref[]; contested?:Ref;
   status:'queued'|'running'|'answered'|'unavailable'; preliminary?:string; answer?:Ref; reason?:string; author:string};
@@ -547,7 +547,16 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         if ((d.op==='pause'||d.op==='end') && !ongoing().some(x=>x.agent.session===d.session))
           throw new Error('Unknown solver');
         if (d.defer?.some(i=>!s.wake?.ids.includes(i))) throw new Error('Unknown event');
+        let target:Solver|undefined;
+        if (o.passProposal && d.op==='wait' && d.goal) {
+          const proposal=board.get(v,d.goal);
+          target=ongoing()[0];
+          if (proposal?.kind!=='proposal' || proposal.author!==a.session || !target || target.switch ||
+              d.session!==undefined && d.session!==target.agent.session) throw new Error('Unavailable proposal');
+        }
         t.decision=structuredClone(d);
+        // Bind at registration, so a later handoff cannot redirect this question.
+        if(target)t.decision.session=target.agent.session;
         // Save the approved payload before the runtime commits its effect.
         // Recovery applies it only with the matching completed effect.
         s.wake.arranged={effect:action,decision:t.decision};
@@ -611,16 +620,23 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       const grant=state().grants.find(g=>g.purpose==='main');
       if(!planOutbound([...manifest,...items,{category:'metadata',versions:[]}],grant,scope.recipient,'main',now()).ok)return;
       const pending=visibleReads(t.solver!,base.messages);
-      for(const c of s.consultations) {
-        const ref=c.answer;
-        if(c.status!=='answered' || !ref || !o[c.mode] ||
-            pending.some(r=>r.advice==='read' && r.id===ref.id && r.rev===ref.rev) ||
-            s.board.consumed.some(x=>x.session===session && x.advice && x.item.id===ref.id && x.item.rev===ref.rev))continue;
+      const candidates=s.consultations.flatMap(c=>c.status==='answered' && c.answer && o[c.mode] ?
+        [{ref:c.answer,proposal:false}]:[]);
+      // Existing consultant replies keep priority. The title is the full
+      // question, including when it was already delivered in a board index.
+      if(o.passProposal && t.solver?.proposal)candidates.push({ref:t.solver.proposal,proposal:true});
+      for(const {ref,proposal} of candidates) {
+        if(pending.some(r=>(proposal || r.advice==='read') && r.id===ref.id && r.rev===ref.rev) ||
+            s.board.consumed.some(x=>x.session===session && (proposal || x.advice) &&
+              x.item.id===ref.id && x.item.rev===ref.rev))continue;
         const item=board.get(view,ref.id);
-        if(!item || item.kind!=='advice' || item.rev!==ref.rev || !item.paragraphs[0])continue;
+        if(!item || item.kind!==(proposal?'proposal':'advice') || proposal && item.author!==s.manager.session ||
+            item.rev!==ref.rev || !item.paragraphs[0])continue;
         const valid=()=>!board.withheldAdvice(view,ref) && currentRefs(view,[ref]);
         if(!valid())continue;
-        const content=JSON.stringify({advice:{...reference(item),classification:'author_opinion',
+        const content=JSON.stringify(proposal?{proposal:{...reference(item),classification:'author_opinion',
+          author:'management',question:item.title,basis:item.paragraphs[0].basis}}:
+          {advice:{...reference(item),classification:'author_opinion',
           finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}});
         const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
         if(unsent?.action===action && digest(context)!==unsent.payload)continue;
@@ -644,7 +660,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     if(o.showAdvice && t.solver) {
       // Count a submitted request once per channel. The board also tracks
       // revisions for corrections, which is not a record of explicit reads.
-      return {automatic:staged.some(r=>r.advice==='auto'),manual:visible.some(r=>r.advice==='read'),
+      const proposal=o.passProposal && staged.some(r=>r.advice==='auto' && r.id===t.solver!.proposal?.id);
+      return {...(proposal && {proposal:true}),automatic:!proposal && staged.some(r=>r.advice==='auto'),
+        manual:visible.some(r=>r.advice==='read'),
         index:visible.some(r=>r.advice==='index')};
     }
   }
@@ -786,7 +804,11 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   function apply(d:Decision|undefined) {
     if (!d || !available() || s.pending?.direct) return;
     const x=s.solvers.find(x=>x.agent.session===d.session);
-    if (d.op==='pause'||d.op==='end') {
+    if (o.passProposal && d.op==='wait' && d.goal && x?.state==='running' && !x.switch) {
+      const item=board.get(sessionView(x.agent),d.goal);
+      if (item?.kind==='proposal' && item.author===s.manager.session && currentRefs(sessionView(x.agent),[item]))
+        x.proposal=reference(item);
+    } else if (d.op==='pause'||d.op==='end') {
       if (x?.state==='running') x.switch=d.op;
     } else if (d.op==='resume' || d.op==='start') {
       if (solverSlots()>0 && p.remaining()>0) {
