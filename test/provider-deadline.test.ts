@@ -127,6 +127,13 @@ test('T28 a missing trace end, failed append or revocation while closing cannot 
 
 test('T28 only the frozen first side can seal an opt-in Flash contest pair',()=>{
   assert.equal(firstOfPair(slot,row,false),true);
+  const dev={...slot,developmentOf:'c'.repeat(64),developmentOrder:'AB' as const};
+  assert.equal(firstOfPair(dev,row,false),true);
+  assert.equal(firstOfPair({...dev,developmentOrder:'BA'},row,false),false);
+  assert.equal(firstOfPair({...slot,developmentOf:dev.developmentOf},row,false),false);
+  assert.equal(firstOfPair({...slot,developmentOrder:'AB'},row,false),false);
+  assert.equal(firstOfPair({...dev,repeat:1},row,false),false);
+  assert.equal(firstOfPair({...dev,ordinal:2},{...row,ordinal:2},false),false);
   const second={...slot,arm:'B',ordinal:2};
   const side={...row,arm:'B',setting:'collaboration',ordinal:2};
   assert.equal(firstOfPair(second,side,true),true);

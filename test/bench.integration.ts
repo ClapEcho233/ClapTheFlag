@@ -2174,6 +2174,66 @@ test('T07 T28 finishPair admits only the unsent mate after a local in-stream dea
   assert.ok(dispatch.slice(1).every((at,i)=>at-dispatch[i]!>=recipe.minIntervalMs));
 });
 
+for(const developmentOrder of ['AB','BA'] as const)
+test('T07 T28 T31 finishPair requires confirmed exposure and an intact deadline on the first development arm / '+developmentOrder,async t=>{
+  const {root,options,doc}=contestLab(t);
+  const base={...options,minIntervalMs:6100,reviewSec:900,expires:Date.now()+3_600_000};
+  const first=await freezeBench(base,root);
+  const {rows}=await selectBench(first.id,[doc.id],root);
+  const answer:typeof fetch=async(_,init)=>stream(JSON.parse(String(init!.body)).model,false,
+    {name:'ctf_submit',args:{candidate:'example{made-up}'}},1);
+  assert.ok((await simulateBench(root,first.id,rows[0]!.approval,signal(),answer)).accepted);
+  stopBench(first.id,root);
+  const {id}=await freezeBench({...base,developmentOf:first.id,developmentOrder,finishPair:true},root);
+  const {rows:pair}=await selectBench(id,[doc.id],root);
+  const now=Date.now;
+  let elapsed=0,sends=0,cancels=0,reads=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  const interrupted=await simulateBench(root,id,pair[0]!.approval,signal(),async(_,init)=>{
+    const {model}=JSON.parse(String(init!.body));
+    if(++sends===1){
+      elapsed+=900000-5800;
+      return stream(model,false,{name:'ask_memory',args:{query:'fictional labels'}},1);
+    }
+    if(sends!==2)throw new Error('Unexpected retry');
+    const frame={id:'synthetic',model,choices:[{index:0,delta:{role:'assistant',content:'interrupted'},finish_reason:null}]};
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(source){
+        if(++reads===1)source.enqueue(Buffer.from('data: '+JSON.stringify(frame)+'\n\n'));
+        else if(reads===2)elapsed+=5801;
+      },
+      cancel(){cancels++;},
+    },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
+  });
+  assert.deepEqual([sends,reads,cancels],[2,2,1]);
+  assert.equal(interrupted.reason,'solve_deadline');
+  assert.equal(interrupted.cleanup,'released');
+  assert.equal(interrupted.pending,1);
+  assert.ok(interrupted.heldMicros>0);
+  assert.equal(interrupted.measured?.localComplete,true);
+  assert.equal(interrupted.pairDeadline,true);
+  assert.equal(benchReport(id,root).nextApproval,pair[1]!.approval);
+  assert.equal(benchReport(id,root).pairs,undefined);
+  using db=new DatabaseSync(join(root,'practice.sqlite'));
+  const update=db.prepare('UPDATE rt_family SET state=? WHERE plan=? AND family=?');
+  for(const origin of [first.id,id]){
+    update.run('unknown',origin,pair[0]!.family);
+    assert.equal(benchReport(id,root).nextApproval,null);
+    await assert.rejects(authorizeBench(id,pair[1]!.approval,root));
+    update.run('exposed',origin,pair[0]!.family);
+  }
+  const result=await simulateBench(root,id,pair[1]!.approval,signal(),answer);
+  assert.equal(result.accepted,true);
+  const report=benchReport(id,root);
+  assert.equal(report.nextApproval,null);
+  assert.equal(report.pending,1);
+  assert.equal(report.heldMicros,interrupted.heldMicros);
+  assert.equal(report.trials[0]!.accounted,false);
+  assert.equal(report.trials[1]!.accounted,true);
+  assert.equal(report.developmentOf,first.id);
+  assert.equal(report.comparison?.completePairs,1);
+});
+
 test('T25 T31 directSummary binds the same first request to a distinct grant and protects opt-out',async t=>{
   const {root,doc,options}=contestLab(t);
   const base={...options,minIntervalMs:6100,windowCut:true,pageFirst:true,directSummary:true};

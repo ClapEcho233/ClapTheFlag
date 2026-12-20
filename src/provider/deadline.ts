@@ -8,6 +8,10 @@ import type { ExperimentSlot } from './plan.js';
 
 export function firstOfPair(slot:ExperimentSlot|undefined,
   row:{ordinal:number;arm:string;setting:string},team:boolean) {
+  if (slot?.developmentOf!==undefined || slot?.developmentOrder!==undefined) {
+    if (!slot.developmentOf || !/^[a-f0-9]{64}$/.test(slot.developmentOf) || slot.repeat!==0 ||
+        slot.ordinal!==0 || slot.developmentOrder!==(team?'BA':'AB')) return false;
+  }
   return slot?.finishPair===true && slot.paired===true && slot.dataset==='Contest-CTF' &&
     Number.isSafeInteger(slot.ordinal) && slot.ordinal>=0 && slot.ordinal%2===0 && slot.ordinal===row.ordinal &&
     slot.arm===row.arm && slot.arm===(team?'B':'A') && row.setting===(team?'collaboration':'baseline');
@@ -29,6 +33,17 @@ const positive=(n:number|undefined):n is number=>n!==undefined && Number.isSafeI
 // account freeze flags, including the plan shared with preceding jobs.
 function accountsOpen(database:string,plan:ReturnType<Ledger['state']>['plan']) {
   using db=new DatabaseSync(database,{readOnly:true,timeout:5000});
+  const f=plan.family;
+  if (!f || f.plan!==plan.global) return false;
+  if (f.freshOnly===false) {
+    // A development pair is never fresh. Prove exposure on both its original and current accounts.
+    const origin=f.developmentOf, slot=f.devSlot;
+    if (!origin || !/^[a-f0-9]{64}$/.test(origin) || origin===f.plan || !slot ||
+        slot.ordinal!==0 || slot.order!==(plan.team?'BA':'AB') ||
+        (plan.limits.minIntervalMs??0)<6000 || !plan.taskHash || plan.retry) return false;
+    const exposed=db.prepare("SELECT 1 FROM rt_family WHERE family=? AND plan=? AND state='exposed' LIMIT 1");
+    if (!exposed.get(f.id,origin) || !exposed.get(f.id,f.plan)) return false;
+  } else if (f.freshOnly!==true || f.developmentOf!==undefined || f.devSlot!==undefined) return false;
   const q=db.prepare('SELECT frozen FROM rt_accounts WHERE level=? AND id=?');
   return (['job','batch','global'] as const).every(k=>q.get(k,plan[k])?.frozen===0);
 }
@@ -41,7 +56,7 @@ export function deadlineProof(book:Ledger,database:string,job:string,approval:st
     const {solveAt,price}=plan;
     const resources=book.resources(job);
     if(phase!=='closed' || !positive(solveAt) || at<solveAt || plan.estimateCurrency!=='TOK' ||
-       !plan.family?.freshOnly || plan.family.plan!==plan.global || !price || !accountsOpen(database,plan) ||
+       !price || !accountsOpen(database,plan) ||
        !resources.some(r=>r.kind==='workspace') || resources.some(r=>r.state!=='released') ||
        digest(grants)!==digest(plan.grants) || grants.some(g=>g.expires!==solveAt || g.revision!==approval))return;
     const events=book.events(job);
