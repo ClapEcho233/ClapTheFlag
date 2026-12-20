@@ -2896,7 +2896,10 @@ test('T07 T28 T31 finishPair requires confirmed exposure and an intact deadline 
     const {model}=JSON.parse(String(init!.body));
     if(++sends===1){
       elapsed+=900000-5800;
-      return stream(model,false,{name:'ask_memory',args:{query:'fictional labels'}},1);
+      // A real observation makes the second main request carry a brief.
+      // The empty lookup is the control without submission metadata.
+      return stream(model,false,privateWork ? {name:'ctf_material',args:{name:'badges.txt'}} :
+        {name:'ask_memory',args:{query:'fictional labels'}},1);
     }
     if(sends!==2)throw new Error('Unexpected retry');
     const frame={id:'synthetic',model,choices:[{index:0,delta:{role:'assistant',content:'interrupted'},finish_reason:null}]};
@@ -2909,6 +2912,22 @@ test('T07 T28 T31 finishPair requires confirmed exposure and an intact deadline 
     },{highWaterMark:0}),{status:200,headers:{'Content-Type':'text/event-stream'}});
   });
   assert.deepEqual([sends,reads,cancels],[2,2,1]);
+  if(privateWork){
+    const file=join(root,'practice.sqlite'),book=new Ledger(file,Date.now,true),store=new Evaluation(file,{readOnly:true});
+    try{
+      const job=store.worker(interrupted.trialId).jobId,last=book.attempts(job).at(-1)!;
+      assert.ok(last.delivery?.brief);
+      assert.equal(last.submitted,true);
+      assert.equal(last.archived,true);
+      assert.ok(!last.delivered && !last.visible && !last.usage && !last.actual);
+      assert.equal(last.stage,'pending_reconciliation');
+      assert.equal(interrupted.heldMicros,last.upper.micros);
+      const events=book.events(job).filter(e=>(e.details as {id?:string}).id===last.id &&
+        ['submitted','archived'].includes(e.name));
+      assert.deepEqual(events.map(e=>e.name),['submitted','archived']);
+      assert.ok(events.every(e=>e.at<last.until));
+    }finally{book.close();store.close();}
+  }
   assert.equal(interrupted.reason,'solve_deadline');
   assert.equal(interrupted.cleanup,'released');
   assert.equal(interrupted.pending,1);

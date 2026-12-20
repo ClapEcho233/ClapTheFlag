@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { diagnosticAdapter, type Observation } from '../src/provider/adapter.js';
 import { profile } from '../src/provider/plan.js';
 import { eventResponse, responseLimits } from '../src/provider/sse.js';
-import { Refusal } from '../src/runtime/calls.js';
+import { Calls, Refusal } from '../src/runtime/calls.js';
+import { digest } from '../src/runtime/policy.js';
+import { lab, scope } from './runtime-lab.js';
 
 const plan = profile('raccoon');
 const envelope = { model: plan.preview.model, id: 'synthetic' };
@@ -19,10 +21,62 @@ const conflict = data({ ...invoice, usage: { prompt_tokens: 35, completion_token
 const done = 'data: [DONE]\n\n';
 
 const partial=data({choices:[{index:0,delta:{role:'assistant',content:'example'},finish_reason:null}]});
-async function deadlineRun(mode:string,wire=partial,coalesced=false) {
-  const route=mode==='off'?plan:{...plan,preview:{...plan.preview,experiment:{
+const pairRoute={...plan,preview:{...plan.preview,experiment:{
     ordinal:0,network:false,template:'fixture',repeat:0,arm:'A',finishPair:true as const,
     maxDurationSec:10,totalMicros:500000,cleanRoomRetries:0}}};
+for(const mode of ['ok','off','no-headers','no-event','wrong-model','bad-delta','cancel','revoke','expired','archive'] as const)
+test('T07 T25 T44 finishPair records only a verified live submission before the invoice / '+mode,async t=>{
+  const p=scope(),version=digest(plan.task.prompt);
+  p.recipient=plan.preview.recipient;
+  p.price=plan.preview.price;
+  p.estimateCurrency=plan.preview.currency;
+  p.grants=p.grants.filter(g=>g.purpose==='main').map(g=>({...g,recipient:p.recipient,versions:[version]}));
+  p.limits.maxOutputTokens=plan.model.maxTokens;
+  if(plan.config.maxRounds!==undefined)p.limits.maxRounds=plan.config.maxRounds;
+  const {book,binding,clock}=lab(t,p);
+  const controller=new AbortController();
+  let reads=0,submissions=0;
+  let during:ReturnType<typeof book.attempts>[number]|undefined;
+  const adapter=diagnosticAdapter(mode==='off'?plan:pairRoute,'synthetic-only',[],async()=>{
+    if(mode==='no-headers')throw new Error('No response');
+    const frame=mode==='no-event'?': keepalive\n\n':mode==='wrong-model'?tool.replace(envelope.model,'other-model'):
+      mode==='bad-delta'?data({choices:[{index:0,delta:{content:42},finish_reason:null}]}):tool;
+    return new Response(new ReadableStream<Uint8Array>({
+      pull(source){
+        if(++reads===1){
+          if(mode==='cancel')controller.abort();
+          if(mode==='revoke')book.revoke(p.job,'main');
+          if(mode==='expired')clock.now=p.solveAt;
+          source.enqueue(Buffer.from(frame));
+          return;
+        }
+        during=book.attempts(p.job)[0];
+        if(mode!=='no-event')source.enqueue(Buffer.from(terminal+bill+done));
+        source.close();
+      },
+    },{highWaterMark:0}),{headers:{'Content-Type':'text/event-stream'}});
+  });
+  const calls=new Calls(book,binding,adapter,()=>clock.now);
+  const result=calls.call({purpose:'main',action:'one',context:plan.context,manifest:[{category:'prompt',versions:[version]}],
+    delivery:{inline:[{fieldHash:digest('prompt'),version,start:0,end:Buffer.byteLength(plan.task.prompt)}]},
+    onSubmission:()=>{submissions++;if(mode==='archive')throw new Error('Checkpoint unavailable');}},controller.signal);
+  const ok=mode==='ok'||mode==='off';
+  if(ok)await result;
+  else if(mode==='archive')await assert.rejects(result,/archive/);
+  else await assert.rejects(result);
+  const rows=book.attempts(p.job),row=rows[0]!;
+  assert.equal(rows.length,1);
+  assert.equal(!!during?.archived,mode==='ok');
+  assert.ok(!during?.delivered && !during?.usage && !during?.actual && !during?.visible);
+  assert.equal(submissions,Number(ok||mode==='archive'));
+  assert.equal(!!row.submitted,ok||mode==='archive');
+  assert.equal(!!row.archived,ok);
+  assert.equal(!!row.delivered,ok);
+  if(ok||mode==='archive')assert.deepEqual(row.usage,expected);
+});
+
+async function deadlineRun(mode:string,wire=partial,coalesced=false) {
+  const route=mode==='off'?plan:pairRoute;
   const observations:Observation[]=[];
   if(mode==='prior-failure')observations.push({fault:'network'});
   const controller=new AbortController(), deadline=new Refusal('deadline');

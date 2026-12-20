@@ -34,7 +34,7 @@ export type DiagnosticAdapter = {
   authorize(context: TranscriptContext, remaining: number, purpose: Purpose):
     { payload: string; input: number; output: number; requote?: Requote };
   send(context: TranscriptContext, request: Attempt, signal: AbortSignal, dispatch: () => void,
-    afterDispatch?: () => void, localDeadline?:()=>boolean): Promise<Invoice>;
+    afterDispatch?: () => void, localDeadline?:()=>boolean, confirmSubmission?:()=>void): Promise<Invoice>;
 };
 export type Phase = 'reserved' | 'permitted' | 'received' | 'streaming' | 'reply' | 'settled' | 'delivered';
 export type Probe = (phase: Phase, request: Attempt) => void;
@@ -380,8 +380,25 @@ export class Calls {
         const supplier = this.supplier;
         let reply: AssistantMessage;
         let invoice: Invoice | undefined;
-        let archiveFailed=false;
+        let archiveFailure: Refusal | undefined;
         if (typeof supplier !== 'function') {
+          // A response may outlive the brief and collaboration checkpoint.
+          // Record its authenticated receipt once, without consuming the reply
+          // or interrupting the independent invoice path on a local failure.
+          let acknowledged=false;
+          const confirm = (streaming:boolean) => {
+            if (acknowledged) return;
+            acknowledged=true;
+            try {
+              if (!dispatched) { archiveFailure=new Refusal('unverified_adapter'); return; }
+              if (streaming) {
+                archiveFailure=signal.aborted ? new Refusal('aborted') : this.#blocked(req,authorized,true);
+                if (archiveFailure) return;
+              }
+              book.submitted(binding.job, request.id);
+              archive();
+            } catch { archiveFailure=new Refusal('archive'); }
+          };
           // Pi constructs its HTTP request asynchronously. The last gate is
           // inside the single-use fetch callback, immediately before handoff.
           try {
@@ -391,14 +408,9 @@ export class Calls {
               const reason=signal.reason;
               return signal.aborted && reason instanceof Refusal && reason.reason==='deadline' &&
                 (reason===expiry.signal.reason || reason===this.signal.reason);
-            });
+            },request.delivery && packet.onSubmission ? ()=>confirm(true) : undefined);
             if (!dispatched) throw new Refusal('unverified_adapter');
-            if (invoice.confirmed) {
-              book.submitted(binding.job, request.id);
-              // The transport has already returned its counters. A local
-              // checkpoint failure can veto delivery but cannot undo a bill.
-              try { archive(); } catch { archiveFailed=true; }
-            }
+            if (invoice.confirmed) confirm(false);
             reply = invoice.reply;
           } catch (error) {
             if (!dispatched) book.cancel(binding.job, request.id, true);
@@ -419,8 +431,8 @@ export class Calls {
             }
             // Pi has acknowledged submission. Preserve the hold on archive
             // failure, giving any concurrent stop or revocation precedence.
-            try { archive(); } catch { archiveFailed = true; }
-            const stopped = blocked() ?? (archiveFailed ? new Refusal('archive') : undefined);
+            try { archive(); } catch { archiveFailure = new Refusal('archive'); }
+            const stopped = blocked() ?? archiveFailure;
             if (stopped) {
               holder.refused = stopped;
               throw stopped;
@@ -454,7 +466,7 @@ export class Calls {
         }
         this.probe?.('reply', request);
         const ok = reply.stopReason === 'stop' || reply.stopReason === 'toolUse';
-        const fault = signal.aborted ? 'aborted' : !invoice || archiveFailed ? 'error' :
+        const fault = signal.aborted ? 'aborted' : !invoice || archiveFailure ? 'error' :
           invoice.transient ?? (ok ? undefined : 'error');
         const usage = !invoice ? null : invoice.usage !== undefined ? invoice.usage : {
           input: reply.usage.input, output: reply.usage.output, cacheRead: reply.usage.cacheRead, cacheWrite: reply.usage.cacheWrite,
@@ -465,7 +477,7 @@ export class Calls {
           stage:settled.stage, usage:settled.usage, actual:settled.actual, fault, retryAt:settled.retryAt});
         if (settled.retryAt !== undefined) retryId = request.id;
         this.probe?.('settled', settled);
-        if (archiveFailed) throw new Refusal('archive');
+        if (archiveFailure) throw archiveFailure;
         if (signal.aborted) throw new Refusal('aborted');
         if (settled.retryAt !== undefined) {
           const wait = settled.retryAt - this.now();

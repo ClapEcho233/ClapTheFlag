@@ -744,7 +744,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
         },
       }) };
     },
-    async send(actual, request, signal, dispatch, afterDispatch, localDeadline) {
+    async send(actual, request, signal, dispatch, afterDispatch, localDeadline, confirmSubmission) {
       if (sent.has(request.id)) throw new Refusal('replay');
       const review = request.purpose === 'review';
       const compression = request.purpose==='compression';
@@ -794,6 +794,17 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
       const end:ClientEnd|undefined=preview.experiment?.finishPair===true && localDeadline?{}:undefined;
       let transportSignal:AbortSignal|undefined;
       const received = reception(observation, model, end);
+      const receipt=end && request.purpose==='main' && request.delivery ? confirmSubmission : undefined;
+      let acknowledged=false;
+      const inspectFrame:typeof received.inspect=(event,error,trailing,cancelled)=>{
+        received.inspect(event,error,trailing,cancelled);
+        // A permit, HTTP headers and cancelled suffixes do not establish
+        // receipt. A later protocol fault still invalidates the deadline.
+        if (!receipt || acknowledged || error || trailing || cancelled || end?.invalid ||
+            observation.status!==200 || observation.fault || !received.uncontested(role?.tools??preview.tools)) return;
+        acknowledged=true;
+        receipt();
+      };
       if (review) {
         const trigger = JSON.parse(String(actual.messages[0]!.content)).trigger;
         if (trigger === 'assess' || trigger === 'conflict') observation.reviewTrigger = trigger;
@@ -858,7 +869,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
               try { received.account(JSON.parse(raw)?.usage); } catch { /* Non-JSON diagnostic. */ }
               return new Response('{}', { status: response.ok ? 502 : response.status });
             }
-            return eventResponse(response, combined, observation, received.inspect, received.finish,
+            return eventResponse(response, combined, observation, receipt ? inspectFrame : received.inspect, received.finish,
               (fault,code) => {
                 if (fault === 'protocol') received.protocol(code ?? 'event_decode');
                 else observation.fault ??= fault;
@@ -982,7 +993,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
           args: structuredClone(historyArguments(c.name,c.arguments)) })) });
         observation.tools = content.map(c => c.name);
       }
-      return { usage, confirmed: observation.responseModelMatches === true, reply: {
+      return { usage, confirmed: receipt ? acknowledged : observation.responseModelMatches === true, reply: {
         api: model.api, provider: model.provider, model: model.id, role: 'assistant', content,
         stopReason: observation.fault ? 'error' : ended ? 'stop' : 'toolUse', timestamp: Date.now(), usage: reply.usage,
       } };
