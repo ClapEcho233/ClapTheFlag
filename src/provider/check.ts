@@ -315,10 +315,12 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if (config.semantic) purposes.push('semantic');
     if (team) for (const r of team.roles) if (r.purpose!=='main') purposes.push(r.purpose);
     const developmentOf=benchmark && 'experiment' in preview && preview.experiment?.developmentOf;
+    const devSlot=developmentOf && 'experiment' in preview && preview.experiment?.developmentOrder ?
+      {order:preview.experiment.developmentOrder,ordinal:preview.experiment.ordinal}:undefined;
     const scope: Scope = {
       ...(team && {team}),
       trial: trialId, job, worker: workerId, batch: trialId, global: experiment?.id ?? personal?.id ?? approval,
-      ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment && !developmentOf,...(developmentOf && {developmentOf})}}:
+      ...(experiment?{family:{...family,plan:experiment.id,freshOnly:'familyId' in experiment && !developmentOf,...(developmentOf && {developmentOf}),...(devSlot && {devSlot})}}:
         (!personal || trio || black) && { family: { ...family, freshOnly: !pair && (!!trio || !!black || (!!material && !transport)) } }),
       features: features(config),
       ...(benchmark && preview.memoryStudy?.source==='Contest-CTF' && {contestMemory:true}),

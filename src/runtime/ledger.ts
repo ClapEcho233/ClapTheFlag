@@ -38,7 +38,8 @@ export type Scope = {
   identity: string; taskHash?: string; judgeHash?: string; recipient: string; limits: Limits; price?: Tariff; grants: Grant[];
   solveAt: number; judgeAt: number; totalAt: number | null;
   retry?: { max: number; waitMs: number; faults: ('busy' | 'unavailable')[] };
-  family?: { plan: string; id: string; freshOnly: boolean; developmentOf?:string };
+  family?: { plan: string; id: string; freshOnly: boolean; developmentOf?:string;
+    devSlot?: {order:'AB'|'BA';ordinal:number} };
 };
 export type Binding = { job: string; worker: string; epoch: number; branch: string };
 type SessionLease = { agent:Agent; epoch:number; root:string; workspace?:string;
@@ -131,9 +132,14 @@ function checkScope(p: Scope) {
           team.roles.some(r=>isMemoryPurpose(r.purpose))))
       throw new Error('Invalid contest memory scope');
   }
+  const slot=p.family?.devSlot;
+  if (slot!==undefined && (!dev || p.family?.freshOnly!==false || !slot || slot.order!=='AB' && slot.order!=='BA' ||
+      !Number.isSafeInteger(slot.ordinal) || slot.order[slot.ordinal]!==(p.team?'B':'A') ||
+      p.recipient!==contestMemoryRecipient || !p.taskHash || p.retry || (p.limits.minIntervalMs??0)<6000))
+    throw new Error('Invalid development slot scope');
   if (dev!==undefined && (!p.family || p.family.freshOnly || p.family.plan!==p.global || dev===p.global ||
-      !/^[a-f0-9]{64}$/.test(dev) || !p.team || p.team.options.requests!==1 ||
-      p.team.options.solvers!==1 || p.estimateCurrency!=='TOK'))
+      !/^[a-f0-9]{64}$/.test(dev) || !p.team && !slot ||
+      p.team && (p.team.options.requests!==1 || p.team.options.solvers!==1) || p.estimateCurrency!=='TOK'))
     throw new Error('Invalid development scope');
   if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');

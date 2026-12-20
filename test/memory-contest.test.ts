@@ -111,6 +111,33 @@ test('T49 contest freezing is explicit and scoped to serial Flash with the right
     {currency:'TOK',capMicros:cap}));
 });
 
+test('T31 T49 development pair scope needs the declared arm, confirmed origin and serial model',()=>{
+  for(const team of [false,true]){
+    const valid=():Scope=>{
+      const s=scope(team);
+      s.family={plan:s.global,id:'fixture',freshOnly:false,developmentOf:'a'.repeat(64),
+        devSlot:{order:'BA',ordinal:team?0:1}};
+      return s;
+    };
+    const invalid:Array<(s:Scope)=>void>=[
+      s=>{s.family!.devSlot!.ordinal=team?1:0;},s=>{s.family!.devSlot!.ordinal=2;},
+      s=>{s.family!.devSlot!.order='BB' as 'BA';},s=>{delete s.family!.developmentOf;},
+      s=>{s.limits.minIntervalMs=5999;},s=>{s.family!.freshOnly=true;},
+      s=>{delete s.taskHash;},s=>{s.recipient='elsewhere';}
+    ];
+    if(!team)invalid.push(s=>{delete s.family!.devSlot;});
+    for(const modify of invalid) {
+      const s=valid(); modify(s);
+      const book=new Ledger(':memory:',()=>100);
+      try{assert.throws(()=>book.open(s,'generation'),/scope/);}
+      finally{book.close();}
+    }
+    const book=new Ledger(':memory:',()=>100);
+    try{assert.ok(book.open(valid(),'generation'));}
+    finally{book.close();}
+  }
+});
+
 test('T49 ledger refuses missing markers, mismatched purposes, model, rate, account or family',()=>{
   const invalid:Array<(s:Scope)=>void>=[
     s=>{delete s.contestMemory;},s=>{delete s.family;},s=>{s.features!.organize=false;},

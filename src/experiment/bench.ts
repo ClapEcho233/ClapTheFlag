@@ -27,6 +27,7 @@ export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
   developmentOf?: string;
+  developmentOrder?: 'AB'|'BA';
   waitForCompression?: boolean;
   directSummary?: boolean;
   lowEffort?: boolean;
@@ -45,10 +46,13 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf','developmentOrder'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
-  if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
-      input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
+  const devPair=fields.has('developmentOrder');
+  if (devPair && (!dev || input.developmentOrder!=='AB' && input.developmentOrder!=='BA'))
+    throw new Error('Development order requires one exposed pair');
+  if (dev && (input.finishPair && !devPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
+      input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==devPair ||
       !Array.isArray(input.settings) || input.settings.length!==1 || input.settings[0]!=='collaboration' ||
       integer(input.minIntervalMs??0)<6000))
     throw new Error('Development requires one previously exposed Flash contest task with serial collaboration');
@@ -64,6 +68,7 @@ export function benchRecipe(input: BenchRecipe) {
   const r: BenchRecipe = {route:input.route, settings:[...input.settings], paired:input.paired, capMicros,
     totalMicros:input.totalMicros, expires:integer(input.expires,1), maxSubmissions:integer(input.maxSubmissions,1)};
   if (dev) r.developmentOf=input.developmentOf!;
+  if (devPair) r.developmentOrder=input.developmentOrder!;
   if (fields.has('minIntervalMs')) r.minIntervalMs=integer(input.minIntervalMs,1);
   if (fields.has('dataset')) {
     if((input.dataset!==intercode.dataset && input.dataset!==contests.dataset) || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
@@ -243,7 +248,7 @@ export function benchRecipe(input: BenchRecipe) {
 function schedule(r: BenchRecipe) {
   return r.settings.flatMap((setting, pair) => {
     const arms = r.paired ? ['baseline',setting] as Setting[] : [setting];
-    if (pair % 2) arms.reverse();
+    if (pair % 2 || r.developmentOrder==='BA') arms.reverse();
     return arms.map(setting => ({pair,setting,arm:!r.paired && !r.developmentOf ? 'single' : setting === 'baseline' ? 'A' : 'B'}));
   }).map((slot,ordinal)=>({...slot,ordinal}));
 }
@@ -288,6 +293,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.materialReplayPages && {materialReplayPages:true}),
   ...(r.semanticHints && {semanticHints:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
+  ...(r.developmentOrder && {developmentOrder:r.developmentOrder,paired:true as const}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.showTime==='limits' || r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:r.showTime})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
@@ -326,7 +332,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
   const policies=await Promise.all(settings.map(async (setting,i)=>({setting,
     spec:await policySpec(recipe.route,recipe.capMicros,probe && local.network && !i,false,false,[],
       recipe.maxSubmissions,team(setting,recipe),grant(recipe),limits(recipe))})));
-  const first=policies[0]!.spec;
+  // BA may start with collaboration. Always compare its permissions against the single Solver.
+  const first=policies[recipe.developmentOrder==='BA'?1:0]!.spec;
   for(const {setting,spec} of policies) {
     if (spec.experiment?.finishPair!==recipe.finishPair || recipe.finishPair && spec.experiment?.paired!==true)
       throw new Error('Incompatible finishPair policy');
@@ -353,7 +360,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     if(spec.experiment?.waitForCompression!==recipe.waitForCompression ||
        spec.compaction.windowCut?.waitForCompression!==recipe.waitForCompression)
       throw new Error('Incompatible waitForCompression');
-    if (spec.experiment?.developmentOf!==recipe.developmentOf) throw new Error('Incompatible development scope');
+    if (spec.experiment?.developmentOf!==recipe.developmentOf || spec.experiment?.developmentOrder!==recipe.developmentOrder ||
+        recipe.developmentOrder && spec.experiment?.paired!==true) throw new Error('Incompatible development scope');
     // File sharing is always explicit and restricted to the collaboration Solver.
     const share=!!recipe.sharePublished && setting==='collaboration';
     const sharing=['published_files','publish_file'];
@@ -392,7 +400,8 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
   }
   return {kind:catalog(recipe).kind, recipe, network:local.network, ledger:local.ledger, policies,
     selection:catalog(recipe).selection, concurrency:1, freshOnly:!recipe.developmentOf,
-    order:recipe.developmentOf?'one B development attempt only':'one attempt per setting and task, alternating A/B then B/A',
+    order:recipe.developmentOrder?'one development pair in order '+recipe.developmentOrder:
+      recipe.developmentOf?'one B development attempt only':'one attempt per setting and task, alternating A/B then B/A',
     metric:recipe.developmentOf?'development only, independent receipt on previously exposed data':'independent local exact-match acceptance per task and setting, no substitution',
     stop:recipe.finishPair
       ? 'no retry, stop on faults, revocation, expiry or incomplete accounting except one same-pair mate after a verified local deadline with full hold, then stop'
@@ -520,7 +529,8 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
   const spec=p.policies.find(v=>v.setting===s.setting)!.spec;
   if(preview.installation!==spec.installation.digest || preview.recipient!==spec.recipient ||
       !isDeepStrictEqual(plan.config,spec.config) || !isDeepStrictEqual(preview.revision,spec.revision) ||
-      preview.experiment?.developmentOf!==r.developmentOf ||
+      preview.experiment?.developmentOf!==r.developmentOf || preview.experiment?.developmentOrder!==r.developmentOrder ||
+      r.developmentOrder && preview.experiment?.paired!==true ||
       preview.experiment?.showTime!==spec.experiment?.showTime || spec.experiment?.showTime!==r.showTime ||
       preview.experiment?.finishPair!==spec.experiment?.finishPair || spec.experiment?.finishPair!==r.finishPair ||
       preview.experiment?.wordHits!==spec.experiment?.wordHits || spec.experiment?.wordHits!==r.wordHits ||

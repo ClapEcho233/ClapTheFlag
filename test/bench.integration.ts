@@ -1880,6 +1880,80 @@ test('T31 T46 wordHits preserves Solver input, rights, and paid purposes until a
   }
 });
 
+for(const developmentOrder of ['AB','BA'] as const)
+test('T28 T31 T42 developmentOrder binds one exposed pair, masks both results and keeps the original immutable / '+developmentOrder,async t=>{
+  const {root,options,doc}=contestLab(t);
+  const original=await freezeBench({...options,minIntervalMs:6100},root);
+  const {rows}=await selectBench(original.id,[doc.id],root);
+  const variant:BenchRecipe={...options,developmentOf:original.id,developmentOrder,minIntervalMs:6100,finishPair:true,
+    windowCut:true,pageFirst:true,privateWork:true,wordHits:'scoped',summarySpace:true,turnSpace:'latest',
+    semantic:true,semanticHints:true,briefSummary:true,lowEffort:true,showTime:'limits',directSummary:true,
+    showAdvice:true,handoffHints:true,waitForAdvice:'measured',passProposal:'direct',signalProgress:'command',teamStatus:true,
+    sourcePages:true,advicePages:true,sharePublished:true,waitForCompression:true,materialReplayPages:true,
+    ...(process.env.CTF_TEST_PYTHON_KITS==='1' && {pythonKits:['misc','scientific'],kitMemoryMiB:256,compactReceipts:true})};
+  const noOrigin={...variant};
+  delete noOrigin.developmentOf;
+  assert.throws(()=>benchRecipe(noOrigin));
+  for (const invalid of [{developmentOrder:undefined},{developmentOrder:'AA'},{paired:false,totalMicros:options.capMicros},
+    {minIntervalMs:5999},{totalMicros:options.capMicros},{settings:['management']},
+    {settings:['collaboration','collaboration'],totalMicros:4*options.capMicros}])
+    assert.throws(()=>benchRecipe({...variant,...invalid} as BenchRecipe));
+  const dev=await freezeBench(variant,root);
+  assert.match(dev.order,new RegExp(developmentOrder));
+  assert.match(dev.metric,/development/);
+  await assert.rejects(selectBench(dev.id,[doc.id],root),/development/i);
+  const answer:typeof fetch=async(_url,init)=>stream(JSON.parse(String(init!.body)).model,false,
+    {name:'ctf_submit',args:{candidate:'example{made-up}'}},1);
+  const prior=await simulateBench(root,original.id,rows[0]!.approval,signal(),answer);
+  assert.equal(prior.accepted,true);
+  stopBench(original.id,root);
+  const before=benchReport(original.id,root);
+  const {rows:pair}=await selectBench(dev.id,[doc.id],root);
+  const preview=await previewBench(dev.id,root);
+  assert.equal(preview.recipe.developmentOf,original.id);
+  assert.equal(preview.recipe.developmentOrder,developmentOrder);
+  assert.deepEqual(preview.trials.map(x=>[x.arm,!!x.team]),[...developmentOrder].map(arm=>[arm,arm==='B']));
+  const baseline=preview.trials.find(x=>x.arm==='A')!,team=preview.trials.find(x=>x.arm==='B')!;
+  assert.deepEqual(baseline.compaction,team.compaction);
+  assert.deepEqual(baseline.pythonKits,team.pythonKits);
+  assert.deepEqual(baseline.memoryStudy,team.memoryStudy);
+  assert.equal(baseline.reasoningEffort,'low');
+  assert.equal(team.reasoningEffort,baseline.reasoningEffort);
+  assert.equal(team.team!.options.teamStatus,true);
+  assert.equal(pair[0]!.family,rows[0]!.family);
+  assert.equal(pair[1]!.family,pair[0]!.family);
+  assert.equal(pair[0]!.task,pair[1]!.task);
+  assert.notEqual(pair[0]!.approval,pair[1]!.approval);
+  await assert.rejects(authorizeBench(dev.id,pair[1]!.approval,root),/incomplete/);
+  using db=new DatabaseSync(join(root,'practice.sqlite'));
+  const change=db.prepare('UPDATE rt_family SET state=? WHERE plan=?');
+  for(const row of pair){
+    change.run('unknown',original.id);
+    assert.equal(benchReport(dev.id,root).nextApproval,null);
+    await assert.rejects(authorizeBench(dev.id,row.approval,root),/development/i);
+    change.run('exposed',original.id);
+    const masked=benchReport(dev.id,root);
+    assert.equal(masked.nextApproval,row.approval);
+    assert.equal(masked.pairs,undefined);
+    assert.equal(masked.comparison,undefined);
+    assert.ok(masked.trials.every(x=>x.valid===undefined && x.completed===undefined));
+    const result=await simulateBench(root,dev.id,row.approval,signal(),answer);
+    assert.equal(result.accepted,true);
+    assert.equal((await simulateBench(root,dev.id,row.approval,signal(),async()=>assert.fail())).trialId,result.trialId);
+  }
+  const report=benchReport(dev.id,root);
+  assert.equal(report.developmentOf,original.id);
+  assert.equal(report.comparison?.completePairs,1);
+  assert.equal(report.comparison?.both,1);
+  assert.equal(report.uniqueSolved,1);
+  assert.equal(report.valid,2);
+  assert.deepEqual(benchReport(original.id,root),before);
+  const nested=await freezeBench({...variant,developmentOf:dev.id},root);
+  await assert.rejects(selectBench(nested.id,[doc.id],root),/development/i);
+  const fresh=await freezeBench({...options,expires:options.expires+300},root);
+  await assert.rejects(selectBench(fresh.id,[doc.id],root),/not fresh/);
+});
+
 test('T28 T31 developmentOf requires a stopped exposed original, keeps its score and never restores fresh eligibility',async t=>{
   const {root,options,doc}=contestLab(t);
   const original=await freezeBench({...options,minIntervalMs:6000},root);
