@@ -19,6 +19,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 
 export type TeamOptions = {
   sourcePages?:boolean;
+  advicePages?:boolean;
   signalProgress?:boolean;
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
@@ -197,7 +198,7 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
@@ -208,6 +209,7 @@ export function teamOptions(options:TeamOptions) {
   if (fields.get('waitForAdvice')===false) fields.delete('waitForAdvice');
   if (fields.get('handoffHints')===false) fields.delete('handoffHints');
   if (fields.get('showAdvice')===false) fields.delete('showAdvice');
+  if (fields.get('advicePages')===false) fields.delete('advicePages');
   if (fields.get('privateWork')===false) fields.delete('privateWork');
   if (fields.get('sharePublished')===false) fields.delete('sharePublished');
   if (fields.has('pythonKits')) {
@@ -238,6 +240,7 @@ export function teamOptions(options:TeamOptions) {
       o.privateWork && (o.inheritWork || o.compute || !o.management || o.requests!==1 || o.solvers!==1 || o.maxBranches===undefined) ||
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.sourcePages || o.showResumption || o.solvers!==1) ||
       o.passProposal && (!o.handoffHints || !o.showAdvice) ||
+      o.advicePages && (!o.showAdvice || !o.maxBranches || !o.planning || !o.independent) ||
       o.signalProgress && o.passProposal!=='direct' ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
@@ -250,6 +253,8 @@ export function teamOptions(options:TeamOptions) {
 export function teamPolicy(options:TeamOptions, cfg:Resolved, recipient:string, contestMemory?:true) {
   const o=teamOptions(options);
   if (o.waitForAdvice && recipient!==contestMemoryRecipient) throw new Error('Unsupported advisor wait');
+  if (o.advicePages && (recipient!==contestMemoryRecipient || !cfg.allowCompaction ||
+      !cfg.maxSubmissions || String(cfg.maxSubmissions).length!==1)) throw new Error('Unsupported advicePages plan');
   if (!o.management) throw new Error("Disabled collaboration");
   const provider=recipient!==OFFLINE_MODEL;
   if (o.passProposal && provider && recipient!==contestMemoryRecipient) throw new Error('Unsupported proposal recipient');
@@ -306,6 +311,8 @@ export function bindTeam(policy:ReturnType<typeof teamPolicy>, config:Resolved, 
     account?:{currency:'USD'|'CNY'|'TOK';capMicros:number;totalMicros?:number}) {
   if (first+limits.maxOutputTokens>limits.contextWindow) throw new Error('Solver window too small');
   if (policy.simulated===!!account) throw new Error('Invalid collaboration account');
+  if (policy.options.advicePages && (task.source!=='Contest-CTF' || account?.currency!=='TOK'))
+    throw new Error('Invalid advicePages binding');
   if ((policy.contestMemory || config.organize || config.semantic) &&
       (task.source!=='Contest-CTF' || account?.currency!=='TOK' || !policy.contestMemory ||
        digest(teamPolicy(policy.options,config,policy.adapter,true))!==digest(policy)))

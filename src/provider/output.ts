@@ -2,14 +2,39 @@ import { byteSpan, PAGE_BYTES } from '../evidence/traces.js';
 import { MODE_PLACEHOLDER } from '../evidence/capture.js';
 import type { OutputExperiment } from './output-mode.js';
 import { blockLayout, layout, regions, wireSize } from './structure.js';
+import { isDeepStrictEqual } from 'node:util';
 
 export type OutputSlot = { content: string } | { output: string };
+export type OutputTrial = {slot:OutputSlot;original:string;prior:boolean;name:string};
 export type OutputPage = { index: number; bytes: number } &
   ({ start: number; end: number } | { folds: number });
 
 function write(slot: OutputSlot, text: string) {
   if ('content' in slot) slot.content = text;
   else slot.output = text;
+}
+
+// Both copies start with the same verified raw results. Compare only the
+// final display after all paging, including the cap on replayed materials.
+export function onlyShorterPages(before:OutputTrial[],after:OutputTrial[]) {
+  const text=({slot}:OutputTrial)=>'content' in slot?slot.content:slot.output;
+  return before.length===after.length && before.every((old,i)=>{
+    const next=after[i]!;
+    if(old.name!==next.name || old.prior!==next.prior || old.original!==next.original)return false;
+    const a=text(old),b=text(next);
+    if(a===b)return true;
+    if(!old.prior || a===old.original || b===old.original || wireSize(b)>=wireSize(a))return false;
+    // A rendered page always comes from fitOutputs, fitMaterialReplay or
+    // fitFileOutputs. The same source, version and call are pinned above.
+    const x=JSON.parse(a),y=JSON.parse(b);
+    if(old.name==='ctf_material' || old.name==='run_command')
+      return !!x.omitted && !!y.omitted && y.omitted.start<=x.omitted.start && y.omitted.end>=x.omitted.end;
+    if(old.name!=='read_file' && old.name!=='list_files')return false;
+    const from=JSON.parse(x.result),to=JSON.parse(y.result);
+    if(old.name==='read_file')return from.start===to.start && from.end>=to.end && from.text.startsWith(to.text);
+    return from.offset===to.offset && from.next>=to.next &&
+      isDeepStrictEqual(from.files.slice(0,to.files.length),to.files);
+  });
 }
 
 // Run after required paging. Only shorten a prior, validated material result.

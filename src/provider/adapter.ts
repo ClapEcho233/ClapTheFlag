@@ -4,7 +4,7 @@ import type { SolverDiagnostics } from './diagnostics.js';
 import { statusMessage, type SolverStatus } from './study.js';
 import { historyArguments, linksGoal, occupiedSolver, unavailableAssignment, unavailableWorkGoal } from '../runtime/tools.js';
 import { experiment } from './output-mode.js';
-import { fitFileOutputs, fitMaterialReplay, fitOutputs, type OutputPage, type OutputSlot } from './output.js';
+import { fitFileOutputs, fitMaterialReplay, fitOutputs, onlyShorterPages, type OutputPage, type OutputSlot, type OutputTrial } from './output.js';
 import { errorBody, eventResponse, receptionFault, type ClientEnd } from './sse.js';
 import { protocolStages, retryAfterSeconds, streamReason, type Fault, type ProtocolCode, type ProtocolIssue, type StreamError } from './protocol.js';
 import { streamSimple } from '@earendil-works/pi-ai/api/openai-completions';
@@ -72,7 +72,7 @@ function toolSlot(plan: Profile, id: string, output: string) {
 // Build the wire transcript only from this invocation's public input and
 // previously emitted, validated tool calls. Never serialize a Pi message
 // wholesale, echo a submission, or trust extra fields from a response.
-function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], outputs: Map<string, string>, tails: string[], pages?: OutputPage[], status?: SolverStatus, direct?: DirectHistory, summary?:string, paginate=true, minimum=false, materialReplayPages=false) {
+function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], outputs: Map<string, string>, tails: string[], pages?: OutputPage[], status?: SolverStatus, direct?: DirectHistory, summary?:string, paginate=true, minimum=false, materialReplayPages=false, trial?:OutputTrial[]) {
   const { context, body, material } = plan;
   const messages = actual.messages;
   let index = context.messages.length;
@@ -131,6 +131,7 @@ function transcript(plan: Profile, actual: TranscriptContext, turns: Turn[], out
       if (result.isError ? !goalError && !assignmentError && !['工具参数无效或动作未获准。','文件不存在','当前额度、轮数、窗口或重试次数不足'].includes(output) :
           digest(output) !== outputs.get(id)) return deny();
       const slot = toolSlot(plan, id, output);
+      trial?.push({slot,name,original:output,prior:current<turns.length-1});
       history.push(slot);
       if (direct && !result.isError) visible.push({ step, slot });
       if (!result.isError && (name === 'read_file' || name === 'list_files')) fileSlots.push(slot);
@@ -602,6 +603,15 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
   const sent = new Set<string>(), outputs = new Map<string, string>();
   let brief = '', priorOutputBytes = 0, historyBytes=0;
   const direct = plan.study.includes('recall') ? new DirectHistory(plan.task.prompt) : undefined;
+  const tails=(actual:TranscriptContext)=>{
+    const appended:string[]=[];
+    for (const m of actual.messages.slice(frame.context.messages.length+(summary?1:0)).reverse()) {
+      if (m.role!=='user' || typeof m.content!=='string') break;
+      appended.unshift(m.content);
+      if (!preview.team) break;
+    }
+    return appended;
+  };
   const assemble = (actual: TranscriptContext, purpose: Purpose, visible?: DirectHistory) => {
     if (purpose==='compression') {
       const template=compressionBody(plan,actual);
@@ -628,15 +638,33 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     firstInput: preview.firstInputCeiling, direct,
     summary(text) {summary=text;},
     inputSize(actual, paginate: boolean|'minimum'=true) {
-      const appended:string[]=[];
-      for (const m of actual.messages.slice(frame.context.messages.length+(summary?1:0)).reverse()) {
-        if (m.role!=='user' || typeof m.content!=='string') break;
-        appended.unshift(m.content);
-        if (!preview.team) break;
-      }
-      return measure(transcript(frame, actual, turns, outputs, appended, undefined, advisor?undefined:plan.initialStatus,
+      return measure(transcript(frame, actual, turns, outputs, tails(actual), undefined, advisor?undefined:plan.initialStatus,
         undefined,summary,paginate!==false,paginate==='minimum',materialReplayPages));
     },
+    ...(agent?.role==='main' && preview.team?.options.advicePages && {
+      adviceSize(trial:TranscriptContext) {
+        if(trial.messages.at(-1)?.role!=='user')return;
+        const base=normalizeContext({messages:trial.messages.slice(0,-1)});
+        const project=(context:TranscriptContext,budget:SolverStatus)=>{
+          const slots:OutputTrial[]=[];
+          const input=measure(transcript(frame,context,turns,outputs,tails(context),undefined,budget,
+            undefined,summary,true,false,materialReplayPages,slots));
+          return {input,slots};
+        };
+        // Never take a second live status snapshot. Single-digit submission
+        // counts have fixed width. Try each possible width of the countdown.
+        let budget=plan.initialStatus;
+        if(!budget || 'currency' in budget || String(budget.submissions.limit).length!==1)return;
+        let size=0;
+        for(;;) {
+          const before=project(base,budget),after=project(trial,budget);
+          if(after.input>before.input || !onlyShorterPages(before.slots,after.slots))return;
+          size=Math.max(size,after.input);
+          if(budget.secondsLeft===undefined || budget.secondsLeft<10)return size;
+          budget={...budget,secondsLeft:Math.floor(budget.secondsLeft/10)};
+        }
+      }
+    }),
     toolResult(id, text) {
       diagnostics?.result(id, text);
       outputs.set(id, digest(text));

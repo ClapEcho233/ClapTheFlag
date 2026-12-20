@@ -27,6 +27,7 @@ export type DiagnosticAdapter = {
   solver: boolean;
   firstInput: number;
   inputSize(context: TranscriptContext, paginate?:boolean|'minimum'): number;
+  adviceSize?(trial:TranscriptContext):number|undefined;
   toolResult(id: string, text: string): void;
   brief(text: string, extra?:string[]): void;
   summary?(text:string|undefined):void;

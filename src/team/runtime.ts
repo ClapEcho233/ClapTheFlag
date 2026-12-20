@@ -664,7 +664,9 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
           finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}});
         const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
         if(unsent?.action===action && digest(context)!==unsent.payload)continue;
-        const input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
+        let input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
+        if(o.advicePages && input+scope.limits.maxOutputTokens>scope.limits.contextWindow)
+          input=sessions.get(session)?.adapter?.adviceSize?.(context)??input;
         const need=upperBound(scope.price,input,scope.limits.maxOutputTokens),balance=book.balance(job);
         if(need.tokens>scope.limits.contextWindow || need.tokens>balance.tokens.available! ||
             need.micros>balance.micros.available! || !canRecordAdvice(t,view,context.messages,ref))continue;

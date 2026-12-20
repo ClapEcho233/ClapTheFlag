@@ -30,6 +30,7 @@ export type BenchRecipe = {
   waitForAdvice?: boolean|'measured';
   passProposal?: boolean|'direct';
   sourcePages?: boolean;
+  advicePages?: boolean;
   signalProgress?: boolean;
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
@@ -39,7 +40,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -134,6 +135,12 @@ export function benchRecipe(input: BenchRecipe) {
     if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
       throw new Error('showAdvice requires paired Flash collaboration');
     if(input.showAdvice)r.showAdvice=true;
+  }
+  if(fields.has('advicePages')){
+    if(typeof input.advicePages!=='boolean' || input.advicePages &&
+       (!r.showAdvice || !r.pageFirst || (r.minIntervalMs??0)<6000 || String(r.maxSubmissions).length!==1))
+      throw new Error('advicePages requires serial Flash contest collaboration, pageFirst, showAdvice and a single-digit submission limit');
+    if(input.advicePages)r.advicePages=true;
   }
   if(fields.has('passProposal')){
     if(typeof input.passProposal!=='boolean' && input.passProposal!=='direct' ||
@@ -261,6 +268,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
     ...(full && r.sourcePages && {sourcePages:true}),
+    ...(full && r.advicePages && {advicePages:true}),
     ...(full && r.signalProgress && {signalProgress:true}),
     ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
@@ -328,6 +336,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
     // Only the coordination tools may extend the original Solver's capabilities.
     if(setting==='collaboration' && (!spec.team || spec.team.options.inheritWork || spec.team.options.compute ||
         spec.team.options.sourcePages!==recipe.sourcePages ||
+        spec.team.options.advicePages!==recipe.advicePages ||
         spec.team.options.signalProgress!==recipe.signalProgress ||
         spec.team.options.passProposal!==recipe.passProposal ||
         spec.team.options.waitForAdvice!==recipe.waitForAdvice ||

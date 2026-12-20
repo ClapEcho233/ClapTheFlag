@@ -218,6 +218,10 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (requested?.options.sourcePages && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
     throw new Error('sourcePages requires serial Flash contest collaboration');
+  if (requested?.options.advicePages && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
+      !experiment.pageFirst || !material || !maxSubmissions || String(maxSubmissions).length!==1 ||
+      limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
+    throw new Error('advicePages requires serial Flash contest collaboration with pageFirst and a single-digit submission limit');
   if (requested?.options.passProposal && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
     throw new Error('passProposal requires serial Flash contest collaboration');
@@ -361,6 +365,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('passProposal is a team option');
   if (practice && Object.hasOwn(practice,'sourcePages') || records && Object.hasOwn(records,'sourcePages'))
     throw new Error('sourcePages is a team option');
+  if (practice && Object.hasOwn(practice,'advicePages') || records && Object.hasOwn(records,'advicePages'))
+    throw new Error('advicePages is a team option');
   if (practice && Object.hasOwn(practice,'signalProgress') || records && Object.hasOwn(records,'signalProgress'))
     throw new Error('signalProgress is a team option');
   if (practice && Object.hasOwn(practice,'waitForAdvice')) throw new Error('waitForAdvice is a benchmark option');
@@ -386,6 +392,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (records?.finishPair && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid finishPair arm');
   if ((records?.organize || records?.semantic) && records.arm!==(practice?.team?'B':'A'))throw new Error('Invalid memory arm');
   if (practice?.team?.options.sourcePages && records?.arm!=='B') throw new Error('Invalid sourcePages arm');
+  if (practice?.team?.options.advicePages && records?.arm!=='B') throw new Error('Invalid advicePages arm');
   if (practice?.team?.options.passProposal && records?.arm!=='B') throw new Error('Invalid passProposal arm');
   if (records?.waitForAdvice && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid waitForAdvice arm');
   if (records?.wordHits && records.arm!==(practice?.team?'B':'A')) throw new Error('Invalid wordHits arm');

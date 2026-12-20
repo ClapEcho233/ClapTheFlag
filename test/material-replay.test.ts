@@ -3,13 +3,13 @@ import {test,type TestContext} from 'node:test';
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {normalizeContext} from '@earendil-works/pi-ai';
+import {normalizeContext,type TranscriptContext} from '@earendil-works/pi-ai';
 import {diagnosticAdapter,type Observation} from '../src/provider/adapter.js';
 import {profile,withOutput,type ExperimentSlot} from '../src/provider/plan.js';
 import {byteSpan,PAGE_BYTES} from '../src/evidence/traces.js';
 import {publicResult} from '../src/evidence/capture.js';
 import {benchRecipe,type BenchRecipe} from '../src/experiment/bench.js';
-import {fitMaterialReplay,fitOutputs} from '../src/provider/output.js';
+import {fitFileOutputs,fitMaterialReplay,fitOutputs,onlyShorterPages,type OutputTrial} from '../src/provider/output.js';
 import {DirectHistory} from '../src/provider/visibility.js';
 import {digest,upperBound} from '../src/runtime/policy.js';
 
@@ -43,7 +43,8 @@ function read(start:number,end:number):Tool {
   return {name:'read_trace',args,result:JSON.stringify({status:'ok',text:text.slice(start,end),before:null,after:null,
     sha256:createHash('sha256').update(text).digest('hex'),truncated:false,hostRedacted:false,modeRedactions:0,...args})};
 }
-async function replay(plan:ReturnType<typeof profile>,steps:Tool[]){
+async function replay(plan:ReturnType<typeof profile>,steps:Tool[],
+    inspect?:(adapter:ReturnType<typeof diagnosticAdapter>,actual:TranscriptContext)=>void){
   const seen:Observation[]=[],bytes:number[]=[],wires:string[]=[],unpaged:number[]=[];
   const agent=plan.preview.team?{session:'local',worker:'test',branch:'branch',role:'main' as const}:undefined;
   const adapter=diagnosticAdapter(plan,'synthetic-fake-only',seen,async(_,init)=>{
@@ -58,6 +59,7 @@ async function replay(plan:ReturnType<typeof profile>,steps:Tool[]){
   },()=>plan.initialStatus!,undefined,undefined,agent);
   let actual=plan.context;
   for(let n=0;n<=steps.length;n++){
+    if(n===steps.length)inspect?.(adapter,actual);
     const before=digest(actual),q=adapter.authorize(actual,plan.preview.capMicros,'main');
     assert.equal(q.input,adapter.inputSize(actual));
     unpaged.push(adapter.inputSize(actual,false));
@@ -199,6 +201,92 @@ test('T42 materialReplayPages is off by default, requires half and is pinned to 
   assert.throws(()=>profile('raccoon',{...practice,...{materialReplayPages:true}},false,records));
   for(const invalid of [{arm:'B'},{turnSpace:true},{paired:false},{materialReplayPages:1}])
     assert.throws(()=>profile('raccoon',practice,false,{...records,materialReplayPages:true,...invalid} as ExperimentSlot));
+});
+
+test('T07 T25 T31 advicePages is scoped to the frozen Solver of a serial contest B plan',t=>{
+  const {practice,records}=sample(t);
+  const opts={...team.options,showAdvice:true};
+  const fresh={...practice,team:{...team,options:opts}};
+  const off={...practice,team:{...team,options:{...opts,advicePages:false}}};
+  const on={...practice,team:{...team,options:{...opts,advicePages:true}}};
+  const full={...records,arm:'B',materialReplayPages:true,showTime:true as const};
+  const old=profile('raccoon',fresh,false,full),enabled=profile('raccoon',on,false,full);
+  assert.deepEqual(profile('raccoon',off,false,full).preview,old.preview);
+  assert.equal(enabled.preview.team?.options.advicePages,true);
+  assert.notEqual(enabled.preview.team?.hash,old.preview.team?.hash);
+  assert.deepEqual(enabled.preview.team?.roles,old.preview.team?.roles);
+  assert.deepEqual(enabled.body,old.body);
+  const {paired:_,...dev}=full;
+  assert.equal(profile('raccoon',on,false,{...dev,developmentOf:'b'.repeat(64)}).preview.team?.options.advicePages,true);
+  assert.throws(()=>profile('raccoon',{...fresh,...{advicePages:true}},false,full),/team option/);
+  assert.throws(()=>profile('raccoon',fresh,false,{...full,...{advicePages:true}}),/team option/);
+  for(const bad of [{arm:'A'},{arm:'single'},{paired:false},{dataset:'InterCode-CTF'},{pageFirst:false},
+      {windowCut:false},{allowCompaction:false}])
+    assert.throws(()=>profile('raccoon',on,false,{...full,...bad} as ExperimentSlot));
+  for(const bad of [{showAdvice:false},{requests:2},{solvers:2},{planning:false},{independent:false},
+      {advicePages:null},{advicePages:'yes'},{advicePages:undefined}])
+    assert.throws(()=>profile('raccoon',{...on,team:{...team,options:{...on.team.options,...bad} as typeof on.team.options}},false,full));
+  assert.throws(()=>profile('raccoon',{...on,maxSubmissions:10},false,full),/advicePages/);
+  assert.throws(()=>profile('raccoon',{...on,egress:{...practice.egress,minIntervalMs:5999}},false,full),/advicePages/);
+  const make=(plan:ReturnType<typeof profile>,role:'main'|'management')=>
+    diagnosticAdapter(plan,'fixture-only',[],async()=>{throw new Error('no request expected')},
+      ()=>plan.initialStatus!,undefined,undefined,{role,worker:'local',branch:'local',session:'local'});
+  assert.equal(make(old,'main').adviceSize,undefined);
+  assert.equal(make(enabled,'management').adviceSize,undefined);
+  assert.equal(typeof make(enabled,'main').adviceSize,'function');
+});
+
+test('T07 T25 advicePages cannot charge extra bytes when earlier material replays leave unused room',async t=>{
+  const {practice,records}=sample(t);
+  const plan=profile('raccoon',{...practice,team:{...team,options:{...team.options,showAdvice:true,advicePages:true}}},
+    false,{...records,arm:'B',materialReplayPages:true,showTime:true});
+  const content=JSON.stringify({advice:{id:'advice/example',rev:1,classification:'author_opinion',
+    finding:'Two colors',verify:'Compare the labels',basis:[]}});
+  const out=await replay(plan,[original,original,original,command],(adapter,base)=>{
+    const trial=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
+    const limit=plan.model.contextWindow-plan.preview.maxOutputTokens;
+    assert.ok(adapter.inputSize(base,false)>limit);
+    const before=adapter.inputSize(base),after=adapter.inputSize(trial);
+    assert.ok(after>before && after<=limit);
+    assert.equal(adapter.adviceSize!(trial),undefined);
+    t.diagnostic(JSON.stringify({before,after,limit}));
+  });
+  assert.equal(out.wires.length,5);
+  assert.ok(!out.wires.at(-1)!.includes('Compare the labels'));
+});
+
+test('T06 T25 advicePages rejects a shifted gap, complete results, changed sources and the entire latest exchange',()=>{
+  const raw=wrap('a'.repeat(6000));
+  const view=(name:string,original:string,content:string,prior=true):OutputTrial=>({name,original,slot:{content},prior});
+  const a={content:raw},b={content:raw};
+  assert.ok(fitMaterialReplay(a,raw,0));
+  assert.ok(fitOutputs([b],5000).length);
+  const old=view('ctf_material',raw,a.content),short=view('ctf_material',raw,b.content);
+  assert.ok(onlyShorterPages([old],[short]));
+  assert.ok(!onlyShorterPages([short],[old]));
+  assert.ok(!onlyShorterPages([view('ctf_material',raw,raw)],[short]));
+  assert.ok(!onlyShorterPages([old],[{...short,original:wrap('changed')}]));
+  assert.ok(!onlyShorterPages([old,{...old,prior:false}],[short,{...short,prior:false}]));
+  const shifted=JSON.parse(b.content);
+  shifted.head.text='a'.repeat(1001);
+  shifted.head.end=shifted.omitted.start=1001;
+  const bad=JSON.stringify(shifted);
+  assert.ok(bad.length<a.content.length);
+  assert.ok(!onlyShorterPages([old],[view('ctf_material',raw,bad)]));
+  for(const [name,value] of [
+    ['read_file',{start:0,end:6000,text:'文'.repeat(2000),version:'one'}],
+    ['list_files',{files:Array.from({length:150},(_,i)=>({path:'one/'+i})),offset:0,snapshot:'one'}],
+  ] as const){
+    const raw=JSON.stringify({exit:0,result:JSON.stringify(value)});
+    const first={content:raw},second={content:raw};
+    fitFileOutputs([first],500);
+    fitFileOutputs([second],1500);
+    const prior=view(name,raw,first.content),smaller=view(name,raw,second.content);
+    assert.ok(onlyShorterPages([prior],[smaller]));
+    assert.ok(!onlyShorterPages([smaller],[prior]));
+    assert.ok(!onlyShorterPages([view(name,raw,raw)],[prior]));
+    assert.ok(!onlyShorterPages([{...prior,prior:false}],[{...smaller,prior:false}]));
+  }
 });
 
 test('T06 T07 mandatory paging wins, repeated material reads are fresh, and command pages are unchanged',async t=>{

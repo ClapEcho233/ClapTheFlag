@@ -136,6 +136,12 @@ function checkScope(p: Scope) {
     throw new Error('Invalid development scope');
   if (p.pageFirst!==undefined && (p.pageFirst!==true || !p.windowCut || !p.family || !p.family.freshOnly && !dev || p.family.plan!==p.global))
     throw new Error('Invalid pageFirst scope');
+  if (team?.options.advicePages!==undefined && (team.options.advicePages!==true || !p.pageFirst ||
+      p.recipient!==contestMemoryRecipient || !p.taskHash || (p.limits.minIntervalMs??0)<6000 || p.retry ||
+      !team.options.showAdvice || !team.options.management || !team.options.planning || !team.options.independent ||
+      team.options.requests!==1 || team.options.solvers!==1 || !team.options.maxBranches ||
+      !team.config.maxSubmissions || String(team.config.maxSubmissions).length!==1))
+    throw new Error('Invalid advicePages scope');
   if (team?.options.waitForAdvice!==undefined && (team.options.waitForAdvice!==true && team.options.waitForAdvice!=='measured' || !benchmark ||
       p.estimateCurrency!=='TOK' || p.recipient!==contestMemoryRecipient || !p.taskHash || !p.family ||
       !p.family.freshOnly && !dev || (p.limits.minIntervalMs??0)<6000 || p.retry ||

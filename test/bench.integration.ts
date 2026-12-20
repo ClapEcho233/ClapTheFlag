@@ -3094,3 +3094,179 @@ test('T07 T28 measured advice declines only a late unsent management follow-up /
   assert.equal(managers,mode==='queued'||mode==='permit'?1:2);
   assert.equal(issued,5+managers);
 });
+
+test('T25 T31 advicePages freezes only the collaboration arm, with no new tools or grants',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,maxSubmissions:9,minIntervalMs:6000,windowCut:true,pageFirst:true,showAdvice:true};
+  const on={...base,advicePages:true};
+  assert.deepEqual(benchRecipe({...base,advicePages:false}),benchRecipe(base));
+  for(const bad of [{pageFirst:false},{windowCut:false},{allowCompaction:false},{minIntervalMs:5999},
+      {advicePages:1},{advicePages:null},{advicePages:undefined},{maxSubmissions:10},{showAdvice:false},
+      {settings:['management']},{dataset:'InterCode-CTF'},{route:'sol'},{paired:false,totalMicros:options.capMicros}])
+    assert.throws(()=>benchRecipe({...on,...bad} as BenchRecipe));
+  const developmentOf='b'.repeat(64);
+  assert.equal(benchRecipe({...on,developmentOf,paired:false,totalMicros:options.capMicros}).advicePages,true);
+  const off=await freezeBench(base,root),enabled=await freezeBench(on,root);
+  assert.notEqual(enabled.id,off.id);
+  assert.equal(enabled.recipe.advicePages,true);
+  assert.deepEqual(enabled.arms[0],off.arms[0]);
+  const {options:flags,...team}=enabled.arms[1]!.team!;
+  assert.deepEqual({...team,options:{...off.arms[1]!.team!.options}},off.arms[1]!.team);
+  assert.deepEqual(flags,{...off.arms[1]!.team!.options,advicePages:true});
+  await selectBench(enabled.id,[doc.id],root);
+  const preview=await previewBench(enabled.id,root);
+  assert.equal(preview.sent,0);
+  assert.deepEqual(preview.trials.map(q=>q.team?.options.advicePages),[undefined,true]);
+});
+
+type AdviceMode='direct'|'both'|'latest'|'compact'|'room'|'mixed';
+async function advicePageRun(t:TestContext,mode:AdviceMode,advicePages:boolean){
+  const {Calls}=await import('../src/runtime/calls.js');
+  const {LocalTrace}=await import('../src/runtime/trace.js');
+  const mixed=mode==='mixed',both=mode==='both';
+  const {root,doc,options}=contestLab(t,mixed?Buffer.from('blue label\n'.repeat(600)):undefined);
+  const plan=await freezeBench({...options,capMicros:2000000,totalMicros:4000000,maxSubmissions:3,
+    minIntervalMs:6100,privateWork:true,showAdvice:true,advicePages,handoffHints:true,waitForAdvice:mixed?'measured':true,
+    passProposal:'direct',sourcePages:true,showTime:true,pageFirst:true,windowCut:true,waitForCompression:true,
+    ...(mixed && {summarySpace:true,turnSpace:'half',materialReplayPages:true,signalProgress:true})},root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const question='Do both sample labels have two colors?';
+  const answer={finding:'There are two colored rows.',verify:'Count the rows by hand.'};
+  const now=Date.now,log=LocalTrace.prototype.write,carrier=Calls.prototype.stream;
+  let elapsed=0,n=0,m=0,k=0,s=0,issued=0;
+  const ready=Promise.withResolvers<void>(),sessions=new Set<string>();
+  const decisions:{session:string;goal:string}[]=[],delivered:[number,string][]=[];
+  let submitted=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  if(both)t.mock.method(Calls.prototype,'stream',function(this:InstanceType<typeof Calls>,prepare:Parameters<typeof carrier>[0]){
+    return carrier.call(this,async ctx=>{
+      const last=ctx.messages.at(-1);
+      if(last?.role==='toolResult' && last.toolName==='goal'){
+        // Emulate the next local Solver action completing after the advisory turn.
+        await Promise.race([ready.promise,new Promise(r=>setTimeout(r,3000).unref())]);
+        await new Promise(r=>setImmediate(r));
+      }
+      return prepare(ctx);
+    });
+  });
+  t.mock.method(LocalTrace.prototype,'write',function(this:InstanceType<typeof LocalTrace>,type:string,data:object={}){
+    const item=data as {name?:string;agent?:{role:string;session:string};decision?:{session:string;goal:string};
+      advice?:{automatic:boolean;proposal?:boolean}};
+    if(type==='collaboration' && item.name==='consulted')ready.resolve();
+    if(type==='tool_failed')t.diagnostic(JSON.stringify({n,tool:(data as {tool:string}).tool}));
+    if(type==='collaboration' && item.name==='wake_end' && item.decision?.goal)decisions.push(item.decision);
+    if(type==='team_delivery' && item.agent?.role==='main'){
+      sessions.add(item.agent.session);
+      submitted++;
+      if(item.advice?.proposal)delivered.push([submitted,'proposal']);
+      if(item.advice?.automatic)delivered.push([submitted,'advice']);
+    }
+    return log.call(this,type,data);
+  });
+  const trace:{bytes:number;output:number;latest:number;files:number[];gaps:[number,number][];summaries:number}[]=[];
+  const sent:[number,string][]=[],appendices:{id:string}[]=[];
+  for(const row of rows){
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_,init)=>{
+      const wire=String(init!.body),bytes=Buffer.byteLength(wire),{model,tools,messages,max_tokens}=JSON.parse(wire);
+      const send=(name:string,args:object)=>stream(model,false,{name,args},++issued);
+      elapsed+=6100;
+      assert.doesNotMatch(wire,/advicePages/);
+      if(row.arm==='A')return send('ctf_submit',{candidate:'example{made-up}'});
+      if(!tools){
+        s++;
+        assert.ok(!wire.includes(question) && !wire.includes(answer.verify));
+        const chunks=[{choices:[{index:0,delta:{role:'assistant',content:'Synthetic checkpoint'},finish_reason:null}]},
+          {choices:[{index:0,delta:{},finish_reason:'stop'}]},{choices:[],usage:{prompt_tokens:82,completion_tokens:13,total_tokens:95}}];
+        return new Response(chunks.map(c=>'data: '+JSON.stringify({model,id:'brief',...c})+'\n\n').join('')+'data: [DONE]\n\n',
+          {headers:{'Content-Type':'text/event-stream'}});
+      }
+      const has=(name:string)=>tools.some((x:{function:{name:string}})=>x.function.name===name);
+      if(has('arrange')){
+        if(++m===1 && both)return send('consult',{mode:'planning',question:'Compare the labels',evidence:[]});
+        return send('arrange',{op:'wait',reason:'stay',proposal:{question}});
+      }
+      if(has('advice')){k++;return send('advice',answer);}
+      n++;
+      const files:number[]=[],gaps:[number,number][]=[];
+      let latest=0;
+      for(const msg of messages){
+        if(msg.role==='tool')latest=Buffer.byteLength(msg.content);
+        if(!['tool','user'].includes(msg.role))continue;
+        let q;
+        try{q=JSON.parse(msg.content);}catch{continue;}
+        if(msg.role==='user' && q?.proposal){sent.push([n,'proposal']);appendices.push(q.proposal);}
+        if(msg.role==='user' && q?.advice){sent.push([n,'advice']);appendices.push(q.advice);}
+        if(q?.omitted)gaps.push([q.omitted.start,q.omitted.end]);
+        if(q?.result){
+          let file;
+          try{file=JSON.parse(q.result);}catch{continue;}
+          if(file?.path && file.text)files.push(file.end);
+        }
+      }
+      trace.push({bytes,output:max_tokens,files,gaps,latest,summaries:s});
+      // Existing synthetic pageFirst fixture: large public tool arguments, no private model text.
+      if(n<=3)return send('write_file',{path:'work/'+n,text:'x'.repeat(n===1?5000:mixed?35000:mode==='room'?34000:38000)});
+      if(n===4 && mixed)return send('ctf_material',{name:'badges.txt'});
+      if(n<=6)return send('read_file',{path:'work/1',start:0,end:2000});
+      const excess=mode==='latest'?2650:mode==='compact'?7600:mode==='room'?-7500:100;
+      if(n===7)return send('signal',{kind:'help',reason:'review '+('a'.repeat(Math.max(1,128000-max_tokens-bytes+excess)))});
+      if(n===8 && mode==='latest')return send('read_file',{path:'work/1',start:0,end:2000});
+      if(n===8 && both)return send('goal',{question:'Which row is green?',basis:[]});
+      if(n<11)return send('explore',{op:'list'});
+      return send('ctf_submit',{candidate:'example{made-up}'});
+    });
+    assert.ok(result.accepted && result.independent,JSON.stringify({n,m,k,s,reason:result.reason}));
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+    if(row.arm==='A'){assert.equal(result.requests,1);continue;}
+    t.diagnostic(JSON.stringify({mode,advicePages,requests:result.requests,sent,window:trace.slice(7)}));
+    assert.equal(result.requests,11+(both?3:1)+Number(mode==='compact'));
+    assert.deepEqual([n,m,k,s],[11,both?2:1,both?1:0,Number(mode==='compact')]);
+    assert.equal(result.knownMicros,result.requests*95);
+    assert.equal(result.rounds,n);
+  }
+  assert.equal(sessions.size,1);
+  assert.equal(decisions.length,1);
+  assert.equal(decisions[0]!.session,[...sessions][0]);
+  assert.ok(decisions[0]!.goal.startsWith('proposal/'));
+  assert.equal(submitted,n);
+  assert.ok(trace.every(v=>v.output===16384 && v.bytes+v.output<=128000));
+  const expected=!advicePages && mode!=='room'?[]:both?[[9,'advice'],[10,'proposal']]:
+    [[mode==='latest'?10:mode==='compact'?8:9,'proposal']];
+  assert.deepEqual(sent,expected);
+  assert.deepEqual(delivered,sent);
+  for(const [i,[,label]] of sent.entries()){
+    const item=appendices[i]!;
+    if(label==='advice')assert.match(item.id,/^advice[/]/);
+    assert.deepEqual(item,{rev:1,classification:'author_opinion',basis:[],
+      ...(label==='proposal'?{id:decisions[0]!.goal,question,author:'management'}:{...answer,id:item.id})});
+  }
+  if(mode==='latest'){
+    assert.equal(trace[8]!.files.at(-1),2000);
+    assert.ok(trace[8]!.files.slice(0,-1).every(end=>end<100));
+  }
+  return {trace,sent};
+}
+
+for(const mode of ['direct','both','latest','compact','room','mixed'] as const)
+test('T07 T25 T28 advicePages reuses only already paged history / '+mode,async t=>{
+  let reference:Awaited<ReturnType<typeof advicePageRun>>;
+  await t.test('off',async child=>{reference=await advicePageRun(child,mode,false);});
+  await t.test('on',async child=>{
+    const result=await advicePageRun(child,mode,true);
+    for(const [i,tick] of result.trace.entries()){
+      const before=reference.trace[i]!;
+      if(result.sent.some(([turn])=>turn===i+1) && mode!=='room'){
+        assert.deepEqual({...tick,files:[],gaps:[]},{...before,files:[],gaps:[]});
+        if(mode==='mixed'){
+          assert.deepEqual(tick.files,before.files);
+          assert.equal(tick.gaps.length,1);
+          assert.ok(tick.gaps[0]![0]<before.gaps[0]![0] && tick.gaps[0]![1]>before.gaps[0]![1]);
+        }else{
+          assert.ok(tick.files.length>0);
+          assert.ok(tick.files.every((end,p)=>end<before.files[p]! && end>0));
+        }
+      }else assert.deepEqual(tick,before);
+    }
+  });
+});
