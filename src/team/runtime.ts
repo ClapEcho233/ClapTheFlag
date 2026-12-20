@@ -4,9 +4,9 @@ import { SolverMemory } from '../evidence/session.js';
 import { readText } from '../material.js';
 import type { StopCause } from '../judging.js';
 import { Calls, Refusal, type Supplier, type DiagnosticAdapter, type Probe } from '../runtime/calls.js';
-import { executeBranch, type BranchParams, type Continuation, type Resumption } from '../runtime/loop.js';
+import { executeBranch, type BranchParams, type Continuation, type Resumption, type SessionPort } from '../runtime/loop.js';
 import { isolatedRequest } from '../runtime/auxiliary.js';
-import { digest, integer, planOutbound, upperBound } from '../runtime/policy.js';
+import { derived, digest, integer, planOutbound, upperBound } from '../runtime/policy.js';
 import { TeamFiles } from './work.js';
 import type { Inheritance } from '../runtime/work.js';
 import { inspectWorkspace, type Workspace } from '../runtime/workspace.js';
@@ -238,6 +238,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
   };
   function notifyReaders() {
     for(const n of s.board.notices.filter(n=>!n.delivered)){
+      // Automatic delivery owes the Solver a correction on its next turn,
+      // but does not subscribe the manager to another wake.
+      if(o.showAdvice && s.board.consumed.some(x=>x.session===n.session && x.advice==='auto' &&
+          x.item.id===n.item.id && x.item.rev===n.item.rev))continue;
       const key=digest(n);
       if(!s.inbox.events.some(e=>e.key===key))event({key,kind:'invalidated',session:n.session,object:n.item.id});
     }
@@ -352,7 +356,8 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     switch (name) {
       case 'board_read': {
         const rows=board.read(v,args);
-        stage(rows.map(presented));
+        stage(rows.map(r=>({...presented(r),...(o.showAdvice && solver && r.kind==='advice' &&
+          !r.pending && {advice:r.paragraphs?'read' as const:'index' as const})})));
         return rows;
       }
       case 'explore': {
@@ -525,8 +530,10 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       if(!planOutbound([...manifest,{category:'metadata',versions:[]}],grant,scope.recipient,role,now()).ok)return;
       const content=JSON.stringify({resumed:true,role});
       const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
-      // An interrupted, demonstrably unsent action must keep its frozen payload.
-      if(unsent?.action===action && digest(context)!==unsent.payload)return;
+      // An interrupted, demonstrably unsent action must keep its frozen
+      // payload. The original marker may have preceded an advice appendix.
+      if(unsent?.action===action && digest(context)!==unsent.payload &&
+          !adviceAppendix(t).advice?.(action,context,manifest))return;
       const input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
       const output=scope.limits.maxOutputTokens;
       const need=upperBound(scope.price,input,output);
@@ -538,13 +545,66 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       return {context,content};
     }};
   }
+  // Project just the submission checkpoint, without consuming a reference,
+  // touching a lease, marking a notice or holding space for future tool turns.
+  function canRecordAdvice(t:ToolContext,view:View,actual:Message[],ref:Ref) {
+    const x=t.solver!,session=t.agent.session;
+    // Attempt and session IDs are both UUIDs. Use the identical encoded
+    // width when the successor's first attempt has not been allocated yet.
+    const owner={...x,started:x.started??session};
+    const projected={...s,board:structuredClone(s.board),solvers:s.solvers.map(a=>a===x?owner:a)};
+    if(projected.gap?.successor===session)delete projected.gap;
+    const copy=new Board(projected.board);
+    const visible=visibleReads(owner,actual);
+    const issued=copy.notices(session,visible,view);
+    recordReads(copy,owner,view,actual,[...t.reads,{...ref,advice:'auto'}],visible,issued);
+    // A newly invalidated read may enqueue a wake, whose size is not part
+    // of the optional appendix. Leave the whole turn to mandatory traffic.
+    return projected.board.notices.length===s.board.notices.length &&
+      Buffer.byteLength(JSON.stringify(projected))<=o.storageBytes;
+  }
+  function adviceAppendix(t:ToolContext):Pick<SessionPort,'advice'> {
+    if(!o.showAdvice || clean || !t.solver || t.agent.role!=='main')return {};
+    const view=sessionView(t.agent),session=t.agent.session;
+    return {advice:(action,base,manifest)=>{
+      if(!scope.price || managing || ongoing().length!==1)return;
+      const items=[derived('brief',plan.sources),derived('output',plan.sources)];
+      const grant=state().grants.find(g=>g.purpose==='main');
+      if(!planOutbound([...manifest,...items,{category:'metadata',versions:[]}],grant,scope.recipient,'main',now()).ok)return;
+      const pending=visibleReads(t.solver!,base.messages);
+      for(const c of s.consultations) {
+        const ref=c.answer;
+        if(c.status!=='answered' || !ref || !o[c.mode] ||
+            pending.some(r=>r.advice==='read' && r.id===ref.id && r.rev===ref.rev) ||
+            s.board.consumed.some(x=>x.session===session && x.advice && x.item.id===ref.id && x.item.rev===ref.rev))continue;
+        const item=board.get(view,ref.id);
+        if(!item || item.kind!=='advice' || item.rev!==ref.rev || !item.paragraphs[0])continue;
+        const valid=()=>!board.withheldAdvice(view,ref) && currentRefs(view,[ref]);
+        if(!valid())continue;
+        const content=JSON.stringify({advice:{...reference(item),classification:'author_opinion',
+          finding:item.title,verify:item.paragraphs[0].text,basis:item.paragraphs[0].basis}});
+        const context=normalizeContext({messages:[...base.messages,{role:'user',timestamp:0,content}]});
+        if(unsent?.action===action && digest(context)!==unsent.payload)continue;
+        const input=Math.max(t.calls.inputSize(context,false),t.calls.inputSize(context));
+        const need=upperBound(scope.price,input,scope.limits.maxOutputTokens),balance=book.balance(job);
+        if(need.tokens>scope.limits.contextWindow || need.tokens>balance.tokens.available! ||
+            need.micros>balance.micros.available! || !canRecordAdvice(t,view,context.messages,ref))continue;
+        return {context,content,items,valid,submitted:()=>t.reads.push({...ref,advice:'auto'})};
+      }
+    }};
+  }
   function recordSent(t:ToolContext,id:string,actual:Message[],issued:typeof s.board.notices) {
     delete t.resuming;
     measure(t.agent,id,actual);
     const owner=readOwner(t), visible=visibleReads(owner,actual);
     const before=s.board.notices.length;
     const view=sessionView(t.agent,t.agent.role==='independent' && !t.consultation?.preliminary);
-    board.consume(t.agent.session,[...t.reads.splice(0),...visible],view,issued);
+    recordReads(board,owner,view,actual,t.reads.splice(0),visible,issued);
+    if(s.board.notices.length!==before)notifyReaders();
+  }
+  function recordReads(target:Board,owner:ReadState,view:View,actual:Message[],reads:PresentedRef[],
+      visible:PresentedRef[],issued:typeof s.board.notices) {
+    target.consume(view.agent.session,[...reads,...visible],view,issued);
     if(scope.features?.allowCompaction && (owner.pendingReads || owner.retainedReads)){
       const retained=visiblePairs<PresentedRef>([...(owner.retainedReads??[]),...(owner.pendingReads??[])],actual)
         .map(([id,refs]):[string,Ref[]]=>[id,refs.filter(r=>!r.pending).map(reference)]).filter(([,refs])=>refs.length);
@@ -552,7 +612,6 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
       else delete owner.retainedReads;
     }
     delete owner.pendingReads;
-    if(s.board.notices.length!==before)notifyReaders();
   }
   function tools(t:ToolContext) {
     return teamTools(o,t.agent.role,async(name,id,args,signal)=>{
@@ -851,6 +910,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
         ...(unfinished && unsent?.agent?.session===a.session && {unfinished}),
         session:{agent:a,tools:tools(t),tail,board:summaryScope(t),syncFacts,
           ...resumeMarker(t,!!x.history && !!x.started),
+          ...adviceAppendix(t),
           checkpoint:history=>{x.history=history;x.checksum=digest(history);save();},...(x.checksum && {restored:x.checksum}),
           active:()=>x.state==='running' && !cause && !switching,
           ...(o.management && {attempted:(action,tool,trace,work)=>{

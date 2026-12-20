@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { contestTask } from '../src/provider/contest-source.js';
+import { contestRevisions,contests,contestTask } from '../src/provider/contest-source.js';
 import { intercodeTask } from '../src/provider/intercode-source.js';
 import { localFlash } from '../src/provider/plan.js';
 import assert from 'node:assert/strict';
@@ -216,10 +216,19 @@ test('T31 collaboration is an explicit raccoon-only paired setting',async t=>{
   assert.ok(original.arms.every(a=>!('team' in a) && !a.tools.includes('explore') && !a.tools.includes('share_fact')));
 });
 
-test('T07 T28 collaboration uses the same Solver inputs and meters only requested consultations',async t=>{
+for(const showAdvice of [false,true])
+test('T07 T28 collaboration uses the same Solver inputs and meters only requested consultations / showAdvice='+showAdvice,async t=>{
   const {recipe,root,ids}=lab(t);
-  const frozen=await freezeBench({...recipe,route:'raccoon',settings:['collaboration','collaboration'],
-    reviewSec:60,allowCompaction:true,minIntervalMs:6000},root);
+  const base:BenchRecipe={...recipe,route:'raccoon',settings:['collaboration','collaboration'],
+    reviewSec:60,allowCompaction:true,minIntervalMs:6000};
+  const choice={...base,showAdvice};
+  if(!showAdvice)assert.deepEqual(benchRecipe(choice),benchRecipe(base));
+  assert.throws(()=>benchRecipe({...choice,showAdvice:true,settings:['management','management']}));
+  for(const wrong of ['yes',null,1])assert.throws(()=>benchRecipe({...choice,showAdvice:wrong} as unknown as BenchRecipe));
+  const frozen=await freezeBench(choice,root);
+  assert.equal('showAdvice' in frozen.recipe,showAdvice);
+  assert.equal(frozen.arms[1]!.team!.options.showAdvice,showAdvice||undefined);
+  assert.equal(frozen.arms[0]!.team,undefined);
   const {rows}=await selectBench(frozen.id,ids,root);
   const preview=await previewBench(frozen.id,root);
   assert.equal(preview.sent,0);
@@ -261,12 +270,18 @@ test('T07 T28 collaboration uses the same Solver inputs and meters only requeste
   for(const row of rows){
     const expected=row.pair===0 && row.arm==='B'?flow:[];
     const roles:string[]=[];
+    const opinions:unknown[]=[];
     assert.equal(benchReport(frozen.id,root).nextApproval,row.approval);
     const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_url,init)=>{
       dispatch.push(Date.now());
       const body=JSON.parse(String(init!.body));
       const names=body.tools.map((t:{function:{name:string}})=>t.function.name);
       if(!roles.length)initial.push({messages:body.messages,tools:body.tools});
+      for(const m of body.messages)if(m.role==='user'){
+        let obj;
+        try{obj=JSON.parse(m.content);}catch{continue;}
+        if(obj?.advice)opinions.push({index:roles.length,classification:obj.advice.classification,verify:obj.advice.verify});
+      }
       const step=expected[roles.length];
       roles.push(names.includes('arrange')?'management':names.includes('compare')?'independent':
         names.includes('advice')?'planning':'main');
@@ -275,6 +290,8 @@ test('T07 T28 collaboration uses the same Solver inputs and meters only requeste
         {name:'ctf_submit',args:{candidate:'answer-for-tests-'+row.pair}},roles.length);
     });
     assert.deepEqual(roles,[...expected.map(s=>s[0]),'main']);
+    assert.deepEqual(opinions,showAdvice && expected.length?
+      [{index:expected.length,classification:'author_opinion',verify:'read again'}]:[]);
     assert.ok(result.accepted && result.independent && result.measured?.complete);
     assert.equal(result.measured.counts.consultations,expected.length?2:0);
     assert.equal(result.requests,roles.length);
@@ -909,4 +926,73 @@ test('T25 T31 contest sources bind a restricted catalog, a single Git object and
   put();
   chmodSync(join(fixture,'catalog.json'),0o644);
   assert.throws(()=>contestTask(doc.id,fixture),/Untrusted/);
+});
+
+for(const enabled of [false,true])test('T07 T28 frozen Solver countdown / '+enabled,async t=>{
+  const {doc,root,options}=contestLab(t);
+  const choice={...options,showTime:enabled};
+  if(!enabled)assert.deepEqual(benchRecipe(choice),benchRecipe(options));
+  assert.throws(()=>benchRecipe({...choice,showTime:1} as unknown as BenchRecipe));
+  assert.throws(()=>benchRecipe({...choice,showTime:true,route:'sol',settings:['management'],dataset:'NYU_CTF_Bench'} as unknown as BenchRecipe));
+  const p=await freezeBench(choice,root);
+  const {rows}=await selectBench(p.id,[doc.id],root);
+  const preview=await previewBench(p.id,root);
+  assert.equal('showTime' in p.recipe,enabled);
+  assert.equal('showTime' in preview.recipe,enabled);
+  assert.equal(rows[0]!.task,rows[1]!.task);
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    const seen:{secondsLeft?:number;submissions:{remaining:number}}[]=[];
+    const slot=await authorizeBench(p.id,row.approval,root);
+    assert.ok(!slot.replay);
+    assert(!slot.plan.task.prompt.includes('secondsLeft'));
+    const s=await simulateBench(root,p.id,row.approval,signal(),async(_url,init)=>{
+      const body=JSON.parse(String(init!.body));
+      const states=body.messages.map((m:{content:string})=>{
+        try{return JSON.parse(m.content).solverStatus;}catch{return undefined;}
+      }).filter(Boolean);
+      if(states.length!==1||seen.length>1)throw new Error('Unexpected snapshot');
+      seen.push(states[0]);elapsed+=8000;
+      return stream(body.model,false,seen.length===1?{name:'ask_memory',args:{query:'a fictional note'}}:
+        {name:'ctf_submit',args:{candidate:'example{made-up}'}},seen.length);
+    });
+    assert.ok(s.accepted&&s.independent);
+    assert.equal(s.requests,2);
+    assert.equal(seen.length,2);
+    for(const state of seen)assert.deepEqual(Object.keys(state).sort(),enabled?['secondsLeft','submissions']:['submissions']);
+    if(enabled){
+      const [a,b]=seen.map(r=>Number(r.secondsLeft));
+      assert.ok(Number.isSafeInteger(a)&&Number.isSafeInteger(b)&&a!<=900&&a!>=b!+8&&b!>0);
+    }
+  }
+});
+
+
+test('T31 contest release is pinned before selection and preserves cross-release exposure',async t=>{
+  const {root,doc,options,fixture}=contestLab(t);
+  const revision=contestRevisions[1]!;
+  assert.ok(revision && revision!==contests.revision);
+  assert.deepEqual(benchRecipe({...options,contestRevision:contests.revision}),benchRecipe(options));
+  for(const invalid of ['../storage',revision.slice(0,10),'b'.repeat(64),null,42,undefined])
+    assert.throws(()=>benchRecipe({...options,contestRevision:invalid} as unknown as BenchRecipe),/contest revision/);
+  assert.throws(()=>benchRecipe({...options,dataset:'InterCode-CTF',contestRevision:revision}),/contest revision/);
+  assert.throws(()=>contestTask(doc.id,fixture,'a'.repeat(64)),/Unknown contest revision/);
+  const original=await freezeBench(options,root);
+  const extra=await freezeBench({...options,contestRevision:revision},root);
+  assert.equal(original.selection.revision,contests.revision);
+  assert.equal(extra.selection.revision,revision);
+  assert.equal(extra.sent,0);
+  const selection=await selectBench(extra.id,[doc.id],root);
+  const preview=await previewBench(extra.id,root);
+  assert.equal(selection.revision,revision);
+  assert.equal(preview.recipe.contestRevision,revision);
+  assert.equal(preview.sent,0);
+  const slot=await authorizeBench(extra.id,selection.rows[0]!.approval,root);
+  assert.ok(!slot.replay);
+  assert.ok(slot.plan.task.prompt.startsWith(doc.title));
+  using db=new DatabaseSync(join(root,'practice.sqlite'));
+  db.prepare("INSERT INTO rt_family VALUES(?,?,?,'exposed')").run(selection.rows[0]!.family,extra.id,'synthetic-only');
+  await assert.rejects(selectBench(original.id,[doc.id],root),/not fresh/);
 });

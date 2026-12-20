@@ -26,7 +26,7 @@ export function submissionOption(args:string[]) {
   return Number(raw[1]);
 }
 
-export type SolverStatus = Progress | { submissions: SubmissionBudget };
+export type SolverStatus = Progress | { submissions: SubmissionBudget; secondsLeft?: number };
 export type Progress = {
   submissions?:SubmissionBudget;
   currency: 'USD' | 'CNY' | 'TOK'; availableMicros: number; secondsLeft: number; cleanRoomsLeft: number; verdict: Verdict;

@@ -18,7 +18,7 @@ import { Board, emptyBoard, emptyInbox } from './board.js';
 export type TeamOptions = {
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
-  storageBytes: number; inheritWork?: boolean; shareFacts?:boolean; showResumption?:boolean; maxBranches?:number; compute?:ComputePlan;
+  storageBytes: number; inheritWork?: boolean; shareFacts?:boolean; showResumption?:boolean; showAdvice?:boolean; maxBranches?:number; compute?:ComputePlan;
 };
 export type Role = 'main' | 'management' | 'planning' | 'independent';
 export type Agent = { session: string; worker: string; branch: string; role: Role; handoff?: string };
@@ -136,11 +136,12 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','shareFacts','showResumption'] as const;
+  const optional=['inheritWork','shareFacts','showResumption','showAdvice'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('showResumption')===false) fields.delete('showResumption');
+  if (fields.get('showAdvice')===false) fields.delete('showAdvice');
   if (fields.has('compute')) {
     if (fields.get('inheritWork')!==true) throw new Error('Execution quotas require a command workspace');
     fields.set('compute',computePlan(fields.get('compute') as ComputePlan));
@@ -157,6 +158,7 @@ export function teamOptions(options:TeamOptions) {
   integer(o.reviewSec*1000);
   if (
       !o.management && (o.pages || o.independent || o.planning || o.inheritWork || o.shareFacts || o.showResumption || o.solvers!==1) ||
+      o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||
       o.requests<o.solvers) throw new Error('Unsupported collaboration plan');
   return o;
 }

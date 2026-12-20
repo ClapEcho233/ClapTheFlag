@@ -6,7 +6,7 @@ import { registerFamily } from '../batch/families.js';
 import { readPlainObject } from '../material.js';
 import { digest, integer } from '../runtime/policy.js';
 import { benchmarkTask, benchCategories, dataset, eligibility } from '../provider/trio-source.js';
-import { contestTask,contests } from '../provider/contest-source.js';
+import { contestSnapshot,contestTask,contests } from '../provider/contest-source.js';
 import { intercode,intercodeTask } from '../provider/intercode-source.js';
 import { exposed, publicRoot } from '../provider/trio.js';
 import { bindSelection, freezePolicy, priorSelection, readPolicy, verifyPolicy } from '../provider/freeze.js';
@@ -23,12 +23,13 @@ type Setting = 'baseline' | 'management' | 'collaboration';
 export type BenchRecipe = {
   route: 'sol' | 'raccoon'; settings: Setting[]; paired: boolean; capMicros: number; totalMicros: number;
   expires: number; minIntervalMs?: number; maxSubmissions: number; reviewSec?: number; allowCompaction?: boolean;
-  windowCut?: boolean; dataset?: typeof intercode.dataset | typeof contests.dataset;
+  showAdvice?: boolean; showTime?: boolean; windowCut?: boolean; contestRevision?:string;
+  dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','dataset','minIntervalMs'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','dataset','minIntervalMs','showTime','showAdvice','contestRevision'].filter(k=>Object.hasOwn(input,k))]);
   if (!['sol','raccoon'].includes(input.route) || typeof input.paired !== 'boolean' || !Array.isArray(input.settings) ||
       !input.settings.length || (input.route==='sol' && input.settings.length > 2) ||
       [...input.settings].some(s => !['baseline','management','collaboration'].includes(s) || input.paired && s === 'baseline') ||
@@ -45,6 +46,12 @@ export function benchRecipe(input: BenchRecipe) {
     if((input.dataset!==intercode.dataset && input.dataset!==contests.dataset) || input.route!=='raccoon') throw new Error('Invalid benchmark dataset');
     r.dataset=input.dataset;
   }
+  if (fields.has('contestRevision')) {
+    if (r.dataset!==contests.dataset || typeof input.contestRevision!=='string')
+      throw new Error('Invalid contest revision');
+    const {revision}=contestSnapshot(input.contestRevision);
+    if(revision!==contests.revision)r.contestRevision=revision;
+  }
   if (fields.has('allowCompaction')) {
     if (typeof input.allowCompaction !== 'boolean') throw new Error('Invalid compression grant');
     r.allowCompaction=input.allowCompaction;
@@ -53,6 +60,16 @@ export function benchRecipe(input: BenchRecipe) {
     if (typeof input.windowCut !== 'boolean' || input.windowCut && (r.route!=='raccoon' || !r.allowCompaction))
       throw new Error('windowCut requires local Flash and authorized compression');
     if (input.windowCut) r.windowCut=true;
+  }
+  if(fields.has('showAdvice')){
+    if(typeof input.showAdvice!=='boolean' || input.showAdvice && !r.settings.includes('collaboration'))
+      throw new Error('showAdvice requires paired Flash collaboration');
+    if(input.showAdvice)r.showAdvice=true;
+  }
+  if(fields.has('showTime')){
+    if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
+      throw new Error('Countdown requires a local Flash benchmark');
+    if(input.showTime)r.showTime=true;
   }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
@@ -87,7 +104,8 @@ const opts = {mode:0o400,flag:'wx'};
 const grant = (r:BenchRecipe) => ({mode:'task' as const,expires:r.expires,...(r.minIntervalMs && {minIntervalMs:r.minIntervalMs})});
 function catalog(r:BenchRecipe) {
   if(r.dataset===intercode.dataset) return {kind:'intercode-static',selection:intercode,load:intercodeTask};
-  if(r.dataset===contests.dataset) return {kind:'contest-static',selection:contests,load:contestTask};
+  if(r.dataset===contests.dataset) return {kind:'contest-static',selection:contestSnapshot(r.contestRevision),
+    load:(id:string,fixture?:string)=>contestTask(id,fixture,r.contestRevision)};
   if(r.dataset!==undefined) throw new Error('Unknown benchmark source');
   return {kind:'nyu-static',selection:{...eligibility,categories:benchCategories},load:benchmarkTask};
 }
@@ -96,14 +114,15 @@ function source(recipe:BenchRecipe) {
   return {dataset,revision};
 }
 const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:900,cleanRoomRetries:0,totalMicros:r.totalMicros,
-  ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true})} as const);
+  ...(r.allowCompaction && {allowCompaction:true}),...(r.windowCut && {windowCut:true}),
+  ...(r.showTime && {showTime:true as const})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
   return {options:{management:true,pages:full,planning:full,
     independent:full,solvers:1,requests:1,handoffSec:full?180:60,reviewSec:r.reviewSec??300,
     reviewMicros:r.capMicros,storageBytes:2000000,
-    ...(full && {shareFacts:true,showResumption:true,maxBranches:3})},
+    ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
 function directory(path:string) {
@@ -208,7 +227,7 @@ function checkHistory(local:Paths,ids:string[],recipe:BenchRecipe) {
     const titleKey=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');
     const titles=new Set(names.map(titleKey).filter(Boolean));
     for(const id of ids){
-      const {meta,title}=contestTask(id,local.fixture);
+      const {meta,title}=contestTask(id,local.fixture,recipe.contestRevision);
       if(used.has(alias(id)) || used.has(alias(meta.origin.split('/').at(-1)!)) || titles.has(titleKey(title)))
         throw new Error('Prior benchmark exposure');
     }
@@ -331,6 +350,7 @@ export async function previewBench(id:string,lab?:string) {
     const options=item.preview.team?.options;
     trials.push({...row,compaction:item.preview.compaction,model,recipient,tools,build,installation,price,seconds,workspaceNetwork,externalSubmission,
       ...collaborationView(row.setting,item.preview.team),
+      ...(p.recipe.showTime && {showTime:true}),
       ...(options?.management && {reviewSec:options.reviewSec}),
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries});
   }

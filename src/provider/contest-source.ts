@@ -13,7 +13,14 @@ export const contests = {
   categories: ['misc', 'forensics'], maximumBytes: 4 * 1024 * 1024,
   rule: 'Original title and description, flag format and one passive TXT, PNG or WAV. No hints, services, programs, archives or cryptanalysis.',
 } as const;
-const root = fileURLToPath(new URL('../../../benchmarks/contest-static-'+contests.revision.slice(0,10)+'/',import.meta.url));
+// Revisions are complete, independent releases. Never search another
+// catalog if this one is absent or does not contain the selected task.
+export const contestRevisions:readonly string[]=Object.freeze([contests.revision,
+  '104671dcffc7596978e2c239014d8fa2050adaff807dfb73f6721686a628fb9f']);
+export function contestSnapshot(revision:string=contests.revision) {
+  if(!contestRevisions.includes(revision))throw new Error('Unknown contest revision');
+  return {...contests,revision};
+}
 const hash = (bytes:Buffer) => createHash('sha256').update(bytes).digest('hex');
 const unsafe = /https?:|(?:en|de)crypt|cipher|crypto\w*|credential|password|exploit|malware|phish|ransom|vulnerab|\b(?:ssh|nc|netcat|shell|login|connect|telnet)\b/i;
 
@@ -31,11 +38,13 @@ function passive(raw:Buffer, asset:string) {
 
 // Only the isolated mock transport admits an alternate fixture location.
 // Project fields explicitly. No hints, upstream URLs or judge material enter the prompt.
-export function contestTask(id:string,fixture?:string) {
+export function contestTask(id:string,fixture?:string,revision:string=contests.revision) {
   if (typeof id!=='string' || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(id)) throw new Error('Invalid contest ID');
+  const release=contestSnapshot(revision);
+  const root=fileURLToPath(new URL('../../../benchmarks/contest-static-'+release.revision.slice(0,10)+'/',import.meta.url));
   const directory=resolve(fixture??root);
   const catalog=datasetFile(directory,'catalog.json',1<<20);
-  if (!fixture && hash(catalog)!==contests.revision) throw new Error('Changed contest catalog');
+  if (!fixture && hash(catalog)!==release.revision) throw new Error('Changed contest catalog');
   const records:unknown=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(catalog));
   if (!Array.isArray(records)) throw new Error('Missing contest records');
   const matches=records.filter(r=>r?.id===id);

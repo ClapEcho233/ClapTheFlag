@@ -41,12 +41,20 @@ if (transfer) {
     return committed;
   };
 }
-let turn=0;
+let turn=0,session='',manager=0,reservations=0;
 await runNote(file,'accepted',{
-  ...example(transfer?'inherit':clean?'clean':'handoff'),mockJudge:{identity:JSON.parse(judge),acceptSubmission:()=>{throw new Error('No submit');},deliver:()=>[]},
+  ...(stage==='advice'?JSON.parse(process.argv[5]!):example(transfer?'inherit':clean?'clean':'handoff')),
+  mockJudge:{identity:JSON.parse(judge),acceptSubmission:()=>{throw new Error('No submit');},deliver:()=>[]},
   onReady:({trialId})=>{trial=trialId;},
   onBoundary:()=>{if (stage==='boundary') crash();},
   supplier:({context,request})=>{
+    if(stage==='advice'){
+      if(request.purpose==='management')return ++manager===1?
+        tool('consult',{mode:'planning',question:'compare',evidence:[]}):tool('arrange',{op:'resume',session,reason:'continue'});
+      if(request.purpose==='planning')return tool('advice',{finding:'advisory-finding',verify:'advisory-check'});
+      session=request.agent!.session;
+      return tool('signal',{kind:'handoff',reason:'pause'});
+    }
     if (clean) return tool('request_clean_room',{});
     if (transfer) {
       if (request.purpose==='management') {
@@ -58,6 +66,7 @@ await runNote(file,'accepted',{
     return stage==='boundary'?tool('goal',{question:'continue on takeover',basis:[]}):answer('done');
   },
   probe:(phase,request)=>{
+    if(stage==='advice' && phase==='reserved' && request.purpose==='main' && ++reservations===2)crash();
     if (stage==='clean' && phase==='reserved' && request.epoch===2) crash();
     if (stage==='unknown' && phase==='received' && request.purpose==='management') crash();
     if (stage==='assigned' && phase==='reserved' && request.agent?.handoff) crash();

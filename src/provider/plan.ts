@@ -23,7 +23,7 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export const localFlash = Object.freeze({ id:'sn-deepseek-v4-1-flash-1214', baseUrl:'http://127.0.0.1:7863/v1' });
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  allowCompaction?:boolean;windowCut?:boolean;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
+  allowCompaction?:boolean;windowCut?:boolean;showTime?:true;dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records?.windowCut===undefined) return records;
   // Preserve the old approval bytes when off, and give the opt-in field
@@ -98,6 +98,8 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false) {
   if (typeof allowCompaction!=='boolean' || experiment?.allowCompaction!==undefined && typeof experiment.allowCompaction!=='boolean')
     throw new Error('Invalid compression grant');
+  if(experiment?.showTime!==undefined && (experiment.showTime!==true || route!=='raccoon' ||
+      !benchmarkSource(experiment,route) || !maxSubmissions))throw new Error('Unexpected benchmark countdown');
   const drafts=study.includes('drafts');
   const memory=(['organize','semantic'] as const).filter(p=>study.includes(p));
   if (memory.length && (route!=='raccoon' || !material || work || collaboration || experiment || personalCapMicros!==undefined ||
@@ -230,6 +232,7 @@ export async function freezePractice(root: string, route: Route, capMicros: numb
 export function profile(route: Route, practice?: Practice, mode: boolean | 'public-trio' | 'relay' | 'blackbox' | 'status-pair' | 'draft-pair' = false,
   records?:ExperimentSlot) {
   if (practice && Object.hasOwn(practice,'windowCut')) throw new Error('windowCut is a benchmark option');
+  if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
   records=canonicalExperiment(records);
   if ((mode || records) && practice?.allowCompaction) throw new Error('Unexpected compression grant');
   if (records && (mode || !practice?.policyId || practice.offlineWork || practice.workIndex || practice.structuredOutput ||
@@ -298,7 +301,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const initialStatus: SolverStatus | undefined = study.includes('status') ? {
     ...budget,
     currency, availableMicros: cap, secondsLeft: config.maxDurationSec, cleanRoomsLeft: config.cleanRoomRetries, verdict: 'unsubmitted',
-  } : budget;
+  } : budget && records?.showTime ? {...budget,secondsLeft:config.maxDurationSec} : budget;
   // First request approval binds a ceiling template. The actual per-attempt
   // digest includes that attempt's snapshot, which can shrink before dispatch.
   const template = initialStatus ? ('messages' in body

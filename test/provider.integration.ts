@@ -4146,13 +4146,16 @@ test('T47 T50 synthetic Flash organization before native compression / '+mode,as
   }
 });
 
-for(const enabled of [false,true])test('E1 T07 T42 provider shows one return per resumed decision / '+enabled,async t=>{
+for(const [enabled,showAdvice,decision] of [[false,false,'adopt'],[true,false,'adopt'],
+    [true,true,'adopt'],[true,true,'defer'],[true,true,'reject']] as const)
+test('E1 T07 T42 provider shows one return per resumed decision / '+enabled+' showAdvice='+showAdvice+' '+decision,async t=>{
   const base=exercise(t);
-  const team={options:{...providerCollaboration.options,requests:1,maxBranches:1,showResumption:enabled},cleanRoomRetries:0};
+  const team={options:{...providerCollaboration.options,requests:1,maxBranches:1,showResumption:enabled,showAdvice},cleanRoomRetries:0};
   const practice={...base,team,maxSubmissions:2,allowCompaction:true};
   const p=await previewCheck('raccoon',practice);
   const old=structuredClone(practice);
   Reflect.deleteProperty(old.team.options,'showResumption');
+  Reflect.deleteProperty(old.team.options,'showAdvice');
   const initial=await previewCheck('raccoon',old);
   assert.equal(p.approval===initial.approval,!enabled);
   assert.equal(p.payload,initial.payload);
@@ -4172,7 +4175,7 @@ for(const enabled of [false,true])test('E1 T07 T42 provider shows one return per
       }
       case 3:consultation=toolResult(wire).id;return send('arrange',{op:'no_direction',reason:'await advice'});
       case 4:return send('advice',{finding:'count rows',verify:'compare totals'});
-      case 5:return send('disposition',{advice:consultation,decision:'adopt',reason:'usable'});
+      case 5:return send('disposition',{advice:consultation,decision,reason:'management assessment'});
       case 6:return send('arrange',{op:'resume',session,reason:'continue'});
       case 7:return send('board_read',{});
       case 8:return send('ctf_submit',{candidate:'fixture{pass}'});
@@ -4194,7 +4197,10 @@ for(const enabled of [false,true])test('E1 T07 T42 provider shows one return per
     // The provider appends its own submission snapshot after all Pi tails.
     const main=roles[i]==='main';
     if(main)assert.ok(JSON.parse(messages.at(-1)!.content!).solverStatus.submissions);
-    assert.equal(messages.at(main?-2:-1)!.content===label,expected);
+    const advice=showAdvice && decision==='adopt' && i===6;
+    if(main)assert.equal(wire.includes('compare totals'),advice);
+    if(advice)assert.equal(JSON.parse(messages.at(-2)!.content!).advice.classification,'author_opinion');
+    assert.equal(messages.at(advice?-3:main?-2:-1)!.content===label,expected);
     if(!expected)assert.doesNotMatch(wire,/resumed/);
     assert.deepEqual(wireTools(wire),p.team!.roles.find(r=>r.purpose===roles[i])!.tools);
   }

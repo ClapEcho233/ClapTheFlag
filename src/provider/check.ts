@@ -233,6 +233,11 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if (config.maxSubmissions === undefined) return undefined;
     const submissions = store.submissionBudget(trialId);
     if (!submissions || submissions.limit !== config.maxSubmissions) throw new Error('Submission budget mismatch');
+    if ('experiment' in preview && preview.experiment?.showTime) {
+      // Snapshot once before reservation. Pacing and re-quoting do not reset the clock.
+      const {at,plan}=book.state(job);
+      return {submissions,secondsLeft:Math.max(0,Math.floor((plan.solveAt-Math.max(at,Date.now()))/1000))};
+    }
     return {submissions};
   };
   const snapshot = () => ({...budget(),...progress(book,job,latest.verdict,Date.now())});

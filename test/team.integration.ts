@@ -10,6 +10,7 @@ import { previewTeam, type TeamOptions } from '../src/team/plan.js';
 import type { BoardState } from '../src/team/board.js';
 import { previewOffline } from '../src/preview.js';
 import { digest } from '../src/runtime/policy.js';
+import { EvidenceStore } from '../src/evidence/store.js';
 import { Ledger } from '../src/runtime/ledger.js';
 import { tracePath } from '../src/runtime/trace.js';
 import type { Supplier } from '../src/runtime/calls.js';
@@ -43,6 +44,178 @@ async function run(t:TestContext,supplier:Supplier,options:NoteOptions={},baseli
   assert.equal(r.realPasses,0);
   return {r,requests,events,contexts,state:book.state(r.jobId!)};
 }
+const adviceTeam=(showAdvice?:boolean)=>({...team,requests:1,maxBranches:3,
+  ...(showAdvice!==undefined && {showAdvice})});
+const adviceReply=()=>tool('advice',{finding:'advisory-finding',verify:'advisory-check'});
+function adviceRun(t:TestContext,showAdvice?:boolean,options:NoteOptions={},reply=adviceReply) {
+  let m=0,n=0;
+  return run(t,({request:q})=>{
+    const step=q.purpose==='management'?(++m===1?
+      tool('consult',{mode:'planning',question:'compare readings',evidence:[]}):command('start')):
+      q.purpose==='planning'?reply():++n===1?tool('signal',{kind:'end',reason:'done'}):
+      n===2?tool('explore',{op:'list'}):pass();
+    return {...step,usage:usage(n>1?5:q.input)};
+  },{now:()=>100,team:adviceTeam(showAdvice),config:{...config,allowCompaction:true},...options});
+}
+test('E1 showAdvice delivers a verified reference to an opinion only once on an existing Solver request',async t=>{
+  for(const flag of [undefined,false,true]){
+    const {r,requests,contexts,events}=await adviceRun(t,flag);
+    assert.equal(r.outcome,'solved',r.reason);
+    assert.deepEqual(requests.map(q=>q.purpose),['main','management','management','planning','main','main']);
+    assert.equal(events.filter(e=>e.name==='wake').length,1);
+    assert.equal(events.filter(e=>e.type==='compaction_committed').length,0);
+    assert.equal(r.usage.pending,0);
+    assert.deepEqual(contexts.flatMap((c,i)=>texts(c).includes('advisory-check')?[i]:[]),flag?[4]:[]);
+    if(flag) {
+      const next=texts(contexts[4]!);
+      assert.match(next,/advisory-finding/);
+      assert.match(next,/author_opinion/);
+      assert.match(next,/advice\//);
+      for(const category of ['brief','output'])
+        assert.ok(requests[4]!.manifest.some(m=>m.category===category && m.versions?.length===2));
+    }
+  }
+});
+
+test('E1 showAdvice skips an oversized opinion without compression or lost requests',async t=>{
+  const reply=()=>tool('advice',{finding:'oversized-finding',verify:'a'.repeat(1_500)});
+  const before=await adviceRun(t,false,{},reply);
+  const large=await adviceRun(t,true,{},reply);
+  const room=Math.floor((before.requests[5]!.upper.tokens+large.requests[4]!.upper.tokens)/2);
+  const prior=before.requests.slice(0,4).reduce((n,q)=>n+q.input,0);
+  assert.match(texts(large.contexts[4]!),/oversized-finding/);
+  assert.ok(before.requests[5]!.upper.tokens<room && room<large.requests[4]!.upper.tokens);
+  for (const limits of [{contextWindow:room},{maxTokens:prior+room}]) {
+    const {r,requests,contexts,events}=await adviceRun(t,true,{config:{...config,...limits,allowCompaction:true}},reply);
+    assert.equal(r.outcome,'solved',r.reason);
+    assert.deepEqual(requests.map(q=>q.purpose),['main','management','management','planning','main','main']);
+    assert.equal(events.filter(e=>e.type==='compaction_committed').length,0);
+    assert.ok(contexts.every(c=>!texts(c).includes('oversized-finding')));
+  }
+});
+
+test('E1 showAdvice is not acknowledged or sent after pre-dispatch revocation',async t=>{
+  let n=0,revoked=false;
+  let revoke:()=>void;
+  const {r,requests,contexts}=await adviceRun(t,true,{
+    onBind:({calls:{book,binding}})=>{revoke=()=>book.revoke(binding.job,'main');},
+    probe:(phase,q)=>{
+      if(phase==='reserved' && q.purpose==='main' && ++n===2){revoke();revoked=true;}
+    }});
+  assert.ok(revoked);
+  assert.equal(r.outcome,'permission_error',r.reason);
+  assert.deepEqual(requests.map(q=>q.purpose),['main','management','management','planning']);
+  assert.ok(contexts.every(c=>!texts(c).includes('advisory-check')));
+  assert.equal(r.usage.pending,0);
+});
+
+test('E1 showAdvice restores both optional messages on a confirmed unsent return',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'team-recovery-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'evaluation.sqlite'),mockJudge=meetingJudge();
+  const options={team:{...adviceTeam(true),showResumption:true},config};
+  const child=spawnSync(process.execPath,[fileURLToPath(new URL('./team-crash.js',import.meta.url)),file,
+    JSON.stringify(mockJudge.identity),'advice',JSON.stringify(options)],{encoding:'utf8',timeout:15000});
+  assert.equal(child.signal,'SIGKILL',child.stderr);
+  const received:TranscriptContext[]=[];
+  const r=await runNote(file,'accepted',{...options,mockJudge,
+    recovery:{trialId:child.stdout.trim(),epoch:1,commandId:'restart'},
+    supplier:({context})=>{received.push(context);return pass();}});
+  assert.equal(r.blind,false);
+  assert.equal(r.cleanup,'released');
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(received.length,1);
+  assert.match(texts(received[0]!),/advisory-check/);
+  assert.match(texts(received[0]!),/resumed/);
+  assert.equal(r.usage.pending,0);
+});
+
+test('E1 showAdvice does not cross a clean-room boundary or append inside the new room',async t=>{
+  let n=0,m=0;
+  const {r,requests,contexts}=await run(t,({request})=>{
+    if(request.purpose==='management')return ++m===1?
+      tool('consult',{mode:'planning',question:'compare',evidence:[]}):command('start');
+    if(request.purpose==='planning')return adviceReply();
+    if(++n===1)return tool('request_clean_room',{});
+    return n===2?tool('signal',{kind:'end',reason:'done'}):pass();
+  },{team:adviceTeam(true),now:()=>100,config:{...config,cleanRoomRetries:1}});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.notEqual(requests[0]!.agent!.branch,requests[1]!.agent!.branch);
+  assert.equal(requests.filter(q=>q.purpose==='planning').length,1);
+  assert.ok(contexts.every(c=>!texts(c).includes('advisory-check')));
+});
+
+for(const indexed of [false,true])
+test('E1 showAdvice corrects a delivered opinion and preserves manual subscriptions / indexed='+indexed,async t=>{
+  let m=0,n=0,session='';
+  const {r,requests,contexts,events}=await run(t,({request})=>{
+    if(request.purpose==='management') {
+      if(++m===1 || m===4)return tool('page_write',{id:'route',previous:m===1?0:1,title:'route',
+        paragraphs:[{text:'revision '+m,basis:[]}],links:[],state:'active'});
+      if(m===2)return tool('consult',{mode:'planning',question:'compare',evidence:[{id:'page/route',rev:1}]});
+      return tool('arrange',{op:'resume',reason:'continue',session});
+    }
+    if(request.purpose==='planning')return adviceReply();
+    session||=request.agent!.session;
+    if(++n===2 && indexed)return tool('board_read',{});
+    return n<3+Number(indexed)?tool('signal',{kind:'handoff',reason:'pause'}):pass();
+  },{team:{...adviceTeam(true),showResumption:true},now:()=>100,config:{...config,maxSubmissions:3}});
+  assert.equal(r.outcome,'solved',r.reason);
+  const main=contexts.filter((_,i)=>requests[i]!.purpose==='main');
+  assert.equal(main.length,3+Number(indexed));
+  assert.match(texts(main[1]!),/advisory-check/);
+  const last=texts(main.at(-1)!);
+  assert.match(last,/notices/);
+  assert.match(last,/advice\//);
+  assert.match(last,/submissions/);
+  assert.doesNotMatch(last,/advisory-check/);
+  assert.equal(events.filter(e=>e.name==='wake').length,2);
+  assert.equal(events.some(e=>e.type==='team_event' && e.kind==='invalidated' && e.session===session &&
+    e.object.startsWith('advice/')),indexed);
+});
+
+for(const revised of [false,true])
+test('E1 showAdvice checks the exact board dependency before delivery / revised='+revised,async t=>{
+  let m=0,n=0;
+  const page=(previous:number)=>tool('page_write',{id:'route',previous,title:'route',
+    paragraphs:[{text:'revision '+previous,basis:[]}],links:[],state:'active'});
+  const {r,requests,contexts}=await run(t,({request})=>{
+    if(request.purpose==='management'){
+      if(++m===1)return page(0);
+      if(m===2)return tool('consult',{mode:'planning',question:'compare',evidence:[{id:'page/route',rev:1}]});
+      if(m===3)return command('no_direction');
+      if(m===4 && revised)return page(1);
+      return command('start');
+    }
+    if(request.purpose==='planning')return adviceReply();
+    return ++n===1?tool('signal',{kind:'end',reason:'done'}):pass();
+  },{team:adviceTeam(true),now:()=>100});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(requests.filter(q=>q.purpose==='planning').length,1);
+  assert.equal(texts(contexts.at(-1)!).includes('advisory-check'),!revised);
+});
+
+for(const full of [false,true])
+test('E1 showAdvice distinguishes an index from a full delivered read / full='+full,async t=>{
+  let m=0,n=0,k=0,snapshot:()=>BoardState;
+  const {r,requests,contexts}=await run(t,({request})=>{
+    if(request.purpose==='management')return ++m<3?
+      tool('consult',{mode:'planning',question:'compare '+m,evidence:[]}):command('start');
+    if(request.purpose==='planning')return tool('advice',{finding:'option '+(++k),verify:'verify '+k});
+    if(++n===1)return tool('signal',{kind:'end',reason:'done'});
+    if(n===2)return tool('board_read',full?{id:snapshot().records.findLast(r=>r.kind==='advice')!.id}:{});
+    return n===3?tool('explore',{op:'list'}):pass();
+  },{team:adviceTeam(true),now:()=>100,onBind:({memory,trialId})=>{
+    snapshot=()=>JSON.parse(memory.store.teamCheckpoint(trialId)!.body).board;
+  }});
+  assert.equal(r.outcome,'solved',r.reason);
+  assert.equal(k,2);
+  const main=contexts.filter((_,i)=>requests[i]!.purpose==='main');
+  const appended=main.map(c=>c.messages.filter(x=>x.role==='user' && String(x.content).includes('verify ')).length);
+  assert.deepEqual(appended,[0,1,full?0:1,0]);
+  assert.equal(texts(main[2]!).split('verify 2').length,2);
+});
+
 test('E1 disabled is identical to absent, standby adds no request before immediate acceptance',async t=>{
   const absent=await run(t,pass,{team:false});
   const original=await run(t,pass,{},true);
@@ -1464,4 +1637,45 @@ test('E1 T07 showResumption leaves room for an unsubmitted brief on the paused S
     const required = 3 * 5 + requests[3]!.upper.tokens + requests[4]!.upper.tokens;
     assert.ok(required <= budget && required + extra > budget);
   }
+});
+
+test('E1 showAdvice fits the dispatch checkpoint before sending the optional opinion',async t=>{
+  const save=EvidenceStore.prototype.saveTeam;
+  let sizes:{bytes:number;automatic:boolean}[]=[];
+  t.mock.method(EvidenceStore.prototype,'saveTeam',function(this:EvidenceStore,...args:Parameters<typeof save>){
+    const board:BoardState=JSON.parse(args[2]).board;
+    sizes.push({bytes:Buffer.byteLength(args[2]),automatic:board.consumed.some(x=>x.advice==='auto')});
+    return save.apply(this,args);
+  });
+  const exercise=async(showAdvice:boolean,storageBytes:number)=>{
+    sizes=[];
+    let m=0,n=0;
+    const {r,requests,contexts}=await run(t,({request:q})=>{
+      const step=q.purpose==='management'?(++m===1?
+        tool('consult',{mode:'planning',question:'compare readings',evidence:[]}):command('start')):
+        q.purpose==='planning'?tool('advice',{finding:'advisory-finding',verify:'v'.repeat(8000)}):
+        ++n===1?tool('signal',{kind:'end',reason:'done'}):pass();
+      return {...step,usage:usage(n>1?5:q.input)};
+    },{now:()=>100,team:{...adviceTeam(showAdvice),storageBytes},
+      config:{...config,maxOutputTokens:12288,allowCompaction:true}});
+    assert.equal(r.outcome,'solved',r.reason);
+    assert.equal(requests.length,5);
+    assert.equal(r.usage.pending,0);
+    assert.ok(sizes.every(s=>s.bytes<=storageBytes));
+    assert.equal(texts(contexts.at(-1)!).includes('advisory-finding'),sizes.some(s=>s.automatic));
+    return sizes;
+  };
+  // Derive both limits from this fixture's current serialized form. No fixed
+  // headroom or assumption that the trial ends immediately after this turn.
+  const plain=await exercise(false,team.storageBytes);
+  const tight=Math.max(...plain.map(s=>s.bytes));
+  const full=await exercise(true,team.storageBytes);
+  const first=full.find(s=>s.automatic);
+  assert.ok(first && first.bytes>tight);
+  // The Pi test transport records variable duration and request metadata.
+  // Split the observed interval and verify the actual serialized sizes.
+  const boundary=Math.floor((tight+first.bytes)/2);
+  const skipped=await exercise(true,boundary);
+  assert.ok(!skipped.some(s=>s.automatic));
+  assert.ok(skipped.some(s=>s.bytes+(first.bytes-tight)>boundary));
 });

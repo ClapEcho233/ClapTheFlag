@@ -3,7 +3,7 @@ import { readText } from '../material.js';
 import type { Agent } from './plan.js';
 
 export type Ref={id:string;rev:number};
-export type PresentedRef=Ref & {pending?:boolean};
+export type PresentedRef=Ref & {pending?:boolean;advice?:'auto'|'read'|'index'};
 export const presented=({id,rev,pending}:PresentedRef):PresentedRef=>({id,rev,...(pending && {pending})});
 export type Paragraph={text:string;basis:Ref[]};
 type Kind='source'|'artifact'|'page'|'goal'|'proposal'|'advice'|'dispute'|'disposition'|'attempt'|'fact';
@@ -12,7 +12,7 @@ export type RecordItem=Ref & {
   versions:string[]; archived:boolean; branch?:string; target?:Ref;
 };
 export type View={agent:Agent; versions:string[]; blind?:boolean};
-export type BoardState={records:RecordItem[]; consumed:{session:string;item:Ref}[];
+export type BoardState={records:RecordItem[]; consumed:{session:string;item:Ref;advice?:'auto'|'read'}[];
   notices:{session:string;item:Ref;cause:Ref;delivered?:boolean}[]};
 export const emptyBoard=():BoardState=>({records:[],consumed:[],notices:[]});
 export const reference=({id,rev}:Ref):Ref=>({id,rev});
@@ -31,6 +31,12 @@ export class Board {
   get(v:View,id:string,rev?:number) {
     const item=this.state.records.findLast(r=>r.id===id && (rev===undefined || r.rev===rev));
     return item && visible(item,v)?item:undefined;
+  }
+  // A disposition never removes the authored record from manual lookup.
+  // Mixed instructions still need a human or agent to inspect the reasons.
+  withheldAdvice(v:View,ref:Ref) {
+    return this.state.records.some(r=>r.kind==='disposition' && visible(r,v) &&
+      (r.title==='reject' || r.title==='defer') && r.paragraphs.some(p=>p.basis.some(x=>equal(x,ref))));
   }
   require(v:View,ref:Ref) {
     const item=this.get(v,readText(ref.id),integer(ref.rev,1));
@@ -79,7 +85,7 @@ export class Board {
         if (record.paragraphs.some(p=>p.basis.some(r=>invalid.some(x=>equal(x,r))))) invalid.push(reference(record));
       }
       for (const use of this.state.consumed) if (invalid.some(x=>equal(x,use.item)))
-        this.state.notices.push({...use,cause:reference(prior)});
+        this.state.notices.push({session:use.session,item:use.item,cause:reference(prior)});
     }
     return reference(item);
   }
@@ -140,6 +146,14 @@ export class Board {
   consume(session:string,refs:PresentedRef[],view?:View,issued:BoardState['notices']=[]) {
     const delta=this.#newReads(session,refs,view);
     this.state.consumed.push(...delta.consumed);
+    // A title in the index is not the body. Upgrade a prior read only after
+    // the complete answer was present in an actually submitted request.
+    for (const r of refs) if (r.advice) {
+      const use=this.state.consumed.find(x=>x.session===session && equal(x.item,r))!;
+      if(r.advice==='index'){
+        if(use.advice==='auto')use.advice='read';
+      }else use.advice=r.advice==='auto' && delta.consumed.includes(use)?'auto':'read';
+    }
     this.state.notices.push(...delta.notices);
     for(const n of this.state.notices) if(n.session===session && !n.delivered &&
         issued.some(i=>i.session===session && equal(i.item,n.item) && equal(i.cause,n.cause)))n.delivered=true;

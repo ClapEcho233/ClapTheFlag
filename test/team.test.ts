@@ -36,6 +36,23 @@ test('E0 showResumption is an opt-in frozen flag and does not change tools or th
   assert.throws(()=>previewTeam(malformed,settings,note));
 });
 
+test('E0 showAdvice is opt-in and does not grant roles, tools or extra storage',()=>{
+  const settings={cleanRoomRetries:0};
+  const serial={...plan,requests:1};
+  const absent=previewTeam(serial,settings,note);
+  assert.deepEqual(previewTeam({...serial,showAdvice:false},settings,note),absent);
+  assert.throws(()=>previewTeam({...plan,showAdvice:true},settings,note));
+  assert.throws(()=>previewTeam({...plan,solvers:2,showAdvice:true},settings,note));
+  const enabled=previewTeam({...serial,showAdvice:true},settings,note);
+  assert.equal(enabled.options.showAdvice,true);
+  assert.notEqual(enabled.hash,absent.hash);
+  assert.deepEqual(enabled.roles,absent.roles);
+  assert.equal(enabled.first,absent.first);
+  assert.equal(enabled.initialStorageBytes,absent.initialStorageBytes);
+  assert.throws(()=>previewTeam({...serial,planning:false,independent:false,showAdvice:true},settings,note));
+  assert.throws(()=>previewTeam({...serial,showAdvice:1} as unknown as typeof plan,settings,note));
+});
+
 test('E0 collaboration exposes only the selected consultation modes and file permissions',()=>{
   const declared=(planning:boolean,independent:boolean,inheritWork:boolean)=>{
     const opts={...plan,planning,independent,inheritWork};

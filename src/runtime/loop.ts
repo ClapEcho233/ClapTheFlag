@@ -49,6 +49,9 @@ export type Resumption=(action:string,context:TranscriptContext,manifest:Item[],
 export type SessionPort = {
   agent:Agent; tools:AgentTool[]; checkpoint?:(history:Continuation)=>void;
   resumption?:Resumption;
+  advice?:(action:string,context:TranscriptContext,manifest:Item[])=>{
+    context:TranscriptContext;content:string;items:Item[];valid:()=>boolean;submitted:()=>void;
+  }|undefined;
   board:BoardScope; syncFacts:()=>void;
   tail:(messages:Message[])=>{optional:string;required:string}; submitted:(id:string,tail:string,actual:Message[])=>void;
   boundary:(round:string,history:Continuation|undefined,tools:Message[])=>Promise<boolean>;
@@ -487,20 +490,25 @@ export async function executeBranch(params: BranchParams) {
     // the retained prefix, the compaction input or the brief budget.
     const marker=session?.resumption?.(round,context,items);
     if(marker)context=marker.context;
+    // This one-shot appendix must never compete with mandatory content,
+    // trigger a summary, or become a retained turn in the Pi history.
+    const advice=session?.advice?.(round,context,items);
+    if(advice){context=advice.context;items.push(...advice.items);}
     // Keep the accepted, possibly trimmed transcript for the next Pi turn.
     calls.trace?.write('context',{messages:publicHistory(context.messages),brief,invalidated:invalid,
       omittedMessages:Math.max(0,incoming.messages.length-messages.length)});
     // A submitted incremental brief is not a permanent conversational turn.
     if (calls.solver) calls.brief(brief.text,session?
-      [submissionStatus,update?.required,tail,marker?.content].filter((v):v is string=>!!v):undefined);
+      [submissionStatus,update?.required,tail,marker?.content,advice?.content].filter((v):v is string=>!!v):undefined);
     prepared = context.messages.slice(0, messages.length);
     previousBrief = brief.text ? brief.id : '';
     const inline = firstSubmission && materials.map(({ field, version, text }) =>
       ({ fieldHash: digest(field), version, start: 0, end: Buffer.byteLength(text) }));
     return { action: round, purpose: 'main', context, manifest: items,
-      ...(session && {agent:session.agent,authorized:currentSummary}),
+      ...(session && {agent:session.agent,authorized:advice?()=>currentSummary() && advice.valid():currentSummary}),
       ...(inline || brief.text ? { delivery: { ...(inline && { inline }), ...(brief.text && { brief: brief.id }) } } : {}),
       onSubmission: attempt => {
+        advice?.submitted();
         session?.submitted(attempt.id,tail,context.messages);
         if (inline) {
           memory.inline(attempt.id, materials, 'submitted');
