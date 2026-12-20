@@ -122,6 +122,8 @@ npm run team -- rehearse clean
 
 在上述一步转达和私有工作区配置中，`"signalProgress":"command"` 让协作组 Solver 自愿在命令上附一条已有进展。管理者下次唤醒时只看到明确分享的文字。
 
+同时使用 `"signalProgress":"command"` 和 `"showTime":"limits"` 时，可在配方中加 `"teamStatus":true`。仅 B 的 Solver 状态说明如何自愿同步进展或求助。不会自动转发私有结果。
+
 串行 Flash 赛事也可选 `"turnSpace":"latest"`。在满足半窗余量的 Pi 切点中，优先只保留最近的完整交换，可与旧材料短页一起用。较早的细节可能需要回查。
 
 在相同串行配置下，`"turnSpace":"half"` 可搭配 `"materialReplayPages":true`，两组对已读长文本采用[首尾短页](DESIGN.md#64-运行策略的边界)。协作组可用 `"waitForAdvice":"measured"` 依据本次已完成回复的用时检查剩余时间。开启 `pageFirst` 与 `showAdvice` 且提交上限为一位数时，还可用 `"advicePages":true` 缩短已分页的旧内容以便交付完整意见。这些选项仅在新计划显式选择时生效。

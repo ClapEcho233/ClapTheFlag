@@ -231,6 +231,8 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   if (experiment?.pageFirst!==undefined && (experiment.pageFirst!==true || !experiment.windowCut ||
       experiment.dataset!=='Contest-CTF' || experiment.paired!==true && !experiment.developmentOf))
     throw new Error('pageFirst requires paired Flash contest trials with windowCut');
+  if (requested?.options.teamStatus && experiment?.showTime!=='limits')
+    throw new Error('teamStatus requires a serial contest with response limits');
   if (requested?.options.sourcePages && (route!=='raccoon' || experiment?.dataset!=='Contest-CTF' ||
       !material || !maxSubmissions || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000))
     throw new Error('sourcePages requires serial Flash contest collaboration');
@@ -390,6 +392,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     throw new Error('sourcePages is a team option');
   if (practice && Object.hasOwn(practice,'advicePages') || records && Object.hasOwn(records,'advicePages'))
     throw new Error('advicePages is a team option');
+  if (practice && Object.hasOwn(practice,'teamStatus') || records && Object.hasOwn(records,'teamStatus'))
+    throw new Error('teamStatus is a team option');
   if (practice && Object.hasOwn(practice,'signalProgress') || records && Object.hasOwn(records,'signalProgress'))
     throw new Error('signalProgress is a team option');
   if (practice && Object.hasOwn(practice,'waitForAdvice')) throw new Error('waitForAdvice is a benchmark option');
@@ -492,7 +496,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
     ...budget,
     currency, availableMicros: cap, secondsLeft: config.maxDurationSec, cleanRoomsLeft: config.cleanRoomRetries, verdict: 'unsubmitted',
   } : budget && records?.showTime ? {...budget,secondsLeft:config.maxDurationSec,
-    ...(records.showTime==='limits' && outputStatus(maxOutputTokens))} : budget;
+    ...(records.showTime==='limits' && outputStatus(maxOutputTokens,collaboration?.options.teamStatus))} : budget;
   // First request approval binds a ceiling template. The actual per-attempt
   // digest includes that attempt's snapshot, which can shrink before dispatch.
   const template = initialStatus ? ('messages' in body

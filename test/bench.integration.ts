@@ -3112,8 +3112,9 @@ test('T25 T28 T31 passProposal freezes a manager-only option, with one real Solv
   assert.deepEqual({managers,mains,issued,seen,described},{managers:expected,mains:6,issued:7+expected,seen:Number(!!passProposal),described:!!passProposal});
 });
 
-for(const mode of ['normal','cancel','revoke','combined'] as const)
+for(const mode of ['normal','cancel','revoke','combined','teamStatus'] as const)
 test('T25 T28 signalProgress command sends only the explicit settled note on the next wake / '+mode,async t=>{
+  const status=mode==='teamStatus';
   const interrupted=mode==='cancel' || mode==='revoke';
   const {Inbox}=await import('../src/team/board.js');
   const {root,doc,options}=contestLab(t);
@@ -3121,7 +3122,11 @@ test('T25 T28 signalProgress command sends only the explicit settled note on the
     handoffHints:true,waitForAdvice:true,passProposal:'direct' as const,privateWork:true,signalProgress:'command' as const};
   for(const bad of [{privateWork:false},{passProposal:true},{showAdvice:false},{minIntervalMs:5999},
     {settings:['management']},{dataset:'InterCode-CTF'}])assert.throws(()=>benchRecipe({...input,...bad} as BenchRecipe));
-  const frozen=await freezeBench({...input,...(mode==='combined' && {
+  assert.deepEqual(benchRecipe({...input,teamStatus:false}),benchRecipe(input));
+  for(const bad of [{teamStatus:'on'},{teamStatus:null},{showTime:true},{signalProgress:'reply'},{privateWork:false}])
+    assert.throws(()=>benchRecipe({...input,showTime:'limits',teamStatus:true,...bad} as BenchRecipe));
+  const frozen=await freezeBench({...input,...((mode==='combined'||status) && {
+    ...(status && {teamStatus:true,directSummary:true,lowEffort:true}),
     showTime:'limits',pageFirst:true,windowCut:true,summarySpace:true,turnSpace:'latest',briefSummary:true,
     waitForCompression:true,waitForAdvice:'measured',sourcePages:true,advicePages:true,materialReplayPages:true,
     sharePublished:true,semanticHints:true,semantic:true,wordHits:'scoped',
@@ -3131,6 +3136,8 @@ test('T25 T28 signalProgress command sends only the explicit settled note on the
   const {rows}=await selectBench(frozen.id,[doc.id],root);
   const preview=await previewBench(frozen.id,root);
   assert.deepEqual(preview.trials.map(q=>q.team?.options.signalProgress),[undefined,'command']);
+  assert.deepEqual(preview.trials.map(q=>q.team?.options.teamStatus),[undefined,status || undefined]);
+  assert.deepEqual(frozen.arms.map(q=>q.team?.options.teamStatus),[undefined,status || undefined]);
   const detail='Two earlier labels differ',negative='One earlier reading remains uncertain',question='Which reading is clearer?';
   const controller=new AbortController(),notes:string[]=[],exits:(number|null)[]=[];
   let n=0,m=0,issued=0,elapsed=0,seen=0,replays=0;
@@ -3168,6 +3175,13 @@ test('T25 T28 signalProgress command sends only the explicit settled note on the
         const users=messages.filter((v:{role:string})=>v.role==='user').flatMap((v:{content:string})=>{
           try{return [JSON.parse(v.content)];}catch{return [];}
         });
+        if(status && row.arm==='B' && command){
+          const statuses=users.filter((v:{solverStatus?:unknown})=>v.solverStatus);
+          assert.equal(statuses.length,1);
+          assert.match(statuses[0].solverStatus.teamStatus,/run_command.*progress.*signal.*help/);
+          assert.equal(statuses[0].solverStatus.outputTokenCeiling,16384);
+          assert.equal(wire.match(/teamStatus/g)?.length,1);
+        }else assert.doesNotMatch(wire,/teamStatus/);
         if(row.arm==='A'){
           assert.equal(command.parameters.properties.progress,undefined);
           return send('ctf_submit',{candidate:'example{made-up}'});

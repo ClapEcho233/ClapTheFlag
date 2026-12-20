@@ -35,6 +35,7 @@ export type BenchRecipe = {
   sourcePages?: boolean;
   advicePages?: boolean;
   signalProgress?: boolean|'reply'|'command';
+  teamStatus?: boolean;
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
@@ -44,7 +45,7 @@ export type BenchRecipe = {
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','directSummary','lowEffort','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -226,6 +227,11 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('Countdown requires a local Flash benchmark');
     if(input.showTime)r.showTime=input.showTime;
   }
+  if(fields.has('teamStatus')){
+    if(typeof input.teamStatus!=='boolean' || input.teamStatus && (r.signalProgress!=='command' || r.showTime!=='limits'))
+      throw new Error('teamStatus requires command progress and response limits');
+    if(input.teamStatus)r.teamStatus=true;
+  }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
     r.reviewSec=integer(fields.get('reviewSec'),1);
@@ -293,6 +299,7 @@ function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
     ...(full && r.sourcePages && {sourcePages:true}),
     ...(full && r.advicePages && {advicePages:true}),
     ...(full && r.signalProgress && {signalProgress:r.signalProgress}),
+    ...(full && r.teamStatus && {teamStatus:true}),
     ...(full && {shareFacts:true,showResumption:true,maxBranches:3,...kitOptions(r),...(r.privateWork && {privateWork:true}),...(r.sharePublished && {sharePublished:true}),...(r.handoffHints && {handoffHints:true}),...(r.waitForAdvice && {waitForAdvice:r.waitForAdvice}),...(r.passProposal && {passProposal:r.passProposal}),...(r.showAdvice && {showAdvice:true})})},
     cleanRoomRetries:0};
 }
@@ -370,6 +377,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         spec.team.options.sourcePages!==recipe.sourcePages ||
         spec.team.options.advicePages!==recipe.advicePages ||
         spec.team.options.signalProgress!==recipe.signalProgress ||
+        spec.team.options.teamStatus!==recipe.teamStatus ||
         spec.team.options.passProposal!==recipe.passProposal ||
         spec.team.options.waitForAdvice!==recipe.waitForAdvice ||
         spec.team.options.handoffHints!==recipe.handoffHints ||

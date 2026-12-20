@@ -21,6 +21,7 @@ export type TeamOptions = {
   sourcePages?:boolean;
   advicePages?:boolean;
   signalProgress?:boolean|'reply'|'command';
+  teamStatus?:boolean;
   kitMemoryMiB?:number;
   pages: boolean; management: boolean; planning: boolean; independent: boolean;
   solvers: number; requests: number; handoffSec: number; reviewSec: number; reviewMicros: number;
@@ -199,11 +200,12 @@ export function declarations(o:TeamOptions, cfg:Resolved, role:Role, provider:bo
 export function teamOptions(options:TeamOptions) {
   const switches = ['pages','management','planning','independent'] as const;
   const numbers = ['solvers','requests','handoffSec','reviewSec','reviewMicros','storageBytes'] as const;
-  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress'] as const;
+  const optional=['inheritWork','privateWork','sharePublished','shareFacts','showResumption','showAdvice','advicePages','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','teamStatus'] as const;
   const fields = readPlainObject(options,[...switches,...numbers,...optional.filter(k=>Object.hasOwn(options,k)),
     ...['maxBranches','compute','pythonKits','kitMemoryMiB'].filter(k=>Object.hasOwn(options,k))]);
   // An explicitly disabled marker freezes exactly the original plan.
   if (fields.get('sourcePages')===false) fields.delete('sourcePages');
+  if (fields.get('teamStatus')===false) fields.delete('teamStatus');
   if (fields.get('signalProgress')===false) fields.delete('signalProgress');
   if (fields.get('showResumption')===false) fields.delete('showResumption');
   if (fields.get('passProposal')===false) fields.delete('passProposal');
@@ -245,6 +247,7 @@ export function teamOptions(options:TeamOptions) {
       o.advicePages && (!o.showAdvice || !o.maxBranches || !o.planning || !o.independent) ||
       o.signalProgress && o.passProposal!=='direct' ||
       o.signalProgress==='command' && !o.privateWork ||
+      o.teamStatus && (o.signalProgress!=='command' || !o.independent || !o.planning) ||
       o.waitForAdvice && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1 || !o.planning || !o.independent) ||
       o.handoffHints && (o.maxBranches===undefined || o.requests!==1 || o.solvers!==1) ||
       o.showAdvice && (o.requests!==1 || o.solvers!==1 || !o.planning && !o.independent) ||

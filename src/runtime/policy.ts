@@ -21,8 +21,9 @@ export const roleFor = {
 } as const;
 
 // A plan ceiling, never a promise of how much output fits the remaining balance.
-export function outputStatus(outputTokenCeiling:number) {
-  return {outputTokenCeiling,truncatedReply:'discarded' as const};
+export function outputStatus(outputTokenCeiling:number,teamStatus=false) {
+  return {outputTokenCeiling,truncatedReply:'discarded' as const,
+    ...(teamStatus && {teamStatus:'管理者看不到私有计算。取得关键进展、排除一种解释或回应提问时，可在 run_command 的 progress 写一句观察和疑点，供下次复查。需立即协助可用 signal 的 help 说明要复核的问题，自己继续求解。'})};
 }
 
 export function digest(input: unknown) {
