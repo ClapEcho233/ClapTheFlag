@@ -2505,6 +2505,60 @@ test('T49 paired contest memory requires explicit grants and pins identical purp
   assert.equal(preview.sent,0);
 });
 
+for(const enabled of [false,true])
+test('T25 T46 T48 semanticHints returns only local source pointers to both arms / '+enabled,async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base:BenchRecipe={...options,capMicros:2000000,totalMicros:4000000,minIntervalMs:6100,
+    reviewSec:300,semantic:true,wordHits:'scoped'};
+  assert.deepEqual(benchRecipe({...base,semanticHints:false}),benchRecipe(base));
+  for (const invalid of [{semantic:false},{wordHits:true},{wordHits:false},{minIntervalMs:5999},
+    {route:'sol'},{dataset:'InterCode-CTF'},{semanticHints:'yes'},{semanticHints:null}])
+    assert.throws(()=>benchRecipe({...base,semanticHints:true,...invalid} as BenchRecipe));
+  const plan=await freezeBench({...base,semanticHints:enabled},root);
+  const {rows}=await selectBench(plan.id,[doc.id],root);
+  const preview=await previewBench(plan.id,root);
+  const expected=enabled?true:undefined;
+  assert.equal(plan.recipe.semanticHints,expected);
+  assert.deepEqual(plan.arms.map(a=>a.semanticHints),[expected,expected]);
+  assert.deepEqual(preview.trials.map(a=>a.semanticHints),[expected,expected]);
+  const now=Date.now;
+  let elapsed=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const row of rows){
+    let round=0,failed:unknown,traceId:string|undefined;
+    const result=await simulateBench(root,plan.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const wire=String(init!.body),{model,tools,messages}=JSON.parse(wire);
+        elapsed+=6100;
+        assert.ok(tools);
+        assert.doesNotMatch(wire,/semanticHints|expected\.sha256/);
+        const send=(name:string,args:object)=>stream(model,false,{name,args},++round);
+        const last=()=>JSON.parse(messages.findLast((m:{role:string})=>m.role==='tool').content);
+        if(!round)return send('run_command',{command:'python3',code:'print("imaginary orchard")'});
+        if(round===1){
+          traceId=last().traceId;
+          assert.equal(typeof traceId,'string');
+          return send('ask_memory',{query:'orchard unnamed-pigment',semantic:true});
+        }
+        assert.equal(round,2);
+        const reply=last();
+        assert.equal(reply.status,enabled?'found':'no_visible_match');
+        assert.equal(reply.match,enabled?'partial_terms':undefined);
+        assert.equal(reply.limitation,enabled?'specify_source':undefined);
+        assert.equal(reply.answers,undefined);
+        if(enabled)assert.ok(reply.slices.some((s:{traceId:string;quote:string})=>
+          s.traceId===traceId && s.quote.includes('imaginary orchard')));
+        return send('ctf_submit',{candidate:'example{made-up}'});
+      }catch(error){failed=error;throw error;}
+    });
+    if(failed)throw failed;
+    assert.equal(result.requests,3);
+    assert.ok(result.accepted && result.independent,result.reason);
+    assert.equal(result.pending+result.heldMicros,0);
+    assert.equal(result.cleanup,'released');
+  }
+});
+
 for(const mode of ['semantic','organize','combined','scoped'] as const)
 test('T47 T48 T50 paired contest memory sends only the selected snapshot under both grants / '+mode,async t=>{
   const feature=mode==='combined'||mode==='scoped'?'semantic':mode;

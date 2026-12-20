@@ -34,13 +34,14 @@ export type BenchRecipe = {
   signalProgress?: boolean;
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
+  semanticHints?: boolean;
   pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
 export function benchRecipe(input: BenchRecipe) {
   const fields=readPlainObject(input, ['route','settings','paired','capMicros','totalMicros','expires','maxSubmissions',
-    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
+    ...['reviewSec','allowCompaction','windowCut','pageFirst','waitForCompression','summarySpace','turnSpace','materialReplayPages','semanticHints','organize','semantic','dataset','minIntervalMs','showTime','showAdvice','advicePages','wordHits','finishPair','briefSummary','contestRevision','pythonKits','kitMemoryMiB','compactReceipts','privateWork','sharePublished','handoffHints','waitForAdvice','passProposal','sourcePages','signalProgress','developmentOf'].filter(k=>Object.hasOwn(input,k))]);
   const dev=fields.has('developmentOf');
   if (dev && (input.finishPair || typeof input.developmentOf!=='string' || !/^[a-f0-9]{64}$/.test(input.developmentOf) ||
       input.route!=='raccoon' || input.dataset!==contests.dataset || input.paired!==false ||
@@ -201,6 +202,11 @@ export function benchRecipe(input: BenchRecipe) {
       throw new Error('wordHits requires a paired Flash contest with collaboration');
     if(input.wordHits)r.wordHits=input.wordHits;
   }
+  if(fields.has('semanticHints')){
+    if(typeof input.semanticHints!=='boolean' || input.semanticHints && (!r.semantic || r.wordHits!=='scoped'))
+      throw new Error('semanticHints requires semantic lookup with scoped word hits');
+    if(input.semanticHints)r.semanticHints=true;
+  }
   if(fields.has('showTime')){
     if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
       throw new Error('Countdown requires a local Flash benchmark');
@@ -258,6 +264,7 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.waitForCompression && {waitForCompression:true}),
   ...(r.compactReceipts && {compactReceipts:true}),
   ...(r.materialReplayPages && {materialReplayPages:true}),
+  ...(r.semanticHints && {semanticHints:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
   ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
   ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
@@ -308,6 +315,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         !isDeepStrictEqual(first.memoryStudy,spec.memoryStudy))
       throw new Error('Incompatible contest memory');
     if(spec.experiment?.materialReplayPages!==recipe.materialReplayPages)throw new Error('Incompatible materialReplayPages');
+    if(spec.experiment?.semanticHints!==recipe.semanticHints)throw new Error('Incompatible semanticHints');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.preferHalfInput!==(recipe.turnSpace==='half'))
@@ -384,6 +392,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(spec.pythonKits && {pythonKits:spec.pythonKits}),
       ...(spec.experiment?.compactReceipts && {compactReceipts:true}),
       ...(spec.experiment?.materialReplayPages && {materialReplayPages:true}),
+      ...(spec.experiment?.semanticHints && {semanticHints:true}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...(spec.experiment?.wordHits && {wordHits:spec.experiment?.wordHits}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
@@ -485,6 +494,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
       !isDeepStrictEqual(preview.memoryStudy,spec.memoryStudy) ||
       preview.experiment?.compactReceipts!==spec.experiment?.compactReceipts ||
       preview.experiment?.materialReplayPages!==spec.experiment?.materialReplayPages ||
+      preview.experiment?.semanticHints!==spec.experiment?.semanticHints ||
       !isDeepStrictEqual(preview.pythonKits,spec.pythonKits) ||
       !isDeepStrictEqual(preview.privateWork,spec.privateWork) || preview.workIndex!==spec.workIndex ||
       !isDeepStrictEqual(preview.team?.options,spec.team?.options) ||
@@ -579,6 +589,7 @@ export async function previewBench(id:string,lab?:string) {
       ...(item.preview.pythonKits && {pythonKits:item.preview.pythonKits}),
       ...(item.preview.experiment?.compactReceipts && {compactReceipts:true}),
       ...(item.preview.experiment?.materialReplayPages && {materialReplayPages:true}),
+      ...(item.preview.experiment?.semanticHints && {semanticHints:true}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
       ...(p.recipe.showTime && {showTime:true}),

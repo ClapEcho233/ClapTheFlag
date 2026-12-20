@@ -378,6 +378,7 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
         ...(work && { work: { book, binding: current } }),
         ...(provider.direct && { alreadyVisible:provider.direct.covers }),
         ...(benchmark && 'experiment' in preview && preview.experiment?.wordHits && {wordHits:preview.experiment.wordHits}),
+        ...(benchmark && 'experiment' in preview && preview.experiment?.semanticHints && {semanticHints:true}),
         ...(plan.study.includes('brief') && { regional:true }),
         ...(material && { rangeReads: true, queryRoom: provider.queryRoom }),
         memoryAgent: config.memoryAgent, intentView: config.intentView, organize: config.organize, semantic: config.semantic,

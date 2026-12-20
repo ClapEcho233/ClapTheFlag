@@ -94,6 +94,8 @@ npm run team -- rehearse clean
 
 `"wordHits":true` 在本机 Flash 赛事协作配对中为两组开启。普通连续短语没有可见结果时，可返回标明部分词命中的原文片段。详见[普通查询](DESIGN.md#52-原文断言意图与简报)。默认关闭。
 
+同时选择 `"semantic":true` 和 `"wordHits":"scoped"` 后，可另选 `"semanticHints":true`。多版本问题未指定来源且没有直接答案时，两组都可获得[本地候选轨迹](DESIGN.md#52-原文断言意图与简报)，不自动发送归纳请求。
+
 配对和开发题也可选 `"wordHits":"scoped"`，让普通查询在指定记录内按部分词匹配，并在简报较长时为回查保留空间。显式语义回查仍需另开 `semantic`。已选 `pythonKits` 时可另加 `"compactReceipts":true`，精简成功命令给 Solver 的计算字段，保留异常回执与[完整计量](DESIGN.md#45-执行资源申请)。两项默认关闭。
 
 同一类配对或开发计划可单独或组合选择 `"semantic":true` 和 `"organize":true`。前者允许 Solver 显式按含义回查有依据的记录，后者只在压缩或交接会移出遗漏记录时按需整理，还需 `"allowCompaction":true`。两项默认关闭。共用本题限额、期限和串行通道，详见[记忆实验与结算](DESIGN.md#43-硬限制与结算)。

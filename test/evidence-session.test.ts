@@ -1676,3 +1676,218 @@ test('T46 T48 scoped semantic recall pins a named trace across exact, fallback, 
   assert.ok((await ask('note','separate marker',note.id)).slices.some((c:TraceCitation)=>c.traceId===b.traceId));
   assert.equal(packets.length,1);
 });
+
+const hintOptions={semantic:true,wordHits:'scoped' as const,semanticHints:true};
+const hintInput={semantic:true,query:'orchid meadow'};
+test('T40 T46 T48 semanticHints only suggests locally visible traces when semantic scope is ambiguous',async t=>{
+  const h=fixture(t,hintOptions);
+  const a=h.session.capture('a',{...read,result:'header\norchid by the river'});
+  const b=h.session.capture('b',{...read,version:'edition-3',result:'header\nmeadow near the hill'});
+  const citation=h.l.cite(h.session.reader,a.traceId,'result','orchid');
+  h.l.store.propose(h.session.reader,{kind:'note',topic:'orchid',assertion:'possible habitat',citations:[citation]});
+  const reply=await h.session.tool('wide','ask_memory',hintInput);
+  const result=body(reply);
+  assert.equal(result.match,'partial_terms');
+  assert.equal(result.limitation,'specify_source');
+  assert.equal(result.status,'found');
+  assert.equal(result.answers,undefined);
+  assert.deepEqual(result.entries,[]);
+  assert.deepEqual(result.slices.map((s:TraceCitation)=>s.quote),['orchid by the river','meadow near the hill']);
+  assert.deepEqual(result.attempts.map((x:TraceCitation)=>x.traceId),[a.traceId,b.traceId]);
+  for(const c of result.slices)assert.ok(h.l.store.locate(h.session.reader,'query',c).ok);
+  assert.deepEqual(reply.versions.sort(),[read.version,'edition-3']);
+  await h.session.delivered('wide','delivered');
+  assert.ok(h.session.validOutput('wide'));
+  assert.deepEqual(h.l.store.reviews(TRIAL),[]);
+  assert.deepEqual(h.calls,[]);
+  const db=new DatabaseSync(h.l.file,{readOnly:true});
+  try {
+    const rows=db.prepare('SELECT purpose,refs FROM ev_actions').all();
+    assert.deepEqual(rows.map(r=>r.purpose),['tool']);
+    assert.doesNotMatch(JSON.stringify(rows),/orchid|meadow/);
+  } finally {db.close();}
+});
+
+test('T46 T48 T50 semanticHints leaves disabled, literal, one-version and named semantic paths unchanged',async t=>{
+  const calls:string[]=[];
+  const h=fixture(t,{...hintOptions,call:async(purpose,action,snapshot)=>{
+    assert.equal(purpose,'semantic');
+    calls.push(action);
+    const {slices}=snapshot as {slices:TraceCitation[]};
+    return {answers:[{text:'a synthetic inference',citations:[slices[0]!]}]};
+  }});
+  const ask=async(action:string,extra:object={})=>body(await h.session.tool(action,'ask_memory',{...hintInput,...extra}));
+  const none=await ask('empty');
+  assert.equal(none.status,'no_visible_match');
+  const a=h.session.capture('first',{...read,result:'header\norchid at dawn'});
+  h.session.capture('same-version',{...read,result:'header\nmeadow nearby'});
+  assert.equal((await ask('one-version')).answers.length,1);
+  h.session.capture('next',{...read,version:'v3',result:'header\nmeadow tonight'});
+  const topic=h.l.store.facts(h.session.reader,'query')[0]!.topic;
+  const scopes=[{id:a.traceId},{name:read.name},{version:read.version},{topic}];
+  for(const [i,scope] of scopes.entries()){
+    const result=await ask('named-'+i,scope);
+    assert.equal(result.match,undefined);
+    assert.equal(result.answers.length,1);
+  }
+  assert.deepEqual(calls,['one-version','named-0','named-1','named-2','named-3']);
+  for(const [i,opts] of [{semanticHints:false},{wordHits:true},{wordHits:false}].entries()){
+    h.restart(opts);
+    assert.deepEqual(await ask('off-'+i),none);
+  }
+  h.restart();
+  assert.deepEqual(await ask('plain',{semantic:false}),none);
+  assert.deepEqual(await ask('single-term',{query:'missing'}),none);
+  assert.deepEqual(await ask('absent',{query:'absent unseen'}),none);
+  const untouched=body(await h.session.tool('ordinary','ask_memory',{query:hintInput.query}));
+  assert.equal(untouched.match,'partial_terms');
+  assert.equal(untouched.limitation,undefined);
+  h.session.capture('literal',{...read,version:'v4',result:'orchid meadow'});
+  const literal=await ask('literal-query');
+  assert.equal(literal.match,undefined);
+  assert.equal(literal.status,'found');
+  assert.ok(literal.slices.some((c:TraceCitation)=>c.quote==='orchid meadow'));
+  assert.equal(calls.length,5);
+  for(const change of [{semantic:false},{memoryAgent:false}]){
+    h.restart(change);
+    await assert.rejects(ask('invalid-'+Object.keys(change)[0]),/Semantic lookup unavailable/);
+  }
+});
+
+test('T39 T46 T48 semanticHints binds clipped receipts, new hits and escaped byte limits',async t=>{
+  let room=Infinity;
+  const h=fixture(t,{...hintOptions,queryRoom:()=>room});
+  const ask=(id:string,extra:object={})=>h.session.tool(id,'ask_memory',{...hintInput,...extra});
+  const wire=(s:string)=>Buffer.byteLength(JSON.stringify(s))-2;
+  h.session.capture('west',{...read,version:'west',result:'header\norchid '+String.raw`"\\`.repeat(30)});
+  h.session.capture('east',{...read,version:'east',result:'header\nmeadow plain'});
+  const plain=await h.session.tool('baseline','ask_memory',{query:hintInput.query});
+  room=wire(plain.text);
+  const tight=await ask('tight');
+  assert.deepEqual(tight,plain);
+  room--;
+  const clipped=await ask('clipped');
+  assert.ok(wire(clipped.text)<=room);
+  assert.equal(body(clipped).slices.length,1);
+  assert.equal(body(clipped).attempts.length,1);
+  assert.deepEqual(clipped.versions,['west']);
+  await h.session.delivered('clipped','delivered');
+  room=160;
+  const tiny=await ask('tiny');
+  assert.equal(body(tiny).status,'omitted');
+  assert.ok(wire(tiny.text)<=room);
+  assert.deepEqual(tiny.versions,[]);
+  await h.session.delivered('tiny','delivered');
+  room=1;
+  await assert.rejects(ask('no-room'),/No memory reply space/);
+  room=Infinity;
+  const limited=await ask('limited',{limit:1});
+  assert.equal(body(limited).slices.length,1);
+  assert.deepEqual(limited.versions,['west']);
+  await h.session.delivered('limited','delivered');
+  const absent=await ask('absent',{query:'wind stone'});
+  assert.equal(body(absent).status,'no_visible_match');
+  await h.session.delivered('absent','delivered');
+  h.restart();
+  h.session.capture('many',{...read,version:'many',result:'header\n'+('meadow '+'\\'.repeat(900)+'\n').repeat(70)});
+  const large=await ask('large');
+  assert.ok(Buffer.byteLength(large.text)<=MAX_FIELD_BYTES && body(large).omitted>0);
+  h.session.capture('new',{...read,version:'new',result:'orchid meadow\nwind stone'});
+  assert.deepEqual(await ask('clipped'),clipped);
+  assert.deepEqual(await ask('limited',{limit:1}),limited);
+  assert.deepEqual(await ask('tiny'),tiny);
+  const prior=await ask('absent',{query:'wind stone'});
+  assert.deepEqual(prior.versions,[]);
+  assert.deepEqual(body(prior).slices,[]);
+  assert.equal(body(await ask('fresh')).match,undefined);
+  assert.deepEqual(h.calls,[]);
+  assert.deepEqual(h.l.store.reviews(TRIAL),[]);
+});
+
+test('T05 T34 T49 semanticHints respects raw revocation, expiry and non-submitted material',async t=>{
+  const h=fixture(t,hintOptions);
+  const {session,l}=h;
+  session.capture('first',{...read,result:'heading\norchid'});
+  session.capture('second',{...read,version:'v3',result:'heading\nmeadow'});
+  session.inline('draft',[{field:'not-shown',text:'orchid meadow private',version:'v4'}],'unsent');
+  const readerId='guest',grantId=l.store.grantAccess(TRIAL,{readerId});
+  const peer=new SolverMemory(l.store,{...session.options,branchId:'guest',workerId:'guest',runId:'guest-run',readerId,grantId});
+  try {
+    const hit=await peer.tool('hints','ask_memory',hintInput);
+    assert.deepEqual(body(hit).slices.map((c:TraceCitation)=>c.quote),['orchid','meadow']);
+    assert.doesNotMatch(hit.text,/private|not-shown/);
+    await peer.delivered('hints','delivered');
+    assert.ok(peer.validOutput('hints'));
+    l.store.revokeAccess(TRIAL,grantId);
+    assert.equal(peer.validHistory(['hints'],[]),false);
+    assert.ok(peer.isolated());
+    await assert.rejects(peer.tool('hints','ask_memory',hintInput),/Inactive memory binding/);
+    assert.equal(body(await session.tool('owner','ask_memory',hintInput)).match,'partial_terms');
+    h.at(5001);
+    assert.equal(body(await session.tool('expired','ask_memory',hintInput)).status,'no_visible_match');
+    assert.deepEqual(h.calls,[]);
+  } finally {peer.close();}
+});
+
+test('T05 T46 T49 semanticHints replays only the original shared ranges after a source disappears',async t=>{
+  const h=fixture(t,hintOptions);
+  const {session,l}=h;
+  const a=session.capture('left',{...read,result:'left-private orchid right-private\nnew orchid'});
+  const b=session.capture('right',{...read,version:'v3',result:'other-private meadow private'});
+  const share=(id:string,quote:string)=>{
+    const c=l.cite(session.reader,id,'result',quote);
+    return l.store.share(TRIAL,l.store.observe(TRIAL,c).id,'author');
+  };
+  const peer=new SolverMemory(l.store,{...session.options,branchId:'next',runId:'next-run',parent:'b1'});
+  const ask=(action:string)=>peer.tool(action,'ask_memory',hintInput);
+  try {
+    assert.equal(body(await ask('hidden')).status,'no_visible_match');
+    const left=share(a.traceId,'orchid'),right=share(b.traceId,'meadow');
+    const hit=await ask('both');
+    assert.equal(body(hit).match,'partial_terms');
+    assert.deepEqual(body(hit).slices.map((s:TraceCitation)=>s.quote),['orchid','meadow']);
+    assert.doesNotMatch(hit.text,/private/);
+    await peer.delivered('both','delivered');
+    assert.ok(peer.validOutput('both'));
+    share(a.traceId,'new orchid');
+    assert.deepEqual(await ask('both'),hit);
+    l.store.contest(TRIAL,right.id,{by:'author',reason:'retired'});
+    assert.equal(peer.validOutput('both'),false);
+    const narrower=await ask('both');
+    assert.deepEqual(body(narrower).slices.map((s:TraceCitation)=>s.quote),['orchid']);
+    assert.deepEqual(narrower.versions,[read.version]);
+    l.store.contest(TRIAL,left.id,{by:'author',reason:'retired'});
+    const gone=await ask('both');
+    assert.deepEqual(gone.versions,[]);
+    assert.deepEqual(body(gone).slices,[]);
+    assert.equal(body(gone).status,'no_visible_match');
+    assert.deepEqual(h.calls,[]);
+  } finally {peer.close();}
+});
+
+test('T45 T48 T50 semanticHints cannot turn a denied or unfit semantic answer into an automatic retry',async t=>{
+  let calls=0,room=Infinity;
+  const h=fixture(t,{...hintOptions,queryRoom:()=>room,call:async()=>{
+    calls++;
+    throw new Error('Synthetic budget exhausted');
+  }});
+  const a=h.session.capture('a',{...read,result:'header\norchid in a garden'});
+  h.session.capture('b',{...read,version:'later',result:'header\nmeadow under snow'});
+  const ask=async(id:string,input:object)=>body(await h.session.tool(id,'ask_memory',input));
+  const local=await ask('broad',hintInput);
+  assert.equal(local.limitation,'specify_source');
+  assert.equal(calls,0);
+  const named={...hintInput,id:a.traceId};
+  room=160;
+  const tight=await ask('small',named);
+  assert.equal(tight.match,undefined);
+  assert.ok(!tight.answers?.length);
+  assert.equal(calls,0);
+  room=Infinity;
+  const failed=await ask('named',named);
+  assert.equal(failed.limitation,'unavailable');
+  assert.equal(failed.match,undefined);
+  await h.session.delivered('named','delivered');
+  assert.equal((await ask('named',named)).match,undefined);
+  assert.equal(calls,1);
+});

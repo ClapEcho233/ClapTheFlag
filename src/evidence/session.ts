@@ -16,6 +16,7 @@ export type MemoryOptions = RetentionPolicy & {
   parent?: string; now?: () => number; active: () => boolean; readerId?: string; grantId?: string;
   sourcePolicies?: Readonly<Record<string, RetentionPolicy>>;
   memoryAgent?: boolean; intentView?: boolean; organize?: boolean; semantic?: boolean; wordHits?: boolean|'scoped';
+  semanticHints?: boolean;
   work?: { book: import('../runtime/ledger.js').Ledger; binding: import('../runtime/ledger.js').Binding };
   regional?: boolean; alreadyVisible?: (hit: TraceCitation, inline: boolean) => boolean;
   queryRoom?: (brief: string) => number; rangeReads?: boolean; simulated?: boolean; deadline?: number;
@@ -458,14 +459,14 @@ export class SolverMemory {
     // A newly added exact hit must not replace or expand the registered reply.
     if (replay?.partialTerms) {
       if (!wordHits) throw new Error('Partial query unavailable');
-      const room = this.#queryRoom();
+      const room = semanticRoom ?? this.#queryRoom();
       const original = wordHits === 'scoped' && filter.id
         ? this.store.history(this.reader, { id: filter.id }, { pinTrace: true })
         : this.store.history(this.reader, {}, { onlyTraces: replay.traces });
       return partialResult(original, replay, filter.limit ?? Infinity, room, !!this.options.intentView);
     }
     // The source restriction also applies to literal matches and semantic
-    // fallbacks. Only ordinary queries may request partial-term matching.
+    // fallbacks. Partial terms are local excerpts, never semantic answers.
     const found = this.store.history(this.reader, filter, {
       wordHits: replay ? false : wordHits, pinTrace: this.options.wordHits === 'scoped',
     });
@@ -474,7 +475,7 @@ export class SolverMemory {
       !filter.query || [i.goal, i.condition, i.method].some(s => s?.includes(filter.query!));
     if (found.match === 'partial_terms') {
       if (!visible.some(i => (!filter.id || i.id === filter.id) && intentHit(i))) return partialResult(found, null, filter.limit ?? Infinity,
-        this.#queryRoom(), !!this.options.intentView);
+        semanticRoom ?? this.#queryRoom(), !!this.options.intentView);
       found.slices = [];
       found.attempts = [];
     }
@@ -634,12 +635,23 @@ export class SolverMemory {
     const { query, ...scope } = filterInput(raw);
     if (!semantic) return this.#query(raw, replay);
     if (!query) throw new Error('Semantic lookup needs an explicit question');
-    const exact = this.#query(raw, replay, this.#queryRoom());
+    const broad = !(scope.name || scope.version || scope.id || scope.topic);
+    const hints = broad && this.options.semanticHints === true && this.options.wordHits === 'scoped';
+    const room = this.#queryRoom();
+    const localHints = () => {
+      const local = this.#query(raw, replay, room, 'scoped');
+      return local.partialTerms && local.traces.length ? semanticResult(local, room, 'specify_source') : local;
+    };
+    // The delivered pointers, not today's source count or new hits, govern replay.
+    if (hints && replay?.partialTerms) return localHints();
+    const exact = this.#query(raw, replay, room);
     if (exact.entries.length || exact.traces.length || exact.intents?.length ||
         'status' in exact.body && exact.body.status === 'omitted') return exact;
     const candidates = this.store.history(this.reader, scope, { pinTrace: this.options.wordHits === 'scoped' });
-    if (!(scope.name || scope.version || scope.id || scope.topic) &&
-        new Set(candidates.attempts.map(t => t.materialVersion)).size !== 1) return exact;
+    if (broad) {
+      const versions = new Set(candidates.attempts.map(t => t.materialVersion)).size;
+      if (versions !== 1) return hints && versions > 1 && !replay ? localHints() : exact;
+    }
     const packet = semanticSnapshot(query, candidates);
     if (!packet.slices.length) return exact;
     const finish = (result: string | ReturnType<typeof semanticReply>) => {

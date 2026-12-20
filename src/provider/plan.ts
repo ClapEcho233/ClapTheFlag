@@ -24,11 +24,11 @@ export type Route = 'luna' | 'flash' | 'luna-responses' | 'sol' | 'raccoon';
 export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
-  waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;
+  waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
   allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
-  if (!records || !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
+  if (!records || !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
       !Object.hasOwn(records,'kitMemoryMiB') && !Object.hasOwn(records,'pageFirst') && !Object.hasOwn(records,'wordHits') && !Object.hasOwn(records,'finishPair') && !Object.hasOwn(records,'briefSummary') && records.paired===undefined) return records;
   if (Object.hasOwn(records,'briefSummary') && typeof records.briefSummary!=='boolean') throw new Error('Invalid briefSummary');
   if (Object.hasOwn(records,'finishPair') && typeof records.finishPair!=='boolean') throw new Error('Invalid finishPair');
@@ -51,6 +51,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   delete copy.summarySpace;
   delete copy.turnSpace;
   delete copy.materialReplayPages;
+  delete copy.semanticHints;
   for(const purpose of ['organize','semantic'] as const){
     if(Object.hasOwn(records,purpose) && typeof records[purpose]!=='boolean')throw new Error('Invalid memory option');
     delete copy[purpose];
@@ -67,6 +68,11 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (records.waitForAdvice) copy.waitForAdvice=records.waitForAdvice;
   if (records.waitForCompression) copy.waitForCompression=true;
   if (records.wordHits) copy.wordHits=records.wordHits;
+  if (Object.hasOwn(records,'semanticHints')) {
+    if (typeof records.semanticHints!=='boolean' || records.semanticHints && (!records.semantic || records.wordHits!=='scoped'))
+      throw new Error('Invalid semanticHints');
+    if(records.semanticHints)copy.semanticHints=true;
+  }
   if (records.finishPair) copy.finishPair=true;
   if (records.briefSummary) copy.briefSummary=true;
   if (libs.length) copy.pythonKits=libs;
@@ -379,6 +385,7 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   if (practice && Object.hasOwn(practice,'developmentOf')) throw new Error('developmentOf is a benchmark option');
   if (practice && Object.hasOwn(practice,'finishPair')) throw new Error('finishPair is a benchmark option');
   if (practice && Object.hasOwn(practice,'wordHits')) throw new Error('wordHits is a benchmark option');
+  if (practice && Object.hasOwn(practice,'semanticHints')) throw new Error('semanticHints is a benchmark option');
   if (practice && Object.hasOwn(practice,'showTime')) throw new Error('showTime is a benchmark option');
   if (practice && Object.hasOwn(practice,'pythonKits')) throw new Error('pythonKits is a benchmark option');
   if (practice && Object.hasOwn(practice,'compactReceipts')) throw new Error('compactReceipts is a benchmark option');
