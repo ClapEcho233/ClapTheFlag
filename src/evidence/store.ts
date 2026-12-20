@@ -24,7 +24,7 @@ import {
 type Options = { now?: () => number; readOnly?: boolean };
 type Row = Record<string, unknown>;
 type Ctx = {
-  trialId: string; jobId: string; now: number; ledgerRev: number; bumped: boolean;
+  trialId: string; jobId: string; now: number; nextExpiry: number; ledgerRev: number; bumped: boolean;
   branches: Map<string, Branch>; traces: Map<string, TraceStatus>; entries: Entry[];
   origins: Map<string, TraceCitation>; isolating: Set<string>; useUntil: Map<string, number>;
   organizerInputs: Map<string, TraceRef[]>;
@@ -402,7 +402,8 @@ export class EvidenceStore {
     // The team row survives expiry and revocation with a null body. Neither
     // event may broaden history access when this ledger is reopened.
     const team = this.#db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ev_team'").get() &&
-      this.#db.prepare('SELECT 1 FROM ev_team WHERE trial_id=?').get(trialId);
+      this.#db.prepare('SELECT expires FROM ev_team WHERE trial_id=?').get(trialId);
+    let nextExpiry = team && Number(team.expires) > now ? Number(team.expires) : Infinity;
     const branches = new Map<string, Branch>();
     for (const r of this.#db.prepare('SELECT id,worker_id,parent,workspace FROM ev_branches WHERE trial_id=?').all(trialId)) {
       branches.set(String(r.id), {
@@ -413,6 +414,7 @@ export class EvidenceStore {
     const traces = new Map<string, TraceStatus>();
     for (const r of this.#db.prepare(`SELECT id,version,branch_id,workspace,call_id,meta,retain_until,tainted,withdrawn
         FROM ev_traces WHERE trial_id=? ORDER BY rowid`).all(trialId)) {
+      if (r.retain_until !== null && Number(r.retain_until) > now) nextExpiry = Math.min(nextExpiry, Number(r.retain_until));
       const meta = JSON.parse(String(r.meta));
       const blank = { stored: false, purged: false, truncated: false, hostRedacted: false };
       traces.set(traceKey(String(r.id), Number(r.version)), {
@@ -463,12 +465,13 @@ export class EvidenceStore {
       for (const r of this.#db.prepare('SELECT trace_id,version,use_until FROM ev_trace_usage WHERE trial_id=?').all(trialId)) {
         const key = traceKey(String(r.trace_id), Number(r.version));
         useUntil.set(key, Number(r.use_until));
+        if (Number(r.use_until) > now) nextExpiry = Math.min(nextExpiry, Number(r.use_until));
         const trace = traces.get(key);
         if (trace && now >= Number(r.use_until)) trace.usageExpired = true;
       }
     }
     return {
-      trialId, jobId: String(trial.job_id), now, ledgerRev: Number(trial.ledger_rev), bumped: false,
+      trialId, jobId: String(trial.job_id), now, nextExpiry, ledgerRev: Number(trial.ledger_rev), bumped: false,
       branches, traces, entries, origins, isolating, useUntil, organizerInputs,
     };
   }
@@ -484,6 +487,7 @@ export class EvidenceStore {
           (g.expires_at === null || ctx.now < Number(g.expires_at))) {
         raw = true;
         audit = Number(g.audit) === 1;
+        if (g.expires_at !== null) ctx.nextExpiry = Math.min(ctx.nextExpiry, Number(g.expires_at));
       }
     }
     const branch = ctx.branches.get(reader.branchId ?? '');
@@ -2309,50 +2313,73 @@ export class EvidenceStore {
   // A receipt is a dependency manifest, never a credential. Resolve against
   // the current branch and archive immediately before reusing a tool result.
   validOutput(reader: Reader, action: string) {
-    return this.#read(reader.trialId, ctx => {
-      const branch = reader.branchId;
-      const gate = this.#gate(ctx, reader, 'query');
-      if (!branch || gate.access.identity !== 'worker' || ctx.isolating.has(branch)) return false;
-      const row = this.#db.prepare(`SELECT state,refs FROM ev_actions WHERE trial_id=? AND branch_id=?
-        AND purpose='tool' AND action=? AND reader_id=?`).get(ctx.trialId, branch, action, reader.id);
-      if (!row) {
-        const matches = [...ctx.traces.values()].filter(t => t.branchId === branch && t.callId === action && !t.material?.inline);
-        const t = matches[0];
-        return matches.length === 1 && !!t && t.fields.result.stored && !restricted(t, 'result') &&
-          admit(reader, 'query', { type: 'trace', trace: t }, gate).ok;
-      }
-      if (!row.refs || row.state !== 'delivered') return false;
-      const refs = JSON.parse(String(row.refs)) as Receipt & { grantId?: string };
-      if (refs.grantId && (refs.grantId !== reader.grantId || !gate.access.raw)) return false;
-      if (!this.#validBoardWork(ctx, reader, refs)) return false;
-      if (refs.intents?.length) {
-        // A private revision receipt is historical. A later progress edit
-        // does not revoke the receipt unless its own basis became invalid.
-        const visible = this.#intents(ctx, reader, 'query', true);
-        if (!refs.intents.every(r => visible.some(i => i.id === r.id && i.rev === r.rev))) return false;
-      }
-      // Older successful semantic calls lack an input manifest. Their local
-      // evidence remains searchable, but their old model text cannot be reused.
-      if (refs.name === 'ask_memory' && refs.semantic === undefined &&
-          this.#db.prepare(`SELECT 1 FROM ev_actions WHERE trial_id=? AND branch_id=? AND action=?
-            AND purpose='semantic' AND state='applied'`).get(ctx.trialId, branch, action)) return false;
-      const inputs = dependencies(refs);
-      return inputs.entries.every(ref => {
-        const e = ctx.entries.find(entry => entry.id === ref.id);
-        if (!e || !admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) return false;
-        if (e.rev === ref.rev || this.#publishedByOwner(ctx,reader,'query',gate,e,ref.rev)) return true;
-        // A pending assertion can be verified immediately after delivery.
-        // Retain its historical receipt only for an unchanged basis and
-        // statement, and never across a contest, restore or scope change.
-        if (e.rev !== ref.rev + 1 || e.status !== 'verified') return false;
-        const row = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=?').get(e.id, ref.rev);
-        if (!row) return false;
-        const old = JSON.parse(String(row.data)) as Entry;
-        return old.status === 'inferred' && old.scope === e.scope && old.assertion === e.assertion &&
-          JSON.stringify(old.citations) === JSON.stringify(e.citations) &&
-          admit(reader, 'query', { type: 'entry', entry: old }, gate).ok;
-      }) && inputs.traces.every(ref => this.#validRange(ctx, { reader, purpose: 'query', gate }, ref));
-    });
+    return this.validHistory(reader, [action], []);
+  }
+
+  // Share one snapshot within a check only. A deadline can pass while the
+  // snapshot is being read. Recheck against fresh state in that case so an
+  // unrelated expiry cannot invalidate otherwise usable history.
+  validHistory(reader: Reader, outputs: readonly string[], briefs: readonly string[], pending?: string) {
+    let floor = -Infinity;
+    for (;;) {
+      const snapshot = this.#read(reader.trialId, ctx => {
+        const gate = this.#gate(ctx, reader, 'query');
+        if (ctx.now < floor || !reader.branchId || gate.access.identity !== 'worker' ||
+            ctx.isolating.has(reader.branchId)) return null;
+        if (!outputs.every(action => this.#validOutput(ctx, reader, gate, action)) ||
+            !briefs.every(id => this.#validBrief(ctx, reader, id, true)) ||
+            (pending !== undefined && !this.#validBrief(ctx, reader, pending, false))) return null;
+        return { at: ctx.now, nextExpiry: ctx.nextExpiry };
+      });
+      if (!snapshot) return false;
+      const now = this.#now();
+      if (!Number.isSafeInteger(now) || now < snapshot.at) return false;
+      if (now < snapshot.nextExpiry) return true;
+      floor = now;
+    }
+  }
+
+  #validOutput(ctx: Ctx, reader: Reader, gate: GateContext, action: string) {
+    const branch = reader.branchId!;
+    const row = this.#db.prepare(`SELECT state,refs FROM ev_actions WHERE trial_id=? AND branch_id=?
+      AND purpose='tool' AND action=? AND reader_id=?`).get(ctx.trialId, branch, action, reader.id);
+    if (!row) {
+      const matches = [...ctx.traces.values()].filter(t => t.branchId === branch && t.callId === action && !t.material?.inline);
+      const t = matches[0];
+      return matches.length === 1 && !!t && t.fields.result.stored && !restricted(t, 'result') &&
+        admit(reader, 'query', { type: 'trace', trace: t }, gate).ok;
+    }
+    if (!row.refs || row.state !== 'delivered') return false;
+    const refs = JSON.parse(String(row.refs)) as Receipt & { grantId?: string };
+    if (refs.grantId && (refs.grantId !== reader.grantId || !gate.access.raw)) return false;
+    if (!this.#validBoardWork(ctx, reader, refs)) return false;
+    if (refs.intents?.length) {
+      // A private revision receipt is historical. A later progress edit
+      // does not revoke the receipt unless its own basis became invalid.
+      const visible = this.#intents(ctx, reader, 'query', true);
+      if (!refs.intents.every(r => visible.some(i => i.id === r.id && i.rev === r.rev))) return false;
+    }
+    // Older successful semantic calls lack an input manifest. Their local
+    // evidence remains searchable, but their old model text cannot be reused.
+    if (refs.name === 'ask_memory' && refs.semantic === undefined &&
+        this.#db.prepare(`SELECT 1 FROM ev_actions WHERE trial_id=? AND branch_id=? AND action=?
+          AND purpose='semantic' AND state='applied'`).get(ctx.trialId, branch, action)) return false;
+    const inputs = dependencies(refs);
+    return inputs.entries.every(ref => {
+      const e = ctx.entries.find(entry => entry.id === ref.id);
+      if (!e || !admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) return false;
+      if (e.rev === ref.rev || this.#publishedByOwner(ctx,reader,'query',gate,e,ref.rev)) return true;
+      // A pending assertion can be verified immediately after delivery.
+      // Retain its historical receipt only for an unchanged basis and
+      // statement, and never across a contest, restore or scope change.
+      if (e.rev !== ref.rev + 1 || e.status !== 'verified') return false;
+      const row = this.#db.prepare('SELECT data FROM ev_entries WHERE id=? AND rev=?').get(e.id, ref.rev);
+      if (!row) return false;
+      const old = JSON.parse(String(row.data)) as Entry;
+      return old.status === 'inferred' && old.scope === e.scope && old.assertion === e.assertion &&
+        JSON.stringify(old.citations) === JSON.stringify(e.citations) &&
+        admit(reader, 'query', { type: 'entry', entry: old }, gate).ok;
+    }) && inputs.traces.every(ref => this.#validRange(ctx, { reader, purpose: 'query', gate }, ref));
   }
 
   #notices(ctx: Ctx, reader: Reader, purpose: Purpose): Notice[] {
@@ -2593,40 +2620,42 @@ export class EvidenceStore {
   }
 
   validBrief(reader: Reader, id: string, historical = false) {
-    return this.#read(reader.trialId, ctx => {
-      const row = this.#db.prepare(`SELECT b.data,b.visibility,s.branch_id,s.grant_id FROM ev_briefs b
-        JOIN ev_brief_scope s ON s.brief_id=b.id WHERE b.id=? AND b.reader_id=? AND b.trial_id=?`)
-        .get(id, reader.id, ctx.trialId);
-      if (!row?.data || row.branch_id !== reader.branchId || ctx.isolating.has(reader.branchId!) ||
-          ['uncertain', 'unsent'].includes(String(row.visibility))) return false;
-      const b = JSON.parse(String(row.data)) as LivingBrief;
-      if (!b.text || b.workspace !== ctx.branches.get(reader.branchId!)?.workspace ||
-          !['main', 'compaction', 'cleanroom'].includes(b.purpose)) return false;
-      const gate = this.#gate(ctx, reader, b.purpose);
-      if (gate.access.identity !== 'worker' || row.grant_id &&
-          (row.grant_id !== reader.grantId || !gate.access.raw)) return false;
-      // A new notice must be carried by the next dispatch. Only changes to
-      // its actual basis invalidate a previous, already submitted turn.
-      if (historical ? !['submitted', 'visible', 'unknown'].includes(String(row.visibility)) :
-          this.#notices(ctx, reader, b.purpose).some(n => !b.notices.includes(n.seq))) return false;
-      if (b.lookup && b.purpose === 'cleanroom') return false;
-      if (b.workRefs?.length) {
-        const attempts = this.#workIndex(ctx, reader);
-        if (!b.workRefs.every(ref => attempts.some(r => r.traceId === ref.traceId && r.version === ref.version))) return false;
-      }
-      // A committed goal may advance during a tool call. Retain the old
-      // reference only while its original facts and scope are still valid.
-      const goals = b.lookup?.intent ? [...b.intents ?? [], b.lookup] : b.intents;
-      if (goals?.length) {
-        const intents = this.#intents(ctx, reader, b.purpose, row.visibility !== 'generated');
-        if (!goals.every(r => intents.some(i => i.id === r.id && i.rev === r.rev))) return false;
-      }
-      const entries = b.lookup && !b.lookup.intent ? [...b.entries, b.lookup] : b.entries;
-      return entries.every(r => ctx.entries.some(e => e.id === r.id &&
-        admit(reader, b.purpose, { type: 'entry', entry: e }, gate).ok &&
-        (r !== b.lookup || admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) &&
-        (e.rev===r.rev || historical && this.#publishedByOwner(ctx,reader,b.purpose,gate,e,r.rev))));
-    });
+    return historical ? this.validHistory(reader, [], [id]) : this.validHistory(reader, [], [], id);
+  }
+
+  #validBrief(ctx: Ctx, reader: Reader, id: string, historical: boolean) {
+    const row = this.#db.prepare(`SELECT b.data,b.visibility,s.branch_id,s.grant_id FROM ev_briefs b
+      JOIN ev_brief_scope s ON s.brief_id=b.id WHERE b.id=? AND b.reader_id=? AND b.trial_id=?`)
+      .get(id, reader.id, ctx.trialId);
+    if (!row?.data || row.branch_id !== reader.branchId || ctx.isolating.has(reader.branchId!) ||
+        ['uncertain', 'unsent'].includes(String(row.visibility))) return false;
+    const b = JSON.parse(String(row.data)) as LivingBrief;
+    if (!b.text || b.workspace !== ctx.branches.get(reader.branchId!)?.workspace ||
+        !['main', 'compaction', 'cleanroom'].includes(b.purpose)) return false;
+    const gate = this.#gate(ctx, reader, b.purpose);
+    if (gate.access.identity !== 'worker' || row.grant_id &&
+        (row.grant_id !== reader.grantId || !gate.access.raw)) return false;
+    // A new notice must be carried by the next dispatch. Only changes to
+    // its actual basis invalidate a previous, already submitted turn.
+    if (historical ? !['submitted', 'visible', 'unknown'].includes(String(row.visibility)) :
+        this.#notices(ctx, reader, b.purpose).some(n => !b.notices.includes(n.seq))) return false;
+    if (b.lookup && b.purpose === 'cleanroom') return false;
+    if (b.workRefs?.length) {
+      const attempts = this.#workIndex(ctx, reader);
+      if (!b.workRefs.every(ref => attempts.some(r => r.traceId === ref.traceId && r.version === ref.version))) return false;
+    }
+    // A committed goal may advance during a tool call. Retain the old
+    // reference only while its original facts and scope are still valid.
+    const goals = b.lookup?.intent ? [...b.intents ?? [], b.lookup] : b.intents;
+    if (goals?.length) {
+      const intents = this.#intents(ctx, reader, b.purpose, row.visibility !== 'generated');
+      if (!goals.every(r => intents.some(i => i.id === r.id && i.rev === r.rev))) return false;
+    }
+    const entries = b.lookup && !b.lookup.intent ? [...b.entries, b.lookup] : b.entries;
+    return entries.every(r => ctx.entries.some(e => e.id === r.id &&
+      admit(reader, b.purpose, { type: 'entry', entry: e }, gate).ok &&
+      (r !== b.lookup || admit(reader, 'query', { type: 'entry', entry: e }, gate).ok) &&
+      (e.rev===r.rev || historical && this.#publishedByOwner(ctx,reader,b.purpose,gate,e,r.rev))));
   }
 
   // Submission is not proof of reading; visible and unknown are recorded separately.

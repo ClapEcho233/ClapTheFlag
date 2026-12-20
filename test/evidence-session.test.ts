@@ -735,6 +735,92 @@ test('T03 T17 T30 inline reconciliation cannot change identity, fabricate a tool
   assert.equal(session.canRebuild([note.version]), false);
 });
 
+test('T04 T25 T39 history dependencies use one fresh evidence snapshot per check', async t => {
+  const h = fixture(t, { useUntil: 100 });
+  const { session, l } = h;
+  const outputs: string[] = [], briefs: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const action = 'entry-' + i;
+    session.capture(action, { ...read, result: 'sample ' + i, tool: 'run_command' });
+    outputs.push(action);
+    const brief = session.brief();
+    assert.ok(brief.text);
+    session.markBrief(brief.id, 'submitted');
+    briefs.push(brief.id);
+  }
+  const pending = session.brief('compaction');
+  const fact = l.store.facts(session.reader, 'query')[0]!;
+  await session.tool('lookup', 'ask_memory', { id: fact.id });
+  assert.equal(session.validHistory([...outputs, 'lookup'], briefs, pending.id), false);
+  await session.delivered('lookup', 'delivered');
+  outputs.push('lookup');
+  const exec = DatabaseSync.prototype.exec;
+  let reads = 0;
+  const hook = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
+    if (sql === 'BEGIN') reads++;
+    return exec.call(this, sql);
+  });
+  try {
+    assert.equal(session.validHistory(outputs, briefs, pending.id), true);
+    assert.equal(reads, 1);
+    assert.equal(session.validHistory(outputs, [...briefs, pending.id]), false, 'not yet submitted');
+    assert.equal(reads, 2);
+  } finally { hook.mock.restore(); }
+  assert.equal(session.validHistory([...outputs, 'missing'], briefs, pending.id), false);
+  assert.equal(session.validHistory(outputs, [...briefs, 'missing']), false);
+  assert.equal(session.validHistory(outputs, briefs, 'missing'), false);
+  assert.equal(session.validHistory([], [], pending.id), true);
+  l.store.contest(TRIAL, fact.id, { by: 'operator', reason: 'retracted' });
+  assert.equal(session.validHistory(outputs, briefs, pending.id), false);
+  assert.equal(session.validHistory(['lookup'], []), false);
+  assert.equal(session.validHistory([], [], pending.id), false);
+  assert.equal(session.validHistory(outputs.slice(0, -1), []), true, 'raw command records still authorized');
+  h.at(100);
+  assert.equal(session.validHistory(outputs.slice(0, -1), []), false);
+  session.close();
+  assert.equal(session.validHistory([], []), false);
+});
+
+for (const expiry of ['retention', 'use', 'grant', 'unrelated'] as const) {
+  test('T04 T25 T39 a deadline reached while validating history is effective on return / ' + expiry, async t => {
+    let peer: SolverMemory | undefined;
+    t.after(() => peer?.close());
+    const h = fixture(t);
+    const { l, session } = h;
+    l.record('long', 'read_note', {}, 'still visible', { retainUntil: 200 });
+    if (expiry !== 'grant') l.record('short', 'read_note', {}, 'temporary',
+      expiry === 'use' ? { retainUntil: 200, useUntil: 100 } : { retainUntil: 100 });
+    if (expiry === 'grant') {
+      const grantId = l.store.grantAccess(TRIAL, { readerId: 'peer', expiresAt: 100 });
+      peer = new SolverMemory(l.store, { ...session.options, branchId: 'peer', workerId: 'other',
+        runId: 'peer-run', readerId: 'peer', grantId });
+      const grantSource = session.capture('source', { ...read, result: 'other branch' });
+      const cite = l.cite(session.reader, grantSource.traceId, 'result', 'other branch');
+      await peer.tool('remote', 'read_trace', cite);
+      await peer.delivered('remote', 'delivered');
+    }
+    const reader = peer ?? session;
+    const actions = expiry === 'grant' ? ['remote'] : expiry === 'unrelated' ? ['long'] : ['long', 'short'];
+    h.at(99);
+    assert.equal(reader.validHistory(actions, []), true);
+    const exec = DatabaseSync.prototype.exec;
+    let advanced = false;
+    const hook = t.mock.method(DatabaseSync.prototype, 'exec', function (this: DatabaseSync, sql: string) {
+      if (!advanced && sql === 'COMMIT') {
+        advanced = true;
+        h.at(100);
+      }
+      return exec.call(this, sql);
+    });
+    try {
+      assert.equal(reader.validHistory(actions, []), expiry === 'unrelated');
+      assert.ok(advanced);
+    } finally { hook.mock.restore(); }
+    assert.equal(reader.validHistory(actions, []), expiry === 'unrelated');
+    assert.equal(session.validOutput('long'), true);
+  });
+}
+
 test('T04 T39 revalidation of snapshots, receipt state, source revisions, readers, notices and schedules', async t => {
   const h = fixture(t, { useUntil: 100 });
   const { session, l } = h;
@@ -760,6 +846,8 @@ test('T04 T39 revalidation of snapshots, receipt state, source revisions, reader
   assert.equal(session.validOutput('selected'), false);
   assert.equal(session.validBrief(first.id), false);
   assert.equal(session.validBrief(standalone.id), false, 'a pending revocation must be included');
+  assert.equal(session.validHistory(['read-trace'], [], standalone.id), false);
+  assert.ok(session.validHistory(['read-trace'], [], session.brief().id));
   assert.equal(session.validOutput('read-trace'), true, 'ordinary retraction does not revoke raw access');
   assert.equal(session.validBrief(session.brief().id), true);
   h.at(100);
@@ -1285,7 +1373,9 @@ test('T05 T34 wordHits binds actual raw delivery to its grant and drops expired 
     assert.equal(hit.match,'partial_terms');
     assert.deepEqual(hit.slices.map((s:TraceCitation)=>s.quote),['amber']);
     await peer.delivered('peer-query','delivered');
+    assert.equal(peer.validHistory(['peer-query'], []), true);
     l.store.revokeAccess(TRIAL,grantId);
+    assert.equal(peer.validHistory(['peer-query'], []), false);
     assert.equal(peer.validOutput('peer-query'),false);
     assert.ok(peer.isolated());
     await assert.rejects(peer.tool('peer-query','ask_memory',input),/Inactive memory binding/);
@@ -1311,12 +1401,15 @@ test('T25 T42 publishing a fact preserves the author’s delivered evidence but 
   assert.equal(pub.rev,entry.rev+1);
   assert.equal(session.validOutput('prior'),true);
   assert.equal(session.validBrief(before.id!,true),true);
+  assert.equal(session.validHistory(['prior'], [before.id!]), true);
+  assert.equal(session.validHistory(['prior'], [], before.id!), false);
   assert.equal(session.validBrief(before.id!),false,'fresh requests must use the new revision');
   const peer=new SolverMemory(l.store,{...session.options,readerId:session.reader.id,
     workerId:'w2',branchId:'b2',runId:'peer-run'});
   try {
     assert.equal(peer.validOutput('prior'),false);
     assert.equal(peer.validBrief(before.id!,true),false);
+    assert.equal(peer.validHistory(['prior'], [before.id!]), false);
     assert.throws(()=>l.store.share(TRIAL,entry.id,'writer',{reader:session.reader,rev:entry.rev}));
     l.store.contest(TRIAL,entry.id,{by:'operator',reason:'new conflict'});
     assert.equal(session.validOutput('prior'),false);

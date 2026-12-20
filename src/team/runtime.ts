@@ -218,7 +218,7 @@ export async function executeTeam(p:Params):Promise<BranchOutcome> {
     const reader={...memory.reader,workerId:x.agent.worker,branchId:x.agent.branch,
       id:options.readerId??'solver:'+x.agent.branch};
     const invalid=checkpoint?.board && !currentRefs(sessionView(x.agent),checkpoint.board) ||
-      outputs.some(id=>!store.validOutput(reader,id)) || briefs.some(id=>!store.validBrief(reader,id,true));
+      !store.validHistory(reader,outputs,briefs);
     const messages=invalid?history.slice(0,2):history.slice();
     const brief=memory.previewBrief(reader,invalid?'compaction':'main');
     if (brief) messages.push({role:'user',timestamp:0,content:brief});

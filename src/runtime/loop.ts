@@ -29,6 +29,7 @@ export interface MemoryPort {
   isolated(): boolean;
   workGoal?(input: unknown, currentBoardGoal?: (ref: Ref) => boolean): (Ref & { boardGoal?: true }) | undefined;
   reconcileWork?(action?: string): void;
+  validHistory?(outputs: readonly string[], briefs: readonly string[], pending?: string): boolean;
   validOutput?(action: string): boolean;
   validBrief?(id: string, historical?: boolean): boolean;
   inline(id: string, parts: { field: string; text: string; version: string }[], status: Delivery): unknown;
@@ -174,8 +175,13 @@ export async function executeBranch(params: BranchParams) {
   const briefs = new Set(params.continuation?.briefs);
   let inFlight: string[] = [];
   let dependencies: string[] = [];
-  const valid = (action: string) => !memory.validOutput || memory.validOutput(action);
-  const readable = (id: string) => !memory.validBrief || memory.validBrief(id, true);
+  const validHistory = (actions: readonly string[], ids: readonly string[], pending?: string) => {
+    if (!actions.length && !ids.length && pending === undefined) return true;
+    if (memory.validHistory) return memory.validHistory(actions, ids, pending);
+    return actions.every(action => !memory.validOutput || memory.validOutput(action)) &&
+      ids.every(id => !memory.validBrief || memory.validBrief(id, true)) &&
+      (pending === undefined || !memory.validBrief || memory.validBrief(pending));
+  };
   let round = '', firstSubmission = !params.continuation && (!params.recoveredTools || !!params.restoredAttachments), handoff = params.initialBrief ??
     (work && params.recoveredTools ? memory.brief('compaction') : undefined);
   let continuation = params.continuation, unfinished = params.unfinished;
@@ -198,8 +204,7 @@ export async function executeBranch(params: BranchParams) {
       stop = 'safety_stop';
       return false;
     }
-    return inFlight.every(valid) && dependencies.every(readable) &&
-      (!previousBrief || !memory.validBrief || memory.validBrief(previousBrief));
+    return validHistory(inFlight, dependencies, previousBrief || undefined);
   };
   const ready = () => (!session || session.active()) && !closed && !stop && !room && !calls.signal.aborted && book.active(binding).ok && verified();
   const roomAvailable = () => {
@@ -398,7 +403,7 @@ export async function executeBranch(params: BranchParams) {
     // A later assistant turn can quote a prior tool result. Discard the entire
     // dependent history and rebuild from live references on any invalidation.
     session?.syncFacts();
-    const invalid = !currentSummary() || [...outputs].some(action => !valid(action)) || [...briefs].some(id => !readable(id));
+    const invalid = !currentSummary() || !validHistory([...outputs], [...briefs]);
     if (invalid) {
       checkpoint=undefined;
       drafts?.clear();

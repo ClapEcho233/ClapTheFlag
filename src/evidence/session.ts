@@ -247,6 +247,10 @@ export class SolverMemory {
     this.store.reconcileWork(this.reader, w.book, w.binding, action);
   }
 
+  validHistory(outputs: readonly string[], briefs: readonly string[], pending?: string) {
+    return !this.#lifetime.signal.aborted && this.store.validHistory(this.reader, outputs, briefs, pending);
+  }
+
   validOutput(action: string) {
     return !this.#lifetime.signal.aborted && this.store.validOutput(this.reader, action);
   }

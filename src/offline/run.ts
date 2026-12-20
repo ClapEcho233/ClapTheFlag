@@ -316,9 +316,10 @@ export async function runNote(filename: string, scenario: Scenario, options: Not
           reconcileArchive(book, bound, task, memory);
           if (resumed.tools) {
             const state = book.state(job);
+            const outputs = state.checkpoint.tools?.filter(s => s.tool !== 'ctf_submit').map(s => s.action);
             if (!memory.canRebuild(composeFirstTurn(task, state.grants.find(g => g.purpose === 'main'),
                 scope.recipient, now()).manifest.map(p => p.version)) ||
-                state.checkpoint.tools?.some(s => s.tool !== 'ctf_submit' && !memory.validOutput(s.action))) {
+                (outputs?.length && !memory.validHistory(outputs, []))) {
               store.stop(trialId, 'safety_stop');
               return;
             }

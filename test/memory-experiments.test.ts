@@ -624,6 +624,8 @@ test('T48 an omitted semantic answer introduces no hidden material versions or h
   h.l.store.contest(TRIAL, hidden.id, { by: 'test', reason: 'correction' });
   assert.equal(h.session.validOutput('full'), false);
   assert.equal(h.session.validOutput('clipped'), true);
+  assert.equal(h.session.validHistory(['clipped', 'full'], []), false);
+  assert.equal(h.session.validHistory(['clipped'], []), true);
   assert.deepEqual(h.calls.map(c => c.versions), [['first', 'second'], ['first', 'second']]);
 });
 

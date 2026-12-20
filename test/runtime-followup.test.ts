@@ -161,6 +161,66 @@ for (const mode of ['reserved', 'permitted', 'unrelated'] as const) {
   });
 }
 
+for (const phase of ['reserved', 'permitted', 'settled', 'delivered', 'unchanged'] as const) {
+  for (const dependency of ['source', 'query', 'brief'] as const) {
+    if (phase === 'unchanged' && dependency !== 'source') continue;
+    test('T25 T39 Pi rechecks delivered dependencies through submission / ' + phase + ' / ' + dependency, async t => {
+      let turn = 0;
+      let revoke = () => {};
+      const instance = branch(t, {
+        respond: (_, i) => i === 1 ? tool('ask_memory', { topic: 'agenda' }) :
+          i === 2 ? tool('ctf_submit', { candidate: 'fictional' }) : answer('end'),
+        probe: event => {
+          if (event === 'reserved') turn++;
+          if (turn === 2 && event === phase) revoke();
+        },
+      });
+      const { store, memory } = realMemory(instance);
+      try {
+        const check = t.mock.method(memory, 'validHistory');
+        // An inferred note is queryable but does not enter the main brief.
+        // Use independent dependencies so dropping either check fails this test.
+        const trace = memory.capture('sample', { name: 'paper', version: digest(['paper', '文字']), args: { name: 'paper' },
+          result: '文字', exit: 'success' });
+        const [fact] = store.facts(memory.reader, 'main');
+        assert.ok(fact);
+        const note = store.propose(memory.reader, { kind: 'note', topic: 'agenda', assertion: 'query-value', citations: [] });
+        let revoked = false;
+        revoke = () => {
+          revoked = true;
+          if (dependency === 'source') store.withdrawTrace(instance.job, trace.traceId, 'withdrawn');
+          else store.contest(instance.job, dependency === 'query' ? note.id : fact.id, { by: 'test', reason: 'withdrawn' });
+        };
+        await instance.run({ memory });
+        assert.equal(revoked, phase !== 'unchanged');
+        assert.match(JSON.stringify(instance.sent[0]!.context.messages), /\[直接观察\]/);
+        assert.doesNotMatch(JSON.stringify(instance.sent[0]!.context.messages), /query-value/);
+        assert.ok(check.mock.calls.some(({ arguments: [outputs, briefs] }) => outputs.length && briefs.length));
+        assert.deepEqual(instance.submissions, phase === 'unchanged' ? ['fictional'] : []);
+        const rebuild = phase === 'delivered' && dependency !== 'source';
+        const sent = phase === 'unchanged' || rebuild ? 3 : phase === 'reserved' || phase === 'permitted' ? 1 : 2;
+        assert.equal(instance.sent.length, sent);
+        if (sent > 1) assert.match(JSON.stringify(instance.sent[1]!.context.messages), /query-value/);
+        assert.equal(memory.isolated(), revoked && dependency === 'source');
+        if (revoked && dependency !== 'source') {
+          assert.ok(check.mock.calls.some(({ arguments: [outputs, briefs], result }) =>
+            outputs.length && briefs.length && result === false));
+        }
+        // Ordinary retraction does not isolate the branch. Pi may continue
+        // after rejecting the old tool call only with a rebuilt safe history.
+        if (rebuild) {
+          const next = instance.sent[2]!.context.messages;
+          assert.ok(next.every(m => m.role !== 'toolResult' && m.role !== 'assistant'));
+          assert.match(JSON.stringify(next), /撤销/);
+          if (dependency === 'query') assert.doesNotMatch(JSON.stringify(next), /query-value/);
+          else assert.doesNotMatch(JSON.stringify(next), /\[直接观察\]/);
+        }
+        assert.equal(instance.book.balance(instance.job).micros.available, 3500000 - 7 * sent);
+      } finally { memory.close(); store.close(); }
+    });
+  }
+}
+
 for (const mode of ['distinct', 'duplicate', 'empty', 'cleanroom'] as const) {
   test('T22 T40 same-turn Pi tool IDs and memory delivery / ' + mode, async t => {
     const statuses: string[] = [];
