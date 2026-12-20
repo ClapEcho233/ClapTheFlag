@@ -160,7 +160,7 @@ test('T07 T28 ordinary aborts, incomplete measurements and damaged ceilings cann
   };
   const first=f.book.attempts(f.job)[0]!;
   for(const [path,value] of [
-    ['localEnd',null],['localEnd.requestId',first.id],['localEnd.at',f.pending.until-1],['localEnd.at',f.pending.until+1],
+    ['deadlineBlock','partial_frame'],['localEnd',null],['localEnd.requestId',first.id],['localEnd.at',f.pending.until-1],['localEnd.at',f.pending.until+1],
     ['fault','network'],['responseModelMatches',false],['sseEvents',0],['responseBytes',0],['status',503],
     ['protocol',{}],['streamError',{}],['complete',true],
   ] as const){

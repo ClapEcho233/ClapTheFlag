@@ -77,6 +77,7 @@ for(const mode of ['ok','fetch-first'])
 test('T44 finishPair identifies a local solve deadline only after client termination / '+mode,async()=>{
   const {observation,invoice,now}=await deadlineRun(mode);
   assert.equal(invoice.usage,null);
+  assert.equal(observation.deadlineBlock,undefined);
   assert.equal(observation.localEnd?.requestId,'local-request');
   assert.equal(observation.localEnd?.kind,'deadline');
   assert.ok(observation.localEnd!.at>=now);
@@ -97,6 +98,11 @@ test('T44 finishPair needs an internal deadline and confirmed body termination /
   const {observation,invoice}=await deadlineRun(mode);
   assert.equal(observation.localEnd,undefined);
   assert.equal(invoice.usage,null);
+  if(mode==='off'||mode==='untrusted')assert.equal(observation.deadlineBlock,undefined);
+  else assert.ok(observation.deadlineBlock,mode);
+  if(mode==='early')assert.equal(observation.deadlineBlock,'early');
+  if(mode==='manual'||mode==='external')assert.equal(observation.deadlineBlock,'other_signal');
+  if(mode==='cancel-failed')assert.equal(observation.deadlineBlock,'body_open');
 });
 
 for(const [label,wire] of [
@@ -113,6 +119,9 @@ for(const [label,wire] of [
 ] as const)test('T44 finishPair preserves earlier reception faults / '+label,async()=>{
   const {observation,invoice}=await deadlineRun('ok',wire);
   assert.equal(observation.localEnd,undefined);
+  assert.ok(observation.deadlineBlock);
+  if(label==='bad delta')assert.equal(observation.deadlineBlock,'choice');
+  if(label==='partial frame')assert.equal(observation.deadlineBlock,'partial_frame');
   assert.equal(invoice.usage,null);
 });
 

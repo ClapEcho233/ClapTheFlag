@@ -19,6 +19,8 @@ import { measure, outputAllowance, memoryInstructions, reviewInstructions, withO
 
 export type Observation = { protocol?:ProtocolIssue; streamError?:StreamError; solverStatus?: SolverStatus; purpose?: Purpose; tools?: string[]; briefBytes?: number; status?: number; fault?: Fault; elapsedMs?: number; retryAfterSec?: number;
   localEnd?:{requestId:string;kind:'deadline';at:number};
+  deadlineBlock?:NonNullable<ClientEnd['issue']>|'body_open'|'body_locked'|'partial_frame'|'invalid_body'|
+    'other_signal'|'other_stop'|'unverified_event'|'prior_fault'|'response_fault'|'early';
   frame?: { bytes: number; reserve: number; visibleTurns: number; omittedTurns: number; removed: number;
     firstCommandVisible: boolean; branchStart: boolean; workHits: number; goalHits: number; reads: number; pages: number };
   reviewTrigger?: 'assess' | 'conflict'; responseBytes?: number; sseEvents?: number; limit?: 'event' | 'stream' | 'body';
@@ -350,7 +352,10 @@ function reception(observation: Observation, model: Profile['model'], end?:Clien
       (!chat && data?.status === 'failed');
     const sameResponse = id !== undefined && data?.id === id &&
       observation.responseModelMatches === true && data.model === model.id;
-    if (end && (failed || trailing || cancelled && (!sameResponse || usage && !tentative))) end.invalid=true;
+    if (end && (failed || trailing || cancelled && (!sameResponse || usage && !tentative))) {
+      end.invalid=true;
+      end.issue??='suffix';
+    }
     if (cancelled) {
       // Audit only the terminal envelope of an already identified response.
       // No tool assembly, output capture, confirmation or finish on this path.
@@ -428,7 +433,10 @@ function reception(observation: Observation, model: Profile['model'], end?:Clien
               'content' in choice.delta && choice.delta.content!=null && typeof choice.delta.content!=='string' ||
               'role' in choice.delta && choice.delta.role!=='assistant' ||
               choice.finish_reason==null && chunk.usage!=null && !finished ||
-              choice.finish_reason!=null && !['stop','tool_calls'].includes(choice.finish_reason)) end.invalid=true;
+              choice.finish_reason!=null && !['stop','tool_calls'].includes(choice.finish_reason)) {
+            end.invalid=true;
+            end.issue??='choice';
+          }
           else if (id && observation.responseModelMatches) identified=true;
         }
         // This gateway puts a placeholder choice in the final usage chunk.
@@ -852,16 +860,25 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
       // Keep the fault that triggered the stop, never a sibling's fault.
       if (signal.aborted && (!prior || stoppedOn?.() !== observation)) observation.fault = 'aborted';
       const usage = received.usage(reply.content.some(b => b.type === 'toolCall' || (b.type === 'text' && b.text.length > 0)));
-      if (end?.closed && end.unlocked && end.boundary && !end.invalid &&
-          signal.aborted && signal.reason instanceof Refusal && signal.reason.reason==='deadline' &&
-          transportSignal?.reason===signal.reason && localDeadline?.() && reply.stopReason==='aborted' &&
-          observation.status===200 && observation.responseModelMatches &&
-          received.uncontested(auxiliary?[]:role?.tools??preview.tools) &&
-          observations.at(-1)===observation && observations.every(o=>o===observation ||
-            !o.fault && o.status===200 && o.complete && o.responseModelMatches) &&
-          (!prior || prior==='aborted') && !observation.streamError && !observation.limit) {
-        const at=Date.now();
-        if (at>=request.until) observation.localEnd={requestId:request.id,kind:'deadline',at};
+      if (end && signal.aborted) {
+        // Record only the first failed condition. No provider fields, exception text or partial content.
+        if (!end.closed) observation.deadlineBlock='body_open';
+        else if (!end.unlocked) observation.deadlineBlock='body_locked';
+        else if (!end.boundary) observation.deadlineBlock='partial_frame';
+        else if (end.invalid) observation.deadlineBlock=end.issue??'invalid_body';
+        else if (!(signal.reason instanceof Refusal) || signal.reason.reason!=='deadline' ||
+            transportSignal?.reason!==signal.reason || !localDeadline?.()) observation.deadlineBlock='other_signal';
+        else if (reply.stopReason!=='aborted') observation.deadlineBlock='other_stop';
+        else if (observation.status!==200 || !observation.responseModelMatches ||
+            !received.uncontested(auxiliary?[]:role?.tools??preview.tools)) observation.deadlineBlock='unverified_event';
+        else if (observations.at(-1)!==observation || observations.some(o=>o!==observation &&
+            (o.fault || o.status!==200 || !o.complete || !o.responseModelMatches))) observation.deadlineBlock='prior_fault';
+        else if (prior && prior!=='aborted' || observation.streamError || observation.limit) observation.deadlineBlock='response_fault';
+        else {
+          const at=Date.now();
+          if (at>=request.until) observation.localEnd={requestId:request.id,kind:'deadline',at};
+          else observation.deadlineBlock='early';
+        }
       }
       if (!observation.complete) observation.fault ??= 'incomplete';
       if (!usage) observation.fault ??= 'usage_missing';

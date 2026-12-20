@@ -6,7 +6,8 @@ export type TransportFault = 'network' | 'protocol' | 'response_limit' | 'incomp
 type Meter = { responseBytes?: number; sseEvents?: number; limit?: 'event' | 'stream' | 'body' };
 // Per-read evidence only. A terminated client body says nothing about
 // provider-side work or whether an invoice will arrive later.
-export type ClientEnd = { closed?:true; unlocked?:boolean; boundary?:boolean; sentinel?:true; invalid?:true };
+export type ClientEnd = { closed?:true; unlocked?:boolean; boundary?:boolean; sentinel?:true; invalid?:true;
+  issue?:'unread_bytes'|'response_limit'|'stream_error'|'suffix'|'choice' };
 
 class ReceptionError extends Error {
   constructor(readonly fault: TransportFault, readonly code?: ProtocolCode) { super(fault); }
@@ -45,14 +46,14 @@ async function* chunks(response: Response, signal: AbortSignal, meter: Meter, st
         if (end && signal.aborted && error===signal.reason) throw error;
         throw new ReceptionError('network');
       });
-      if (end && signal.aborted && !done) end.invalid=true; // uninspected bytes
+      if (end && signal.aborted && !done) {end.invalid=true;end.issue??='unread_bytes';}
       signal.throwIfAborted();
       if (done) return;
       const available = limit - meter.responseBytes;
       meter.responseBytes += value.byteLength;
       if (value.byteLength <= available) yield value;
       else {
-        if (end) end.invalid=true;
+        if (end) {end.invalid=true;end.issue??='response_limit';}
         // A final usage record may precede the overflow in this very chunk.
         if (available) yield value.subarray(0, available);
         meter.limit = streaming ? 'stream' : 'body';
@@ -190,7 +191,7 @@ export function eventResponse(response: Response, signal: AbortSignal, meter: Me
         yield Buffer.from('data: [DONE]\n\n');
       }
     } catch (error) {
-      if (end && (!signal.aborted || error!==signal.reason)) end.invalid=true;
+      if (end && (!signal.aborted || error!==signal.reason)) {end.invalid=true;end.issue??='stream_error';}
       fail(receptionFault(error, signal), error instanceof ReceptionError ? error.code : undefined);
       throw new Error('Invalid or interrupted event stream');
     }

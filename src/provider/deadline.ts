@@ -84,7 +84,8 @@ export function deadlineProof(book:Ledger,database:string,job:string,approval:st
          i>0 && sent[i-1]!.transportAt!>=r.transportAt || r.submitted!==true || r.delivery && !r.archived ||
          r.partial || r.provisional || r.retryAt!==undefined || digest(r.upper)!==digest(upperBound(price,r.input,r.output)) ||
          o?.purpose!==r.purpose || o.status!==200 || o.responseModelMatches!==true || !positive(o.sseEvents) ||
-         !positive(o.responseBytes) || o.streamError || o.protocol || o.limit || o.retryAfterSec!==undefined)return;
+         !positive(o.responseBytes) || o.streamError || o.protocol || o.limit || o.deadlineBlock!==undefined ||
+         o.retryAfterSec!==undefined)return;
       if(i<sent.length-1){
         if(r.stage!=='settled' || !r.delivered || r.fault!==undefined || !r.usage || !r.actual ||
            digest(r.actual)!==digest(charge(price,r.usage)) || r.actual.micros>r.upper.micros ||
