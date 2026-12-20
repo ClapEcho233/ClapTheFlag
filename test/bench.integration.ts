@@ -991,7 +991,8 @@ function contestLab(t:TestContext,raw=Buffer.from('Two imaginary badges\n')) {
   return {root,fixture,doc,put,raw,options};
 }
 
-test('T25 T31 sourcePages reaches every role through an authorized board_read and keeps the original Solver input',async t=>{
+for(const limits of [false,true])
+test('T25 T31 sourcePages reaches every role through an authorized board_read and keeps the original Solver input / limits '+limits,async t=>{
   const {root,doc,options,raw}=contestLab(t,Buffer.from('head\n'+('blue\tgreen\n'.repeat(3000))+'far-tail'));
   const base={...options,minIntervalMs:6100,capMicros:1000000,totalMicros:2000000};
   assert.deepEqual(benchRecipe({...base,sourcePages:false}),benchRecipe(base));
@@ -999,11 +1000,12 @@ test('T25 T31 sourcePages reaches every role through an authorized board_read an
   assert.throws(()=>benchRecipe({...base,sourcePages:true,dataset:'InterCode-CTF'}));
   assert.throws(()=>benchRecipe({...base,sourcePages:true,minIntervalMs:5999}));
   assert.throws(()=>benchRecipe({...base,sourcePages:null} as unknown as BenchRecipe));
-  const frozen=await freezeBench({...base,sourcePages:true},root);
+  const frozen=await freezeBench({...base,sourcePages:true,...(limits && {showTime:'limits' as const})},root);
   assert.equal(frozen.recipe.sourcePages,true);
   const {rows}=await selectBench(frozen.id,[doc.id],root);
   const preview=await previewBench(frozen.id,root);
   assert.deepEqual(preview.trials.map(r=>r.team?.options.sourcePages),[undefined,true]);
+  assert.deepEqual(preview.trials.map(r=>r.showTime),limits?['limits','limits']:[undefined,undefined]);
   const now=Date.now;
   let elapsed=0,id='',original:unknown;
   t.mock.method(Date,'now',()=>now()+elapsed);
@@ -1024,21 +1026,39 @@ test('T25 T31 sourcePages reaches every role through an authorized board_read an
     ['main','ctf_submit',{candidate:'example{made-up}'}]
   ] as const;
   for(const row of rows){
-    let turn=0,failure:unknown;
+    let turn=0,failure:unknown,lastRole='',lastTime=Infinity;
     const result=await simulateBench(root,frozen.id,row.approval,signal(),async(_,init)=>{
       try{
         const {model,tools,messages}=JSON.parse(String(init!.body));
+        const clock=(role:string)=>{
+          const wire=JSON.stringify(messages);
+          if(!limits){assert.doesNotMatch(wire,/outputTokenCeiling|callLimits|truncatedReply/);return;}
+          const statuses=messages.filter((m:{role:string})=>m.role==='user').flatMap((m:{content:string})=>{
+            try {const parsed=JSON.parse(m.content);return [parsed.callLimits??parsed.solverStatus].filter(Boolean);}
+            catch{return [];}
+          });
+          assert.equal(statuses.length,1);
+          const state=statuses[0];
+          assert.equal(state.outputTokenCeiling,16384);
+          assert.equal(state.truncatedReply,'discarded');
+          assert.equal(!!state.submissions,role==='main');
+          assert.ok(Number.isSafeInteger(state.secondsLeft) && state.secondsLeft>=0 && state.secondsLeft<=(role==='main'?900:180));
+          if(lastRole===role)assert.ok(lastTime-state.secondsLeft>=6);
+          lastRole=role;lastTime=state.secondsLeft;
+        };
         elapsed+=6100;
         if(row.arm==='A'){
+          clock('main');
           original=messages;
           return stream(model,false,{name:'ctf_submit',args:{candidate:'example{made-up}'}},++turn);
         }
-        if(!turn)assert.deepEqual(messages,original);
+        if(!turn)assert.deepEqual(limits?messages.slice(0,-1):messages,limits?(original as unknown[]).slice(0,-1):original);
         const names=tools.map((v:{function:{name:string}})=>v.function.name);
         const role=names.includes('arrange')?'management':names.includes('compare')?'independent':
           names.includes('advice')?'planning':'main';
         const [expected,name,args]=flow[turn]!;
         assert.equal(role,expected);
+        clock(role);
         if(role!=='main')assert.doesNotMatch(JSON.stringify(messages),/far-tail/);
         if(flow[turn-1]?.[1]==='board_read'){
           const text=messages.findLast((m:{role:string})=>m.role==='tool').content;
@@ -1447,6 +1467,20 @@ test('T25 T31 contest sources bind a restricted catalog, a single Git object and
   assert.throws(()=>contestTask(doc.id,fixture),/Untrusted/);
 });
 
+test('T07 T28 extended response limits require serial contest plans and survive a standalone freeze',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const base={...options,minIntervalMs:6100,showTime:'limits' as const};
+  for(const patch of [{showTime:'yes'},{settings:['management']},{dataset:'InterCode-CTF'},{minIntervalMs:5999}])
+    assert.throws(()=>benchRecipe({...base,...patch} as BenchRecipe));
+  const p=await freezeBench(base,root);
+  await selectBench(p.id,[doc.id],root);
+  assert.equal(p.recipe.showTime,'limits');
+  assert.deepEqual(p.arms.map(a=>a.showTime),['limits','limits']);
+  const view=await previewBench(p.id,root);
+  assert.ok(view.trials.every(row=>row.showTime==='limits' && row.maxOutputTokens===16384));
+  assert.equal(view.sent,0);
+});
+
 for(const enabled of [false,true])test('T07 T28 frozen Solver countdown / '+enabled,async t=>{
   const {doc,root,options}=contestLab(t);
   const choice={...options,showTime:enabled};
@@ -1458,6 +1492,7 @@ for(const enabled of [false,true])test('T07 T28 frozen Solver countdown / '+enab
   const preview=await previewBench(p.id,root);
   assert.equal('showTime' in p.recipe,enabled);
   assert.equal('showTime' in preview.recipe,enabled);
+  assert.ok(p.arms.every(a=>!Object.hasOwn(a,'showTime')));
   assert.equal(rows[0]!.task,rows[1]!.task);
   const now=Date.now;
   let elapsed=0;

@@ -22,7 +22,7 @@ export type DiagnosticAdapter = {
   submitOnly?:boolean;
   contestMemory?: true;
   memoryPurposes?: readonly ('organize'|'semantic')[];
-  team?: {hash:string; agent?:Agent; advisorInput?:(value:string)=>void};
+  team?: {hash:string; agent?:Agent; showAdvisorLimits?:true; advisorInput?:(value:string)=>void};
   model: Model<'openai-completions'> | Model<'openai-responses'>; recipient: string; maxRounds: number | undefined;
   solver: boolean;
   firstInput: number;
@@ -132,6 +132,7 @@ export class Calls {
   brief(text: string, extra?:string[]) {
     if (typeof this.supplier !== 'function') this.supplier.brief(text, extra);
   }
+  get showAdvisorLimits() { return typeof this.supplier!=='function' && this.supplier.team?.showAdvisorLimits===true; }
   advisorInput(agent:Agent,value:string) {
     if (typeof this.supplier === 'function') return;
     const team=this.supplier.team;

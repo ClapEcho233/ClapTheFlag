@@ -18,7 +18,7 @@ import { executeTeam, teamCanRebuild, type BranchOutcome } from '../team/runtime
 import { executeBranch, type BranchParams } from '../runtime/loop.js';
 import { LocalTrace, tracePolicy } from '../runtime/trace.js';
 import type { CandidateEvent } from '../runtime/drafts.js';
-import { categories, charge, composeFirstTurn, digest, firstTurnParts, roleFor, upperBound, type Purpose } from '../runtime/policy.js';
+import { categories, charge, composeFirstTurn, digest, firstTurnParts, roleFor, upperBound, outputStatus, type Purpose } from '../runtime/policy.js';
 import { inspectWorkspace, prepareWorkspace, releaseRegistered } from '../runtime/workspace.js';
 import { workLimits } from '../runtime/work-policy.js';
 import { diagnosticAdapter, type Observation } from './adapter.js';
@@ -253,7 +253,8 @@ async function executeCheck(root: string, route: Route, approval: string, key: s
     if ('experiment' in preview && preview.experiment?.showTime) {
       // Snapshot once before reservation. Pacing and re-quoting do not reset the clock.
       const {at,plan}=book.state(job);
-      return {submissions,secondsLeft:Math.max(0,Math.floor((plan.solveAt-Math.max(at,Date.now()))/1000))};
+      return {submissions,secondsLeft:Math.max(0,Math.floor((plan.solveAt-Math.max(at,Date.now()))/1000)),
+        ...(preview.experiment.showTime==='limits' && outputStatus(maxOutputTokens))};
     }
     return {submissions};
   };

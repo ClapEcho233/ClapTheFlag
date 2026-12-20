@@ -10,7 +10,7 @@ import { normalizeContext, toToolDeclaration, type Model } from '@earendil-works
 import { buildIdentity } from '../identity.js';
 import { resolveOptions } from '../preview.js';
 import { initialMaterials, initialMessages } from '../runtime/initial.js';
-import { digest, firstTurnParts, integer, upperBound, localFlash, type Tariff } from '../runtime/policy.js';
+import { digest, firstTurnParts, integer, upperBound, localFlash, outputStatus, type Tariff } from '../runtime/policy.js';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { freezePolicy, verifyPolicy } from './freeze.js';
@@ -25,7 +25,7 @@ export {localFlash} from '../runtime/policy.js';
 export type ProviderTeam = { options:TeamOptions; cleanRoomRetries:number };
 export type ExperimentLimits={maxDurationSec:number;maxRounds?:number;cleanRoomRetries:number;totalMicros:number;
   waitForAdvice?:boolean|'measured';waitForCompression?:boolean;kitMemoryMiB?:number;compactReceipts?:boolean;materialReplayPages?:boolean;semanticHints?:boolean;
-  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true;privateWork?:true;pythonKits?:PythonKit[];
+  allowCompaction?:boolean;windowCut?:boolean;pageFirst?:boolean;paired?:true;wordHits?:boolean|'scoped';developmentOf?:string;finishPair?:boolean;briefSummary?:boolean;summarySpace?:boolean;turnSpace?:boolean|'half';organize?:true;semantic?:true;showTime?:true|'limits';privateWork?:true;pythonKits?:PythonKit[];
   dataset?:'NYU_CTF_Bench'|'InterCode-CTF'|'Contest-CTF'};
 function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
   if (!records || !Object.hasOwn(records,'semanticHints') && !Object.hasOwn(records,'materialReplayPages') && !Object.hasOwn(records,'compactReceipts') && !Object.hasOwn(records,'waitForAdvice') && !Object.hasOwn(records,'waitForCompression') && records.windowCut===undefined && records.summarySpace===undefined && !Object.hasOwn(records,'turnSpace') && !Object.hasOwn(records,'organize') && !Object.hasOwn(records,'semantic') && records.privateWork===undefined && !Object.hasOwn(records,'pythonKits') &&
@@ -85,7 +85,7 @@ function canonicalExperiment<T extends ExperimentLimits>(records:T|undefined) {
     const mib=kitMemory(records.kitMemoryMiB,libs.length>0);
     if(mib)copy.kitMemoryMiB=mib;
   }
-  if ((copy.organize || copy.semantic || copy.waitForAdvice || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
+  if ((records.showTime==='limits' || copy.organize || copy.semantic || copy.waitForAdvice || libs.length || records.wordHits || records.pageFirst || records.finishPair || records.briefSummary) && records.paired===true) copy.paired=true;
   if (records.summarySpace!==undefined && records.summarySpace!==false) copy.summarySpace=records.summarySpace;
   if(records.turnSpace)copy.turnSpace=records.turnSpace;
   if(Object.hasOwn(records,'materialReplayPages')) {
@@ -165,8 +165,12 @@ function policy(route: Route, material: boolean, structuredOutput: OutputExperim
   personalCapMicros?: number, maxSubmissions?: number, study:readonly Study[] = [], collaboration?:ProviderTeam, limits?:Egress, experiment?:ExperimentLimits, allowCompaction=false) {
   if (typeof allowCompaction!=='boolean' || experiment?.allowCompaction!==undefined && typeof experiment.allowCompaction!=='boolean')
     throw new Error('Invalid compression grant');
-  if(experiment?.showTime!==undefined && (experiment.showTime!==true || route!=='raccoon' ||
+  if(experiment?.showTime!==undefined && (experiment.showTime!==true && experiment.showTime!=='limits' || route!=='raccoon' ||
       !benchmarkSource(experiment,route) || !maxSubmissions))throw new Error('Unexpected benchmark countdown');
+  if(experiment?.showTime==='limits' && (experiment.dataset!=='Contest-CTF' || !material ||
+      !experiment.paired && !experiment.developmentOf || limits?.mode!=='task' || (limits.minIntervalMs??0)<6000 ||
+      study.length || collaboration && !collaboration.options.planning))
+    throw new Error('Response limits require a serial Flash contest');
   if (experiment?.developmentOf!==undefined && (typeof experiment.developmentOf!=='string' ||
       !/^[a-f0-9]{64}$/.test(experiment.developmentOf) || experiment.paired || experiment.dataset!=='Contest-CTF' ||
       !collaboration || route!=='raccoon' || !material || !maxSubmissions || limits?.mode!=='task' ||
@@ -473,7 +477,8 @@ export function profile(route: Route, practice?: Practice, mode: boolean | 'publ
   const initialStatus: SolverStatus | undefined = study.includes('status') ? {
     ...budget,
     currency, availableMicros: cap, secondsLeft: config.maxDurationSec, cleanRoomsLeft: config.cleanRoomRetries, verdict: 'unsubmitted',
-  } : budget && records?.showTime ? {...budget,secondsLeft:config.maxDurationSec} : budget;
+  } : budget && records?.showTime ? {...budget,secondsLeft:config.maxDurationSec,
+    ...(records.showTime==='limits' && outputStatus(maxOutputTokens))} : budget;
   // First request approval binds a ceiling template. The actual per-attempt
   // digest includes that attempt's snapshot, which can shrink before dispatch.
   const template = initialStatus ? ('messages' in body

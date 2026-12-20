@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { runAgentLoop, type AgentTool } from '@earendil-works/pi-agent-core';
 import { normalizeContext, type Message } from '@earendil-works/pi-ai';
 import { Calls, Refusal } from '../runtime/calls.js';
-import { derived, firstTurnParts } from '../runtime/policy.js';
+import { derived, firstTurnParts, outputStatus } from '../runtime/policy.js';
 import type { PublicTask } from '../material.js';
 import { advisorMessages, advisorTask, type Agent } from './plan.js';
 import { sanitize, type Resumption } from '../runtime/loop.js';
@@ -33,8 +33,19 @@ export async function advise(p:Params) {
   const {limits,team}=calls.book.state(calls.binding.job).plan;
   // Only this wake / consultation. A new one starts without a prior.
   const adviceWindow=team?.options.waitForAdvice==='measured'?{deadline:p.deadline,longestMs:0}:undefined;
-  const frame=()=>{
-    const value=JSON.stringify({task:calls.diagnostic?advisorTask(p.task):p.task,...p.input});
+  // Only refresh the clock. Keep the authorized task and board snapshot
+  // fixed throughout a wake, including across multiple Pi decisions.
+  const capture=()=>JSON.stringify({task:calls.diagnostic?advisorTask(p.task):p.task,...p.input});
+  let snapshot:string|undefined;
+  const frame=(refresh=false)=>{
+    if(refresh || snapshot===undefined)snapshot=capture();
+    let value=snapshot;
+    if(calls.showAdvisorLimits){
+      const {at,plan}=calls.book.state(calls.binding.job);
+      const left=Math.min(p.deadline,plan.solveAt)-Math.max(at,p.now());
+      value=JSON.stringify({...JSON.parse(snapshot),callLimits:{
+        secondsLeft:Math.max(0,Math.floor(left/1000)),...outputStatus(limits.maxOutputTokens)}});
+    }
     calls.advisorInput(agent,value);
     return advisorMessages(agent.role,value);
   };
@@ -62,6 +73,10 @@ export async function advise(p:Params) {
       action=randomUUID();
       p.turn(action);
       prepared=context.messages.slice();
+      if(calls.showAdvisorLimits) {
+        messages=frame();
+        prepared[1]=messages[1];
+      }
       const rebuild=()=>{
         // Later answers can quote the invalid summary. Reopen this same
         // session from a freshly authorized index and its public task.
@@ -70,7 +85,7 @@ export async function advise(p:Params) {
         history.length=0;
         calls.summary(undefined);
         p.refresh();
-        messages=frame();
+        messages=frame(true);
         prepared=[context.messages[0]!,messages[1]];
         p.save();
         return p.notices(prepared);

@@ -632,6 +632,7 @@ export function diagnosticAdapter(plan: Profile, credential: string, observation
     ...(preview.memoryStudy && {memoryPurposes:preview.memoryStudy.purposes}),
     ...(preview.memoryStudy?.source==='Contest-CTF' && {contestMemory:true as const}),
     ...(preview.team && {team:{hash:preview.team.hash,...(agent && {agent}),
+      ...(advisor && preview.experiment?.showTime==='limits' && {showAdvisorLimits:true as const}),
       ...(advisor && {advisorInput(value:string){frame=advisorFrame(plan,agent,value);}})}}),
     model, recipient: preview.recipient, maxRounds: plan.config.maxRounds, solver: !!material,
     ...('constraint' in preview && preview.constraint?.mode==='prompt-only' && {submitOnly:true}),

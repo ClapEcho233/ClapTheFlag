@@ -35,7 +35,7 @@ export type BenchRecipe = {
   compactReceipts?: boolean;
   materialReplayPages?: boolean;
   semanticHints?: boolean;
-  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
+  pythonKits?: PythonKit[]; kitMemoryMiB?:number; privateWork?: boolean; sharePublished?: boolean; showAdvice?: boolean; handoffHints?:boolean; showTime?: boolean|'limits'; wordHits?: boolean|'scoped'; finishPair?: boolean; briefSummary?: boolean; windowCut?: boolean; pageFirst?: boolean; summarySpace?: boolean; turnSpace?:boolean|'half'; organize?:boolean; semantic?:boolean; contestRevision?:string;
   dataset?: typeof intercode.dataset | typeof contests.dataset;
 };
 
@@ -208,9 +208,12 @@ export function benchRecipe(input: BenchRecipe) {
     if(input.semanticHints)r.semanticHints=true;
   }
   if(fields.has('showTime')){
-    if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
+    if(input.showTime==='limits'){
+      if(r.dataset!==contests.dataset || !r.settings.every(s=>s==='collaboration') || (r.minIntervalMs??0)<6000)
+        throw new Error('Response limits require a serial Flash contest');
+    }else if(typeof input.showTime!=='boolean' || input.showTime && input.route!=='raccoon')
       throw new Error('Countdown requires a local Flash benchmark');
-    if(input.showTime)r.showTime=true;
+    if(input.showTime)r.showTime=input.showTime;
   }
   if(fields.has('reviewSec')){
     if(!r.settings.some(s=>s!=='baseline'))throw new Error('Review interval requires management');
@@ -266,8 +269,8 @@ const limits = (r:BenchRecipe) => ({dataset:r.dataset??dataset,maxDurationSec:90
   ...(r.materialReplayPages && {materialReplayPages:true}),
   ...(r.semanticHints && {semanticHints:true}),
   ...kitOptions(r),...(r.finishPair && {finishPair:true}),...(r.briefSummary && {briefSummary:true}),
-  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
-  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:true as const})} as const);
+  ...(r.developmentOf ? {developmentOf:r.developmentOf} : (r.showTime==='limits' || r.pageFirst || r.waitForAdvice || r.wordHits || r.finishPair || r.briefSummary || r.pythonKits || r.semantic || r.organize) && {paired:true as const}),
+  ...(r.privateWork && {privateWork:true as const}),...(r.summarySpace && {summarySpace:true}),...(r.turnSpace && {turnSpace:r.turnSpace}),...(r.showTime && {showTime:r.showTime})} as const);
 function team(setting: Setting, r:BenchRecipe): ProviderTeam | undefined {
   if (setting === 'baseline') return;
   const full=setting==='collaboration';
@@ -315,6 +318,7 @@ async function policy(input:BenchRecipe, local:Paths, probe:boolean) {
         !isDeepStrictEqual(first.memoryStudy,spec.memoryStudy))
       throw new Error('Incompatible contest memory');
     if(spec.experiment?.materialReplayPages!==recipe.materialReplayPages)throw new Error('Incompatible materialReplayPages');
+    if(spec.experiment?.showTime!==recipe.showTime)throw new Error('Incompatible response limits');
     if(spec.experiment?.semanticHints!==recipe.semanticHints)throw new Error('Incompatible semanticHints');
     if(spec.experiment?.turnSpace!==recipe.turnSpace ||
        !!spec.compaction.windowCut?.turnSpace?.normalCut!==!!recipe.turnSpace ||
@@ -393,6 +397,7 @@ export async function freezeBench(input:BenchRecipe,lab?:string) {
       ...(spec.experiment?.compactReceipts && {compactReceipts:true}),
       ...(spec.experiment?.materialReplayPages && {materialReplayPages:true}),
       ...(spec.experiment?.semanticHints && {semanticHints:true}),
+      ...(spec.experiment?.showTime==='limits' && {showTime:spec.experiment.showTime}),
       ...(spec.privateWork && {privateWork:spec.privateWork,workIndex:spec.workIndex}),
       ...(spec.experiment?.wordHits && {wordHits:spec.experiment?.wordHits}),...(spec.experiment?.finishPair && {finishPair:true}),
       ...collaborationView(setting,spec.team),
@@ -487,6 +492,7 @@ async function materialize(local:Paths,id:string,p:Plan,taskId:string,s:Slot,cre
   if(preview.installation!==spec.installation.digest || preview.recipient!==spec.recipient ||
       !isDeepStrictEqual(plan.config,spec.config) || !isDeepStrictEqual(preview.revision,spec.revision) ||
       preview.experiment?.developmentOf!==r.developmentOf ||
+      preview.experiment?.showTime!==spec.experiment?.showTime || spec.experiment?.showTime!==r.showTime ||
       preview.experiment?.finishPair!==spec.experiment?.finishPair || spec.experiment?.finishPair!==r.finishPair ||
       preview.experiment?.wordHits!==spec.experiment?.wordHits || spec.experiment?.wordHits!==r.wordHits ||
       !isDeepStrictEqual(preview.compaction,spec.compaction) ||
@@ -592,7 +598,7 @@ export async function previewBench(id:string,lab?:string) {
       ...(item.preview.experiment?.semanticHints && {semanticHints:true}),
       ...(item.preview.privateWork && {privateWork:item.preview.privateWork,workIndex:item.preview.workIndex}),
       ...collaborationView(row.setting,item.preview.team),
-      ...(p.recipe.showTime && {showTime:true}),
+      ...(item.preview.experiment?.showTime && {showTime:item.preview.experiment.showTime}),
       ...(item.preview.experiment?.wordHits && {wordHits:item.preview.experiment?.wordHits}),...(item.preview.experiment?.finishPair && {finishPair:true}),
       ...(options?.management && {reviewSec:options.reviewSec}),
       maxOutputTokens,retries,memoryAgent,intentView,cleanRoomRetries});

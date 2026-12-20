@@ -1,3 +1,4 @@
+import type { outputStatus } from '../runtime/policy.js';
 import type { SubmissionBudget } from '../judging.js';
 import type { Ledger } from '../runtime/ledger.js';
 
@@ -26,7 +27,8 @@ export function submissionOption(args:string[]) {
   return Number(raw[1]);
 }
 
-export type SolverStatus = Progress | { submissions: SubmissionBudget; secondsLeft?: number };
+export type SolverStatus = Progress | { submissions: SubmissionBudget; secondsLeft?: number } |
+  ({ submissions: SubmissionBudget; secondsLeft: number } & ReturnType<typeof outputStatus>);
 export type Progress = {
   submissions?:SubmissionBudget;
   currency: 'USD' | 'CNY' | 'TOK'; availableMicros: number; secondsLeft: number; cleanRoomsLeft: number; verdict: Verdict;

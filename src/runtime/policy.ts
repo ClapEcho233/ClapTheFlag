@@ -17,6 +17,11 @@ export const roleFor = {
   compression: 'compressor', completion: 'checker', question: 'operator',
 } as const;
 
+// A plan ceiling, never a promise of how much output fits the remaining balance.
+export function outputStatus(outputTokenCeiling:number) {
+  return {outputTokenCeiling,truncatedReply:'discarded' as const};
+}
+
 export function digest(input: unknown) {
   return createHash('sha256').update(JSON.stringify(input)).digest('hex');
 }
