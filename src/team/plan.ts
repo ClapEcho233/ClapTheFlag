@@ -125,6 +125,10 @@ export function teamTools(o:TeamOptions, role:Role,
         '新目标先用 goal 工具登记，说明写 reason。branchSlots 是剩余新建名额。start 需空闲且有名额。'+
         'resume 指定 paused 且 resumable 的 session，不消耗新名额。pause 可保留会话，end 不可恢复。';
       if (name==='signal') description+=' help 保持运行，handoff 暂停供恢复，end 结束本分支且不可恢复。';
+      if (name==='board_read') description+=' query 按连续文本匹配，不展开正文。传 id 才返回段落。'+
+        (o.privateWork?'黑板不含私有命令记录、未发布的工作文件或运行输出。':'');
+      if (name==='publish') description+=' 显式发布的文字供获准的同题管理者和其他 Solver 通过 board_read 按 id 读取，'+
+        '可交接方法、观察和疑点。内容是作者陈述，不自动成为事实。';
       if (name==='board_read' && role==='main') description+=' read_trace 分页仅限本分支。'+
         (o.shareFacts?'共享事实可用 evidence_read 按引文核对。':'')+
         (o.sharePublished?'同伴明确发布的文件请用 published_files。':'');

@@ -297,4 +297,9 @@ test('T28 handoffHints exposes only operations and preserves disabled previews',
   assert.match(message(on,'board_read','main'),/read_trace/);
   assert.match(message(on,'signal','main'),/handoff/);
   assert.doesNotMatch(message(on,'board_read','main'),/published_files/);
+  const privatePlan={...on,privateWork:true,sharePublished:true as const};
+  assert.doesNotMatch(message({...privatePlan,handoffHints:false} as typeof privatePlan,'board_read'),/私有命令/);
+  assert.match(message(privatePlan,'board_read'),/私有命令/);
+  assert.match(message(privatePlan,'board_read','main'),/published_files/);
+  assert.match(message(privatePlan,'publish','main'),/管理者.*Solver/);
 });

@@ -2469,3 +2469,50 @@ test('T28 handoffHints transmits the safe goal rejection to the frozen manager',
   assert.equal(m,2);
   assert.equal(seen,true);
 });
+
+test('T25 T28 handoffHints permits explicit text transfer and hides unshared work and commands',async t=>{
+  const {root,doc,options}=contestLab(t);
+  const p=await freezeBench({...options,privateWork:true,sharePublished:true,handoffHints:true,
+    minIntervalMs:6100,reviewSec:300,capMicros:3000000,totalMicros:6000000},root);
+  const {rows}=await selectBench(p.id,[doc.id],root);
+  const now=Date.now;
+  let elapsed=0,managerReads=0,solverReads=0;
+  t.mock.method(Date,'now',()=>now()+elapsed);
+  for(const [index,row] of rows.entries()){
+    let round=0,main=0,failure:unknown;
+    const r=await simulateBench(root,p.id,row.approval,signal(),async(_,init)=>{
+      try{
+        const {model,tools,messages}=JSON.parse(String(init!.body));
+        elapsed+=6100;
+        const send=(name:string,args:object)=>stream(model,false,{name,args},++round);
+        const descriptions=new Map<string,string>(tools.map((v:{function:{name:string;description:string}})=>
+          [v.function.name,v.function.description]));
+        const pass=()=>send('ctf_submit',{candidate:'example{made-up}'});
+        if(!index)return pass();
+        assert.match(descriptions.get('board_read')!,/私有命令/);
+        const manager=descriptions.has('arrange');
+        if(!manager && ++main<=3){
+          if(main===1)return send('write_file',{path:'work/unpublished.txt',text:'private-quartz'});
+          if(main===2)return send('publish',{name:'colors',previous:0,content:'green triangle'});
+          return send('signal',{kind:'end',reason:'continue from the published note'});
+        }
+        const packet=JSON.stringify(messages);
+        assert.doesNotMatch(packet,/private-quartz|unpublished\.txt/);
+        const id=packet.match(/artifact\/[\w/-]+\/colors/)?.[0];
+        assert.ok(id);
+        if(!packet.includes('green triangle'))return send('board_read',{id});
+        if(manager){
+          managerReads++;
+          return send('arrange',{op:'start',reason:'follow the published note'});
+        }
+        solverReads++;
+        return pass();
+      }catch(e){failure=e;throw e;}
+    });
+    if(failure)throw failure;
+    assert.ok(r.accepted&&r.independent,r.reason);
+    assert.equal(r.cleanup,'released');
+  }
+  assert.ok(managerReads>0);
+  assert.equal(solverReads,1);
+});
